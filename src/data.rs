@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -27,8 +28,20 @@ use crate::report::{Outcome, Stage, Who, hidden, is_date, signature};
 
 /// The version of the formats this code writes and reads.
 pub const SCHEMA: u32 = 1;
-/// The most pictures a run has.
+/// The most pictures a run can have. Older batches have this many, and what is published stays.
+/// New ones have no more than [`SHOWN`].
 pub const PICTURES: u8 = 6;
+/// The most pictures that are shown of a release. The results are what matters, and pictures
+/// are a bonus, so they get as little room as they can.
+pub const SHOWN: usize = 2;
+
+/// Which of a run's pictures are shown, or are packed, in the order they were taken. They are
+/// from its middle: the first are often logos, and the last can be a fade.
+#[must_use]
+pub fn chosen(pictures: usize) -> Range<usize> {
+    let first = (pictures / 2).min(pictures.saturating_sub(SHOWN));
+    first..pictures.min(first + SHOWN)
+}
 /// The largest pack of pictures, in bytes: a release's file is under 2 GiB.
 const LARGEST_PACK: u64 = 2_000_000_000;
 /// The largest JSON file read, in bytes.
@@ -524,6 +537,19 @@ mod tests {
             aliases: Vec::new(),
             publisher: String::new(),
             pictures: true,
+        }
+    }
+
+    #[test]
+    fn the_pictures_that_are_chosen_are_from_the_middle_and_stay_chosen() {
+        let all = [0..0, 0..1, 0..2, 1..3, 2..4, 2..4, 3..5];
+        for (pictures, chosen_ones) in all.into_iter().enumerate() {
+            assert_eq!(chosen(pictures), chosen_ones, "of {pictures}");
+        }
+        for pictures in 0..100 {
+            let packed = chosen(pictures);
+            assert!(packed.end <= pictures && packed.len() == pictures.min(SHOWN));
+            assert_eq!(chosen(packed.len()), 0..packed.len(), "a new pack's are all shown");
         }
     }
 

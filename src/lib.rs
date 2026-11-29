@@ -4,6 +4,7 @@
 //! this code:
 //!
 //! - [`data`]: an emulator's compatibility database and what makes it valid;
+//! - [`api`]: what the hub publishes and the site reads;
 //! - [`report`]: the words results are told in;
 //! - [`route`]: the way to a point in a title, replayed with nobody looking.
 //!
@@ -16,6 +17,7 @@
 //! - [`pack`]: a batch's pictures as one file.
 #![forbid(unsafe_code)]
 
+pub mod api;
 pub mod command;
 pub mod data;
 pub mod pack;

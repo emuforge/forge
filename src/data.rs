@@ -382,6 +382,8 @@ pub fn load(dir: &Path) -> Result<Database, Vec<String>> {
             Err(e) => wrong.push(format!("results: {e}")),
         }
     }
+    // What keeps the folder in git before there are batches.
+    paths.retain(|path| !path.ends_with(".gitkeep"));
     paths.sort();
     for path in paths {
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();

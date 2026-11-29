@@ -90,6 +90,11 @@ The repositories' own short workflows call them.
 - `data::BLOCKED` names titles that are never run and of which nothing is
   published. It is only for content that is unlawful or harmful to show.
   A title for adults has `"pictures": false` in `titles.json`.
+- **The results come first, and pictures are a bonus.** At most two pictures of
+  each release are packed and shown, from the middle of its run (`data::chosen`).
+  The site has one lossy WebP of each, at most 480 wide (`tools/media.sh`): about
+  9 KB for an Xbox picture. Results never need pictures, and do not wait for
+  them. The packs in releases stay, so the pictures can be made again.
 - No game data, savestates or logs, anywhere.
 - `unsafe` is used only in `forge-bench`'s `retro.rs`, for libretro's C interface,
   and in `forge-app`'s `video.rs`, for OpenGL.

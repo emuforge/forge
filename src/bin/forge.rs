@@ -36,7 +36,7 @@ fn main() -> ExitCode {
     }
     for (folder, (batch, pictures)) in db.shown() {
         let Some(m) = &batch.media else { continue };
-        for n in 0..pictures {
+        for n in data::chosen(pictures.into()) {
             println!("{}\t{}\t{}\t{folder}/{n}.jpg", m.sha256, m.url, m.bytes);
         }
     }

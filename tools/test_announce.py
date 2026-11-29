@@ -1,0 +1,146 @@
+"""python3 -m unittest discover -s tools"""
+
+import io
+import os
+import tempfile
+import unittest
+import urllib.error
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import announce
+
+RUN = {
+    "head_branch": "main",
+    "head_sha": "58fd8bea7650bd6e5f32d909543ad04c17a27e30",
+    "html_url": "https://github.com/o/emu/actions/runs/1",
+    "run_attempt": 1,
+    "conclusion": "failure",
+    "run_started_at": "2026-11-29T18:06:25Z",
+    "updated_at": "2026-11-29T18:17:27Z",
+}
+
+
+def job(name, conclusion, steps=()):
+    return {
+        "name": name,
+        "conclusion": conclusion,
+        "started_at": "2026-11-29T18:00:00Z",
+        "completed_at": "2026-11-29T18:01:05Z",
+        "html_url": "https://github.com/o/emu/actions/runs/1/job/2",
+        "steps": [{"name": n, "conclusion": c} for n, c in steps],
+    }
+
+
+class Colours(unittest.TestCase):
+    def test_stable_is_bright_and_a_pre_release_is_dark(self):
+        self.assertEqual(announce.color("stable", "success", True), announce.GREEN)
+        self.assertEqual(announce.color("pre-release", "success", True), announce.DARK_GREEN)
+        self.assertEqual(announce.color("stable", "failure", False), announce.RED)
+        self.assertEqual(announce.color("pre-release", "timed_out", False), announce.DARK_RED)
+
+    def test_green_means_that_something_was_published(self):
+        self.assertEqual(announce.color("pre-release", "success", False), announce.GREY)
+        self.assertEqual(announce.color("stable", "cancelled", False), announce.GREY)
+
+    def test_a_published_build_with_a_failed_job_is_not_green(self):
+        self.assertEqual(announce.color("pre-release", "failure", True), announce.DARK_RED)
+        self.assertIn("but a job failed", announce.verdict("pre-release", "failure", True))
+
+    def test_only_main_and_tags_are_reported(self):
+        self.assertEqual(announce.kind_of("main", "main", False), "pre-release")
+        self.assertEqual(announce.kind_of("v1.0", "main", True), "stable")
+        self.assertIsNone(announce.kind_of("v1.0", "main", False))
+
+
+class Strangers(unittest.TestCase):
+    def test_text_stays_inside_its_code(self):
+        self.assertEqual(announce.shown("a`[x](https://e.example)` @everyone\nmore", 200),
+                         "`a'[x](https://e.example)' @everyone`")
+
+    def test_hidden_characters_go_and_length_is_bounded(self):
+        self.assertEqual(announce.shown("a‮b\x00c", 10), "`abc`")
+        self.assertEqual(len(announce.shown("x" * 500, 20)), 22)
+        self.assertEqual(announce.shown("", 20), "`(nothing)`")
+
+    def test_mentions_are_off(self):
+        made = announce.message("t", "https://github.com", "@everyone", 0)
+        self.assertEqual(made["allowed_mentions"], {"parse": []})
+
+
+class Reports(unittest.TestCase):
+    def report(self, release=None):
+        jobs = [job("emulator / check", "success"), job("publish", "failure", [("Set up", "success"), ("Get", "failure")])]
+        return announce.make_report("o/emu", RUN, jobs, "pre-release", release)
+
+    def test_a_failure_names_its_job_and_step(self):
+        report = self.report()
+        self.assertEqual([(j["name"], s) for j, s in announce.failures(report)], [("publish", "Get")])
+        embed = announce.build_message(report, "Change")["embeds"][0]
+        self.assertEqual(embed["title"], "emu 58fd8be: pre-release failed")
+        self.assertEqual(embed["color"], announce.DARK_RED)
+        self.assertIn("/job/2): `Get`", embed["description"])
+        self.assertNotIn("Downloads", embed["description"])
+
+    def test_the_files_are_listed_without_the_report(self):
+        release = {"html_url": "https://github.com/o/emu/releases/tag/58fd8be", "assets": [
+            {"name": "emu.AppImage", "size": 5_000_000, "digest": "sha256:aa"},
+            {"name": "ci-report.json", "size": 5, "digest": "sha256:bb"}]}
+        report = self.report(release)
+        self.assertEqual([f["name"] for f in report["files"]], ["emu.AppImage"])
+        self.assertIn("sha256:aa", announce.markdown(report))
+        self.assertEqual(announce.build_message(report, "")["embeds"][0]["url"], release["html_url"])
+
+    def test_a_second_attempt_replaces_the_notes_report_only(self):
+        once = announce.notes_with("The commit.", "first\n")
+        self.assertEqual(announce.notes_with(once, "second\n"), f"The commit.\n\n{announce.MARK}\nsecond\n")
+
+
+class Pulls(unittest.TestCase):
+    def test_only_new_batches_make_a_compatibility_report(self):
+        pull = {"title": "Games", "number": 4, "user": {"login": "someone"}, "html_url": "https://github.com/o/d/pull/4"}
+        batch = {"filename": "results/a.json", "status": "added"}
+        names = {"filename": "titles.json", "status": "modified"}
+        title = announce.pull_message("o/emu-compatibility", pull, [batch, names])["embeds"][0]["title"]
+        self.assertEqual(title, "emu-compatibility #4: new compatibility report")
+        title = announce.pull_message("o/emu-compatibility", pull, [names])["embeds"][0]["title"]
+        self.assertEqual(title, "emu-compatibility #4: database change")
+
+
+class Posting(unittest.TestCase):
+    def post(self, webhook, **patch):
+        with tempfile.TemporaryDirectory() as out:
+            announce.write(Path(out), "message.json", {"embeds": []})
+            said = io.StringIO()
+            with mock.patch.dict(os.environ, {"DISCORD_WEBHOOK": webhook}), redirect_stdout(said), \
+                    mock.patch("time.sleep"), mock.patch("urllib.request.urlopen", **patch) as opened:
+                announce.cmd_post(out)
+            return said.getvalue(), opened
+
+    def test_no_webhook_is_not_a_failure(self):
+        said, opened = self.post("")
+        self.assertIn("nothing was sent", said)
+        opened.assert_not_called()
+
+    def test_another_address_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.post("https://example.org/api/webhooks/1/x")
+
+    def test_an_error_never_shows_the_address(self):
+        secret = "https://discord.com/api/webhooks/1/hidden"
+        error = urllib.error.HTTPError(secret, 404, "Not Found", {}, None)
+        with self.assertRaises(SystemExit) as raised:
+            self.post(secret, side_effect=error)
+        self.assertEqual(str(raised.exception), "Discord answered 404")
+
+    def test_a_busy_discord_is_tried_again(self):
+        secret = "https://discord.com/api/webhooks/1/hidden"
+        busy = urllib.error.HTTPError(secret, 429, "Busy", {"Retry-After": "0.1"}, None)
+        said, opened = self.post(secret, side_effect=[busy, mock.MagicMock()])
+        self.assertIn("Sent.", said)
+        self.assertEqual(opened.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

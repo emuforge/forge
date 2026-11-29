@@ -1,0 +1,48 @@
+# Tells Discord about a new pull request to a compatibility database. A database's own
+# announce.yml calls this:
+#
+#   on:
+#     pull_request_target:
+#       types: [opened, ready_for_review]
+#   permissions: {}
+#   jobs:
+#     announce:
+#       permissions: { pull-requests: read }
+#       uses: emuforge/forge/.github/workflows/database-announce.yml@main
+#       secrets:
+#         webhook: ${{ secrets.DISCORD_COMPATIBILITY_WEBHOOK }}
+#
+# A pull request from a fork gets no secrets, so this is pull_request_target: it runs main's
+# workflow, with the webhook. NEVER check out the pull request here, or run or build anything from
+# it. The script only reads its title, author and file names from GitHub's API, and shows them as
+# text. database-check.yml checks the files, with no secrets.
+name: Announce a database's pull request
+on:
+  workflow_call:
+    secrets:
+      webhook:
+        description: The Discord webhook of the room for compatibility. Without it nothing is sent.
+        required: false
+permissions: {}
+jobs:
+  announce:
+    name: Announce
+    if: github.event_name == 'pull_request_target' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Read the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 forge/tools/announce.py pull "$GITHUB_REPOSITORY" "$NUMBER" out
+      - name: Tell Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.webhook }}
+        run: python3 forge/tools/announce.py post out

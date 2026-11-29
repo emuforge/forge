@@ -66,6 +66,7 @@ cargo test --workspace --locked
 | [`forge-docs`](crates/forge-docs) | an emulator's documentation, from the Markdown in its `docs`: the pages, the contents and what a search looks in. The site makes its pages with it, and `forge-docs check REPOSITORY` checks them in the emulator's own checks. `cargo install --locked --git https://github.com/emuforge/forge forge-docs` installs it |
 | [`release/`](release) | Linux packages (an AppImage and a tarball, for glibc 2.28 and newer): `build-linux.sh` builds them in a container, and `check-linux.sh` starts them on bare systems. CI runs the same scripts |
 | [`tools/drive.py`](tools/drive.py) | runs an app on a hidden screen, presses keys, clicks, and takes pictures. It needs Xvfb, ImageMagick, and the X11 and XTest libraries |
+| [`tools/announce.py`](tools/announce.py) | reads a finished CI run or a database's pull request, writes its report, and tells Discord. Reading needs only Python and `gh`, so `announce.py build REPOSITORY RUN OUT` shows on any machine what would be sent. `python3 -m unittest discover -s tools` tests it |
 
 An emulator uses the crates at one commit (`rev`). What knows no console and the
 next emulator will need is made here, and not in an emulator's own repository.
@@ -76,6 +77,8 @@ next emulator will need is made here, and not in an emulator's own repository.
 | `database-media.yml` | publishes the pictures a database shows |
 | `emulator.yml` | an emulator's checks. The site makes the pages of its documentation |
 | `emulator-release.yml` | an emulator's Linux packages, published as a pre-release for each commit to main |
+| `build-report.yml` | after an emulator's CI: its report on the release, and a message in Discord, also when the build failed |
+| `database-announce.yml` | a message in Discord for a new pull request to a database. It has a secret, so it never checks out the pull request |
 
 The repositories' own short workflows call them.
 

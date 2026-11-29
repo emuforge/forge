@@ -25,7 +25,7 @@ machines and their own discs. Workflows check what is sent and publish it.
 |---|---|
 | `forge` | this one |
 | [`hub`](https://github.com/emuforge/hub) | finds the emulators and makes one API of their databases |
-| [`emuforge.github.io`](https://github.com/emuforge/emuforge.github.io) | the site, made from the hub's API |
+| [`emuforge.github.io`](https://github.com/emuforge/emuforge.github.io) | the site, made from the hub's API and each emulator's `docs` |
 | [`harness`](https://github.com/emuforge/harness) | where people and their agents start |
 | `<emulator>` | an emulator, with its lab's adapter and its documentation |
 | `<emulator>-compatibility` | its database: `emulator.json`, `titles.json` and `results/` ([`src/data.rs`](src/data.rs)) |
@@ -63,6 +63,7 @@ cargo test --workspace --locked
 | [`forge-state`](crates/forge-state) | savestates: one function for each type saves and loads it, in sections with versions, and files that name their game and show damage |
 | [`forge-menu`](crates/forge-menu) | the menu overlay, which is xbemu's dot for dot (`tools/menu-parity.sh`): settings, savestates, button mapping, reset and quit, and a line for messages and the frame rate. Its rows are data, and it has no clock, window or files. `cargo run -p forge-menu --example pages -- FOLDER` draws its pages |
 | [`forge-bench`](crates/forge-bench) | compares a port with its base on a person's own games: memory after each frame, pictures, sound and speed. The harness has the [playbook](https://github.com/emuforge/harness/blob/main/guides/playbooks/compare-with-base.md) |
+| [`forge-docs`](crates/forge-docs) | an emulator's documentation, from the Markdown in its `docs`: the pages, the contents and what a search looks in. The site makes its pages with it, and `forge-docs check REPOSITORY` checks them in the emulator's own checks. `cargo install --locked --git https://github.com/emuforge/forge forge-docs` installs it |
 | [`release/`](release) | Linux packages (an AppImage and a tarball, for glibc 2.28 and newer): `build-linux.sh` builds them in a container, and `check-linux.sh` starts them on bare systems. CI runs the same scripts |
 | [`tools/drive.py`](tools/drive.py) | runs an app on a hidden screen, presses keys, clicks, and takes pictures. It needs Xvfb, ImageMagick, and the X11 and XTest libraries |
 
@@ -73,7 +74,7 @@ next emulator will need is made here, and not in an emulator's own repository.
 |---|---|
 | `database-check.yml` | checks a database; for pull requests, with no rights |
 | `database-media.yml` | publishes the pictures a database shows |
-| `emulator.yml` | an emulator's checks, and its documentation |
+| `emulator.yml` | an emulator's checks. The site makes the pages of its documentation |
 | `emulator-release.yml` | an emulator's Linux packages, published as a pre-release for each commit to main |
 
 The repositories' own short workflows call them.

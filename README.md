@@ -74,7 +74,7 @@ next emulator will need is made here, and not in an emulator's own repository.
 | `database-check.yml` | checks a database; for pull requests, with no rights |
 | `database-media.yml` | publishes the pictures a database shows |
 | `emulator.yml` | an emulator's checks, and its documentation |
-| `emulator-release.yml` | an emulator's Linux packages, published as a pre-release for each commit to main. *It has not run on GitHub yet* |
+| `emulator-release.yml` | an emulator's Linux packages, published as a pre-release for each commit to main |
 
 The repositories' own short workflows call them.
 

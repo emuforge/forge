@@ -15,7 +15,6 @@ jobs:
           persist-credentials: false
       # What an app that uses forge-app needs.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libudev-dev
-      # mdbook is for an emulator whose tools/check.sh still has it.
-      - run: cargo install --quiet --locked cargo-deny mdbook
+      - run: cargo install --quiet --locked cargo-deny
       - run: cargo install --quiet --locked --git https://github.com/emuforge/forge forge-docs
       - run: tools/check.sh

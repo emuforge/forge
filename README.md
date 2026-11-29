@@ -59,7 +59,7 @@ cargo test --workspace --locked
 
 | | What |
 |---|---|
-| [`forge-app`](crates/forge-app) | what standalone apps share: the [basics](https://github.com/emuforge/harness/blob/main/guides/frontends.md#the-basics) (keys, double click, keyboard, messages, title), the window, sound, the log, savestate slots, screenshots, and saves and other files. On Linux it needs `libasound2-dev` and `libudev-dev` |
+| [`forge-app`](crates/forge-app) | what standalone apps share: the [basics](https://github.com/emuforge/harness/blob/main/guides/frontends.md#the-basics) (keys, double click, keyboard, messages, title), the window, sound, the log, savestate slots, screenshots, and saves and other files. Its `standalone` is the whole app for a stepped console: an emulator gives it a description of itself and its core. On Linux it needs `libasound2-dev` and `libudev-dev` |
 | [`forge-state`](crates/forge-state) | savestates: one function for each type saves and loads it, in sections with versions, and files that name their game and show damage |
 | [`forge-menu`](crates/forge-menu) | the menu overlay, which is xbemu's dot for dot (`tools/menu-parity.sh`): settings, savestates, button mapping, reset and quit, and a line for messages and the frame rate. Its rows are data, and it has no clock, window or files. `cargo run -p forge-menu --example pages -- FOLDER` draws its pages |
 | [`forge-bench`](crates/forge-bench) | compares a port with its base on a person's own games: memory after each frame, pictures, sound and speed. The harness has the [playbook](https://github.com/emuforge/harness/blob/main/guides/playbooks/compare-with-base.md) |

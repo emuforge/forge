@@ -51,7 +51,7 @@ pub struct Video {
     size: (u32, u32),
     /// The picture as it is, and larger.
     buffers: [glow::Framebuffer; 2],
-    picture: glow::Texture,
+    pictures: [glow::Texture; 2],
     overlay: glow::Texture,
     program: glow::Program,
     /// Nothing is in it, but OpenGL asks for one.
@@ -175,7 +175,7 @@ impl Video {
             Ok(Self {
                 size,
                 buffers: [made[0].0, made[1].0],
-                picture: made[0].1,
+                pictures: [made[0].1, made[1].1],
                 overlay: texture(&gl)?,
                 program: program(&gl)?,
                 vertices: gl.create_vertex_array()?,
@@ -217,6 +217,23 @@ impl Video {
     /// Sets the picture's width for its height. `None` is the window's shape.
     pub fn set_shape(&mut self, shape: Option<f64>) {
         self.shape = shape;
+    }
+
+    /// Sets the size of the pictures from now on, for a console that changes it. The next
+    /// [`Video::show`] has to have a picture. Its shape stays as it is.
+    pub fn set_size(&mut self, size: (u32, u32)) {
+        if self.size == size {
+            return;
+        }
+        self.size = size;
+        for (scale, texture) in [1, LARGE].into_iter().zip(self.pictures) {
+            // SAFETY: the context is current, and the texture was made with it. It gets a size
+            // and no image.
+            unsafe {
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                allocate(&self.gl, size.0 as i32 * scale, size.1 as i32 * scale, None);
+            }
+        }
     }
 
     /// Which dot of the picture is at this point of the window, for light guns and others that
@@ -300,7 +317,7 @@ impl Video {
         unsafe {
             if let Some(rgba) = rgba {
                 assert_eq!(rgba.len(), self.size.0 as usize * self.size.1 as usize * 4);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.picture));
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.pictures[0]));
                 gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
                     0,

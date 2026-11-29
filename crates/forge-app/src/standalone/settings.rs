@@ -1,0 +1,158 @@
+//! The app's settings, with the console's own: one list of data, which the menu and the settings
+//! file are made from.
+
+use forge_menu::{Item, Row, Values};
+
+/// A setting of the console's own.
+#[derive(Clone, Copy, Debug)]
+pub struct Setting {
+    /// Its name in the file.
+    pub name: &'static str,
+    /// Its name in the menu.
+    pub label: &'static str,
+    /// What it can be.
+    pub values: Values,
+    /// What it is at first.
+    pub default: i32,
+    /// Whether it waits until the game is reset, as the console cannot change it while it runs.
+    pub at_reset: bool,
+}
+
+pub const FULLSCREEN: usize = 0;
+pub const SHAPE: usize = 1;
+pub const VSYNC: usize = 2;
+pub const SHOW_FPS: usize = 3;
+pub const VOLUME: usize = 4;
+/// The console's own come after these.
+pub const OWN: usize = 5;
+
+pub const RESET: usize = 0;
+pub const QUIT: usize = 1;
+
+const fn setting(name: &'static str, label: &'static str, values: Values, default: i32) -> Setting {
+    Setting { name, label, values, default, at_reset: false }
+}
+
+/// What every app has.
+const ALL: [Setting; OWN] = [
+    setting("fullscreen", "Fullscreen", Values::Toggle, 0),
+    setting("aspect", "Aspect", Values::Choice(&["4:3", "Square", "Stretch"]), 0),
+    // A console's rate is not quite a screen's, so the game keeps the time by itself.
+    setting("vsync", "VSync", Values::Toggle, 0),
+    setting("show_fps", "Show FPS", Values::Toggle, 0),
+    setting("volume", "Volume", Values::Range(0, 100, 5, "%"), 100),
+];
+
+/// The settings' values, by their numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings(pub Vec<i32>);
+
+/// All of the settings, with the console's own.
+pub fn all(own: &[Setting]) -> impl Iterator<Item = &Setting> {
+    ALL.iter().chain(own)
+}
+
+/// The menu's rows.
+pub fn menu(own: &[Setting]) -> Vec<Item> {
+    let mut rows = vec![("Resume", Row::Resume)];
+    rows.extend(all(own).enumerate().map(|(i, s)| (s.label, Row::Setting(i, s.values))));
+    rows.extend([
+        ("Controls", Row::Controls),
+        ("Save states", Row::Slots),
+        ("Reset game", Row::Ask(RESET, "Reset the game?")),
+        ("Quit", Row::Ask(QUIT, "Quit?")),
+    ]);
+    rows
+}
+
+impl Settings {
+    /// Reads a settings file. What it does not have, or what cannot be, has its default.
+    pub fn read(own: &[Setting], text: &str) -> Self {
+        let mut values: Vec<i32> = all(own).map(|setting| setting.default).collect();
+        for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            let (name, value) = (name.trim(), value.trim());
+            let number = || value.parse::<i32>().ok();
+            for (i, setting) in all(own).enumerate().filter(|(_, s)| s.name == name) {
+                let read = match setting.values {
+                    Values::Toggle => number().filter(|n| (0..=1).contains(n)),
+                    Values::Choice(names) => {
+                        names.iter().position(|n| *n == value).map(|n| n as i32)
+                    }
+                    Values::Range(first, last, ..) => {
+                        number().filter(|n| (first..=last).contains(n))
+                    }
+                };
+                values[i] = read.unwrap_or(values[i]);
+            }
+        }
+        Self(values)
+    }
+
+    /// The settings as a file.
+    pub fn write(&self, own: &[Setting]) -> String {
+        all(own)
+            .zip(&self.0)
+            .map(|(setting, &value)| match setting.values {
+                // By its name, so that new choices can be put anywhere.
+                Values::Choice(_) => {
+                    format!("{} = {}\n", setting.name, setting.values.show(value))
+                }
+                _ => format!("{} = {value}\n", setting.name),
+            })
+            .collect()
+    }
+
+    /// The picture's width for its height, when dots that are as wide as they are high make it
+    /// `square`. `None` is the window's shape.
+    pub fn shape(&self, square: f64) -> Option<f64> {
+        match self.0[SHAPE] {
+            0 => Some(4.0 / 3.0),
+            1 => Some(square),
+            _ => None,
+        }
+    }
+
+    pub fn is_on(&self, setting: usize) -> bool {
+        self.0[setting] != 0
+    }
+
+    /// The console's own.
+    pub fn own(&self) -> &[i32] {
+        &self.0[OWN..]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWN_SETTINGS: [Setting; 1] = [Setting {
+        name: "region",
+        label: "Region",
+        values: Values::Choice(&["Auto", "Europe"]),
+        default: 0,
+        at_reset: true,
+    }];
+
+    #[test]
+    fn settings_are_the_same_after_they_are_written_and_read() {
+        let settings = Settings(vec![1, 2, 1, 1, 35, 1]);
+        assert_eq!(Settings::read(&OWN_SETTINGS, &settings.write(&OWN_SETTINGS)), settings);
+        assert_eq!(settings.own(), [1]);
+    }
+
+    #[test]
+    fn what_cannot_be_is_the_default() {
+        let text = "volume = 900\naspect=Square\nodd\nfullscreen = yes\nnew = 4\nregion = 1";
+        let read = Settings::read(&OWN_SETTINGS, text);
+        assert_eq!(read, Settings(vec![0, 1, 0, 0, 100, 0]), "a choice's number is not its name");
+    }
+
+    #[test]
+    fn every_setting_is_in_the_menu() {
+        let menu = menu(&OWN_SETTINGS);
+        for (i, setting) in all(&OWN_SETTINGS).enumerate() {
+            assert!(menu.contains(&(setting.label, Row::Setting(i, setting.values))));
+        }
+    }
+}

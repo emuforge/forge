@@ -188,23 +188,26 @@ fn take(path: &Path) -> Res<Vec<u8>> {
     Ok(data)
 }
 
-/// Runs both with a game, with one thing that each writes to a file, and takes both files.
+/// Runs both with a game, with one thing that each writes to a file, and takes both files. It
+/// also gives how many samples of sound each makes in a second.
 fn both(
     o: &Options,
     game: &Path,
     number: usize,
     set: impl Fn(&mut Job, PathBuf),
-) -> Res<[Vec<u8>; 2]> {
-    let mut files = Vec::new();
-    for (which, core) in [("base", &o.config.base), ("port", &o.config.port)] {
+) -> Res<([Vec<u8>; 2], [f64; 2])> {
+    let (mut files, mut rates) = (Vec::new(), [0.0; 2]);
+    for (rate, (which, core)) in
+        rates.iter_mut().zip([("base", &o.config.base), ("port", &o.config.port)])
+    {
         let mut job = job(o, core, which, game, number);
         let path = job.data.with_extension("out");
         set(&mut job, path.clone());
-        start(&job, None).map_err(|e| format!("the {which}: {e}"))?;
+        *rate = start(&job, None).map_err(|e| format!("the {which}: {e}"))?.sample_rate;
         files.push(take(&path)?);
     }
     let port = files.pop().unwrap_or_default();
-    Ok([files.pop().unwrap_or_default(), port])
+    Ok(([files.pop().unwrap_or_default(), port], rates))
 }
 
 fn lockstep_one(o: &Options, game: &Path, number: usize) -> Res<(Memory, Pictures)> {
@@ -318,7 +321,7 @@ fn first(o: &Options) -> Res<()> {
         };
         println!("{name}");
         for frames in [*first as u32 + 1, *first as u32 + 2] {
-            let [base, port] = both(o, game, number, |job, path| {
+            let ([base, port], _) = both(o, game, number, |job, path| {
                 job.frames = frames;
                 job.memory = Some(path);
             })?;
@@ -335,12 +338,25 @@ fn first(o: &Options) -> Res<()> {
     Ok(())
 }
 
+/// Sound is compared sample by sample, which says nothing when each lasts for another time.
+fn same_rate([base, port]: [f64; 2]) -> Res<()> {
+    if (base - port).abs() < 0.5 {
+        return Ok(());
+    }
+    Err(format!(
+        "the base makes {base} samples of sound a second, and the port {port}: they cannot be \
+         compared until one of them is resampled to the other's rate"
+    )
+    .into())
+}
+
 fn sound(o: &Options) -> Res<()> {
     if o.names.is_empty() {
         return Err("name the games".into());
     }
     for (number, (name, game)) in games(o)?.iter().enumerate() {
-        let [base, port] = both(o, game, number, |job, path| job.sound = Some(path))?;
+        let ([base, port], rates) = both(o, game, number, |job, path| job.sound = Some(path))?;
+        same_rate(rates)?;
         let s = compare::sound(&base, &port);
         println!(
             "{name}: correlation {:.5}, {:.2}% within 1 of {}, first difference {:?}, \
@@ -490,5 +506,11 @@ mod tests {
     #[test]
     fn the_median_is_in_the_middle() {
         assert_eq!((median(vec![9.0, 1.0, 2.0]), median(vec![4.0, 1.0, 2.0, 9.0])), (2.0, 3.0));
+    }
+
+    #[test]
+    fn sound_with_different_rates_is_not_compared() {
+        assert!(same_rate([48_000.0, 48_000.1]).is_ok());
+        assert!(same_rate([48_000.0, 53_267.0]).is_err());
     }
 }

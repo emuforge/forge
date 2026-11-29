@@ -16,7 +16,8 @@ a person's lab ── pictures ──> a release of <emulator>-compatibility
                                   emuforge.github.io ──> the site
 ```
 
-**No workflow runs a game**: none can have one. People run them, on their own
+**No workflow runs a commercial game**: none can have one. (Test programs and
+homebrew whose licenses allow it are different.) People run them, on their own
 machines and their own discs. Workflows check what is sent and publish it.
 
 | Repository | What |
@@ -24,6 +25,7 @@ machines and their own discs. Workflows check what is sent and publish it.
 | `forge` | this one |
 | [`hub`](https://github.com/emuforge/hub) | finds the emulators and makes one API of their databases |
 | [`emuforge.github.io`](https://github.com/emuforge/emuforge.github.io) | the site, made from the hub's API |
+| [`harness`](https://github.com/emuforge/harness) | where people and their agents start |
 | `<emulator>` | an emulator, with its lab's adapter and its documentation |
 | `<emulator>-compatibility` | its database: `emulator.json`, `titles.json` and `results/` ([`src/data.rs`](src/data.rs)) |
 
@@ -34,13 +36,12 @@ site only ever reads Pages.
 
 ## Adding an emulator
 
-1. Make `<emulator>-compatibility` with an `emulator.json`, a `titles.json`
-   (`[]` will do) and the two workflows of
-   [xbemu's](https://github.com/emuforge/xbemu-compatibility/tree/main/.github/workflows).
-   Set its Pages to GitHub Actions.
-2. Write the adapter that runs a title without a window, on this crate.
+The [harness](https://github.com/emuforge/harness) does it:
+`./harness new` starts one, and its `guides/` say what an emulator has to be
+and how one is ported. Start there for any other work on emuforge too.
 
-The hub finds it by its `emulator.json`. Nothing else has to change.
+The hub finds an emulator by its database's `emulator.json`. Nothing else has
+to change.
 
 ## This crate
 
@@ -57,8 +58,9 @@ cargo test --locked
 |---|---|
 | `database-check.yml` | checks a database; for pull requests, with no rights |
 | `database-media.yml` | publishes the pictures a database shows |
+| `emulator.yml` | an emulator's checks, and its documentation |
 
-Both are called by the databases' own short workflows.
+The repositories' own short workflows call them.
 
 ## Rules
 

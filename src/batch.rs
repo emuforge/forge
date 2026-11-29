@@ -1,0 +1,205 @@
+//! Writing a batch: what a lab publishes of its runs.
+
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+
+use crate::data::{Batch, Host, Media, Run, SCHEMA, SHOWN};
+use crate::pack::Pack;
+use crate::report::today;
+
+/// A run to publish, and its pictures as JPEG files, no more than [`SHOWN`]. Its number of
+/// pictures is set from them.
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// The run.
+    pub run: Run,
+    /// Its pictures, in the order they were taken.
+    pub pictures: Vec<PathBuf>,
+}
+
+/// This host, with no more than says what kind of machine it is. `gpu` says what draws.
+#[must_use]
+pub fn host(gpu: &str) -> Host {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let model = info.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split_once(':'));
+    let cpu = model.map_or("unknown", |(_, name)| name.trim());
+    let short = |text: &str| text.chars().take(80).collect();
+    Host {
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        cpu: short(cpu),
+        gpu: short(gpu),
+    }
+}
+
+/// Rounds seconds to tenths, as the rest is noise that makes every batch larger.
+#[must_use]
+pub fn tenths(seconds: f64) -> f64 {
+    (seconds * 10.0).round() / 10.0
+}
+
+/// Writes a batch to a new folder: its JSON for `results/`, and a tar of its pictures for a
+/// release of `repository` (`owner/name`), if it has any.
+///
+/// # Errors
+/// The build cannot be made again by others, something in the batch is not valid, or a file
+/// cannot be read or written.
+pub fn write(
+    to: &Path,
+    emulator: &str,
+    repository: &str,
+    commit: &str,
+    host: Host,
+    found: Vec<Found>,
+) -> Result<Batch, String> {
+    if commit.ends_with("-dirty") {
+        return Err("this build has local changes, and nobody could build it again to check its results: commit them, build and run the titles again".into());
+    }
+    if found.is_empty() {
+        return Err("this build has no runs to publish".into());
+    }
+    if let Some(f) = found.iter().find(|f| f.pictures.len() > SHOWN) {
+        return Err(format!("{}: more than {SHOWN} pictures", f.run.folder()));
+    }
+    let id = format!("{}-{commit}-{}-{}", today(), host.os, host.arch);
+    let name = format!("{id}.tar");
+    let url = format!("https://github.com/{repository}/releases/download/{id}/{name}");
+    let any = found.iter().any(|f| !f.pictures.is_empty());
+    let mut batch = Batch {
+        schema: SCHEMA,
+        id: id.clone(),
+        date: today(),
+        emulator: emulator.into(),
+        commit: commit.into(),
+        host,
+        media: any.then(|| Media { url, sha256: "0".repeat(64), bytes: 0 }),
+        runs: Vec::new(),
+    };
+    for f in &found {
+        let pictures = u8::try_from(f.pictures.len()).map_err(|e| e.to_string())?;
+        batch.runs.push(Run { pictures, ..f.run.clone() });
+    }
+    // Nothing is written of a batch that would be refused.
+    batch.validate()?;
+    let fail = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    std::fs::create_dir(to).map_err(|e| fail(to, e))?;
+    if let Some(media) = &mut batch.media {
+        let path = to.join(&name);
+        let file = std::fs::File::create_new(&path).map_err(|e| fail(&path, e))?;
+        let mut tar = Pack::new(BufWriter::new(file));
+        for f in &found {
+            for (n, picture) in f.pictures.iter().enumerate() {
+                let bytes = std::fs::read(picture).map_err(|e| fail(picture, e))?;
+                tar.add(&format!("{}/{n}.jpg", f.run.folder()), &bytes)
+                    .map_err(|e| fail(&path, e))?;
+            }
+        }
+        (media.sha256, media.bytes) = tar.finish().map_err(|e| fail(&path, e))?;
+    }
+    batch.validate()?;
+    let path = to.join(format!("{id}.json"));
+    std::fs::write(&path, lines(&batch)?).map_err(|e| fail(&path, e))?;
+    Ok(batch)
+}
+
+/// The batch as JSON, with a run on each line, so that git and a reader see what changed.
+fn lines(batch: &Batch) -> Result<String, String> {
+    let json = |e: serde_json::Error| e.to_string();
+    let runs: Result<Vec<_>, _> = batch.runs.iter().map(serde_json::to_string).collect();
+    let runs = runs.map_err(json)?.join(",\n");
+    let head = Batch { runs: Vec::new(), ..batch.clone() };
+    let head = serde_json::to_string(&head).map_err(json)?;
+    // It is the last field, so nothing that a batch says can be taken for it.
+    let head = head.strip_suffix("\"runs\":[]}").ok_or("the runs are not the last field")?;
+    Ok(format!("{head}\"runs\":[\n{runs}\n]}}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{Outcome, Stage, Who};
+
+    fn run(title: &str) -> Run {
+        Run {
+            title: title.into(),
+            release: "usa-12345678".into(),
+            backend: "interpreter".into(),
+            method: Who::Unattended,
+            stage: Stage::Picture,
+            outcome: Outcome::Running,
+            reason: String::new(),
+            seconds: 60.0,
+            first_picture: Some(0.5),
+            scenes: 3,
+            control: None,
+            vouched: None,
+            pictures: 9,
+        }
+    }
+
+    /// A folder that is not there yet, in one of the test's own.
+    fn folder(test: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("forge-batch-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("new"), dir)
+    }
+
+    fn written(to: &Path, commit: &str, found: Vec<Found>) -> Result<Batch, String> {
+        write(to, "testemu", "emuforge/testemu-compatibility", commit, host("none"), found)
+    }
+
+    #[test]
+    fn a_batch_is_read_as_it_was_written_and_names_its_pictures() {
+        let (to, dir) = folder("whole");
+        let picture = dir.join("a.jpg");
+        std::fs::write(&picture, b"a picture").unwrap();
+        let found = vec![
+            Found { run: run("with"), pictures: vec![picture.clone(), picture] },
+            Found { run: run("without"), pictures: Vec::new() },
+        ];
+        let batch = written(&to, "0123456789ab", found).unwrap();
+        let text = std::fs::read_to_string(to.join(format!("{}.json", batch.id))).unwrap();
+        assert_eq!(serde_json::from_str::<Batch>(&text).unwrap(), batch);
+        assert_eq!(text.lines().count(), 2 + batch.runs.len(), "one run on each line");
+        assert_eq!([batch.runs[0].pictures, batch.runs[1].pictures], [2, 0]);
+        let media = batch.media.unwrap();
+        let tar = std::fs::read(to.join(format!("{}.tar", batch.id))).unwrap();
+        assert_eq!(media.bytes, tar.len() as u64);
+        assert!(tar.starts_with(b"with-usa-12345678/0.jpg\0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn results_need_no_pictures() {
+        let (to, dir) = folder("no-pictures");
+        let found = vec![Found { run: run("a"), pictures: Vec::new() }];
+        let batch = written(&to, "0123456789ab", found).unwrap();
+        assert!(batch.media.is_none());
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1, "only the results are there");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nothing_is_written_of_what_cannot_be_published() {
+        let (to, dir) = folder("refused");
+        let one = |title: &str, pictures| Found { run: run(title), pictures };
+        let many = vec![PathBuf::from("a.jpg"); SHOWN + 1];
+        for (commit, found) in [
+            ("0123456789ab-dirty", vec![one("a", Vec::new())]),
+            ("0123456789ab", Vec::new()),
+            ("0123456789ab", vec![one("a", many)]),
+            ("0123456789ab", vec![one("a", Vec::new()), one("a", Vec::new())]),
+            ("0123456789ab", vec![one("Not A Word", Vec::new())]),
+        ] {
+            assert!(written(&to, commit, found).is_err());
+            assert!(!to.exists());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn seconds_are_rounded_to_tenths() {
+        assert_eq!([1.04, 1.06, 59.96].map(tenths), [1.0, 1.1, 60.0]);
+    }
+}

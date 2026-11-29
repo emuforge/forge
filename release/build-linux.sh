@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Builds an emulator's Linux x86-64 release in the container that CI uses, and packages it:
+#   release/build-linux.sh EMULATOR [LABEL]
+# EMULATOR is its checkout. The app is the package apps/<id>, with the folder's name as its id
+# unless ID is set. LABEL names the files, and --version says it. It is a commit's first 7
+# letters in CI. Without one, it is that and "-local", so that nobody takes the build for one
+# that CI made.
+#
+# The files are in EMULATOR/target/release-linux/dist. Nothing is sent anywhere.
+set -euo pipefail
+forge=$(cd "$(dirname "$0")/.." && pwd)
+emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
+id=${ID:-$(basename "$emulator")}
+[[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-linux: '$id' is not an emulator's id" >&2; exit 1; }
+[[ -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-linux: there is no apps/$id" >&2; exit 1; }
+label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
+[[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-linux: '$label' cannot name files" >&2; exit 1; }
+toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$emulator/rust-toolchain.toml")
+engine=${CONTAINER_ENGINE:-docker}
+image=${BUILD_IMAGE:-emuforge-build:$toolchain}
+if [[ -z ${BUILD_IMAGE:-} ]]; then
+  "$engine" build -q --build-arg "RUST_TOOLCHAIN=$toolchain" -t "$image" "$forge/release" >/dev/null
+fi
+out=$emulator/target/release-linux
+mkdir -p "$out/dist" "$out/cargo-home"
+# Files of other builds are not this build's.
+find "$out/dist" -maxdepth 1 -type f -name "$id-*" -delete
+# An emulator that uses forge by its path has it at ../forge, which is /forge in there.
+# shellcheck disable=SC2016 # the container's shell expands these
+"$engine" run --rm -u "$(id -u):$(id -g)" \
+  -v "$emulator:/src" -v "$forge:/forge:ro" \
+  -e HOME=/tmp -e CARGO_HOME=/src/target/release-linux/cargo-home \
+  -e CARGO_TARGET_DIR=/src/target/release-linux \
+  -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e LABEL="$label" \
+  "$image" bash -euo pipefail -c '
+    cargo build --release --locked -p "$ID"
+    /forge/release/package-linux.sh "$ID" target/release-linux/release/"$ID" \
+      target/release-linux/dist "$LABEL"
+  '
+(cd "$out/dist" && sha256sum -- "$id-$label"-* >SHA256SUMS)
+echo "build-linux: $out/dist"

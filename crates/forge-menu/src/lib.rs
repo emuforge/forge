@@ -1,0 +1,490 @@
+//! The menu overlay: what presses do to it, and its picture.
+//!
+//! Its rows are data that it is given, and it knows no console. It has no clock, window or
+//! files. It is xbemu's menu, dot for dot: its layout, font and canvas are from xbemu's commit
+//! 1b98463. `font.rs` says where the font is from: it is in the public domain.
+#![forbid(unsafe_code)]
+
+pub mod canvas;
+pub mod font;
+mod input;
+mod render;
+
+pub use input::{Navigator, Press, nav, stick_nav};
+pub use render::{HEIGHT, MOST_ROWS, WIDTH, canvas_size, draw_line};
+
+/// How many savestate slots there are.
+pub const SLOTS: usize = 10;
+
+/// The values of a setting. They are numbers here, and shown as this says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Values {
+    /// Off (0) or on (1).
+    Toggle,
+    /// One of these, by its place in the list.
+    Choice(&'static [&'static str]),
+    /// A number from the first to the second in steps of the third, with this after it.
+    Range(i32, i32, i32, &'static str),
+}
+
+impl Values {
+    fn ends(self) -> (i32, i32, i32) {
+        match self {
+            Self::Toggle => (0, 1, 1),
+            Self::Choice(names) => (0, names.len() as i32 - 1, 1),
+            Self::Range(first, last, step, _) => (first, last, step),
+        }
+    }
+
+    /// The value one step up or down. At an end it stays, or goes on from the other end.
+    pub fn step(self, value: i32, up: bool, wrap: bool) -> i32 {
+        let (first, last, step) = self.ends();
+        let value = value.clamp(first, last);
+        match (self, up) {
+            (Self::Toggle, _) => 1 - value,
+            (_, true) if value == last && wrap => first,
+            (_, true) => (value + step).min(last),
+            (_, false) if value == first && wrap => last,
+            (_, false) => (value - step).max(first),
+        }
+    }
+
+    /// How a value is shown.
+    pub fn show(self, value: i32) -> String {
+        let (first, last, _) = self.ends();
+        let value = value.clamp(first, last);
+        match self {
+            Self::Toggle => if value != 0 { "On" } else { "Off" }.to_owned(),
+            Self::Choice(names) => names[value as usize].to_owned(),
+            Self::Range(_, _, _, unit) => format!("{value}{unit}"),
+        }
+    }
+}
+
+/// What a row of the menu does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    /// Closes the menu.
+    Resume,
+    /// Opens the savestates.
+    Slots,
+    /// Opens the controls.
+    Controls,
+    /// Changes a setting, which has this number.
+    Setting(usize, Values),
+    /// Shows information, which has this number. It cannot be selected.
+    Info(usize),
+    /// Asks this question first, and then reports this number.
+    Ask(usize, &'static str),
+}
+
+/// A row of the menu, with its text.
+pub type Item = (&'static str, Row);
+
+/// A button of the console: its name, and what it is on a gamepad and on the keyboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Control {
+    /// The button's name.
+    pub name: String,
+    /// What it is on a gamepad, and on the keyboard.
+    pub is: [String; 2],
+}
+
+/// A savestate slot that has a state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot {
+    /// When it was saved, such as "5 min ago".
+    pub when: String,
+    /// Its picture: its width and height, and four bytes for each dot.
+    pub picture: (u32, u32, Vec<u8>),
+}
+
+/// What a press did that somebody else has to do something about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing.
+    None,
+    /// The menu is closed: the game goes on.
+    Closed,
+    /// This setting has this value now.
+    Changed(usize, i32),
+    /// Save the state in this slot. The menu is closed.
+    Save(usize),
+    /// Load this slot's state. The menu is closed.
+    Load(usize),
+    /// What was asked was answered with yes. The menu is closed.
+    Do(usize),
+    /// The next button pressed is to be this control, on a gamepad (0) or the keyboard (1).
+    /// [`Menu::heard`] says that it is done.
+    Listen(usize, usize),
+    /// All controls go back to their defaults.
+    DefaultControls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Main,
+    /// What is asked, its number, and whether yes is chosen.
+    Ask(&'static str, usize, bool),
+    Slots(usize),
+    /// The row, the column, and whether it waits for a button.
+    Controls(usize, usize, bool),
+}
+
+/// The menu.
+#[derive(Clone, Debug)]
+pub struct Menu {
+    title: String,
+    /// Two lines under the rows: what they are, and what they say.
+    status: [(&'static str, String); 2],
+    fps: u32,
+    items: Vec<Item>,
+    /// The settings' values, by their numbers.
+    values: Vec<i32>,
+    /// The settings that need a restart, by their numbers.
+    restarts: Vec<usize>,
+    info: Vec<String>,
+    controls: Vec<Control>,
+    slots: [Option<Slot>; SLOTS],
+    /// What is said under the savestates.
+    slots_note: &'static str,
+    selected: usize,
+    page: Option<Page>,
+    dirty: bool,
+}
+
+impl Menu {
+    /// A closed menu of these rows, for the emulator with this name. There are at most
+    /// [`MOST_ROWS`], and the first is not information.
+    pub fn new(title: &str, items: &[Item], values: &[i32]) -> Self {
+        assert!(items.len() <= MOST_ROWS && items.first().is_none_or(|i| selectable(i.1)));
+        Self {
+            title: title.to_owned(),
+            status: Default::default(),
+            fps: 0,
+            items: items.to_vec(),
+            values: values.to_vec(),
+            restarts: Vec::new(),
+            info: Vec::new(),
+            controls: Vec::new(),
+            slots: Default::default(),
+            slots_note: "",
+            selected: 0,
+            page: None,
+            dirty: true,
+        }
+    }
+
+    /// Whether it is open. The game is paused then.
+    pub fn is_open(&self) -> bool {
+        self.page.is_some()
+    }
+
+    /// Whether it waits for a button: the control, and 0 for a gamepad or 1 for the keyboard.
+    pub fn listens(&self) -> Option<(usize, usize)> {
+        match self.page {
+            Some(Page::Controls(row, column, true)) => Some((row, column)),
+            _ => None,
+        }
+    }
+
+    /// Whether it has changed since it was last drawn. It says so once.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Opens it at its first row.
+    pub fn open(&mut self) {
+        self.selected = 0;
+        self.go(Some(Page::Main));
+    }
+
+    /// Closes it.
+    pub fn close(&mut self) {
+        self.go(None);
+    }
+
+    /// Follows a setting that something else has changed.
+    pub fn set_value(&mut self, setting: usize, value: i32) {
+        self.values[setting] = value;
+        self.dirty = true;
+    }
+
+    /// Sets which settings only change at the next start. They are marked.
+    pub fn set_restarts(&mut self, settings: &[usize]) {
+        self.restarts = settings.to_vec();
+        self.dirty = true;
+    }
+
+    /// Sets the information, by its numbers.
+    pub fn set_info(&mut self, info: Vec<String>) {
+        self.dirty |= self.info != info;
+        self.info = info;
+    }
+
+    /// Sets the two lines under the rows. What they are has up to six letters.
+    pub fn set_status(&mut self, status: [(&'static str, String); 2]) {
+        self.dirty |= self.status != status;
+        self.status = status;
+    }
+
+    /// Sets the frame rate that the game ran at.
+    pub fn set_fps(&mut self, fps: u32) {
+        self.dirty |= self.fps != fps;
+        self.fps = fps;
+    }
+
+    /// Follows the controls.
+    pub fn set_controls(&mut self, controls: Vec<Control>) {
+        self.controls = controls;
+        self.dirty = true;
+    }
+
+    /// Follows the savestates, with something to say about them.
+    pub fn set_slots(&mut self, slots: [Option<Slot>; SLOTS], note: &'static str) {
+        self.slots = slots;
+        self.slots_note = note;
+        self.dirty = true;
+    }
+
+    /// It no longer waits for a button: there was one, or it was given up.
+    pub fn heard(&mut self) {
+        if let Some(Page::Controls(row, column, true)) = self.page {
+            self.go(Some(Page::Controls(row, column, false)));
+        }
+    }
+
+    fn go(&mut self, page: Option<Page>) {
+        self.page = page;
+        self.dirty = true;
+    }
+
+    fn finish(&mut self, outcome: Outcome) -> Outcome {
+        self.close();
+        outcome
+    }
+
+    /// Does what a press does.
+    pub fn press(&mut self, press: Press) -> Outcome {
+        let Some(page) = self.page else { return Outcome::None };
+        if self.listens().is_some() {
+            return Outcome::None;
+        }
+        if press == Press::Close {
+            return self.finish(Outcome::Closed);
+        }
+        match page {
+            Page::Main => self.press_main(press),
+            Page::Ask(question, number, yes) => {
+                match press {
+                    Press::Left => self.go(Some(Page::Ask(question, number, false))),
+                    Press::Right => self.go(Some(Page::Ask(question, number, true))),
+                    Press::Select if yes => return self.finish(Outcome::Do(number)),
+                    Press::Select | Press::Back => self.go(Some(Page::Main)),
+                    _ => {}
+                }
+                Outcome::None
+            }
+            Page::Slots(slot) => {
+                match press {
+                    Press::Up | Press::Down => {
+                        self.go(Some(Page::Slots(next(slot, SLOTS, press == Press::Down))));
+                    }
+                    Press::Select if self.slots[slot].is_some() => {
+                        return self.finish(Outcome::Load(slot));
+                    }
+                    Press::Save => return self.finish(Outcome::Save(slot)),
+                    Press::Back => self.go(Some(Page::Main)),
+                    _ => {}
+                }
+                Outcome::None
+            }
+            Page::Controls(row, column, _) => self.press_controls(press, row, column),
+        }
+    }
+
+    fn press_main(&mut self, press: Press) -> Outcome {
+        let row = self.items[self.selected].1;
+        match (press, row) {
+            (Press::Up | Press::Down, _) => {
+                // Information is skipped. The first row never is, so this ends.
+                loop {
+                    self.selected = next(self.selected, self.items.len(), press == Press::Down);
+                    if selectable(self.items[self.selected].1) {
+                        break;
+                    }
+                }
+                self.dirty = true;
+            }
+            (Press::Back, _) | (Press::Select, Row::Resume) => {
+                return self.finish(Outcome::Closed);
+            }
+            (Press::Left | Press::Right | Press::Select, Row::Setting(setting, values)) => {
+                let before = self.values[setting];
+                let select = press == Press::Select;
+                let after = values.step(before, press != Press::Left, select);
+                if after != before {
+                    self.set_value(setting, after);
+                    return Outcome::Changed(setting, after);
+                }
+            }
+            (Press::Select, Row::Slots) => self.go(Some(Page::Slots(0))),
+            (Press::Select, Row::Controls) => self.go(Some(Page::Controls(0, 0, false))),
+            (Press::Select, Row::Ask(number, question)) => {
+                self.go(Some(Page::Ask(question, number, false)));
+            }
+            _ => {}
+        }
+        Outcome::None
+    }
+
+    /// The row after the last control puts back the defaults.
+    fn press_controls(&mut self, press: Press, row: usize, column: usize) -> Outcome {
+        let defaults = self.controls.len();
+        match press {
+            Press::Up | Press::Down => {
+                let row = next(row, defaults + 1, press == Press::Down);
+                self.go(Some(Page::Controls(row, column, false)));
+            }
+            Press::Left => self.go(Some(Page::Controls(row, 0, false))),
+            Press::Right => self.go(Some(Page::Controls(row, 1, false))),
+            Press::Back => self.go(Some(Page::Main)),
+            Press::Select if row == defaults => return Outcome::DefaultControls,
+            Press::Select => {
+                self.go(Some(Page::Controls(row, column, true)));
+                return Outcome::Listen(row, column);
+            }
+            _ => {}
+        }
+        Outcome::None
+    }
+}
+
+fn selectable(row: Row) -> bool {
+    !matches!(row, Row::Info(_))
+}
+
+/// The next row, or the one before, around both ends.
+fn next(at: usize, count: usize, down: bool) -> usize {
+    (at + if down { 1 } else { count - 1 }) % count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ITEMS: [Item; 6] = [
+        ("Resume", Row::Resume),
+        ("Save states", Row::Slots),
+        ("Controls", Row::Controls),
+        ("Volume", Row::Setting(0, Values::Range(0, 100, 5, "%"))),
+        ("Shape", Row::Setting(1, Values::Choice(&["TV", "Square"]))),
+        ("Quit", Row::Ask(7, "Quit?")),
+    ];
+
+    fn menu() -> Menu {
+        let mut menu = Menu::new("test", &ITEMS, &[95, 0]);
+        menu.set_controls(vec![Control::default(); 2]);
+        menu.open();
+        menu
+    }
+
+    fn select(menu: &mut Menu, row: usize) {
+        (0..row).for_each(|_| assert_eq!(menu.press(Press::Down), Outcome::None));
+    }
+
+    #[test]
+    fn it_opens_at_its_first_row_and_closes_from_there_in_three_ways() {
+        for press in [Press::Select, Press::Back, Press::Close] {
+            let mut menu = menu();
+            select(&mut menu, 2);
+            menu.open();
+            assert_eq!(menu.press(press), Outcome::Closed);
+            assert!(!menu.is_open());
+            assert_eq!(menu.press(Press::Down), Outcome::None);
+        }
+    }
+
+    #[test]
+    fn left_and_right_stop_at_the_ends_and_select_goes_around() {
+        let mut menu = menu();
+        select(&mut menu, 3);
+        assert_eq!(menu.press(Press::Right), Outcome::Changed(0, 100));
+        assert_eq!(menu.press(Press::Right), Outcome::None);
+        assert_eq!(menu.press(Press::Select), Outcome::Changed(0, 0));
+        assert_eq!(menu.press(Press::Left), Outcome::None);
+        menu.press(Press::Down);
+        assert_eq!(menu.press(Press::Select), Outcome::Changed(1, 1));
+        assert_eq!(menu.press(Press::Select), Outcome::Changed(1, 0));
+    }
+
+    #[test]
+    fn a_question_starts_at_no() {
+        let mut menu = menu();
+        assert_eq!(menu.press(Press::Up), Outcome::None, "around to the last row");
+        menu.press(Press::Select);
+        assert_eq!(menu.press(Press::Select), Outcome::None);
+        assert!(menu.is_open());
+        menu.press(Press::Select);
+        menu.press(Press::Right);
+        assert_eq!(menu.press(Press::Select), Outcome::Do(7));
+        assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn an_empty_slot_can_be_saved_and_not_loaded() {
+        let mut menu = menu();
+        let slots = std::array::from_fn(|i| {
+            (i == 9).then(|| Slot { when: "now".into(), picture: (1, 1, vec![0; 4]) })
+        });
+        menu.set_slots(slots, "");
+        select(&mut menu, 1);
+        menu.press(Press::Select);
+        assert_eq!(menu.press(Press::Select), Outcome::None);
+        menu.press(Press::Up);
+        assert_eq!(menu.clone().press(Press::Save), Outcome::Save(9));
+        assert_eq!(menu.press(Press::Select), Outcome::Load(9));
+    }
+
+    #[test]
+    fn while_it_waits_for_a_button_no_press_does_anything() {
+        let mut menu = menu();
+        select(&mut menu, 2);
+        menu.press(Press::Select);
+        menu.press(Press::Down);
+        menu.press(Press::Right);
+        assert_eq!(menu.press(Press::Select), Outcome::Listen(1, 1));
+        assert_eq!(menu.listens(), Some((1, 1)));
+        assert_eq!(menu.press(Press::Close), Outcome::None);
+        menu.heard();
+        assert_eq!(menu.listens(), None);
+        menu.press(Press::Down);
+        assert_eq!(menu.press(Press::Select), Outcome::DefaultControls);
+        menu.press(Press::Back);
+        assert!(menu.is_open(), "back on the main page");
+    }
+
+    #[test]
+    fn information_cannot_be_selected() {
+        let items =
+            [("Resume", Row::Resume), ("now", Row::Info(0)), ("Quit", Row::Ask(3, "Quit?"))];
+        for press in [Press::Down, Press::Up] {
+            let mut menu = Menu::new("test", &items, &[]);
+            menu.open();
+            menu.press(press);
+            menu.press(Press::Select);
+            menu.press(Press::Right);
+            assert_eq!(menu.press(Press::Select), Outcome::Do(3));
+        }
+    }
+
+    #[test]
+    fn it_is_drawn_again_only_after_a_change() {
+        let mut menu = menu();
+        assert!(menu.take_dirty() && !menu.take_dirty());
+        menu.press(Press::Left);
+        assert!(!menu.take_dirty(), "there is nothing to the left of Resume");
+        menu.press(Press::Down);
+        assert!(menu.take_dirty());
+    }
+}

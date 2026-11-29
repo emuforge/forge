@@ -19,6 +19,7 @@ cut -f1-3 "$list" | sort -u | while IFS=$'\t' read -r sha url bytes; do
     echo "a pack holds something that is not a plain file" >&2
     exit 1
   fi
+  # shellcheck disable=SC2016 # the inner shell expands these
   while read -r name; do
     out="$site/media/${name%.jpg}"
     mkdir -p "$(dirname "$out")"

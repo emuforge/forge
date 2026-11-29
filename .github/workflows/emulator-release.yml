@@ -1,0 +1,84 @@
+# Builds an emulator's Linux packages, starts them on bare systems, and, for a push to its main
+# branch, publishes them as a pre-release that is named by the commit. An emulator's own ci.yml
+# calls this after its checks:
+#
+#   release:
+#     needs: emulator
+#     permissions: { contents: write, id-token: write, attestations: write }
+#     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+#
+# The scripts are forge's release/, the same as on anybody's machine.
+name: An emulator's release
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    outputs:
+      label: ${{ steps.name.outputs.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - id: name
+        run: |
+          echo "label=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "id=${GITHUB_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
+      # Nothing is kept from other builds: a release is built from nothing.
+      - name: Build and package
+        env:
+          ID: ${{ steps.name.outputs.id }}
+          LABEL: ${{ steps.name.outputs.label }}
+        run: forge/release/build-linux.sh emulator "$LABEL"
+      - name: Start both packages on bare systems
+        env:
+          ID: ${{ steps.name.outputs.id }}
+          LABEL: ${{ steps.name.outputs.label }}
+        run: forge/release/check-linux.sh "$ID" emulator/target/release-linux/dist "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux
+          path: emulator/target/release-linux/dist/*
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    name: Publish the pre-release
+    needs: linux
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux
+          path: dist
+      - name: Look at what is published
+        run: |
+          cd dist
+          ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        with:
+          tag_name: ${{ needs.linux.outputs.label }}
+          name: ${{ needs.linux.outputs.label }}
+          # At this commit, and not where the branch is by now.
+          target_commitish: ${{ github.sha }}
+          body: ${{ github.event.head_commit.message }}
+          prerelease: true
+          make_latest: false
+          files: dist/*

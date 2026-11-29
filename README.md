@@ -2,7 +2,8 @@
 
 What every [emuforge](https://github.com/emuforge) emulator shares: the data
 formats and their checks, the parts of a compatibility lab that know nothing
-of a console, and the workflows.
+of a console, what their apps share, the tools that compare a port with its
+base, and the workflows.
 
 ## How it fits together
 
@@ -43,22 +44,37 @@ and how one is ported. Start there for any other work on emuforge too.
 The hub finds an emulator by its database's `emulator.json`. Nothing else has
 to change.
 
-## This crate
+## `forge-lab`, the crate at the root
 
 `forge check DIR` checks a database and `forge media DIR` lists the pictures
 its site shows. It needs no C compiler.
 
 ```
 cargo fmt --all --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
+
+## The other crates and tools
+
+| | What |
+|---|---|
+| [`forge-app`](crates/forge-app) | what standalone apps share: the [basics](https://github.com/emuforge/harness/blob/main/guides/frontends.md#the-basics) (keys, double click, keyboard, messages, title), the window, sound, the log, savestate slots, screenshots, and saves and other files. On Linux it needs `libasound2-dev` and `libudev-dev` |
+| [`forge-state`](crates/forge-state) | savestates: one function for each type saves and loads it, in sections with versions, and files that name their game and show damage |
+| [`forge-menu`](crates/forge-menu) | the menu overlay, which is xbemu's dot for dot (`tools/menu-parity.sh`): settings, savestates, button mapping, reset and quit, and a line for messages and the frame rate. Its rows are data, and it has no clock, window or files. `cargo run -p forge-menu --example pages -- FOLDER` draws its pages |
+| [`forge-bench`](crates/forge-bench) | compares a port with its base on a person's own games: memory after each frame, pictures, sound and speed. The harness has the [playbook](https://github.com/emuforge/harness/blob/main/guides/playbooks/compare-with-base.md) |
+| [`release/`](release) | Linux packages (an AppImage and a tarball, for glibc 2.28 and newer): `build-linux.sh` builds them in a container, and `check-linux.sh` starts them on bare systems. CI runs the same scripts |
+| [`tools/drive.py`](tools/drive.py) | runs an app on a hidden screen, presses keys, clicks, and takes pictures. It needs Xvfb, ImageMagick, and the X11 and XTest libraries |
+
+An emulator uses the crates at one commit (`rev`). What knows no console and the
+next emulator will need is made here, and not in an emulator's own repository.
 
 | Workflow | What |
 |---|---|
 | `database-check.yml` | checks a database; for pull requests, with no rights |
 | `database-media.yml` | publishes the pictures a database shows |
 | `emulator.yml` | an emulator's checks, and its documentation |
+| `emulator-release.yml` | an emulator's Linux packages, published as a pre-release for each commit to main. *It has not run on GitHub yet* |
 
 The repositories' own short workflows call them.
 
@@ -75,6 +91,7 @@ The repositories' own short workflows call them.
   published. It is only for content that is unlawful or harmful to show.
   A title for adults has `"pictures": false` in `titles.json`.
 - No game data, savestates or logs, anywhere.
-- `unsafe` is not used.
+- `unsafe` is used only in `forge-bench`'s `retro.rs`, for libretro's C interface,
+  and in `forge-app`'s `video.rs`, for OpenGL.
 
 GPL-3.0-or-later (`COPYING`).

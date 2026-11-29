@@ -1,0 +1,21 @@
+# What xbemu's menu draws, at a322116 (tools/menu-parity.sh).
+# For 640x480, 854x480 and 1280x960: opened, a changed value, a question, its other answer, the
+# savestates, and the frame rate.
+2139cbcf53db6695
+d3c1cfb8a1496ca5
+ebae8049a368d03d
+804dff219cf9267d
+923c95a5c2b7d145
+f9d02ae38ec31725
+a5e3def7d2fdf415
+6ef6ffbae7591565
+23afb2efa305bd7d
+c9d2fe128b03dabd
+95e5a4d9bc8571c5
+dad4678982913125
+abfcfe83e250bf65
+d04fae9a938d90a5
+5580cda4031b0185
+10f9e80c28705c05
+957a45f7b96312a5
+ee3a2690c4b7f325

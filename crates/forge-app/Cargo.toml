@@ -1,0 +1,33 @@
+[package]
+name = "forge-app"
+description = "What the standalone apps of emuforge's emulators share: the window, sound, files, keys and messages."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+forge-menu = { path = "../forge-menu" }
+forge-state = { path = "../forge-state" }
+log = "0.4.29"
+jpeg-encoder = "0.7"
+winit = "0.30.13"
+glutin = "0.32.3"
+glutin-winit = "0.5.0"
+glow = "0.16"
+gilrs = "0.11.2"
+cpal = "0.18.2"
+sha1 = "0.10"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+# PipeWire and PulseAudio are reached by cpal's own client, without a system library.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18.2", features = ["pulseaudio"] }

@@ -1,0 +1,309 @@
+//! Games, and what is kept for them. A game's file is only ever read.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use sha1::{Digest, Sha1};
+
+/// More than any cartridge has.
+const LARGEST: u64 = 16 << 20;
+
+/// Reads a game from a file, or the first one in a `.zip` whose name ends with a dot and one of
+/// these kinds.
+pub fn read_game(path: &Path, kinds: &[&str]) -> Result<Vec<u8>, String> {
+    let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+    let mut file = File::open(path).map_err(|e| wrong(&e))?;
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+        return read(&mut file).map_err(|e| wrong(&e));
+    }
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| wrong(&e))?;
+    let name = zip
+        .file_names()
+        .filter_map(Result::ok)
+        .find(|name| {
+            let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+            kinds.iter().any(|kind| kind.eq_ignore_ascii_case(end))
+        })
+        .ok_or_else(|| wrong(&format!("there is no .{} file in it", kinds.join(" or ."))))?
+        .into_owned();
+    let mut game = zip.by_name(&name).map_err(|e| wrong(&e))?;
+    read(&mut game).map_err(|e| wrong(&e))
+}
+
+fn read(from: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    from.take(LARGEST + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > LARGEST {
+        return Err(io::Error::other("it is too large for a game"));
+    }
+    Ok(data)
+}
+
+/// What identifies a game without an id of its own: the SHA-1 of its data. A header that is not
+/// the game's has to be left out first.
+pub fn game_id(data: &[u8]) -> String {
+    Sha1::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Where the emulator with this name keeps its files, unless it is told another place.
+pub fn default_data_dir(emulator: &str) -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    if cfg!(target_os = "windows") {
+        var("APPDATA").map(|p| p.join(emulator))
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|p| p.join("Library/Application Support").join(emulator))
+    } else {
+        var("XDG_DATA_HOME")
+            .or_else(|| var("HOME").map(|p| p.join(".local/share")))
+            .map(|p| p.join(emulator))
+    }
+}
+
+/// Writes a file so that it is either whole and new, or still the old one.
+pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let new = path.with_extension("new");
+    let mut file = File::create(&new)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    fs::rename(&new, path)
+}
+
+/// The memory that a game's battery keeps, as a file.
+pub struct Battery {
+    path: PathBuf,
+    written: Vec<u8>,
+}
+
+impl Battery {
+    /// Opens a game's save. `now` is what the cartridge has, and `load` puts a save into it. A
+    /// save that cannot be used is an error, so that it is never written over.
+    pub fn open(
+        path: PathBuf,
+        now: &[u8],
+        load: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<Self, String> {
+        match fs::read(&path) {
+            Ok(kept) if load(&kept) => Ok(Self { path, written: kept }),
+            Ok(_) => Err(format!(
+                "the save {} does not fit this game. Move it away to start without it",
+                path.display()
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok(Self { path, written: now.to_vec() })
+            }
+            Err(e) => Err(format!("cannot read the save {}: {e}", path.display())),
+        }
+    }
+
+    /// Keeps a copy of this save beside it, before a state with another one is loaded. The last
+    /// ten that differ are kept.
+    ///
+    /// # Errors
+    /// It cannot be written. Then the state must not be loaded.
+    pub fn back_up(&self, now: &[u8]) -> io::Result<()> {
+        let path = |n| self.path.with_extension(format!("before-state-{n}.sav"));
+        let mut oldest = None;
+        for n in 0..BACKUPS {
+            let path = path(n);
+            match fs::read(&path) {
+                Ok(kept) if kept == now => return Ok(()),
+                Ok(_) => {
+                    let at = fs::metadata(&path)?.modified()?;
+                    if oldest.as_ref().is_none_or(|(before, _)| at < *before) {
+                        oldest = Some((at, path));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return replace(&path, now),
+                Err(e) => return Err(e),
+            }
+        }
+        oldest.map_or(Ok(()), |(_, path)| replace(&path, now))
+    }
+
+    /// Writes the save if it has changed.
+    pub fn keep(&mut self, now: &[u8]) {
+        if self.written == now {
+            return;
+        }
+        match replace(&self.path, now) {
+            Ok(()) => self.written = now.to_vec(),
+            Err(e) => {
+                log::error!(target: "app", "cannot write the save {}: {e}", self.path.display())
+            }
+        }
+    }
+}
+
+/// How many saves from before a state was loaded are kept.
+const BACKUPS: usize = 10;
+
+/// Writes a JPEG file, with a number in its name that is not taken. The picture has three bytes
+/// for each dot.
+pub fn screenshot(
+    folder: &Path,
+    name: &str,
+    size: (u32, u32),
+    rgb: &[u8],
+) -> Result<PathBuf, String> {
+    let sizes = (u16::try_from(size.0), u16::try_from(size.1));
+    let (Ok(width), Ok(height)) = sizes else { return Err("the picture is too large".into()) };
+    let mut data = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut data, 95);
+    // Every dot keeps its own colour.
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+    let encoded = encoder.encode(rgb, width, height, jpeg_encoder::ColorType::Rgb);
+    encoded.map_err(|e| e.to_string())?;
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    for n in 1.. {
+        let path = folder.join(format!("{name}-{n}.jpg"));
+        match File::create_new(&path) {
+            Ok(mut file) => {
+                return file.write_all(&data).map(|()| path).map_err(|e| e.to_string());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    unreachable!()
+}
+
+/// A picture as a BMP file of 32 bits. It has four bytes for each dot.
+pub fn write_bmp((width, height): (u32, u32), rgba: &[u8]) -> Vec<u8> {
+    let mut data = b"BM".to_vec();
+    let mut words = |values: &[u32]| {
+        values.iter().for_each(|v| data.extend_from_slice(&v.to_le_bytes()));
+    };
+    // The height is negative, as the first line is the top one. Then 1 plane of 32 bits.
+    let down = height.wrapping_neg();
+    words(&[54 + width * height * 4, 0, 54, 40, width, down, 1 | 32 << 16, 0, 0, 0, 0, 0, 0]);
+    data.extend(rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 0xff]));
+    data
+}
+
+/// Reads what [`write_bmp`] has written, if it is that.
+pub fn read_bmp(data: &[u8]) -> Option<((u32, u32), Vec<u8>)> {
+    let (head, rest) = data.split_at_checked(54)?;
+    let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
+    let (width, height) = (word(18)?, word(22)?.wrapping_neg());
+    let whole = head.starts_with(b"BM") && word(10)? == 54 && word(26)? == 1 | 32 << 16;
+    let length = width.checked_mul(height)?.checked_mul(4)? as usize;
+    if !whole || length == 0 || rest.len() != length {
+        return None;
+    }
+    let rgba = rest.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 0xff]);
+    Some(((width, height), rgba.collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("forge-app-{}-{name}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_game_is_read_from_a_zip_and_by_itself() {
+        let folder = folder("zip");
+        let (plain, zipped) = (folder.join("a.nes"), folder.join("a.ZIP"));
+        fs::write(&plain, b"a game").unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(&zipped).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in [("read me.txt", &b"no"[..]), ("A.NES", b"a game")] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+        assert_eq!(read_game(&plain, &["nes"]).unwrap(), b"a game");
+        assert_eq!(read_game(&zipped, &["fds", "nes"]).unwrap(), b"a game");
+        assert!(read_game(&folder.join("none.nes"), &["nes"]).is_err());
+    }
+
+    #[test]
+    fn a_save_is_the_same_when_it_is_opened_again() {
+        let path = folder("same").join("saves/a.sav");
+        let mut battery =
+            Battery::open(path.clone(), &[0; 4], |_| panic!("there is none")).unwrap();
+        battery.keep(&[0; 4]);
+        assert!(!path.exists(), "nothing has changed");
+        battery.keep(&[1, 2, 3, 4]);
+        let mut loaded = Vec::new();
+        Battery::open(path, &[0; 4], |kept| {
+            loaded = kept.to_vec();
+            true
+        })
+        .unwrap();
+        assert_eq!(loaded, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_save_that_does_not_fit_is_an_error_and_is_left_alone() {
+        let path = folder("fit").join("a.sav");
+        fs::write(&path, [9; 3]).unwrap();
+        assert!(Battery::open(path.clone(), &[0; 4], |kept| kept.len() == 4).is_err());
+        assert_eq!(fs::read(path).unwrap(), [9; 3]);
+    }
+
+    #[test]
+    fn a_game_s_id_is_the_sha_1_of_its_data() {
+        assert_eq!(game_id(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn a_screenshot_is_a_jpeg_and_never_replaces_another() {
+        let folder = folder("shot");
+        let rgb = [200; 8 * 8 * 3];
+        let [first, second] =
+            [(); 2].map(|()| screenshot(&folder, "emu-12", (8, 8), &rgb).unwrap());
+        assert_ne!(first, second);
+        assert!(fs::read(first).unwrap().starts_with(&[0xff, 0xd8, 0xff]));
+        assert!(screenshot(&folder, "emu", (70_000, 1), &[]).is_err());
+        assert!(screenshot(&folder, "emu", (8, 8), &rgb[1..]).is_err());
+    }
+
+    #[test]
+    fn a_picture_is_the_same_after_it_is_written_and_read() {
+        let rgba: Vec<u8> = (0..6).flat_map(|i| [i, i * 2, i * 3, 0xff]).collect();
+        let data = write_bmp((3, 2), &rgba);
+        assert_eq!(read_bmp(&data), Some(((3, 2), rgba)));
+        for length in 0..data.len() {
+            assert_eq!(read_bmp(&data[..length]), None);
+        }
+        for at in [0, 10, 18, 22, 25, 26] {
+            let mut damaged = data.clone();
+            damaged[at] ^= 0x81;
+            assert_eq!(read_bmp(&damaged), None, "{at}");
+        }
+    }
+
+    #[test]
+    fn the_last_ten_different_saves_from_before_a_state_are_kept() {
+        let folder = folder("backups");
+        let path = folder.join("a.sav");
+        let battery = Battery::open(path, &[0], |_| true).unwrap();
+        let kept = || {
+            let files =
+                fs::read_dir(&folder).unwrap().map(|f| fs::read(f.unwrap().path()).unwrap());
+            let mut kept: Vec<u8> = files.map(|data| data[0]).collect();
+            kept.sort_unstable();
+            kept
+        };
+        for save in [1, 1, 2, 1] {
+            battery.back_up(&[save]).unwrap();
+        }
+        assert_eq!(kept(), [1, 2]);
+        for save in 3..=12 {
+            battery.back_up(&[save]).unwrap();
+            // Files that are written at once can have the same time.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(kept().len(), BACKUPS);
+        assert!((5..=12).all(|save| kept().contains(&save)), "{:?}", kept());
+    }
+}

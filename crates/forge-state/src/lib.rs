@@ -442,6 +442,49 @@ macro_rules! state_fields {
     };
 }
 
+/// Implements [`Stateful`] for a struct when **every** field is named, so that a new one cannot be
+/// forgotten: it does not compile until the field is saved or skipped.
+/// `state_struct!(Timer { count, running } skip { table });` A skipped field keeps the value
+/// it has, so it is for what never changes or is made again.
+#[macro_export]
+macro_rules! state_struct {
+    ($t:ident { $($f:ident),* $(,)? } $(skip { $($s:ident),* $(,)? })?) => {
+        impl $crate::Stateful for $t {
+            fn state(&mut self, io: &mut $crate::StateIo) {
+                let Self { $($f,)* $($($s: _,)*)? } = self;
+                $( $crate::Stateful::state($f, io); )*
+            }
+        }
+    };
+}
+
+/// Implements [`Stateful`] for an enum whose variants have no values, as a byte: 0 for the first
+/// one named, and so on. Every variant has to be named, and a new one goes last. A byte that is
+/// none of them fails the stream, and the value stays as it was.
+/// `state_enum!(Mode { Read, Write });`
+#[macro_export]
+macro_rules! state_enum {
+    ($t:ident { $($v:ident),+ $(,)? }) => {
+        impl $crate::Stateful for $t {
+            fn state(&mut self, io: &mut $crate::StateIo) {
+                // Not `as`: the byte is the place in this list, whatever the enum's own numbers.
+                #[derive(Clone, Copy)]
+                #[repr(u8)]
+                enum Place { $($v),+ }
+                let mut place = match self { $( Self::$v => Place::$v as u8, )+ };
+                $crate::Stateful::state(&mut place, io);
+                if io.loading() {
+                    $( if place == Place::$v as u8 {
+                        *self = Self::$v;
+                        return;
+                    } )+
+                    io.fail(concat!("a value is not one of ", stringify!($t)));
+                }
+            }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +638,46 @@ mod tests {
             let mut damaged = file.clone();
             damaged[at] ^= 0x40;
             assert!(unpack(&damaged, "emu", "game").is_err(), "{at}");
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Mode {
+        Read = 7,
+        Write = 3,
+    }
+    crate::state_enum!(Mode { Read, Write });
+
+    #[derive(Debug, PartialEq)]
+    struct Port {
+        mode: Mode,
+        address: u16,
+        table: u8,
+    }
+    crate::state_struct!(Port { mode, address } skip { table });
+
+    #[test]
+    fn a_struct_saves_its_fields_and_keeps_those_that_are_skipped() {
+        let mut io = StateIo::save();
+        Port { mode: Mode::Write, address: 0x1234, table: 1 }.state(&mut io);
+        let bytes = io.into_bytes();
+        // The place in the list, and not the enum's own number.
+        assert_eq!(bytes, [1, 0x34, 0x12]);
+        let mut port = Port { mode: Mode::Read, address: 0, table: 2 };
+        let mut io = StateIo::load(bytes);
+        port.state(&mut io);
+        assert_eq!(io.failed(), None);
+        assert_eq!(port, Port { mode: Mode::Write, address: 0x1234, table: 2 });
+    }
+
+    #[test]
+    fn a_byte_that_is_no_variant_fails_and_changes_nothing() {
+        // 3 and 7 are the enum's own numbers, and are not places in the list.
+        for byte in [2, 3, 7, 255] {
+            let mut mode = Mode::Read;
+            let mut io = StateIo::load(vec![byte]);
+            mode.state(&mut io);
+            assert_eq!((mode, io.failed()), (Mode::Read, Some("a value is not one of Mode")));
         }
     }
 }

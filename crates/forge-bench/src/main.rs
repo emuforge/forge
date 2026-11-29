@@ -458,8 +458,9 @@ mod tests {
         path
     }
 
-    fn with(games: &Path, work: &Path) -> Res<Options> {
-        let config = folder("config").join("bench.json");
+    /// Tests run side by side, so each has folders of its own: `test` is in their names.
+    fn with(test: &str, games: &Path, work: &Path) -> Res<Options> {
+        let config = folder(&format!("{test}-config")).join("bench.json");
         let core = r#"{"core": "none.so"}"#;
         let text = format!(r#"{{"kind": "nes", "base": {core}, "port": {core}}}"#);
         std::fs::write(&config, text)?;
@@ -471,16 +472,16 @@ mod tests {
     fn nothing_is_written_in_the_folder_of_games() {
         let games = folder("only-read");
         let work = games.join("a/b");
-        assert!(with(&games, &work).is_err());
+        assert!(with("only-read", &games, &work).is_err());
         assert!(!games.join("a").exists());
-        assert!(with(&games, &folder("work")).is_ok());
+        assert!(with("only-read", &games, &folder("only-read-work")).is_ok());
     }
 
     #[test]
     fn a_run_of_no_games_is_an_error_and_keeps_the_last_results() {
         let out = folder("out").join("results.json");
         std::fs::write(&out, "the last ones").unwrap();
-        let mut o = with(&folder("empty"), &folder("work")).unwrap();
+        let mut o = with("empty", &folder("empty"), &folder("empty-work")).unwrap();
         o.out = Some(out.clone());
         assert!(lockstep(&o).unwrap_err().to_string().contains("mounted"));
         assert_eq!(std::fs::read_to_string(out).unwrap(), "the last ones");

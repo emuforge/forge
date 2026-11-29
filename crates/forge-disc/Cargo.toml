@@ -1,0 +1,21 @@
+[package]
+name = "forge-disc"
+description = "CD images for any console: CUE/BIN and CHD, read a sector at a time."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+chd = "0.4"
+
+[dev-dependencies]
+chd = { version = "0.4", features = ["encode"] }

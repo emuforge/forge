@@ -15,6 +15,7 @@ missing_docs = "warn"
 all = { level = "deny", priority = -1 }
 
 [dependencies]
+forge-disc = { path = "../forge-disc" }
 forge-menu = { path = "../forge-menu" }
 forge-state = { path = "../forge-state" }
 log = "0.4.29"

@@ -7,13 +7,13 @@ use log::LevelFilter;
 
 use super::Emulator;
 
-/// What `--help` says.
-pub fn usage(emulator: &Emulator) -> String {
+/// What `--help` says. `discs` is whether a game can be one.
+pub fn usage(emulator: &Emulator, discs: bool) -> String {
     format!(
         "\
 usage: {name} GAME [options]
 
-  GAME                a game: a {files} file, or a .zip with one in it
+  GAME                a game: a {files} file, or a .zip with one in it{discs}
   --fullscreen        start in fullscreen, and keep the setting
   --volume N          0 to 100, for this run
   --state STATE       start from a savestate: a slot's number (0 to 9) or a file
@@ -36,6 +36,11 @@ loaded, the save is copied beside itself (saves/*.before-state-*.sav).
 ",
         name = emulator.name,
         files = emulator.files.iter().map(|f| format!(".{f}")).collect::<Vec<_>>().join(", "),
+        discs = if discs {
+            ".\n                      A disc is a .cue file, with its files beside it, or a .chd file"
+        } else {
+            ""
+        },
         help = emulator.help.trim_end(),
     )
 }

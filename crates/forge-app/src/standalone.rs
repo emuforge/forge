@@ -9,16 +9,19 @@
 //! A console can also have the mouse ([`Console::set_pointer`]) and more keys
 //! ([`Console::keys`]), for devices that are not its controller. What they are is the console's
 //! to say. One that has none of them needs nothing for it.
+//!
+//! A console with discs calls [`main_with_discs`], which opens them.
 
 mod args;
 mod controls;
 mod mouse;
 mod settings;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use forge_disc::Disc;
 use forge_menu::{Menu, Navigator, Outcome, Press};
 use gilrs::{Button as PadButton, EventType, GamepadId, Gilrs};
 use winit::application::ApplicationHandler;
@@ -50,6 +53,9 @@ pub const PLAYERS: usize = 4;
 /// Turns a console on with a game, and the values of its own settings.
 pub type Load = fn(game: &[u8], settings: &[i32]) -> Result<Box<dyn Console>, String>;
 
+/// The same with a disc. It is never read as a whole: the console asks it for sectors.
+pub type LoadDisc = fn(disc: Disc, settings: &[i32]) -> Result<Box<dyn Console>, String>;
+
 /// What an emulator is, as data.
 #[derive(Clone, Copy)]
 pub struct Emulator {
@@ -73,7 +79,8 @@ pub struct Emulator {
 
 /// A console that is on. It is a stepped core with a thin wrapper.
 pub trait Console {
-    /// The data of the game that its id is made from: all of it, without what a dumper added.
+    /// The data of the game that its id is made from: all of it, without what a dumper added. For
+    /// a disc, it is enough of it to tell discs apart, and the same from each kind of image.
     fn data(&self) -> Vec<u8>;
 
     /// What the menu says about the game: a name of at most six letters, and what it is.
@@ -144,12 +151,45 @@ const KEEP_EVERY: u64 = 120;
 /// How many frames are run for each one shown, when they go fast.
 const FAST: u32 = 4;
 
+/// How the names of discs can end.
+const DISCS: [&str; 2] = ["cue", "chd"];
+
+/// What the console is turned on with.
+enum Game {
+    File(Vec<u8>),
+    /// It is opened each time.
+    Disc(PathBuf, LoadDisc),
+}
+
+impl Game {
+    fn read(path: &Path, emulator: &Emulator, discs: Option<LoadDisc>) -> Result<Self, String> {
+        let end = path.extension().unwrap_or_default();
+        match discs {
+            Some(load) if DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc)) => {
+                Ok(Self::Disc(path.into(), load))
+            }
+            _ => files::read_game(path, emulator.files).map(Self::File),
+        }
+    }
+
+    fn turn_on(&self, emulator: &Emulator, settings: &[i32]) -> Result<Box<dyn Console>, String> {
+        match self {
+            Self::File(game) => (emulator.load)(game, settings),
+            Self::Disc(path, load) => {
+                let disc =
+                    Disc::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                load(disc, settings)
+            }
+        }
+    }
+}
+
 struct App {
     options: Options,
     /// The game's name.
     name: String,
     data_dir: PathBuf,
-    game: Vec<u8>,
+    game: Game,
     console: Box<dyn Console>,
     emulator: &'static Emulator,
     battery: Option<Battery>,
@@ -469,7 +509,7 @@ impl App {
     /// Turns the console off and on. What the battery keeps stays. The sound's rate can be
     /// another one, as the settings that waited are used.
     fn reset(&mut self) {
-        let mut console = match (self.emulator.load)(&self.game, self.settings.own()) {
+        let mut console = match self.game.turn_on(self.emulator, self.settings.own()) {
             Ok(console) => console,
             Err(e) => return self.say(e),
         };
@@ -730,13 +770,17 @@ fn open_audio(console: &dyn Console, settings: &Settings) -> Option<Audio> {
         .ok()
 }
 
-fn start(emulator: &'static Emulator, options: Options) -> Result<bool, String> {
+fn start(
+    emulator: &'static Emulator,
+    discs: Option<LoadDisc>,
+    options: Options,
+) -> Result<bool, String> {
     let data_dir = options.data_dir.clone().or_else(|| files::default_data_dir(emulator.name));
     let data_dir = data_dir.ok_or("there is no home folder: use --data-dir")?;
-    let game = files::read_game(&options.game, emulator.files)?;
+    let game = Game::read(&options.game, emulator, discs)?;
     let text = std::fs::read_to_string(data_dir.join("settings.txt")).unwrap_or_default();
     let mut saved = Settings::read(emulator.settings, &text);
-    let mut console = (emulator.load)(&game, saved.own())?;
+    let mut console = game.turn_on(emulator, saved.own())?;
     let id = files::game_id(&console.data());
     let save = data_dir.join("saves").join(format!("{id}.sav"));
     let battery = match console.battery().map(<[u8]>::to_vec) {
@@ -847,9 +891,20 @@ fn start(emulator: &'static Emulator, options: Options) -> Result<bool, String> 
 
 /// Does all that the program does. Its `main` only calls this.
 pub fn main(emulator: &'static Emulator) -> ExitCode {
+    run(emulator, None)
+}
+
+/// [`main`] for a console that has discs too. A game can also be a `.cue` file, with the files
+/// that it names beside it, or a `.chd` file. `discs` turns the console on with one.
+pub fn main_with_discs(emulator: &'static Emulator, discs: LoadDisc) -> ExitCode {
+    run(emulator, Some(discs))
+}
+
+fn run(emulator: &'static Emulator, discs: Option<LoadDisc>) -> ExitCode {
+    let usage = || args::usage(emulator, discs.is_some());
     let result = match args::parse(std::env::args_os().skip(1)) {
         Ok(Command::Help) => {
-            print!("{}", args::usage(emulator));
+            print!("{}", usage());
             return ExitCode::SUCCESS;
         }
         Ok(Command::Version) => {
@@ -858,10 +913,10 @@ pub fn main(emulator: &'static Emulator) -> ExitCode {
         }
         Ok(Command::Run(options)) => {
             logger::init(options.log);
-            start(emulator, options)
+            start(emulator, discs, options)
         }
         Err(e) => {
-            eprintln!("{}: {e}\n\n{}", emulator.name, args::usage(emulator));
+            eprintln!("{}: {e}\n\n{}", emulator.name, usage());
             return ExitCode::from(2);
         }
     };
@@ -872,5 +927,47 @@ pub fn main(emulator: &'static Emulator) -> ExitCode {
             eprintln!("{}: {e}", emulator.name);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static EMULATOR: Emulator = Emulator {
+        name: "test",
+        version: "1",
+        commit: None,
+        files: &["bin"],
+        buttons: &[],
+        settings: &[],
+        help: "",
+        load: |_, _| Err("a file".into()),
+    };
+
+    #[test]
+    fn a_disc_is_opened_each_time_and_only_when_the_console_has_them() {
+        let folder = std::env::temp_dir().join(format!("forge-app-{}-disc", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let sheet = folder.join("a.CUE");
+        let text = "FILE \"a.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+        std::fs::write(&sheet, text).unwrap();
+        std::fs::write(folder.join("a.bin"), vec![0; 4 * 2352]).unwrap();
+        let load: LoadDisc = |disc, _| Err(format!("a disc of {} sectors", disc.sectors()));
+
+        let turn_on = |path: &Path, discs| {
+            Game::read(path, &EMULATOR, discs)?.turn_on(&EMULATOR, &[]).map(|_| ())
+        };
+        assert_eq!(turn_on(&sheet, Some(load)), Err("a disc of 4 sectors".into()));
+        assert_eq!(turn_on(&sheet, None), Err("a file".into()));
+        assert_eq!(turn_on(&folder.join("a.bin"), Some(load)), Err("a file".into()));
+
+        let game = Game::read(&sheet, &EMULATOR, Some(load)).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let gone = game.turn_on(&EMULATOR, &[]).map(|_| ()).unwrap_err();
+        assert!(gone.starts_with("cannot read"), "{gone}");
+
+        assert!(args::usage(&EMULATOR, true).contains(".chd"));
+        assert!(!args::usage(&EMULATOR, false).contains(".chd"));
     }
 }

@@ -6,10 +6,13 @@
 //! console's own rate. While the menu is open, it does so only to look at gamepads, and draws
 //! only what has changed.
 //!
-//! Devices that use the mouse are not here yet.
+//! A console can also have the mouse ([`Console::set_pointer`]) and more keys
+//! ([`Console::keys`]), for devices that are not its controller. What they are is the console's
+//! to say. One that has none of them needs nothing for it.
 
 mod args;
 mod controls;
+mod mouse;
 mod settings;
 
 use std::path::PathBuf;
@@ -33,10 +36,12 @@ use crate::slots::Slots;
 use crate::video::Video;
 use args::{Command, Options};
 use controls::Controls;
+use mouse::Mouse;
 use settings::{FULLSCREEN, OWN, QUIT, RESET, SHAPE, SHOW_FPS, Settings, VOLUME, VSYNC};
 
 pub use controls::Button;
 pub use forge_menu::Values;
+pub use mouse::Pointer;
 pub use settings::Setting;
 
 /// The most players that can have a gamepad.
@@ -76,6 +81,25 @@ pub trait Console {
 
     /// Runs for one frame. `held` has a bit for each of the buttons, for each player.
     fn run_frame(&mut self, held: [u16; PLAYERS]);
+
+    /// Whether the mouse is a device now. Then two quick clicks are not a double click, in the
+    /// menu either.
+    fn uses_mouse(&self) -> bool {
+        false
+    }
+
+    /// What the mouse does in the frames that are run next. It comes before them.
+    fn set_pointer(&mut self, _pointer: Pointer) {}
+
+    /// More keys that devices have: at most 32, by the names that the file of controls has for
+    /// them. The menu does not change them, and a key can be a button of the controller too.
+    fn keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Which of those keys are held, with the first one in bit 0. It comes before the frames
+    /// that are run with them, if there are any keys.
+    fn set_keys(&mut self, _held: u32) {}
 
     /// Puts the last picture into `rgba`, with four bytes for each dot, and gives its size.
     fn picture(&self, rgba: &mut Vec<u8>) -> (u32, u32);
@@ -144,6 +168,7 @@ struct App {
     nav: u8,
     clicks: Clicks,
     keys: Vec<KeyCode>,
+    mouse: Mouse,
     modifiers: ModifiersState,
     gamepads: Option<Gilrs>,
     /// Which gamepad each player has.
@@ -191,6 +216,12 @@ impl App {
         for i in 0..PLAYERS {
             self.hidden[i] &= held[i];
             seen[i] = held[i] & !self.hidden[i];
+        }
+        let dot = self.mouse.at.zip(self.video.as_ref()).map(|(at, video)| video.dot_at(at));
+        self.console.set_pointer(self.mouse.frame(dot));
+        let keys = self.console.keys();
+        if !keys.is_empty() {
+            self.console.set_keys(controls::held_keys(keys, &self.keys));
         }
         for _ in 0..if self.fast { FAST } else { 1 } {
             self.console.run_frame(seen);
@@ -358,6 +389,7 @@ impl App {
     /// The menu has closed, and the game goes on.
     fn resume(&mut self) {
         self.hide = true;
+        self.mouse.forget();
         self.next = Instant::now();
         self.rate.restart(self.next);
         if let Some(audio) = &self.audio {
@@ -629,20 +661,28 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.clicks.moved(position.x, position.y);
+                self.mouse.at = Some((position.x, position.y));
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                if self.clicks.pressed(Instant::now()) {
-                    self.act(Action::Fullscreen);
+            WindowEvent::CursorLeft { .. } => self.mouse.at = None,
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left if !self.console.uses_mouse() => {
+                        if pressed && self.clicks.pressed(Instant::now()) {
+                            self.act(Action::Fullscreen);
+                        }
+                    }
+                    // A press in the menu is forgotten when it closes.
+                    MouseButton::Left => self.mouse.button(0, pressed),
+                    MouseButton::Right => self.mouse.button(1, pressed),
+                    _ => {}
                 }
             }
             WindowEvent::ModifiersChanged(new) => self.modifiers = new.state(),
             // Keys that are let go in another window are never heard of here.
             WindowEvent::Focused(false) => {
                 self.keys.clear();
+                self.mouse.let_go();
                 self.fast = false;
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -754,6 +794,7 @@ fn start(emulator: &'static Emulator, options: Options) -> Result<bool, String> 
         nav: 0,
         clicks: Clicks::default(),
         keys: Vec::new(),
+        mouse: Mouse::default(),
         modifiers: ModifiersState::empty(),
         gamepads,
         players: [None; PLAYERS],

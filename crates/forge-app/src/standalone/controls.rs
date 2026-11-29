@@ -181,6 +181,19 @@ impl Controls {
     }
 }
 
+/// Which of the keys with these names are held, with the first one in bit 0.
+///
+/// # Panics
+/// When there is no such key, or there are more than 32, as they are written in the emulator.
+pub fn held_keys(names: &[&str], held: &[KeyCode]) -> u32 {
+    assert!(names.len() <= 32, "the keys that are held are 32 bits");
+    names.iter().enumerate().fold(0, |all, (i, name)| {
+        let key = KEYS.iter().find(|(known, _)| known == name);
+        let (_, key) = key.unwrap_or_else(|| panic!("there is no key {name}"));
+        all | u32::from(held.contains(key)) << i
+    })
+}
+
 /// Gives a button something new. What else had it gets what this one had, if it would have
 /// nothing left, so that every button can still be pressed.
 fn replace<T: Copy + PartialEq>(all: &mut [Vec<T>], button: usize, to: T) -> bool {
@@ -294,5 +307,18 @@ mod tests {
         for text in ["\npad c = east", "\npad a = easst", "\npad a", "\nmouse a = east"] {
             assert!(controls().read(text).unwrap_err().starts_with("line 2"), "{text}");
         }
+    }
+
+    #[test]
+    fn more_keys_are_bits_in_the_order_of_their_names() {
+        let names = ["Digit7", "KeyU", "Semicolon"];
+        assert_eq!(held_keys(&names, &[]), 0);
+        assert_eq!(held_keys(&names, &[KeyCode::Semicolon, KeyCode::Digit7, KeyCode::KeyA]), 0b101);
+    }
+
+    #[test]
+    #[should_panic(expected = "there is no key F1")]
+    fn a_key_that_is_the_apps_cannot_be_one_of_them() {
+        held_keys(&["F1"], &[]);
     }
 }

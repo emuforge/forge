@@ -87,6 +87,16 @@ fn place_overlay(width: u32, height: u32, shape: Option<f64>) -> Place {
     }
 }
 
+/// Which dot of a picture of this size is at a point of the window, counted from its top left
+/// corner. It can be outside of the picture.
+fn dot_at(place: Place, size: (u32, u32), (x, y): (f64, f64)) -> (i32, i32) {
+    // The picture is in the middle, so it is as far from the top as from the bottom.
+    let [left, top, w, h] = place.map(f64::from);
+    let dot =
+        |at: f64, length: f64, dots: u32| (at / length.max(1.0) * f64::from(dots)).floor() as i32;
+    (dot(x - left, w, size.0), dot(y - top, h, size.1))
+}
+
 impl Video {
     /// Opens a window for pictures of this size.
     pub fn new(
@@ -207,6 +217,13 @@ impl Video {
     /// Sets the picture's width for its height. `None` is the window's shape.
     pub fn set_shape(&mut self, shape: Option<f64>) {
         self.shape = shape;
+    }
+
+    /// Which dot of the picture is at this point of the window, for light guns and others that
+    /// point. It can be outside of the picture.
+    pub fn dot_at(&self, point: (f64, f64)) -> (i32, i32) {
+        let window = self.window.inner_size();
+        dot_at(place(window.width, window.height, self.shape), self.size, point)
     }
 
     /// How large the image over the picture has to be now.
@@ -419,6 +436,16 @@ mod tests {
         assert_eq!(place(1920, 1080, None), [0, 0, 1920, 1080]);
         let [x, y, w, h] = place(1000, 2000, Some(MENU));
         assert_eq!((x, y, w, h), (0, 625, 1000, 750));
+    }
+
+    #[test]
+    fn a_point_of_the_window_is_a_dot_of_the_picture_or_outside_of_it() {
+        let place = place(1920, 1080, Some(MENU));
+        let dot = |x, y| dot_at(place, (256, 240), (x, y));
+        assert_eq!((dot(240.0, 0.0), dot(1679.9, 1079.9)), ((0, 0), (255, 239)));
+        assert_eq!(dot(960.0, 540.0), (128, 120));
+        assert_eq!((dot(239.0, 0.0).0, dot(1680.0, 0.0).0), (-1, 256));
+        assert_eq!(dot_at([0; 4], (256, 240), (0.0, 0.0)), (0, 0), "a window without a size");
     }
 
     #[test]

@@ -156,8 +156,21 @@ pub fn signature(text: &str) -> String {
 /// Today's date, UTC, as reports write it.
 #[must_use]
 pub fn today() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    date_of_day(secs / 86_400)
+    now().0
+}
+
+/// Today's date as [`today`] has it, and the time as six digits (`HHMMSS`), both UTC and of the
+/// same moment.
+#[must_use]
+pub fn now() -> (String, String) {
+    moment(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+}
+
+/// The date and the time, `secs` seconds after 1970 began.
+fn moment(secs: u64) -> (String, String) {
+    let time = secs % 86_400;
+    let time = format!("{:02}{:02}{:02}", time / 3600, time / 60 % 60, time % 60);
+    (date_of_day(secs / 86_400), time)
 }
 
 /// The date `days` after 1970-01-01, counted in years that start in March,
@@ -190,6 +203,17 @@ mod tests {
         }
         let long = signature(&"word ".repeat(100));
         assert_eq!(signature(&long), long);
+    }
+
+    #[test]
+    fn a_moment_has_its_day_and_its_time() {
+        let at = |secs| {
+            let (date, time) = moment(secs);
+            format!("{date} {time}")
+        };
+        assert_eq!(at(0), "1970-01-01 000000");
+        assert_eq!(at(86_399), "1970-01-01 235959");
+        assert_eq!(at(86_400 + 3_661), "1970-01-02 010101");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::data::{Batch, Host, Media, Run, SCHEMA, SHOWN};
 use crate::pack::Pack;
-use crate::report::today;
+use crate::report::now;
 
 /// A run to publish, and its pictures as JPEG files, no more than [`SHOWN`]. Its number of
 /// pictures is set from them.
@@ -61,14 +61,16 @@ pub fn write(
     if let Some(f) = found.iter().find(|f| f.pictures.len() > SHOWN) {
         return Err(format!("{}: more than {SHOWN} pictures", f.run.folder()));
     }
-    let id = format!("{}-{commit}-{}-{}", today(), host.os, host.arch);
+    // The time puts batches of the same day in order (`data::load`)
+    let (date, time) = now();
+    let id = format!("{date}-t{time}-{commit}-{}-{}", host.os, host.arch);
     let name = format!("{id}.tar");
     let url = format!("https://github.com/{repository}/releases/download/{id}/{name}");
     let any = found.iter().any(|f| !f.pictures.is_empty());
     let mut batch = Batch {
         schema: SCHEMA,
         id: id.clone(),
-        date: today(),
+        date,
         emulator: emulator.into(),
         commit: commit.into(),
         host,
@@ -159,6 +161,11 @@ mod tests {
             Found { run: run("without"), pictures: Vec::new() },
         ];
         let batch = written(&to, "0123456789ab", found).unwrap();
+        // Its day, its time and its commit
+        let rest = batch.id.strip_prefix(&format!("{}-t", batch.date)).unwrap();
+        let (time, rest) = rest.split_once('-').unwrap();
+        assert!(time.len() == 6 && time.bytes().all(|b| b.is_ascii_digit()), "{}", batch.id);
+        assert!(rest.starts_with("0123456789ab-"), "{}", batch.id);
         let text = std::fs::read_to_string(to.join(format!("{}.json", batch.id))).unwrap();
         assert_eq!(serde_json::from_str::<Batch>(&text).unwrap(), batch);
         assert_eq!(text.lines().count(), 2 + batch.runs.len(), "one run on each line");

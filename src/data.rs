@@ -278,7 +278,8 @@ impl Run {
 pub struct Batch {
     /// [`SCHEMA`].
     pub schema: u32,
-    /// The batch's name: its file's, and its release's tag.
+    /// The batch's name: its file's, and its release's tag. It starts with its day and time
+    /// (`2026-11-30-t174205-`), so that batches of one day are in order. The first ones have no time.
     pub id: String,
     /// The day it was made (`YYYY-MM-DD`, UTC).
     pub date: String,
@@ -484,6 +485,8 @@ pub fn load(dir: &Path) -> Result<Database, Vec<String>> {
             }
         }
     }
+    // Of one day, the time in their names puts them in order. Older names have a commit there and no
+    // time. They come first, as `t` comes after every digit of a commit, but in no order of their own
     batches.sort_by(|a, b| (&a.date, &a.id).cmp(&(&b.date, &b.id)));
     if wrong.is_empty() { Ok(Database { emulator, titles, batches }) } else { Err(wrong) }
 }
@@ -716,6 +719,25 @@ mod tests {
         assert!(claim(Stage::Responds, Who::Agent, Some(proof), None));
         assert!(!claim(Stage::InGame, Who::Agent, Some(proof), None));
         assert!(claim(Stage::InGame, Who::Agent, Some(proof), Some(Who::Agent)));
+    }
+
+    #[test]
+    fn a_batch_with_a_time_is_after_the_others_of_its_day() {
+        let day = "2026-11-30";
+        let ids = [
+            "2026-11-30-57290d0ad4a1-linux-x86_64",
+            "2026-11-30-deacbad304df-linux-x86_64",
+            "2026-11-30-ffffffffffff-linux-x86_64",
+            "2026-11-30-t090000-fedcba987654-linux-x86_64",
+            "2026-11-30-t174205-0123456789ab-linux-x86_64",
+            "2026-12-01-t000000-0123456789ab-linux-x86_64",
+        ];
+        let mut batches: Vec<Batch> = ids[..5].iter().map(|id| batch(id, day)).collect();
+        batches.push(batch(ids[5], "2026-12-01"));
+        batches.reverse();
+        let data = load_with("order", "xbox", &[title("00000001")], &batches).unwrap();
+        let order: Vec<_> = data.batches.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(order, ids);
     }
 
     #[test]

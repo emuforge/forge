@@ -1,6 +1,6 @@
 [package]
 name = "forge-disc"
-description = "CD images for any console: CUE/BIN and CHD, read a sector at a time."
+description = "CD images for any console: CUE/BIN and CHD, also in a ZIP, read a sector at a time."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
@@ -16,6 +16,9 @@ all = { level = "deny", priority = -1 }
 
 [dependencies]
 chd = "0.4"
+crc32fast = "1.5"
+miniz_oxide = "0.9.1"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 chd = { version = "0.4", features = ["encode"] }

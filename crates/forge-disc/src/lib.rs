@@ -1,5 +1,5 @@
 //! CD images for any console, read a sector at a time, whatever kind of file they are in: a cue
-//! sheet with its files, or a CHD.
+//! sheet with its files, or a CHD. Either can be in a ZIP, which is not unpacked as a whole.
 //!
 //! A [`Disc`] has tracks and raw sectors of [`SECTOR`] bytes. It knows no console. An emulator's
 //! core asks for sectors, and reads no files itself: its front end opens the disc and gives it to
@@ -12,6 +12,7 @@
 
 mod chd;
 mod cue;
+mod zip;
 
 #[cfg(test)]
 mod tests;
@@ -115,7 +116,8 @@ impl std::fmt::Debug for Disc {
 }
 
 impl Disc {
-    /// Opens a `.cue` with its files, or a `.chd`.
+    /// Opens a `.cue` with its files, a `.chd`, or a `.zip` with one of them. A zip is read
+    /// through once, to check it and so that any place in it can be read quickly after that.
     ///
     /// # Errors
     ///
@@ -133,10 +135,18 @@ impl Disc {
                 let file = BufReader::new(File::open(folder.join(name))?);
                 Ok(Box::new(file) as Box<dyn Source>)
             })
+        } else if extension == "zip" {
+            zip::read(path)
         } else {
-            Err("it is not a .cue or a .chd".into())
+            Err("it is not a .cue, a .chd or a .zip".into())
         };
         disc.map_err(|e| says(&e))
+    }
+
+    /// Whether this is a zip with a disc. It only looks at the names in it.
+    #[must_use]
+    pub fn is_in_zip(path: &Path) -> bool {
+        path.extension().is_some_and(|end| end.eq_ignore_ascii_case("zip")) && zip::has_disc(path)
     }
 
     /// Reads a cue sheet. `open` is given the name of each of its files, which never has a folder

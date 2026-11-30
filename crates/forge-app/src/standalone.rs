@@ -165,7 +165,10 @@ impl Game {
     fn read(path: &Path, emulator: &Emulator, discs: Option<LoadDisc>) -> Result<Self, String> {
         let end = path.extension().unwrap_or_default();
         match discs {
-            Some(load) if DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc)) => {
+            Some(load)
+                if DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc))
+                    || Disc::is_in_zip(path) =>
+            {
                 Ok(Self::Disc(path.into(), load))
             }
             _ => files::read_game(path, emulator.files).map(Self::File),
@@ -895,7 +898,7 @@ pub fn main(emulator: &'static Emulator) -> ExitCode {
 }
 
 /// [`main`] for a console that has discs too. A game can also be a `.cue` file, with the files
-/// that it names beside it, or a `.chd` file. `discs` turns the console on with one.
+/// that it names beside it, a `.chd` file, or a `.zip` with one of them. `discs` turns the console on with one.
 pub fn main_with_discs(emulator: &'static Emulator, discs: LoadDisc) -> ExitCode {
     run(emulator, Some(discs))
 }
@@ -961,6 +964,23 @@ mod tests {
         assert_eq!(turn_on(&sheet, Some(load)), Err("a disc of 4 sectors".into()));
         assert_eq!(turn_on(&sheet, None), Err("a file".into()));
         assert_eq!(turn_on(&folder.join("a.bin"), Some(load)), Err("a file".into()));
+
+        // A zip with a disc is one, and a zip with a cartridge is not
+        let zip = |name, files: &[(&str, &[u8])]| {
+            let path = folder.join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (name, data) in files {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut zip, data).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let disc = zip("disc.zip", &[("a.bin", &[0; 5 * 2352]), ("a.cue", text.as_bytes())]);
+        assert_eq!(turn_on(&disc, Some(load)), Err("a disc of 5 sectors".into()));
+        assert_eq!(turn_on(&disc, None), Err("a file".into()));
+        let cartridge = zip("cartridge.ZIP", &[("a.bin", &[0; 100])]);
+        assert_eq!(turn_on(&cartridge, Some(load)), Err("a file".into()));
 
         let game = Game::read(&sheet, &EMULATOR, Some(load)).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();

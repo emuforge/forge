@@ -37,7 +37,7 @@ loaded, the save is copied beside itself (saves/*.before-state-*.sav).
         name = emulator.name,
         files = emulator.files.iter().map(|f| format!(".{f}")).collect::<Vec<_>>().join(", "),
         discs = if discs {
-            ".\n                      A disc is a .cue file, with its files beside it, or a .chd file"
+            ".\n                      A disc is a .cue file, with its files beside it, a .chd file,\n                      or a .zip with one of them"
         } else {
             ""
         },

@@ -51,7 +51,8 @@ const KEYS: &[(&str, KeyCode)] = &keys!(
     Digit8 Digit9 ArrowUp ArrowDown ArrowLeft ArrowRight Enter Backspace Space ShiftLeft ShiftRight
     ControlLeft ControlRight AltRight Comma Period Slash Semicolon Quote BracketLeft BracketRight
     Minus Equal Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9
-    NumpadEnter NumpadAdd NumpadDecimal
+    NumpadEnter NumpadAdd NumpadDecimal Backquote Backslash Insert Delete Home End PageUp PageDown
+    AltLeft
 );
 
 /// How far a stick has to be moved to count as a direction.
@@ -184,13 +185,13 @@ impl Controls {
 /// Which of the keys with these names are held, with the first one in bit 0.
 ///
 /// # Panics
-/// When there is no such key, or there are more than 32, as they are written in the emulator.
-pub fn held_keys(names: &[&str], held: &[KeyCode]) -> u32 {
-    assert!(names.len() <= 32, "the keys that are held are 32 bits");
+/// When there is no such key, or there are more than 128, as they are written in the emulator.
+pub fn held_keys(names: &[&str], held: &[KeyCode]) -> u128 {
+    assert!(names.len() <= 128, "the keys that are held are 128 bits");
     names.iter().enumerate().fold(0, |all, (i, name)| {
         let key = KEYS.iter().find(|(known, _)| known == name);
         let (_, key) = key.unwrap_or_else(|| panic!("there is no key {name}"));
-        all | u32::from(held.contains(key)) << i
+        all | u128::from(held.contains(key)) << i
     })
 }
 
@@ -314,6 +315,8 @@ mod tests {
         let names = ["Digit7", "KeyU", "Semicolon"];
         assert_eq!(held_keys(&names, &[]), 0);
         assert_eq!(held_keys(&names, &[KeyCode::Semicolon, KeyCode::Digit7, KeyCode::KeyA]), 0b101);
+        let many = [["Digit7"; 71].as_slice(), &["KeyU"]].concat();
+        assert_eq!(held_keys(&many, &[KeyCode::KeyU]), 1 << 71, "as many as a keyboard has");
     }
 
     #[test]

@@ -98,7 +98,7 @@ pub trait Console {
     /// What the mouse does in the frames that are run next. It comes before them.
     fn set_pointer(&mut self, _pointer: Pointer) {}
 
-    /// More keys that devices have: at most 32, by the names that the file of controls has for
+    /// More keys that devices have: at most 128, by the names that the file of controls has for
     /// them. The menu does not change them, and a key can be a button of the controller too.
     fn keys(&self) -> &'static [&'static str] {
         &[]
@@ -106,7 +106,7 @@ pub trait Console {
 
     /// Which of those keys are held, with the first one in bit 0. It comes before the frames
     /// that are run with them, if there are any keys.
-    fn set_keys(&mut self, _held: u32) {}
+    fn set_keys(&mut self, _held: u128) {}
 
     /// Puts the last picture into `rgba`, with four bytes for each dot, and gives its size.
     fn picture(&self, rgba: &mut Vec<u8>) -> (u32, u32);

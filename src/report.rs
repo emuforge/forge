@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 pub enum Stage {
     /// No picture.
     Nothing,
-    /// It shows a picture. This is as far as an unattended run can say.
+    /// It shows a picture. An unattended run says more only when it measured that.
     Picture,
-    /// Input changes the picture, as measured ([`Control::proven`]).
+    /// Input changes the picture, as measured ([`Control::proven`]). Nobody has to look.
     Responds,
     /// Its game was reached: the measurement, and an agent's or a person's
     /// word that what it was made on is the game and not a menu.

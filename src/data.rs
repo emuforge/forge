@@ -99,7 +99,8 @@ pub struct Title {
     /// Its publisher.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub publisher: String,
-    /// Whether its pictures may be shown. Off for what is for adults.
+    /// Whether its pictures may be shown. Off for what is for adults, and for what has something
+    /// private in its pictures, such as somebody's telephone number.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub pictures: bool,
     /// What is known to be wrong with it in the newest build. Somebody has to have seen it, and
@@ -240,7 +241,7 @@ impl Run {
 
     /// Whether this run says that something broke since `before`: the title
     /// no longer shows a picture, or no longer lasts. A lower stage alone
-    /// does not, since an unattended run never says more than `picture`.
+    /// does not, since not every run measures its controls.
     #[must_use]
     pub fn broke_since(&self, before: &Self) -> bool {
         (self.stage == Stage::Nothing && before.stage > Stage::Nothing)
@@ -269,10 +270,7 @@ impl Run {
             self.stage < Stage::InGame || self.vouched.is_some(),
             "stage: in-game needs somebody who saw it",
         )?;
-        check(
-            self.method != Who::Unattended || self.stage <= Stage::Picture,
-            "stage: an unattended run cannot say more than picture",
-        )
+        Ok(())
     }
 }
 
@@ -739,7 +737,14 @@ mod tests {
         let claim = |stage, method, control, vouched| {
             Run { stage, method, control, vouched, ..run() }.validate().is_ok()
         };
-        assert!(!claim(Stage::Responds, Who::Unattended, Some(proof), None));
+        // A measurement proves that it responds, whoever drove it. Only somebody who saw it says
+        // that it is the game.
+        let weak = Control { left_right: 0.5, ..proof };
+        assert!(claim(Stage::Responds, Who::Unattended, Some(proof), None));
+        assert!(!claim(Stage::Responds, Who::Unattended, Some(weak), None));
+        assert!(!claim(Stage::Responds, Who::Unattended, None, None));
+        assert!(!claim(Stage::InGame, Who::Unattended, Some(proof), None));
+        assert!(claim(Stage::InGame, Who::Unattended, Some(proof), Some(Who::Agent)));
         assert!(!claim(Stage::Responds, Who::Agent, None, None));
         assert!(claim(Stage::Responds, Who::Agent, Some(proof), None));
         assert!(!claim(Stage::InGame, Who::Agent, Some(proof), None));

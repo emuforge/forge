@@ -91,6 +91,13 @@ impl StateIo {
         Self { buf: Vec::new(), pos: 0, loading: false, limit: 0, error: None, shape: None }
     }
 
+    /// The same, in memory that is used again.
+    #[must_use]
+    pub fn save_into(mut buf: Vec<u8>) -> Self {
+        buf.clear();
+        Self { buf, ..Self::save() }
+    }
+
     /// A stream to load from.
     #[must_use]
     pub fn load(bytes: Vec<u8>) -> Self {
@@ -289,6 +296,27 @@ pub fn check(bytes: &[u8]) -> Result<Vec<[u8; 4]>, String> {
 pub trait Stateful {
     /// Writes the value, or replaces it with the stream's.
     fn state(&mut self, io: &mut StateIo);
+    /// The same for each of these, in order.
+    fn states(all: &mut [Self], io: &mut StateIo)
+    where
+        Self: Sized,
+    {
+        all.iter_mut().for_each(|v| v.state(io));
+    }
+}
+
+impl Stateful for u8 {
+    fn state(&mut self, io: &mut StateIo) {
+        io.bytes(std::slice::from_mut(self));
+    }
+    /// Bytes are copied together. A probe sees them one at a time, as their layout is.
+    fn states(all: &mut [Self], io: &mut StateIo) {
+        if io.shape.is_some() {
+            all.iter_mut().for_each(|v| v.state(io));
+        } else {
+            io.bytes(all);
+        }
+    }
 }
 
 macro_rules! numbers {
@@ -304,7 +332,7 @@ macro_rules! numbers {
         }
     )*};
 }
-numbers!(u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
+numbers!(u16, u32, u64, i8, i16, i32, i64, f32, f64);
 
 impl Stateful for bool {
     fn state(&mut self, io: &mut StateIo) {
@@ -407,9 +435,7 @@ impl<T: Stateful + ?Sized> Stateful for Box<T> {
 
 impl<T: Stateful, const N: usize> Stateful for [T; N] {
     fn state(&mut self, io: &mut StateIo) {
-        for v in self.iter_mut() {
-            v.state(io);
-        }
+        T::states(self, io);
     }
 }
 
@@ -522,6 +548,33 @@ mod tests {
             n: 123_456,
             x: 1.5,
         }
+    }
+
+    #[test]
+    fn an_array_of_bytes_is_saved_as_its_bytes_one_at_a_time_are() {
+        let mut array = [3u8, 1, 4, 1, 5];
+        let one_at_a_time = |mut io: StateIo, array: &mut [u8; 5]| {
+            array.iter_mut().for_each(|byte| io.io(byte));
+            io
+        };
+        // What was in the memory before is not in what is saved.
+        let mut io = StateIo::save_into(vec![9; 20]);
+        io.io(&mut array);
+        let bytes = io.into_bytes();
+        assert_eq!(bytes, array);
+        assert_eq!(bytes, one_at_a_time(StateIo::save(), &mut array).into_bytes());
+
+        let mut probe = StateIo::probe();
+        probe.io(&mut array);
+        assert_eq!(probe.shape(), one_at_a_time(StateIo::probe(), &mut array).shape());
+
+        let mut loaded = [0; 5];
+        let mut io = StateIo::load(bytes.clone());
+        io.io(&mut loaded);
+        assert!(io.failed().is_none() && loaded == array);
+        let mut io = StateIo::load(bytes[..4].to_vec());
+        io.io(&mut loaded);
+        assert!(io.failed().is_some(), "a state that ends early");
     }
 
     #[test]

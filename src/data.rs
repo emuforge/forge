@@ -189,6 +189,64 @@ pub struct Media {
     pub bytes: u64,
 }
 
+/// The license of a movie. Each needs its authors to be named, with a link to where it is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum License {
+    /// Creative Commons Attribution 2.0.
+    #[serde(rename = "cc-by-2.0")]
+    CcBy2,
+    /// Creative Commons Attribution 4.0.
+    #[serde(rename = "cc-by-4.0")]
+    CcBy4,
+}
+
+impl License {
+    /// Its name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CcBy2 => "CC BY 2.0",
+            Self::CcBy4 => "CC BY 4.0",
+        }
+    }
+
+    /// Its text.
+    #[must_use]
+    pub const fn link(self) -> &'static str {
+        match self {
+            Self::CcBy2 => "https://creativecommons.org/licenses/by/2.0/",
+            Self::CcBy4 => "https://creativecommons.org/licenses/by/4.0/",
+        }
+    }
+}
+
+/// A movie that ran a title to its end, and the credit for it. The movie itself is never in a
+/// database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Movie {
+    /// Its file's SHA-256, in hexadecimal.
+    pub sha256: String,
+    /// How many frames it has.
+    pub frames: u32,
+    /// Who made it. The site names them.
+    pub authors: Vec<String>,
+    /// Its license.
+    pub license: License,
+    /// The page that it is from.
+    pub source: String,
+}
+
+impl Movie {
+    fn is_valid(&self) -> bool {
+        hex(&self.sha256, 64)
+            && self.frames > 0
+            && (1..=16).contains(&self.authors.len())
+            && self.authors.iter().all(|author| name(author))
+            && page(&self.source)
+    }
+}
+
 /// What one title did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,9 +277,12 @@ pub struct Run {
     /// Whether input reaches it, when that was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<Control>,
-    /// Who saw that it was in its game.
+    /// Who saw that it was in its game, or at its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vouched: Option<Who>,
+    /// The movie that ran it to its end, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie: Option<Movie>,
     /// How many pictures the pack has of it.
     pub pictures: u8,
 }
@@ -248,6 +309,11 @@ impl Run {
             || (!self.lasted() && before.lasted())
     }
 
+    /// Whether a person drove it, and vouches for what it reached.
+    fn played(&self) -> bool {
+        self.method == Who::Person && self.vouched == Some(Who::Person)
+    }
+
     fn validate(&self) -> Result<(), String> {
         let check = |ok: bool, why: &str| if ok { Ok(()) } else { Err(why.to_owned()) };
         check(word(&self.release) && word(&self.backend), "release and backend are plain words")?;
@@ -263,14 +329,22 @@ impl Run {
             "stage: needs a first picture",
         )?;
         check(
-            self.stage < Stage::Responds || self.control.is_some_and(|c| c.proven()),
+            !matches!(self.stage, Stage::Responds | Stage::InGame)
+                || self.control.is_some_and(|c| c.proven()),
             "stage: needs a control measurement that is a proof",
         )?;
         check(
             self.stage < Stage::InGame || self.vouched.is_some(),
-            "stage: in-game needs somebody who saw it",
+            "stage: in-game and playable need somebody who saw it",
         )?;
-        Ok(())
+        check(
+            self.stage != Stage::Playable || self.movie.is_some() || self.played(),
+            "stage: playable needs a movie, or a person who played it",
+        )?;
+        check(
+            self.movie.as_ref().is_none_or(|m| self.stage == Stage::Playable && m.is_valid()),
+            "movie: not whole, or of a title that is not playable",
+        )
     }
 }
 
@@ -335,6 +409,15 @@ fn hex(s: &str, digits: usize) -> bool {
 /// A place on the site: `/word/`.
 fn place(s: &str) -> bool {
     s.strip_prefix('/').and_then(|s| s.strip_suffix('/')).is_some_and(word)
+}
+
+/// A web page. It has nothing that could mean something else in a page that links to it.
+fn page(url: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./".contains(&b);
+    url.strip_prefix("https://").is_some_and(|rest| {
+        let host = rest.split('/').next().unwrap_or_default();
+        host.contains('.') && !host.starts_with('.') && rest.len() <= 200 && rest.bytes().all(plain)
+    })
 }
 
 /// A GitHub release's file, and nothing else: `.../owner/repo/releases/download/tag/file`.
@@ -548,6 +631,7 @@ mod tests {
             scenes: 7,
             control: None,
             vouched: None,
+            movie: None,
             pictures: 2,
         }
     }
@@ -749,6 +833,41 @@ mod tests {
         assert!(claim(Stage::Responds, Who::Agent, Some(proof), None));
         assert!(!claim(Stage::InGame, Who::Agent, Some(proof), None));
         assert!(claim(Stage::InGame, Who::Agent, Some(proof), Some(Who::Agent)));
+    }
+
+    #[test]
+    fn playable_needs_an_ending_that_somebody_saw_and_credit_for_a_movie() {
+        let movie = Movie {
+            sha256: "a".repeat(64),
+            frames: 100,
+            authors: vec!["Somebody".into()],
+            license: License::CcBy2,
+            source: "https://example.org/movies/1M".into(),
+        };
+        let claim = |method, vouched, movie| {
+            Run { stage: Stage::Playable, method, vouched, movie, ..run() }.validate().is_ok()
+        };
+        let (agent, person) = (Some(Who::Agent), Some(Who::Person));
+        assert!(claim(Who::Unattended, agent, Some(movie.clone())));
+        assert!(claim(Who::Person, person, None));
+        assert!(!claim(Who::Unattended, None, Some(movie.clone())), "nobody saw the ending");
+        assert!(!claim(Who::Unattended, agent, None) && !claim(Who::Agent, agent, None));
+        assert!(!claim(Who::Person, agent, None), "a person played it, and vouches for it");
+        for wrong in [
+            Movie { authors: vec![], ..movie.clone() },
+            Movie { authors: vec![" ".into()], ..movie.clone() },
+            Movie { sha256: "a".into(), ..movie.clone() },
+            Movie { source: "http://example.org/1M".into(), ..movie.clone() },
+            Movie { source: "https://example.org/\"><script>".into(), ..movie.clone() },
+            Movie { frames: 0, ..movie.clone() },
+        ] {
+            assert!(!claim(Who::Unattended, agent, Some(wrong)));
+        }
+        let picture = Run { movie: Some(movie.clone()), ..run() };
+        assert!(picture.validate().is_err(), "only what is playable has a movie");
+        let text = serde_json::to_string(&movie).unwrap();
+        assert!(text.contains(r#""license":"cc-by-2.0""#), "{text}");
+        assert_eq!(serde_json::from_str::<Movie>(&text).unwrap(), movie);
     }
 
     fn timed(id: &str, date: &str, time: &str) -> Batch {

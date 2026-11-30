@@ -100,6 +100,7 @@ impl Record {
             scenes: self.scenes,
             control: None,
             vouched: None,
+            movie: None,
             pictures: 0,
         }
     }

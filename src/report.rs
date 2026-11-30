@@ -19,11 +19,15 @@ pub enum Stage {
     /// Its game was reached: the measurement, and an agent's or a person's
     /// word that what it was made on is the game and not a menu.
     InGame,
+    /// It was run to its end: by a movie whose ending an agent or a person saw, or by a person
+    /// who played it. It can still have faults.
+    Playable,
 }
 
 impl Stage {
     /// Every stage, in order.
-    pub const ALL: [Self; 4] = [Self::Nothing, Self::Picture, Self::Responds, Self::InGame];
+    pub const ALL: [Self; 5] =
+        [Self::Nothing, Self::Picture, Self::Responds, Self::InGame, Self::Playable];
 
     /// The name used in reports and on the command line.
     #[must_use]
@@ -33,6 +37,7 @@ impl Stage {
             Self::Picture => "picture",
             Self::Responds => "responds",
             Self::InGame => "in-game",
+            Self::Playable => "playable",
         }
     }
 }

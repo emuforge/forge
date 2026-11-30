@@ -100,8 +100,10 @@ The repositories' own short workflows call them.
   `forge upgrade DIR BATCH HH:MM:SS` have the time when their release was published. **When two of one day
   cannot be put in order, the database is refused,** as the site would otherwise guess which is newer. `forge
   check` says which one is the newest: look at it before it is sent.
-- A result claims no more than its evidence. Whether a title can be played
-  is for players to say, not for a lab.
+- A result claims no more than its evidence. A title **responds** when a measurement proves that its
+  controls change the picture, and is **in game** when an agent or a person also saw that it was the
+  game. It is **playable** when it was run to its end: by a movie whose ending an agent or a person saw
+  (with the movie's authors, license and link in the result), or by a person who played it through.
 - `data::BLOCKED` names titles that are never run and of which nothing is
   published. It is only for content that is unlawful or harmful to show.
   A title for adults has `"pictures": false` in `titles.json`.

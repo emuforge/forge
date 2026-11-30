@@ -155,6 +155,7 @@ mod tests {
             scenes: 3,
             control: None,
             vouched: None,
+            movie: None,
             pictures: 9,
         }
     }

@@ -96,6 +96,11 @@ The repositories' own short workflows call them.
 - `data::BLOCKED` names titles that are never run and of which nothing is
   published. It is only for content that is unlawful or harmful to show.
   A title for adults has `"pictures": false` in `titles.json`.
+- **What is known to be wrong with a title** is in its `known` in `titles.json`, and the site shows it: a list of
+  `{"problem": "garbled", "release": "usa-1a2b3c4d"}`, in order. A problem is one of `no-picture`,
+  `garbled`, `stops`, `crashes` and `no-sound` (`data::Problem`), as there is no room for text. Without a
+  release, all of them have it. Somebody has to have seen it in the newest build, and it is taken out when it
+  is fixed. It does not change a result.
 - **The results come first, and pictures are a bonus.** At most two pictures of
   each release are packed and shown, from the middle of its run (`data::chosen`).
   The site has one lossy WebP of each, at most 480 wide (`tools/media.sh`): about

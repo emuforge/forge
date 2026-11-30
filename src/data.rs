@@ -98,7 +98,56 @@ pub struct Title {
     /// Whether its pictures may be shown. Off for what is for adults.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub pictures: bool,
+    /// What is known to be wrong with it in the newest build. Somebody has to have seen it, and
+    /// takes it out when it is fixed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<Known>,
 }
+
+/// Something that is known to be wrong with a title. There is no room for text, as anyone can send
+/// a change to it: what it says is one of a few things.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    /// What is wrong.
+    pub problem: Problem,
+    /// The release that has it, as in [`Run::release`]. Without one, each of them has it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release: String,
+}
+
+/// What can be wrong with a title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Problem {
+    /// It shows no picture, or almost none.
+    NoPicture,
+    /// Its pictures are scrambled, or something is missing in them.
+    Garbled,
+    /// It goes on for a while, and then nothing changes any more or it is black.
+    Stops,
+    /// The emulator stops it, or ends.
+    Crashes,
+    /// It has no sound where it should.
+    NoSound,
+}
+
+impl Problem {
+    /// It in words.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::NoPicture => "Shows no picture, or almost none",
+            Self::Garbled => "Some graphics are scrambled or missing",
+            Self::Stops => "Stops, or goes black, after it has started",
+            Self::Crashes => "Crashes",
+            Self::NoSound => "Has no sound where it should",
+        }
+    }
+}
+
+/// The most things that can be known to be wrong with a title.
+const KNOWN: usize = 12;
 
 const fn yes() -> bool {
     true
@@ -373,7 +422,10 @@ pub fn load(dir: &Path) -> Result<Database, Vec<String>> {
             && name(&title.name)
             && text(&title.publisher, 80)
             && title.aliases.len() <= 12
-            && title.aliases.iter().all(|a| name(a));
+            && title.aliases.iter().all(|a| name(a))
+            && title.known.len() <= KNOWN
+            && title.known.iter().all(|k| k.release.is_empty() || word(&k.release))
+            && title.known.windows(2).all(|two| two[0] < two[1]);
         if !fine {
             wrong.push(format!("titles.json: {}: a bad field", title.id.escape_debug()));
         }
@@ -537,6 +589,39 @@ mod tests {
             aliases: Vec::new(),
             publisher: String::new(),
             pictures: true,
+            known: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_is_known_to_be_wrong_is_one_of_a_few_things() {
+        let known = |problem, release: &str| Known { problem, release: release.into() };
+        let with = |known: Vec<Known>| Title { known, ..title("00000001") };
+        let loaded = |t: Title| load_with("known", "xbox", &[t], &[]);
+
+        let both = vec![known(Problem::NoPicture, "japan-1"), known(Problem::Garbled, "")];
+        let text = serde_json::to_string(&with(both.clone())).unwrap();
+        let expected =
+            r#""known":[{"problem":"no-picture","release":"japan-1"},{"problem":"garbled"}]"#;
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(loaded(with(both.clone())).unwrap().titles["00000001"].known, both);
+        // Without any, a title is as it was before
+        assert!(!serde_json::to_string(&title("00000001")).unwrap().contains("known"));
+
+        let reversed = both.into_iter().rev().collect();
+        assert!(loaded(with(reversed)).is_err(), "they are in order");
+        let twice = vec![known(Problem::Crashes, ""); 2];
+        assert!(loaded(with(twice)).is_err());
+        assert!(loaded(with(vec![known(Problem::Crashes, "../x")])).is_err());
+        let many = (0..=KNOWN).map(|n| known(Problem::Stops, &format!("r-{n:02}"))).collect();
+        assert!(loaded(with(many)).is_err());
+        // There is no room for text
+        for wrong in [
+            r#"{"problem":"It is broken"}"#,
+            r#"{"problem":"garbled","note":"x"}"#,
+            r#"{"release":"japan-1"}"#,
+        ] {
+            assert!(serde_json::from_str::<Known>(wrong).is_err(), "{wrong}");
         }
     }
 

@@ -86,6 +86,9 @@ pub struct Result {
 pub struct Detail {
     /// What is listed.
     pub entry: Entry,
+    /// What is known to be wrong with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<crate::data::Known>,
     /// Its pictures, as [`Entry::picture`] is given.
     pub pictures: Vec<String>,
     /// Its newest runs, the newest first.

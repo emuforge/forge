@@ -43,6 +43,7 @@ impl Game {
             aliases: self.aliases.split('|').filter(|a| !a.is_empty()).map(Into::into).collect(),
             publisher: self.publisher.into(),
             pictures: self.pictures,
+            known: Vec::new(),
         }
     }
 }

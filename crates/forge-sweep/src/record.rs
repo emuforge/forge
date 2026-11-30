@@ -69,6 +69,22 @@ impl Record {
         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Whether there is one in this folder.
+    pub fn is_in(folder: &Path) -> bool {
+        folder.join(FILE).exists()
+    }
+
+    /// Takes the record out of this folder, if there is one.
+    pub fn remove(folder: &Path) -> Result<(), String> {
+        let path = folder.join(FILE);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The run to publish.
     pub fn run(&self) -> Run {
         Run {

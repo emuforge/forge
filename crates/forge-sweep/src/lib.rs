@@ -9,6 +9,8 @@
 //! - **What a run is:** each game runs in a process of its own, with a limit on its time. It gets
 //!   the same buttons in every run of its kind (see [`Buttons`]), so the same build does the same
 //!   each time.
+//! - **What is not a result:** a file that cannot be read. It says nothing about the game, so it is
+//!   left out, and has no record.
 //! - **What is kept:** a record and a few pictures. Neither has anything of the game's file.
 #![forbid(unsafe_code)]
 
@@ -34,6 +36,16 @@ use games::Game;
 pub use play::{Buttons, Machine, Picture};
 use record::Record;
 
+/// Why a game was not started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotStarted {
+    /// Its file cannot be read, or is damaged. This says nothing about the game, so it is left out.
+    File,
+    /// The emulator cannot start the game. This is published, so it must not have anything of the
+    /// file or its name, and a number in it should be a part of a word.
+    Game(String),
+}
+
 /// What an emulator's lab gives.
 pub struct Lab {
     /// The emulator's id, such as `nesemu`. Its database is `emuforge/<id>-compatibility`.
@@ -47,17 +59,17 @@ pub struct Lab {
     pub games: &'static str,
     /// The ends of the names of files that can be games, in lower case, without the dot.
     pub kinds: &'static [&'static str],
-    /// What identifies the game in a file, as the list has it. The file is only read.
+    /// What identifies the game in a file, as the list has it. The file is only read, and not more
+    /// of it than this needs: `start` is what has to find damage.
     ///
     /// # Errors
     /// Why there is no game in it.
     pub identify: fn(&Path) -> Result<String, String>,
-    /// Starts the game in a file.
+    /// Starts the game in a file, and checks all of the file before that.
     ///
     /// # Errors
-    /// Why it cannot be started. It is published, so it must not have anything of the file or its
-    /// name, and a number in it should be a part of a word.
-    pub start: fn(&Path) -> Result<Box<dyn Machine>, String>,
+    /// Whether that is because of the file or the game.
+    pub start: fn(&Path) -> Result<Box<dyn Machine>, NotStarted>,
 }
 
 /// How long a run's process can take, for each second of the console's.
@@ -150,30 +162,52 @@ named in it. Only what pack writes is to be shared.",
         });
         let program = std::env::current_exe().map_err(|e| e.to_string())?;
         let (total, done) = (work.len(), AtomicUsize::new(0));
+        let unreadable = AtomicUsize::new(0);
         println!("{total} of {releases} releases to run, {jobs} at a time, {seconds} s each");
         queue::each(work.into_iter().collect(), jobs, |(folder, (path, record))| {
             let result = sweep_game(&program, &path, &record, &folder, seconds);
             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
             match result {
-                Ok(r) if r.outcome == Outcome::Running && r.first_picture.is_some() => {}
-                Ok(r) => {
+                Ok(None) => {
+                    unreadable.fetch_add(1, Ordering::Relaxed);
+                    println!("[{n}/{total}] {}: left out, as its file cannot be read", record.name);
+                }
+                Ok(Some(r)) if r.outcome == Outcome::Running && r.first_picture.is_some() => {}
+                Ok(Some(r)) => {
                     let (name, release) = (&r.name, &r.release);
                     println!("[{n}/{total}] {name} ({release}): {} {}", r.outcome.name(), r.why);
                 }
                 Err(why) => eprintln!("[{n}/{total}] {}: {why}", folder.display()),
             }
         });
+        let unreadable = unreadable.into_inner();
+        if unreadable > 0 {
+            println!("left out: {unreadable:5}  cannot be read when they were to be run");
+        }
         summary(&out);
         Ok(())
     }
 
-    /// What `sweep` runs in a process of its own, with the run's folder as `--out`.
+    /// What `sweep` runs in a process of its own, with the run's folder as `--out`. Without a record
+    /// at its end, the game's file could not be read.
     fn sweep_one(&self, args: &Args) -> Result<(), String> {
         let (folder, game) = (args.out(), args.one()?);
-        let mut record = self.known(game, &games::all(self.games))?;
         let seconds = args.number("seconds", 60, LONGEST)?;
-        play::play((self.start)(game), seconds, &folder, &mut record)?;
-        record.write(&folder)
+        self.run_one(game, seconds, &folder)
+    }
+
+    fn run_one(&self, game: &Path, seconds: u64, folder: &Path) -> Result<(), String> {
+        // It can have changed, or be on a drive that is not there any more, since it was found
+        let Ok(mut record) = self.known(game, &games::all(self.games)) else {
+            return Record::remove(folder);
+        };
+        let started = match (self.start)(game) {
+            Ok(machine) => Ok(machine),
+            Err(NotStarted::Game(why)) => Err(why),
+            Err(NotStarted::File) => return Record::remove(folder),
+        };
+        play::play(started, seconds, folder, &mut record)?;
+        record.write(folder)
     }
 
     fn identify(&self, args: &Args) -> Result<(), String> {
@@ -325,14 +359,15 @@ fn side_by_side<T: Send>(
 }
 
 /// Runs one game in its own process and gives its record, which is the process's own unless that
-/// failed. Only the files of an earlier run are replaced.
+/// failed. There is none when the game's file could not be read. Only the files of an earlier run are
+/// replaced.
 fn sweep_game(
     program: &Path,
     game: &Path,
     record: &Record,
     folder: &Path,
     seconds: u64,
-) -> Result<Record, String> {
+) -> Result<Option<Record>, String> {
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     for old in play::scenes(folder) {
         std::fs::remove_file(old).map_err(|e| e.to_string())?;
@@ -349,14 +384,17 @@ fn sweep_game(
         .stderr(Stdio::null());
     let limit = Duration::from_secs(60 + LIMIT * seconds);
     let ended = queue::supervise(&mut command, limit).map_err(|e| e.to_string())?;
+    if ended == Ended::Done && !Record::is_in(folder) {
+        return Ok(None);
+    }
     let mut record = Record::read(folder)?;
     record.outcome = match ended {
-        Ended::Done => return Ok(record),
+        Ended::Done => return Ok(Some(record)),
         Ended::Crashed => Outcome::Crashed,
         Ended::TimedOut => Outcome::Hung,
     };
     record.write(folder)?;
-    Ok(record)
+    Ok(Some(record))
 }
 
 fn summary(out: &Path) {
@@ -394,8 +432,37 @@ mod tests {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             Ok(name.into_owned())
         },
-        start: |_| Err("it has nothing to start".into()),
+        start: |_| Err(NotStarted::Game("it has nothing to start".into())),
     };
+
+    #[test]
+    fn a_file_that_cannot_be_read_has_no_result_and_a_game_that_cannot_start_has() {
+        let folder = std::env::temp_dir().join(format!("forge-sweep-file-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let game = Path::new("da39a3ee5e6b4b0d3255bfef95601890afd80709.rom");
+        let list = games::all(LAB.games);
+        // As the sweep does before the game's process starts
+        let before = || LAB.known(game, &list).unwrap().write(&folder).unwrap();
+
+        before();
+        LAB.run_one(game, 1, &folder).unwrap();
+        let record = Record::read(&folder).unwrap();
+        assert_eq!(record.outcome, Outcome::BootError);
+        assert_eq!(record.why, "it has nothing to start");
+
+        let damaged = Lab { start: |_| Err(NotStarted::File), ..LAB };
+        before();
+        damaged.run_one(game, 1, &folder).unwrap();
+        assert!(!Record::is_in(&folder));
+
+        let gone = Lab { identify: |_| Err("it is gone".into()), ..LAB };
+        before();
+        gone.run_one(game, 1, &folder).unwrap();
+        assert!(!Record::is_in(&folder));
+        // And when there is none already
+        gone.run_one(game, 1, &folder).unwrap();
+        let _ = std::fs::remove_dir_all(folder);
+    }
 
     #[test]
     fn only_a_game_in_the_list_is_run() {

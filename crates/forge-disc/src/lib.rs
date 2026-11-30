@@ -123,6 +123,21 @@ impl Disc {
     ///
     /// Why it cannot be read, in words for the player.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, true)
+    }
+
+    /// Opens a disc only to look at its tracks and its first sectors, such as to find out which
+    /// one it is. A cue sheet's files in a zip are not read through, so this is quick and does **not**
+    /// find damage. Use [`Self::open`] to run a disc.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn open_start(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, false)
+    }
+
+    fn open_with(path: &Path, whole: bool) -> Result<Self, String> {
         let says = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
         let disc = if extension == "chd" {
@@ -136,7 +151,7 @@ impl Disc {
                 Ok(Box::new(file) as Box<dyn Source>)
             })
         } else if extension == "zip" {
-            zip::read(path)
+            zip::read(path, whole)
         } else {
             Err("it is not a .cue, a .chd or a .zip".into())
         };

@@ -3,6 +3,9 @@
 //! What a zip packs can only be unpacked from its start. So each file is unpacked once when the
 //! disc is opened, without being kept, and the unpacker is copied every [`BETWEEN`] bytes. A read
 //! goes on from the copy before it. This also finds files that are damaged.
+//!
+//! What only looks at a disc's start ([`Disc::open_start`]) does not need that, and only unpacks what
+//! it reads.
 
 use crate::{Disc, MAX_SECTORS, SECTOR, Source};
 use miniz_oxide::inflate::TINFLStatus;
@@ -79,7 +82,8 @@ impl Zip {
         Ok(Self { path: path.into(), entries, disc })
     }
 
-    fn source(&self, entry: &Entry) -> io::Result<Box<dyn Source>> {
+    /// `whole` unpacks a packed file once and checks it. Without it, only what is read is unpacked.
+    fn source(&self, entry: &Entry, whole: bool) -> io::Result<Box<dyn Source>> {
         if entry.encrypted {
             return Err(wrong(format!("{} has a password", entry.name)));
         }
@@ -89,7 +93,8 @@ impl Zip {
                 let length = entry.packed;
                 Ok(Box::new(BufReader::new(Stored { file, start: entry.start, length, place: 0 })))
             }
-            CompressionMethod::Deflated => Ok(Box::new(Packed::new(file, entry)?)),
+            CompressionMethod::Deflated if whole => Ok(Box::new(Packed::new(file, entry)?)),
+            CompressionMethod::Deflated => Ok(Box::new(Packed::at_start(file, entry)?)),
             _ => Err(wrong(format!("{} is packed in a way that is not known", entry.name))),
         }
     }
@@ -100,18 +105,20 @@ pub fn has_disc(path: &Path) -> bool {
     Zip::open(path).is_ok_and(|zip| zip.disc.is_some())
 }
 
-pub fn read(path: &Path) -> Result<Disc, String> {
+/// With `whole`, the disc's files are checked. Without it, only its start is to be read.
+pub fn read(path: &Path, whole: bool) -> Result<Disc, String> {
     let zip = Zip::open(path).map_err(|e| e.to_string())?;
     let disc = &zip.entries[zip.disc.ok_or("there is no .cue or .chd in it")?];
     if ends_with(&disc.name, "chd") {
-        return Disc::from_chd(zip.source(disc).map_err(|e| e.to_string())?);
+        // Its index can be at its end
+        return Disc::from_chd(zip.source(disc, true).map_err(|e| e.to_string())?);
     }
 
     let mut sheet = Vec::new();
     if disc.size > LONGEST_SHEET {
         return Err("its cue sheet is too long".into());
     }
-    zip.source(disc)
+    zip.source(disc, true)
         .and_then(|source| source.take(LONGEST_SHEET).read_to_end(&mut sheet))
         .map_err(|e| e.to_string())?;
     // Its files are beside it, and their names can have other capital letters
@@ -126,7 +133,7 @@ pub fn read(path: &Path) -> Result<Disc, String> {
             });
         let entry = entry.ok_or(io::ErrorKind::NotFound)?;
         left = left.checked_sub(entry.size).ok_or_else(|| wrong("it is larger than a disc"))?;
-        zip.source(entry)
+        zip.source(entry, whole)
     })
 }
 
@@ -204,8 +211,8 @@ struct Packed {
 }
 
 impl Packed {
-    /// Unpacks all of the file once, and checks it.
-    fn new(file: File, entry: &Entry) -> io::Result<Self> {
+    /// Nothing is unpacked or checked yet.
+    fn at_start(file: File, entry: &Entry) -> io::Result<Self> {
         let mut packed = Self {
             file,
             start: entry.start,
@@ -217,7 +224,13 @@ impl Packed {
             read: 0..0,
             place: 0,
         };
-        packed.file.seek(SeekFrom::Start(entry.start))?;
+        packed.go_on_from(0)?;
+        Ok(packed)
+    }
+
+    /// Unpacks all of the file once, and checks it.
+    fn new(file: File, entry: &Entry) -> io::Result<Self> {
+        let mut packed = Self::at_start(file, entry)?;
         let damaged = || wrong(format!("{} is damaged", entry.name));
         let mut crc = crc32fast::Hasher::new();
         let mut next = BETWEEN;
@@ -374,10 +387,11 @@ mod tests {
     fn any_place_can_be_read_in_any_order() {
         let folder = Folder::new("places");
         let bytes = made(3 * BETWEEN as usize + 12_345, 7);
-        for method in [PACKED, STORED] {
+        // Without copies of the unpacker too
+        for (method, whole) in [(PACKED, true), (PACKED, false), (STORED, true)] {
             let path = folder.zip("a.zip", &[("a.bin", &bytes, method)]);
             let zip = Zip::open(&path).unwrap();
-            let mut source = zip.source(&zip.entries[0]).unwrap();
+            let mut source = zip.source(&zip.entries[0], whole).unwrap();
             let mut place = 1_u64;
             for n in 0..400_u64 {
                 // Far away, and then on from there, and back by a little
@@ -445,6 +459,63 @@ mod tests {
             zipped.read(sector, &mut a).unwrap();
             plain.read(sector, &mut b).unwrap();
             assert!(a == b, "{sector}");
+        }
+    }
+
+    #[test]
+    fn a_discs_start_is_read_without_the_rest() {
+        let folder = Folder::new("start");
+        let sheet = b"FILE \"a.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 00:01:00\n";
+        let bytes = made(2000 * SECTOR, 5);
+        for method in [PACKED, CompressionMethod::Stored] {
+            let path = folder.zip("a.zip", &[("a.cue", sheet, method), ("a.bin", &bytes, method)]);
+            let mut whole = Disc::open(&path).unwrap();
+            let mut start = Disc::open_start(&path).unwrap();
+            assert_eq!(whole.tracks(), start.tracks());
+            let (mut a, mut b) = ([0; SECTOR], [0; SECTOR]);
+            // Going back, and far from the start, are right too
+            for sector in (0..16).chain([3, 0, 1500, 2, 1999]) {
+                whole.read(sector, &mut a).unwrap();
+                start.read(sector, &mut b).unwrap();
+                assert_eq!(a, b, "{sector}");
+            }
+        }
+
+        // Damage near the end: the start is the same, and all of it is not opened
+        let path = folder.zip("b.zip", &[("a.cue", sheet, PACKED), ("a.bin", &bytes, PACKED)]);
+        let (start, packed) = {
+            let zip = Zip::open(&path).unwrap();
+            (zip.entries[1].start as usize, zip.entries[1].packed as usize)
+        };
+        let mut damaged = std::fs::read(&path).unwrap();
+        damaged[start + packed * 9 / 10] ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+        assert!(Disc::open(&path).is_err());
+        let mut disc = Disc::open_start(&path).unwrap();
+        let mut sector = [0; SECTOR];
+        for n in 0..16 {
+            disc.read(n as u32, &mut sector).unwrap();
+            assert_eq!(sector[..], bytes[n * SECTOR..][..SECTOR], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_start_never_stops_the_reader() {
+        let folder = Folder::new("damaged-start");
+        let sheet = b"FILE \"a.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+        let bytes = made(100 * SECTOR, 7);
+        let path = folder.zip("a.zip", &[("a.cue", sheet, PACKED), ("a.bin", &bytes, PACKED)]);
+        let whole = std::fs::read(&path).unwrap();
+        for n in 0..300 {
+            let mut damaged = whole.clone();
+            damaged[whole.len() * n / 300] ^= 1 << (n % 8);
+            std::fs::write(&path, damaged).unwrap();
+            if let Ok(mut disc) = Disc::open_start(&path) {
+                let mut sector = [0; SECTOR];
+                for at in 0..16.min(disc.sectors()) {
+                    let _ = disc.read(at, &mut sector);
+                }
+            }
         }
     }
 

@@ -9,8 +9,9 @@ use sha1::{Digest, Sha1};
 /// More than any cartridge has.
 const LARGEST: u64 = 16 << 20;
 
-/// Reads a game from a file, or the first one in a `.zip` whose name ends with a dot and one of
-/// these kinds.
+/// Reads a game from a file, or from a `.zip`: the first file whose name ends with a dot and one of
+/// these kinds. When there are several, the kind that comes first here is what counts first. (A
+/// game can come with another chip, whose file can be before its own.)
 pub fn read_game(path: &Path, kinds: &[&str]) -> Result<Vec<u8>, String> {
     let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
     let mut file = File::open(path).map_err(|e| wrong(&e))?;
@@ -18,13 +19,15 @@ pub fn read_game(path: &Path, kinds: &[&str]) -> Result<Vec<u8>, String> {
         return read(&mut file).map_err(|e| wrong(&e));
     }
     let mut zip = zip::ZipArchive::new(file).map_err(|e| wrong(&e))?;
+    let kind_of = |name: &str| {
+        let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+        kinds.iter().position(|kind| kind.eq_ignore_ascii_case(end))
+    };
     let name = zip
         .file_names()
         .filter_map(Result::ok)
-        .find(|name| {
-            let end = name.rsplit_once('.').map_or("", |(_, end)| end);
-            kinds.iter().any(|kind| kind.eq_ignore_ascii_case(end))
-        })
+        .filter(|name| kind_of(name).is_some())
+        .min_by_key(|name| kind_of(name))
         .ok_or_else(|| wrong(&format!("there is no .{} file in it", kinds.join(" or ."))))?
         .into_owned();
     let mut game = zip.by_name(&name).map_err(|e| wrong(&e))?;
@@ -223,6 +226,19 @@ mod tests {
         assert_eq!(read_game(&plain, &["nes"]).unwrap(), b"a game");
         assert_eq!(read_game(&zipped, &["fds", "nes"]).unwrap(), b"a game");
         assert!(read_game(&folder.join("none.nes"), &["nes"]).is_err());
+
+        // With two, the kind that comes first is the game, and then the first of its files
+        let two = folder.join("two.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&two).unwrap());
+        let files = [("chip.bin", "a chip"), ("game.MD", "a game"), ("more.md", "another")];
+        for (name, data) in files {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        assert_eq!(read_game(&two, &["md", "bin"]).unwrap(), b"a game");
+        assert_eq!(read_game(&two, &["bin", "md"]).unwrap(), b"a chip");
+        assert!(read_game(&two, &["nes"]).is_err());
     }
 
     #[test]

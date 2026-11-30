@@ -1,0 +1,417 @@
+//! The lab of a stepped console: it runs games without a window and with nobody looking
+//! (`sweep`), says what they did (`summary`), and makes what is published of them (`pack`).
+//!
+//! An emulator's lab is a [`Lab`], its list of games, and a call of [`main`]. It is the same for
+//! every console, so that their results are about the same things:
+//!
+//! - **Which games:** only those in the list, which has a line for each release (see [`games`]).
+//!   A game is known by what is in it, and not by its file's name.
+//! - **What a run is:** each game runs in a process of its own, with a limit on its time. It gets
+//!   the same buttons in every run of its kind (see [`Buttons`]), so the same build does the same
+//!   each time.
+//! - **What is kept:** a record and a few pictures. Neither has anything of the game's file.
+#![forbid(unsafe_code)]
+
+pub mod games;
+mod play;
+mod record;
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use forge_lab::batch::{self, Found};
+use forge_lab::data;
+use forge_lab::queue::{self, Ended};
+use forge_lab::report::{Outcome, signature};
+
+use games::Game;
+pub use play::{Buttons, Machine, Picture};
+use record::Record;
+
+/// What an emulator's lab gives.
+pub struct Lab {
+    /// The emulator's id, such as `nesemu`. Its database is `emuforge/<id>-compatibility`.
+    pub emulator: &'static str,
+    /// The console, as the database's `emulator.json` has it.
+    pub system: &'static str,
+    /// The commit that the lab was built from: 12 digits, with `-dirty` when its sources differ
+    /// from it, which cannot be published.
+    pub commit: &'static str,
+    /// The list of games: see [`games`].
+    pub games: &'static str,
+    /// The ends of the names of files that can be games, in lower case, without the dot.
+    pub kinds: &'static [&'static str],
+    /// What identifies the game in a file, as the list has it. The file is only read.
+    ///
+    /// # Errors
+    /// Why there is no game in it.
+    pub identify: fn(&Path) -> Result<String, String>,
+    /// Starts the game in a file.
+    ///
+    /// # Errors
+    /// Why it cannot be started. It is published, so it must not have anything of the file or its
+    /// name, and a number in it should be a part of a word.
+    pub start: fn(&Path) -> Result<Box<dyn Machine>, String>,
+}
+
+/// How long a run's process can take, for each second of the console's.
+const LIMIT: u64 = 8;
+/// The longest a sweep runs one game, in the console's seconds.
+const LONGEST: u64 = 3600;
+
+impl Lab {
+    fn usage(&self) -> String {
+        format!(
+            "usage:
+  {0}-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--out DIR]
+      run the games that are in games.tsv, each in its own process; without
+      --again, those this build has not run
+  {0}-lab summary [--out DIR]
+      what the runs found, failures grouped by cause
+  {0}-lab pack FOLDER --database DIR [--out DIR]
+      write what is published of this build's runs to a new folder: a batch for
+      results/, its pictures for a release, and titles.json; look at them first
+  {0}-lab identify GAME|FOLDER...
+      what identifies each game, as games.tsv has it, and its file's name
+
+OUTCOME: running relaunched exited fatal boot-error crashed hung
+DIR is local/lab unless given. Games are only read, and their files are not
+named in it. Only what pack writes is to be shared.",
+            self.emulator
+        )
+    }
+
+    /// A game's record, if the lab runs it. Every way to run one comes through here.
+    fn known(&self, path: &Path, list: &BTreeMap<&str, Game>) -> Result<Record, &'static str> {
+        let id = (self.identify)(path).map_err(|_| "cannot be read")?;
+        let game = list.get(&*id).ok_or("not in games.tsv")?;
+        if data::is_blocked(self.system, game.id) {
+            return Err("not run by any lab (forge's data::BLOCKED)");
+        }
+        Ok(Record::new(self.commit, game))
+    }
+
+    fn find(&self, paths: &[String]) -> Result<Vec<PathBuf>, String> {
+        let mut found = Vec::new();
+        for path in paths {
+            games::find(Path::new(path), self.kinds, &mut found)?;
+        }
+        found.sort();
+        found.dedup();
+        if found.is_empty() {
+            return Err("no games; name some, or folders of them".into());
+        }
+        Ok(found)
+    }
+
+    fn sweep(&self, args: &Args) -> Result<(), String> {
+        let jobs = args.jobs()?;
+        let seconds = args.number("seconds", 60, LONGEST)?;
+        let again = args.options.get("again").map(|name| {
+            let outcome = Outcome::ALL.into_iter().find(|o| o.name() == name);
+            outcome.ok_or_else(|| format!("{name} is no outcome; see help"))
+        });
+        let again = again.transpose()?;
+        let out = args.out();
+        let paths = self.find(&args.plain)?;
+        println!("{} files to look at", paths.len());
+        let list = games::all(self.games);
+        let mut found = side_by_side(paths, jobs, |path| (path.clone(), self.known(path, &list)));
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let (mut work, mut left_out) = (BTreeMap::new(), BTreeMap::<&str, usize>::new());
+        for (path, record) in found {
+            match record {
+                Err(why) => *left_out.entry(why).or_default() += 1,
+                Ok(record) => {
+                    if let Entry::Vacant(entry) = work.entry(record.folder(&out)) {
+                        entry.insert((path, record));
+                    } else {
+                        *left_out.entry("the same release again").or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (why, files) in left_out {
+            println!("left out: {files:5}  {why}");
+        }
+        let releases = work.len();
+        work.retain(|folder, (_, record)| {
+            let before = Record::read(folder).ok();
+            match again {
+                Some(outcome) => before.is_some_and(|r| r.outcome == outcome),
+                None => before.is_none_or(|r| r.commit != record.commit),
+            }
+        });
+        let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        let (total, done) = (work.len(), AtomicUsize::new(0));
+        println!("{total} of {releases} releases to run, {jobs} at a time, {seconds} s each");
+        queue::each(work.into_iter().collect(), jobs, |(folder, (path, record))| {
+            let result = sweep_game(&program, &path, &record, &folder, seconds);
+            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            match result {
+                Ok(r) if r.outcome == Outcome::Running && r.first_picture.is_some() => {}
+                Ok(r) => {
+                    let (name, release) = (&r.name, &r.release);
+                    println!("[{n}/{total}] {name} ({release}): {} {}", r.outcome.name(), r.why);
+                }
+                Err(why) => eprintln!("[{n}/{total}] {}: {why}", folder.display()),
+            }
+        });
+        summary(&out);
+        Ok(())
+    }
+
+    /// What `sweep` runs in a process of its own, with the run's folder as `--out`.
+    fn sweep_one(&self, args: &Args) -> Result<(), String> {
+        let (folder, game) = (args.out(), args.one()?);
+        let mut record = self.known(game, &games::all(self.games))?;
+        let seconds = args.number("seconds", 60, LONGEST)?;
+        play::play((self.start)(game), seconds, &folder, &mut record)?;
+        record.write(&folder)
+    }
+
+    fn identify(&self, args: &Args) -> Result<(), String> {
+        let paths = self.find(&args.plain)?;
+        let mut found =
+            side_by_side(paths, args.jobs()?, |path| (path.clone(), (self.identify)(path)));
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (path, id) in found {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            match id {
+                Ok(id) => println!("{id}\t{name}"),
+                Err(why) => eprintln!("{name}: {why}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn pack(&self, args: &Args) -> Result<(), String> {
+        let to = args.one()?;
+        let database = args.options.get("database").ok_or("--database is needed")?;
+        let database = data::load(Path::new(database)).map_err(|wrong| wrong.join("\n"))?;
+        if (&*database.emulator.id, &*database.emulator.system) != (self.emulator, self.system) {
+            return Err("the database is of another emulator or console".into());
+        }
+        let mut titles = database.titles;
+        let list: BTreeMap<_, _> =
+            games::all(self.games).into_values().map(|g| ((g.id, g.release), g)).collect();
+        let (mut found, mut other) = (Vec::new(), 0);
+        for (folder, record) in record::all(&args.out()) {
+            let game = list.get(&(&*record.id, &*record.release));
+            let Some(game) = game
+                .filter(|g| record.commit == self.commit && !data::is_blocked(self.system, g.id))
+            else {
+                other += 1;
+                continue;
+            };
+            let title = titles.entry(record.id.clone()).or_insert_with(|| game.title());
+            let pictures = if title.pictures { play::scenes(&folder) } else { Vec::new() };
+            let pictures = pictures[data::chosen(pictures.len())].to_vec();
+            found.push(Found { run: record.run(), pictures });
+        }
+        let repository = format!("emuforge/{}-compatibility", self.emulator);
+        // Nothing is drawn by a graphics processor.
+        let host = batch::host("not used");
+        let batch = batch::write(to, self.emulator, &repository, self.commit, host, found)?;
+        let lines: Result<Vec<_>, _> = titles.values().map(serde_json::to_string).collect();
+        let text = format!("[\n{}\n]\n", lines.map_err(|e| e.to_string())?.join(",\n"));
+        let path = to.join("titles.json");
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!(
+            "{}: {} runs, {:.1} MB of pictures, {} titles; {other} records of other builds left out",
+            to.join(&batch.id).display(),
+            batch.runs.len(),
+            batch.media.map_or(0.0, |m| m.bytes as f64 / 1e6),
+            titles.len()
+        );
+        Ok(())
+    }
+}
+
+/// Runs the lab with the program's arguments. It is all that an emulator's lab does.
+pub fn main(lab: &Lab) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((command, rest)) = args.split_first() else {
+        eprintln!("{}", lab.usage());
+        return ExitCode::from(2);
+    };
+    let read = |known: &[&str]| Args::read(rest, known);
+    let result = match command.as_str() {
+        "sweep" => read(&["jobs", "seconds", "again", "out"]).and_then(|a| lab.sweep(&a)),
+        "sweep-one" => read(&["seconds", "out"]).and_then(|a| lab.sweep_one(&a)),
+        "summary" => read(&["out"]).map(|a| summary(&a.out())),
+        "pack" => read(&["database", "out"]).and_then(|a| lab.pack(&a)),
+        "identify" => read(&["jobs"]).and_then(|a| lab.identify(&a)),
+        "help" | "--help" | "-h" => {
+            println!("{}", lab.usage());
+            Ok(())
+        }
+        other => Err(format!("unknown command {other}; see {}-lab help", lab.emulator)),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("{}-lab: {why}", lab.emulator);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The command line after the command's name.
+#[derive(Debug)]
+struct Args {
+    plain: Vec<String>,
+    options: BTreeMap<String, String>,
+}
+
+impl Args {
+    /// Reads `args`, whose options are among `known` and take a value each.
+    fn read(args: &[String], known: &[&str]) -> Result<Self, String> {
+        let (mut plain, mut options) = (Vec::new(), BTreeMap::new());
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.strip_prefix("--") {
+                None => plain.push(arg.clone()),
+                Some(name) if known.contains(&name) => {
+                    let value = args.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                    options.insert(name.to_owned(), value.clone());
+                }
+                Some(name) => return Err(format!("unknown option --{name}")),
+            }
+        }
+        Ok(Self { plain, options })
+    }
+
+    fn number(&self, name: &str, default: u64, most: u64) -> Result<u64, String> {
+        let Some(text) = self.options.get(name) else { return Ok(default) };
+        let number = text.parse().ok().filter(|n| (1..=most).contains(n));
+        number.ok_or_else(|| format!("--{name} is a number from 1 to {most}"))
+    }
+
+    fn jobs(&self) -> Result<usize, String> {
+        Ok(usize::try_from(self.number("jobs", 4, 256)?).unwrap_or(1))
+    }
+
+    fn out(&self) -> PathBuf {
+        self.options.get("out").map_or_else(|| PathBuf::from("local/lab"), PathBuf::from)
+    }
+
+    fn one(&self) -> Result<&Path, String> {
+        match &self.plain[..] {
+            [one] => Ok(Path::new(one)),
+            _ => Err("one path is needed".into()),
+        }
+    }
+}
+
+/// What `work` gives for each path, in no order.
+fn side_by_side<T: Send>(
+    paths: Vec<PathBuf>,
+    jobs: usize,
+    work: impl Fn(&PathBuf) -> T + Sync,
+) -> Vec<T> {
+    let done = Mutex::new(Vec::new());
+    queue::each(paths, jobs, |path| {
+        let result = work(&path);
+        done.lock().unwrap_or_else(PoisonError::into_inner).push(result);
+    });
+    done.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs one game in its own process and gives its record, which is the process's own unless that
+/// failed. Only the files of an earlier run are replaced.
+fn sweep_game(
+    program: &Path,
+    game: &Path,
+    record: &Record,
+    folder: &Path,
+    seconds: u64,
+) -> Result<Record, String> {
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    for old in play::scenes(folder) {
+        std::fs::remove_file(old).map_err(|e| e.to_string())?;
+    }
+    record.write(folder)?;
+    let mut command = Command::new(program);
+    command
+        .arg("sweep-one")
+        .arg(game)
+        .args(["--seconds", &seconds.to_string(), "--out"])
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let limit = Duration::from_secs(60 + LIMIT * seconds);
+    let ended = queue::supervise(&mut command, limit).map_err(|e| e.to_string())?;
+    let mut record = Record::read(folder)?;
+    record.outcome = match ended {
+        Ended::Done => return Ok(record),
+        Ended::Crashed => Outcome::Crashed,
+        Ended::TimedOut => Outcome::Hung,
+    };
+    record.write(folder)?;
+    Ok(record)
+}
+
+fn summary(out: &Path) {
+    let records = record::all(out);
+    let pictures = records.iter().filter(|(_, r)| r.first_picture.is_some()).count();
+    let mut causes: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();
+    for (_, r) in &records {
+        let why = match (r.outcome, r.first_picture) {
+            (Outcome::Running, Some(_)) => continue,
+            (Outcome::Running, None) => "without a picture".to_owned(),
+            _ => signature(&r.why),
+        };
+        causes.entry((r.outcome.name(), why)).or_default().push(&r.name);
+    }
+    println!("{} releases in {}, {pictures} with a picture", records.len(), out.display());
+    let mut causes: Vec<_> = causes.into_iter().collect();
+    causes.sort_by_key(|(_, names)| std::cmp::Reverse(names.len()));
+    for ((outcome, why), names) in causes {
+        let some = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+        println!("{:5}  {outcome} {why} ({some})", names.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAB: Lab = Lab {
+        emulator: "testemu",
+        system: "test",
+        commit: "0123456789ab",
+        games: "da39a3ee5e6b4b0d3255bfef95601890afd80709\ta\tworld-da39a3ee\tA\t\t\t\n",
+        kinds: &["rom"],
+        identify: |path| {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            Ok(name.into_owned())
+        },
+        start: |_| Err("it has nothing to start".into()),
+    };
+
+    #[test]
+    fn only_a_game_in_the_list_is_run() {
+        let list = games::all(LAB.games);
+        let known = LAB.known(Path::new("da39a3ee5e6b4b0d3255bfef95601890afd80709.rom"), &list);
+        assert_eq!(known.unwrap().release, "world-da39a3ee");
+        assert_eq!(LAB.known(Path::new("other.rom"), &list).unwrap_err(), "not in games.tsv");
+    }
+
+    #[test]
+    fn an_unknown_option_or_a_number_out_of_range_is_refused() {
+        let args = |list: &[&str]| {
+            Args::read(&list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), &["jobs"])
+        };
+        assert!(args(&["--job", "1"]).is_err() && args(&["--jobs"]).is_err());
+        assert_eq!(args(&["x", "--jobs", "3"]).unwrap().jobs(), Ok(3));
+        assert!(args(&["--jobs", "0"]).unwrap().jobs().is_err());
+    }
+}

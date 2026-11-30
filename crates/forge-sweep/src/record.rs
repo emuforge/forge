@@ -1,0 +1,105 @@
+//! What a lab keeps of a run, and the published run made from it. It has nothing of the file
+//! that the game was in.
+
+use std::path::{Path, PathBuf};
+
+use forge_lab::batch::tenths;
+use forge_lab::data::Run;
+use forge_lab::report::{Outcome, Stage, Who, signature, today};
+use serde::{Deserialize, Serialize};
+
+use crate::games::Game;
+
+const FILE: &str = "sweep.json";
+
+/// One unattended run of one release.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Record {
+    /// The title's id, and which release of it.
+    pub id: String,
+    pub release: String,
+    pub name: String,
+    /// The build that ran it, and the day.
+    pub commit: String,
+    pub date: String,
+    /// How it ended, and why.
+    pub outcome: Outcome,
+    pub why: String,
+    /// How long the game ran, in the console's seconds.
+    pub seconds: f64,
+    /// When the first picture came.
+    pub first_picture: Option<f64>,
+    /// How many clearly different pictures were seen.
+    pub scenes: u32,
+}
+
+impl Record {
+    /// The record of a run that has not begun. It says that the process crashed: what is left if
+    /// the run never writes its own.
+    pub fn new(commit: &str, game: &Game) -> Self {
+        Self {
+            id: game.id.into(),
+            release: game.release.into(),
+            name: game.name.into(),
+            commit: commit.into(),
+            date: today(),
+            outcome: Outcome::Crashed,
+            why: String::new(),
+            seconds: 0.0,
+            first_picture: None,
+            scenes: 0,
+        }
+    }
+
+    /// The run's folder under `out`: the same for the same release.
+    pub fn folder(&self, out: &Path) -> PathBuf {
+        out.join(format!("{}-{}", self.id, self.release))
+    }
+
+    pub fn read(folder: &Path) -> Result<Self, String> {
+        let path = folder.join(FILE);
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn write(&self, folder: &Path) -> Result<(), String> {
+        let path = folder.join(FILE);
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The run to publish.
+    pub fn run(&self) -> Run {
+        Run {
+            title: self.id.clone(),
+            release: self.release.clone(),
+            backend: "interpreter".into(),
+            method: Who::Unattended,
+            stage: if self.first_picture.is_some() { Stage::Picture } else { Stage::Nothing },
+            outcome: self.outcome,
+            reason: signature(&self.why),
+            seconds: tenths(self.seconds),
+            first_picture: self.first_picture.map(tenths),
+            scenes: self.scenes,
+            control: None,
+            vouched: None,
+            pictures: 0,
+        }
+    }
+}
+
+/// Every record under `out`, with its folder, by title.
+pub fn all(out: &Path) -> Vec<(PathBuf, Record)> {
+    let mut records = Vec::new();
+    for folder in std::fs::read_dir(out).into_iter().flatten().flatten().map(|e| e.path()) {
+        if folder.join(FILE).is_file() {
+            match Record::read(&folder) {
+                Ok(record) => records.push((folder, record)),
+                Err(why) => eprintln!("left out: {why}"),
+            }
+        }
+    }
+    records.sort_by(|(_, a), (_, b)| (&a.id, &a.release).cmp(&(&b.id, &b.release)));
+    records
+}

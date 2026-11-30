@@ -674,6 +674,16 @@ name = "forge-state"
 version = "0.1.0"
 
 [[package]]
+name = "forge-sweep"
+version = "0.1.0"
+dependencies = [
+ "forge-lab",
+ "jpeg-encoder",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"

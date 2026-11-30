@@ -132,7 +132,8 @@ impl Screen {
 pub struct Control {
     /// The largest distance between two runs with the same input.
     pub noise: f64,
-    /// The smallest distance between a run held left and one held right.
+    /// The smallest distance between runs with each of two inputs: left and right, or two
+    /// others where the title does nothing with those.
     pub left_right: f64,
     /// The smallest distance between a run without input and one with.
     pub idle_input: f64,

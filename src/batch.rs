@@ -3,7 +3,7 @@
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use crate::data::{Batch, Host, Media, Run, SCHEMA, SHOWN};
+use crate::data::{BATCH_SCHEMA, Batch, Host, Media, Run, SHOWN};
 use crate::pack::Pack;
 use crate::report::now;
 
@@ -61,16 +61,17 @@ pub fn write(
     if let Some(f) = found.iter().find(|f| f.pictures.len() > SHOWN) {
         return Err(format!("{}: more than {SHOWN} pictures", f.run.folder()));
     }
-    // The time puts batches of the same day in order (`data::load`)
+    // With the time, one commit can be packed more than once in a day
     let (date, time) = now();
-    let id = format!("{date}-t{time}-{commit}-{}-{}", host.os, host.arch);
+    let id = format!("{date}-t{}-{commit}-{}-{}", time.replace(':', ""), host.os, host.arch);
     let name = format!("{id}.tar");
     let url = format!("https://github.com/{repository}/releases/download/{id}/{name}");
     let any = found.iter().any(|f| !f.pictures.is_empty());
     let mut batch = Batch {
-        schema: SCHEMA,
+        schema: BATCH_SCHEMA,
         id: id.clone(),
         date,
+        time: Some(time),
         emulator: emulator.into(),
         commit: commit.into(),
         host,
@@ -102,6 +103,25 @@ pub fn write(
     let path = to.join(format!("{id}.json"));
     std::fs::write(&path, lines(&batch)?).map_err(|e| fail(&path, e))?;
     Ok(batch)
+}
+
+/// Changes a published batch's file from version 1 to [`BATCH_SCHEMA`], with the time (`HH:MM:SS`,
+/// UTC) when its release was published. Nothing else in it changes.
+///
+/// # Errors
+/// It is not of version 1, or it or the time is not valid, or the file cannot be read or written.
+pub fn upgrade(path: &Path, time: &str) -> Result<Batch, String> {
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| fail(&e))?;
+    let old: Batch = serde_json::from_str(&text).map_err(|e| fail(&e))?;
+    old.validate().map_err(|e| fail(&e))?;
+    if old.schema != 1 {
+        return Err(fail(&"is not of version 1"));
+    }
+    let new = Batch { schema: BATCH_SCHEMA, time: Some(time.into()), ..old };
+    new.validate().map_err(|e| fail(&e))?;
+    std::fs::write(path, lines(&new)?).map_err(|e| fail(&e))?;
+    Ok(new)
 }
 
 /// The batch as JSON, with a run on each line, so that git and a reader see what changed.
@@ -152,6 +172,36 @@ mod tests {
     }
 
     #[test]
+    fn an_upgrade_gives_a_batch_its_time_and_changes_nothing_else() {
+        let (to, dir) = folder("upgrade");
+        let found = vec![
+            Found { run: run("one"), pictures: Vec::new() },
+            Found { run: run("two"), pictures: Vec::new() },
+        ];
+        let new = written(&to, "0123456789ab", found).unwrap();
+        let path = to.join(format!("{}.json", new.id));
+        let old = Batch { schema: 1, time: None, ..new };
+        std::fs::write(&path, lines(&old).unwrap()).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        // A wrong time changes nothing
+        assert!(upgrade(&path, "25:00:00").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let upgraded = upgrade(&path, "05:38:10").unwrap();
+        assert_eq!(upgraded.time.as_deref(), Some("05:38:10"));
+        assert_eq!(Batch { schema: 1, time: None, ..upgraded.clone() }, old);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<Batch>(&after).unwrap(), upgraded);
+        // All that differs is in the first line, and not in the runs
+        assert!(before.lines().skip(1).eq(after.lines().skip(1)));
+        // And only once
+        assert!(upgrade(&path, "06:00:00").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_batch_is_read_as_it_was_written_and_names_its_pictures() {
         let (to, dir) = folder("whole");
         let picture = dir.join("a.jpg");
@@ -166,6 +216,8 @@ mod tests {
         let (time, rest) = rest.split_once('-').unwrap();
         assert!(time.len() == 6 && time.bytes().all(|b| b.is_ascii_digit()), "{}", batch.id);
         assert!(rest.starts_with("0123456789ab-"), "{}", batch.id);
+        assert_eq!(batch.time.as_ref().unwrap().replace(':', ""), time);
+        assert_eq!(batch.schema, BATCH_SCHEMA);
         let text = std::fs::read_to_string(to.join(format!("{}.json", batch.id))).unwrap();
         assert_eq!(serde_json::from_str::<Batch>(&text).unwrap(), batch);
         assert_eq!(text.lines().count(), 2 + batch.runs.len(), "one run on each line");

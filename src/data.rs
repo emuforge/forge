@@ -24,10 +24,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::picture::Control;
-use crate::report::{Outcome, Stage, Who, hidden, is_date, signature};
+use crate::report::{Outcome, Stage, Who, hidden, is_date, is_time, signature};
 
 /// The version of the formats this code writes and reads.
 pub const SCHEMA: u32 = 1;
+
+/// The version of batches, which have their own. The first one had no time. It is still read, and
+/// [`crate::batch::upgrade`] gives it one.
+pub const BATCH_SCHEMA: u32 = 2;
 /// The most pictures a run can have. Older batches have this many, and what is published stays.
 /// New ones have no more than [`SHOWN`].
 pub const PICTURES: u8 = 6;
@@ -276,13 +280,17 @@ impl Run {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Batch {
-    /// [`SCHEMA`].
+    /// [`BATCH_SCHEMA`], or 1.
     pub schema: u32,
-    /// The batch's name: its file's, and its release's tag. It starts with its day and time
-    /// (`2026-11-30-t174205-`), so that batches of one day are in order. The first ones have no time.
+    /// The batch's name: its file's, and its release's tag. It says nothing about the order. New
+    /// ones have their time in it, as one commit can be packed more than once in a day.
     pub id: String,
     /// The day it was made (`YYYY-MM-DD`, UTC).
     pub date: String,
+    /// The time it was made on that day (`HH:MM:SS`, UTC). Only those of version 1 have none. Those
+    /// that were upgraded have the time when their release was published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
     /// The emulator.
     pub emulator: String,
     /// The commit it was built from, 12 digits, with no changes.
@@ -376,7 +384,13 @@ impl Batch {
     /// What is wrong with it.
     pub fn validate(&self) -> Result<(), String> {
         let check = |ok: bool, why: &str| if ok { Ok(()) } else { Err(why.to_owned()) };
-        check(self.schema == SCHEMA, "schema: not a version this code reads")?;
+        match (self.schema, &self.time) {
+            (1, None) => {}
+            (1, Some(_)) => return Err("time: version 1 has none".into()),
+            (BATCH_SCHEMA, Some(time)) => check(is_time(time), "time: not HH:MM:SS")?,
+            (BATCH_SCHEMA, None) => return Err("time: it has to say when it was made".into()),
+            _ => return Err("schema: not a version this code reads".into()),
+        }
         check(word(&self.id) && word(&self.emulator), "id and emulator are plain words")?;
         check(is_date(&self.date), "date: not YYYY-MM-DD")?;
         check(
@@ -485,9 +499,19 @@ pub fn load(dir: &Path) -> Result<Database, Vec<String>> {
             }
         }
     }
-    // Of one day, the time in their names puts them in order. Older names have a commit there and no
-    // time. They come first, as `t` comes after every digit of a commit, but in no order of their own
-    batches.sort_by(|a, b| (&a.date, &a.id).cmp(&(&b.date, &b.id)));
+    batches.sort_by(|a, b| (&a.date, &a.time, &a.id).cmp(&(&b.date, &b.time, &b.id)));
+    // What the site shows depends on which one is newer, so that is never guessed. None comes before
+    // all times, so one without a time is next to another one of its day
+    for pair in batches.windows(2) {
+        let [a, b] = pair else { continue };
+        if a.date == b.date && (a.time.is_none() || a.time == b.time) {
+            wrong.push(format!(
+                "results: nothing says which of {} and {} is newer. `forge upgrade` gives one \
+                 without a time its time",
+                a.id, b.id
+            ));
+        }
+    }
     if wrong.is_empty() { Ok(Database { emulator, titles, batches }) } else { Err(wrong) }
 }
 
@@ -532,9 +556,10 @@ mod tests {
 
     fn batch(id: &str, date: &str) -> Batch {
         Batch {
-            schema: SCHEMA,
+            schema: 1,
             id: id.into(),
             date: date.into(),
+            time: None,
             emulator: "emu".into(),
             commit: "0123456789ab".into(),
             host: Host {
@@ -721,23 +746,57 @@ mod tests {
         assert!(claim(Stage::InGame, Who::Agent, Some(proof), Some(Who::Agent)));
     }
 
+    fn timed(id: &str, date: &str, time: &str) -> Batch {
+        Batch { schema: BATCH_SCHEMA, time: Some(time.into()), ..batch(id, date) }
+    }
+
     #[test]
-    fn a_batch_with_a_time_is_after_the_others_of_its_day() {
+    fn batches_are_in_the_order_they_were_made_whatever_their_names() {
         let day = "2026-11-30";
-        let ids = [
-            "2026-11-30-57290d0ad4a1-linux-x86_64",
-            "2026-11-30-deacbad304df-linux-x86_64",
-            "2026-11-30-ffffffffffff-linux-x86_64",
-            "2026-11-30-t090000-fedcba987654-linux-x86_64",
-            "2026-11-30-t174205-0123456789ab-linux-x86_64",
-            "2026-12-01-t000000-0123456789ab-linux-x86_64",
-        ];
-        let mut batches: Vec<Batch> = ids[..5].iter().map(|id| batch(id, day)).collect();
-        batches.push(batch(ids[5], "2026-12-01"));
-        batches.reverse();
-        let data = load_with("order", "xbox", &[title("00000001")], &batches).unwrap();
-        let order: Vec<_> = data.batches.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(order, ids);
+        // The first commit comes after the second one by name
+        let older = timed("2026-11-30-deacbad304df-linux-x86_64", day, "05:38:10");
+        let newer = timed("2026-11-30-57290d0ad4a1-linux-x86_64", day, "17:05:33");
+        let next = batch("2026-12-01-000000000000-linux-x86_64", "2026-12-01");
+        let before = batch("z", "2026-11-29");
+        let all = [next.clone(), newer.clone(), before.clone(), older.clone()];
+        let data = load_with("order", "xbox", &[title("00000001")], &all).unwrap();
+        assert_eq!(data.batches, [before, older, newer, next]);
+    }
+
+    #[test]
+    fn the_order_of_one_day_is_never_guessed() {
+        let day = "2026-11-30";
+        let load = |test: &str, all: &[Batch]| load_with(test, "xbox", &[title("00000001")], all);
+        let (a, b) = (batch("a", day), batch("b", day));
+        let (early, late) = (timed("c", day, "01:00:00"), timed("d", day, "02:00:00"));
+        for (n, all) in [
+            vec![a.clone(), b],
+            vec![a.clone(), early.clone()],
+            vec![late.clone(), a.clone(), early.clone()],
+            vec![early.clone(), timed("e", day, "01:00:00")],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let wrong = load(&format!("guess-{n}"), all).unwrap_err();
+            assert_eq!(wrong.len(), 1, "{wrong:?}");
+            assert!(wrong[0].contains("which of") && wrong[0].contains("newer"), "{wrong:?}");
+        }
+        // One of version 1 that is alone on its day is still read
+        assert!(load("alone", &[a, timed("f", "2026-12-01", "00:00:00")]).is_ok());
+        assert!(load("times", &[late, early]).is_ok());
+    }
+
+    #[test]
+    fn a_batch_says_when_it_was_made() {
+        let day = "2026-11-30";
+        assert!(timed("a", day, "23:59:59").validate().is_ok());
+        for time in ["", "24:00:00", "23:60:00", "23:59:60", "1:00:00", "010000", "01:00:00Z"] {
+            assert!(timed("a", day, time).validate().is_err(), "{time}");
+        }
+        assert!(Batch { schema: 2, ..batch("a", day) }.validate().is_err());
+        assert!(Batch { schema: 1, ..timed("a", day, "01:00:00") }.validate().is_err());
+        assert!(Batch { schema: 3, ..timed("a", day, "01:00:00") }.validate().is_err());
     }
 
     #[test]

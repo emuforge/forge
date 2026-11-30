@@ -89,8 +89,16 @@ The repositories' own short workflows call them.
 - Everything here knows no console. What does belongs to an adapter.
 - Files come from strangers. Every field is bounded, an unknown one is
   refused, and none has room for a path, a user's name or free text.
-- A batch is never edited, and published ones stay readable: a change to a
-  format takes a new `SCHEMA`, and the old one is still read.
+- **What a batch found is never edited,** and published ones stay readable: a change to
+  a format takes a new version (`SCHEMA`, or `BATCH_SCHEMA` for batches), and the old one is still read.
+  When published batches lack something that the new version needs, forge gets a command that
+  adds it. It changes nothing that was found, its tests show that, and what it adds is
+  something that anyone can check.
+- **A batch says when it was made** (`date` and `time`, in UTC), and only that puts batches in
+  order. Their names do not, as a commit has no order. Those that were upgraded from version 1 with
+  `forge upgrade DIR BATCH HH:MM:SS` have the time when their release was published. **When two of one day
+  cannot be put in order, the database is refused,** as the site would otherwise guess which is newer. `forge
+  check` says which one is the newest: look at it before it is sent.
 - A result claims no more than its evidence. Whether a title can be played
   is for players to say, not for a lab.
 - `data::BLOCKED` names titles that are never run and of which nothing is

@@ -124,6 +124,15 @@ pub(crate) fn is_date(s: &str) -> bool {
     shape && (1..=12).contains(&part(5..7)) && (1..=31).contains(&part(8..10))
 }
 
+/// Whether it is a time of a day, as `HH:MM:SS`.
+pub(crate) fn is_time(s: &str) -> bool {
+    let shape = s.len() == 8
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| if i == 2 || i == 5 { b == b':' } else { b.is_ascii_digit() });
+    shape && s[..2] < *"24" && s[3..5] < *"60" && s[6..] < *"60"
+}
+
 /// A failure's text made the same for the same cause, and safe to publish:
 /// its first line, with every number replaced by `#`, and cut where a host
 /// path could begin. Applying it again changes nothing.
@@ -159,8 +168,7 @@ pub fn today() -> String {
     now().0
 }
 
-/// Today's date as [`today`] has it, and the time as six digits (`HHMMSS`), both UTC and of the
-/// same moment.
+/// Today's date as [`today`] has it, and the time (`HH:MM:SS`), both UTC and of the same moment.
 #[must_use]
 pub fn now() -> (String, String) {
     moment(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
@@ -169,7 +177,7 @@ pub fn now() -> (String, String) {
 /// The date and the time, `secs` seconds after 1970 began.
 fn moment(secs: u64) -> (String, String) {
     let time = secs % 86_400;
-    let time = format!("{:02}{:02}{:02}", time / 3600, time / 60 % 60, time % 60);
+    let time = format!("{:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60);
     (date_of_day(secs / 86_400), time)
 }
 
@@ -211,9 +219,9 @@ mod tests {
             let (date, time) = moment(secs);
             format!("{date} {time}")
         };
-        assert_eq!(at(0), "1970-01-01 000000");
-        assert_eq!(at(86_399), "1970-01-01 235959");
-        assert_eq!(at(86_400 + 3_661), "1970-01-02 010101");
+        assert_eq!(at(0), "1970-01-01 00:00:00");
+        assert_eq!(at(86_399), "1970-01-01 23:59:59");
+        assert_eq!(at(86_400 + 3_661), "1970-01-02 01:01:01");
     }
 
     #[test]

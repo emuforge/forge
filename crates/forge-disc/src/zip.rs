@@ -82,7 +82,8 @@ impl Zip {
         Ok(Self { path: path.into(), entries, disc })
     }
 
-    /// `whole` unpacks a packed file once and checks it. Without it, only what is read is unpacked.
+    /// `whole` reads or unpacks all of a file once, and checks it. Without it, only what is asked
+    /// for is read.
     fn source(&self, entry: &Entry, whole: bool) -> io::Result<Box<dyn Source>> {
         if entry.encrypted {
             return Err(wrong(format!("{} has a password", entry.name)));
@@ -91,7 +92,11 @@ impl Zip {
         match entry.method {
             CompressionMethod::Stored => {
                 let length = entry.packed;
-                Ok(Box::new(BufReader::new(Stored { file, start: entry.start, length, place: 0 })))
+                let mut stored = Stored { file, start: entry.start, length, place: 0 };
+                if whole {
+                    stored.check(entry)?;
+                }
+                Ok(Box::new(BufReader::new(stored)))
             }
             CompressionMethod::Deflated if whole => Ok(Box::new(Packed::new(file, entry)?)),
             CompressionMethod::Deflated => Ok(Box::new(Packed::at_start(file, entry)?)),
@@ -110,8 +115,9 @@ pub fn read(path: &Path, whole: bool) -> Result<Disc, String> {
     let zip = Zip::open(path).map_err(|e| e.to_string())?;
     let disc = &zip.entries[zip.disc.ok_or("there is no .cue or .chd in it")?];
     if ends_with(&disc.name, "chd") {
-        // Its index can be at its end
-        return Disc::from_chd(zip.source(disc, true).map_err(|e| e.to_string())?);
+        // Its index can be at its end, and a packed file has to be unpacked to get there
+        let whole = whole || disc.method != CompressionMethod::Stored;
+        return Disc::from_chd(zip.source(disc, whole).map_err(|e| e.to_string())?);
     }
 
     let mut sheet = Vec::new();
@@ -153,6 +159,31 @@ struct Stored {
     start: u64,
     length: u64,
     place: u64,
+}
+
+impl Stored {
+    /// Reads all of it once, checks it, and goes back to its start.
+    fn check(&mut self, entry: &Entry) -> io::Result<()> {
+        let mut crc = crc32fast::Hasher::new();
+        let mut bytes = vec![0; 1 << 16];
+        let mut length = 0;
+        loop {
+            let read = match self.read(&mut bytes) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                read => read?,
+            };
+            if read == 0 {
+                break;
+            }
+            crc.update(&bytes[..read]);
+            length += read as u64;
+        }
+        if length != entry.size || crc.finalize() != entry.crc {
+            return Err(wrong(format!("{} is damaged", entry.name)));
+        }
+        self.seek(SeekFrom::Start(0))?;
+        Ok(())
+    }
 }
 
 impl Read for Stored {
@@ -482,20 +513,22 @@ mod tests {
         }
 
         // Damage near the end: the start is the same, and all of it is not opened
-        let path = folder.zip("b.zip", &[("a.cue", sheet, PACKED), ("a.bin", &bytes, PACKED)]);
-        let (start, packed) = {
-            let zip = Zip::open(&path).unwrap();
-            (zip.entries[1].start as usize, zip.entries[1].packed as usize)
-        };
-        let mut damaged = std::fs::read(&path).unwrap();
-        damaged[start + packed * 9 / 10] ^= 1;
-        std::fs::write(&path, damaged).unwrap();
-        assert!(Disc::open(&path).is_err());
-        let mut disc = Disc::open_start(&path).unwrap();
-        let mut sector = [0; SECTOR];
-        for n in 0..16 {
-            disc.read(n as u32, &mut sector).unwrap();
-            assert_eq!(sector[..], bytes[n * SECTOR..][..SECTOR], "{n}");
+        for (name, method) in [("b.zip", PACKED), ("c.zip", CompressionMethod::Stored)] {
+            let path = folder.zip(name, &[("a.cue", sheet, PACKED), ("a.bin", &bytes, method)]);
+            let (start, packed) = {
+                let zip = Zip::open(&path).unwrap();
+                (zip.entries[1].start as usize, zip.entries[1].packed as usize)
+            };
+            let mut damaged = std::fs::read(&path).unwrap();
+            damaged[start + packed * 9 / 10] ^= 1;
+            std::fs::write(&path, damaged).unwrap();
+            assert!(Disc::open(&path).err().is_some_and(|why| why.contains("damaged")), "{name}");
+            let mut disc = Disc::open_start(&path).unwrap();
+            let mut sector = [0; SECTOR];
+            for n in 0..16 {
+                disc.read(n as u32, &mut sector).unwrap();
+                assert_eq!(sector[..], bytes[n * SECTOR..][..SECTOR], "{n}");
+            }
         }
     }
 

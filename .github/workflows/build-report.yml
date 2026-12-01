@@ -1,5 +1,5 @@
-# Reports a finished CI run of an emulator: puts the report on its pre-release or version, tells
-# Discord, and has the site made again, so that its buttons are for the new build. An emulator's own report.yml calls this:
+# Reports a finished CI run of an emulator: puts the report on its pre-release or version, and
+# tells Discord. An emulator's own report.yml calls this:
 #
 #   on:
 #     workflow_run:
@@ -12,12 +12,11 @@
 #       uses: emuforge/forge/.github/workflows/build-report.yml@main
 #       secrets:
 #         webhook: ${{ secrets.DISCORD_BUILDS_WEBHOOK }}
-#         site: ${{ secrets.SITE_TOKEN }}
 #
 # It is a workflow of its own, after CI, because a job inside a run cannot say how that run ended.
 # So it also reports a build whose publishing failed, and Discord being down fails no build.
 #
-# It has the secrets and can write, so it runs forge's script only: it never checks out the
+# It has the webhook and can write, so it runs forge's script only: it never checks out the
 # emulator, or uses a file that the run made.
 name: Report a build
 on:
@@ -25,11 +24,6 @@ on:
     secrets:
       webhook:
         description: The Discord webhook of the room for builds. Without it nothing is sent.
-        required: false
-      site:
-        description: >-
-          A token that can run the site's workflows (Actions: write, on that repository only), as a
-          run's own token cannot. Without it the site has the build after its next hourly run.
         required: false
 permissions: {}
 jobs:
@@ -67,14 +61,3 @@ jobs:
         env:
           DISCORD_WEBHOOK: ${{ secrets.webhook }}
         run: python3 forge/tools/announce.py post out
-      - name: Have the site made again
-        if: ${{ !cancelled() && github.event.workflow_run.conclusion == 'success' }}
-        env:
-          GH_TOKEN: ${{ secrets.site }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "There is no token for the site. Its next hourly run has this build."
-            exit 0
-          fi
-          gh workflow run publish.yml --ref main \
-            --repo "$GITHUB_REPOSITORY_OWNER/$GITHUB_REPOSITORY_OWNER.github.io"

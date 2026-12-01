@@ -80,7 +80,7 @@ next emulator will need is made here, and not in an emulator's own repository.
 | `database-media.yml` | publishes the pictures a database shows |
 | `emulator.yml` | an emulator's checks. The site makes the pages of its documentation |
 | `emulator-release.yml` | an emulator's Linux packages, published as a pre-release for each commit to main |
-| `build-report.yml` | after an emulator's CI: its report on the release, and a message in Discord, also when the build failed. When all of it passed, it has the site made again, whose buttons are for the new build |
+| `build-report.yml` | after an emulator's CI: its report on the release, and a message in Discord, also when the build failed |
 | `database-announce.yml` | a message in Discord for a new pull request to a database. It has a secret, so it never checks out the pull request |
 
 The repositories' own short workflows call them.

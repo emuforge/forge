@@ -3,6 +3,8 @@
 # that is supported, and looks for the label in --version:
 #   release/check-linux.sh ID DIST LABEL
 set -euo pipefail
+# shellcheck source=release/retry.sh
+. "$(dirname "$0")/retry.sh"
 id=${1:?an id} dist=$(cd "${2:?the folder of packages}" && pwd) label=${3:?a label}
 name=$id-$label-x86_64-linux-glibc
 engine=${CONTAINER_ENGINE:-docker}
@@ -12,8 +14,15 @@ for host in almalinux:8 debian:stable-slim; do
     almalinux:*) deps='dnf install -y -q alsa-lib systemd-libs' ;;
     *) deps='apt-get update -qq && apt-get install -y -qq libasound2 libudev1' ;;
   esac
+  # Only what is fetched is tried again: the system, and what the packages need. They are started once.
+  "$engine" image inspect "$host" >/dev/null 2>&1 || retry "$engine" pull -q "$host" >/dev/null
   said=$("$engine" run --rm -v "$dist:/dist:ro" -e ID="$id" -e NAME="$name" "$host" sh -euc "
-    { $deps; } >/dev/null 2>&1
+    n=1
+    until { $deps; } >/tmp/deps.log 2>&1; do
+      if [ \$n = 5 ]; then tail -n 20 /tmp/deps.log >&2; exit 1; fi
+      sleep \$((n * 10))
+      n=\$((n + 1))
+    done
     tar -xzf \"/dist/\$NAME.tar.gz\" -C /tmp
     \"/tmp/\$NAME/\$ID\" --version
     cd /tmp

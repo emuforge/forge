@@ -8,6 +8,8 @@
 #
 # The files are in EMULATOR/target/release-linux/dist. Nothing is sent anywhere.
 set -euo pipefail
+# shellcheck source=release/retry.sh
+. "$(dirname "$0")/retry.sh"
 forge=$(cd "$(dirname "$0")/.." && pwd)
 emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
 id=${ID:-$(basename "$emulator")}
@@ -18,8 +20,17 @@ label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$emulator/rust-toolchain.toml")
 engine=${CONTAINER_ENGINE:-docker}
 image=${BUILD_IMAGE:-emuforge-build:$toolchain}
+# The image only has what is fetched. Its log is shown when that fails, as it has the reason.
+make_image() {
+  local log code=0
+  log=$(mktemp)
+  "$engine" build --build-arg "RUST_TOOLCHAIN=$toolchain" -t "$image" "$forge/release" >"$log" 2>&1 || code=$?
+  if ((code != 0)); then tail -n 40 "$log" >&2; fi
+  rm -f "$log"
+  return "$code"
+}
 if [[ -z ${BUILD_IMAGE:-} ]]; then
-  "$engine" build -q --build-arg "RUST_TOOLCHAIN=$toolchain" -t "$image" "$forge/release" >/dev/null
+  retry make_image
 fi
 out=$emulator/target/release-linux
 mkdir -p "$out/dist" "$out/cargo-home"
@@ -31,6 +42,7 @@ find "$out/dist" -maxdepth 1 -type f -name "$id-*" -delete
   -v "$emulator:/src" -v "$forge:/forge:ro" \
   -e HOME=/tmp -e CARGO_HOME=/src/target/release-linux/cargo-home \
   -e CARGO_TARGET_DIR=/src/target/release-linux \
+  -e CARGO_NET_RETRY=10 \
   -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e LABEL="$label" \
   "$image" bash -euo pipefail -c '
     cargo build --release --locked -p "$ID"

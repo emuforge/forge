@@ -3,6 +3,9 @@
 #
 # The base is manylinux_2_28 (AlmaLinux 8): what is linked here needs glibc 2.28 at most, which
 # every current distribution has.
+#
+# Nothing here compiles anything: each step only fetches, so build-linux.sh runs it again when it
+# fails, and goes on from the steps that worked.
 FROM quay.io/pypa/manylinux_2_28_x86_64:latest
 
 # The libraries that forge-app links, and what makes the AppImage.
@@ -12,9 +15,11 @@ RUN dnf install -y --setopt=install_weak_deps=False \
 
 ARG RUST_TOOLCHAIN
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --no-modify-path --profile minimal \
+# It is not piped into sh, as a failed download would then look like one that worked.
+RUN curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init.sh https://sh.rustup.rs \
+    && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
             --default-toolchain "${RUST_TOOLCHAIN:?}" --component rustfmt,clippy \
+    && rm /tmp/rustup-init.sh \
     && chmod -R a+rwX /opt/rustup /opt/cargo
 
 # AppImage's static type 2 runtime, the head of every AppImage built here.

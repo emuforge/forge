@@ -7,6 +7,8 @@ on:
   workflow_call:
 permissions:
   contents: read
+env:
+  CARGO_NET_RETRY: 10
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,7 +25,7 @@ jobs:
       - name: List the pictures
         run: cargo run --release --locked --manifest-path forge/Cargo.toml --bin forge -- media database > list.tsv
       - name: Install the encoder
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq webp
+        run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo apt-get -o Acquire::Retries=5 install -y -qq webp
       - name: Fetch the packs and convert the pictures
         run: bash forge/tools/media.sh list.tsv site
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

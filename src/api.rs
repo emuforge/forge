@@ -57,8 +57,8 @@ pub struct Entry {
     /// Why, when the emulator stopped it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
-    /// Whether something broke: the newest run did worse than the one
-    /// before it of its kind.
+    /// Whether something broke: for any release, the newest run did worse than
+    /// the one before it on the same backend and kind of host.
     pub broke: bool,
     /// The picture to list it with: an address without `.webp` or
     /// `-small.webp` at its end.

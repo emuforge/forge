@@ -103,9 +103,25 @@ pub fn check(list: &'static str) -> Result<(), String> {
     Ok(())
 }
 
+/// How sets of games name files that are the console maker's or a chip maker's own, and no
+/// games. **They are never opened,** not even to find out what they are: no emulator needs them.
+const NO_GAMES: [&str; 2] = ["[bios]", "(enhancement chip)"];
+
+/// Whether a file or folder has such a name.
+fn is_no_game(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    NO_GAMES.iter().any(|mark| name.contains(mark))
+}
+
 /// The files at `path` that could be games, in a ZIP or not: itself, or those in the folder and
-/// below.
+/// below. What [`NO_GAMES`] names is left out of a folder, and refused by itself.
 pub(crate) fn find(path: &Path, kinds: &[&str], found: &mut Vec<PathBuf>) -> Result<(), String> {
+    if is_no_game(path) {
+        return Err(format!(
+            "{}: its name says that it is no game, so it is not opened",
+            path.display()
+        ));
+    }
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
     if !path.is_dir() {
         std::fs::metadata(path).map_err(fail)?;
@@ -117,7 +133,7 @@ pub(crate) fn find(path: &Path, kinds: &[&str], found: &mut Vec<PathBuf>) -> Res
         let is_game = path.extension().is_some_and(|end| {
             end.eq_ignore_ascii_case("zip") || kinds.iter().any(|k| end.eq_ignore_ascii_case(k))
         });
-        if path.is_dir() || is_game {
+        if !is_no_game(&path) && (path.is_dir() || is_game) {
             find(&path, kinds, found)?;
         }
     }
@@ -129,6 +145,43 @@ mod tests {
     use super::*;
 
     const A: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709\ta\tworld-da39a3ee\tA\t\tB|C\t";
+
+    #[test]
+    fn a_makers_own_file_is_never_opened() {
+        let folder = std::env::temp_dir().join(format!("forge-sweep-{}", std::process::id()));
+        let names = [
+            "A (Japan).zip",
+            "B (World).sfc",
+            "[BIOS] C (Japan).zip",
+            "D (USA) [bios].sfc",
+            "E (World) (Enhancement Chip).zip",
+            "[BIOS] folder/F.sfc",
+            "folder/G.sfc",
+            "folder/H.txt",
+        ];
+        for name in names {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, name).unwrap();
+        }
+        let mut found = Vec::new();
+        find(&folder, &["sfc"], &mut found).unwrap();
+        found.sort();
+        let games = ["A (Japan).zip", "B (World).sfc", "folder/G.sfc"].map(|n| folder.join(n));
+        assert_eq!(found, games);
+        // One that is named by itself is refused, also when it is not there at all. So this does
+        // not look at the file, and only at its name.
+        for name in &names[2..6] {
+            let mut found = Vec::new();
+            for path in [folder.join(name), folder.join("nowhere").join(name)] {
+                let last = if name.contains('/') { path.parent().unwrap() } else { &path };
+                let error = find(last, &["sfc"], &mut found).unwrap_err();
+                assert!(error.ends_with("so it is not opened"), "{error}");
+            }
+            assert!(found.is_empty());
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_line_has_a_release_and_its_title() {

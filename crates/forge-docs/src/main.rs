@@ -28,6 +28,8 @@ fn main() -> ExitCode {
             book.problems.push(format!("docs/{file}: there is no {path} in the repository"));
         }
     }
+    let missing = book.missing();
+    book.problems.extend(missing);
     if book.problems.is_empty() {
         println!("docs: {} pages, all valid", book.pages.len());
         return ExitCode::SUCCESS;

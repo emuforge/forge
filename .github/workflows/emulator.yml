@@ -1,6 +1,10 @@
 # Checks an emulator: what its own ci.yml calls. An emulator that needs more
-# (a container, packages, builds to release) has its own workflow, as xbemu
-# does. Its documentation is only checked: the site makes the pages.
+# (such as a container) has its own workflow, as xbemu does, with the same jobs
+# and steps, so that all emulators' checks look the same.
+#
+# Each step is a part of the emulator's tools/check.sh, so that anybody can run
+# exactly what CI runs. No documentation is made: the site makes the pages from the
+# Markdown, and one quick step checks that it can.
 name: An emulator's checks
 on:
   workflow_call:
@@ -9,14 +13,34 @@ permissions:
 env:
   CARGO_NET_RETRY: 10
 jobs:
-  check:
+  checks:
+    name: Format, clippy, tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # What an app that uses forge-app needs.
-      - run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo apt-get -o Acquire::Retries=5 install -y -qq libasound2-dev libudev-dev
-      - run: cargo install --quiet --locked cargo-deny
-      - run: cargo install --quiet --locked --git https://github.com/emuforge/forge forge-docs
-      - run: tools/check.sh
+      - name: Install what the app needs
+        run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo apt-get -o Acquire::Retries=5 install -y -qq libasound2-dev libudev-dev
+      - name: Format
+        run: tools/check.sh format
+      - name: Clippy
+        run: tools/check.sh clippy
+      - name: Tests
+        run: tools/check.sh tests
+      - name: Markdown for the site
+        run: |
+          cargo install --quiet --locked --git https://github.com/emuforge/forge forge-docs
+          tools/check.sh markdown
+  licenses:
+    name: Licenses and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: cargo install --quiet --locked cargo-deny
+      - name: Licenses and advisories
+        run: tools/check.sh licenses

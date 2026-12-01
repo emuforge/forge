@@ -20,11 +20,21 @@ on:
 permissions:
   contents: read
 jobs:
-  linux:
-    name: Linux
+  label:
+    name: Name the build
     runs-on: ubuntu-latest
     outputs:
+      id: ${{ steps.name.outputs.id }}
       label: ${{ steps.name.outputs.label }}
+    steps:
+      - id: name
+        run: |
+          echo "label=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "id=${GITHUB_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
+  linux:
+    name: Linux / x86_64, glibc
+    needs: label
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,20 +45,16 @@ jobs:
           repository: emuforge/forge
           path: forge
           persist-credentials: false
-      - id: name
-        run: |
-          echo "label=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-          echo "id=${GITHUB_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
       # Nothing is kept from other builds: a release is built from nothing.
       - name: Build and package
         env:
-          ID: ${{ steps.name.outputs.id }}
-          LABEL: ${{ steps.name.outputs.label }}
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
         run: forge/release/build-linux.sh emulator "$LABEL"
       - name: Start both packages on bare systems
         env:
-          ID: ${{ steps.name.outputs.id }}
-          LABEL: ${{ steps.name.outputs.label }}
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
         run: forge/release/check-linux.sh "$ID" emulator/target/release-linux/dist "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -58,7 +64,7 @@ jobs:
           retention-days: 7
   publish:
     name: Publish the pre-release
-    needs: linux
+    needs: [label, linux]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -91,8 +97,8 @@ jobs:
           subject-path: dist/*
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
-          tag_name: ${{ needs.linux.outputs.label }}
-          name: ${{ needs.linux.outputs.label }}
+          tag_name: ${{ needs.label.outputs.label }}
+          name: ${{ needs.label.outputs.label }}
           # At this commit, and not where the branch is by now.
           target_commitish: ${{ github.sha }}
           body: ${{ github.event.head_commit.message }}

@@ -10,6 +10,7 @@
 //!   addresses, so that a link works there too.
 //! - A link to another file is relative. One to a file of the repository
 //!   that is not in `docs` goes to GitHub, at the commit the page is from.
+//! - It explains the system: `architecture.md`, and pages in `hw` ([`Book::missing`]).
 //! - Pictures are PNG, JPEG or WebP files in `docs`.
 //!
 //! **A page cannot put markup on the site.** It shares its origin with every
@@ -165,6 +166,21 @@ impl Book {
             book.overview = book.pages.pop().map(Page::without_heading);
         }
         Ok(book)
+    }
+
+    /// What an emulator's documentation has to have and this has not, a line each. Its own check
+    /// refuses that. The site shows what there is.
+    #[must_use]
+    pub fn missing(&self) -> Vec<String> {
+        let has = |wanted: fn(&str) -> bool| self.pages.iter().any(|page| wanted(&page.file));
+        let mut missing = Vec::new();
+        if !has(|file| file == "architecture.md") {
+            missing.push("docs/architecture.md: it has to say how the core is put together, and how its parts run and talk to each other".into());
+        }
+        if !has(|file| file.starts_with("hw/")) {
+            missing.push("docs/hw: it needs pages about the console's hardware and formats".into());
+        }
+        missing
     }
 
     /// Reads `SUMMARY.md`, and gives the text of each page in it.
@@ -704,6 +720,21 @@ mod tests {
         let book = docs.load();
         assert_eq!((book.problems.len(), book.pages.len()), (1, 1), "{:?}", book.problems);
         assert!(book.overview.is_none());
+    }
+
+    #[test]
+    fn documentation_explains_the_system() {
+        let docs = Docs::new("thin", &[("SUMMARY.md", "[emu](README.md)"), ("README.md", "# emu")]);
+        let book = docs.load();
+        assert_eq!((book.problems.len(), book.missing().len()), (0, 2), "{:?}", book.missing());
+
+        let files = [
+            ("SUMMARY.md", "[emu](README.md)\n- [A](architecture.md)\n- [CPU](hw/cpu.md)"),
+            ("README.md", "# emu"),
+            ("architecture.md", "# A"),
+            ("hw/cpu.md", "# CPU"),
+        ];
+        assert_eq!(Docs::new("whole", &files).load().missing(), [""; 0]);
     }
 
     #[test]

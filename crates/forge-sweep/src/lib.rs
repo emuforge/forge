@@ -1,5 +1,6 @@
 //! The lab of a stepped console: it runs games without a window and with nobody looking
-//! (`sweep`), says what they did (`summary`), and makes what is published of them (`pack`).
+//! (`sweep`), says what they did (`summary`), notes what somebody saw of them (`vouch`), and makes
+//! what is published of them (`pack`).
 //!
 //! An emulator's lab is a [`Lab`], its list of games, and a call of [`main`]. It is the same for
 //! every console, so that their results are about the same things:
@@ -9,6 +10,9 @@
 //! - **What a run is:** each game runs in a process of its own, with a limit on its time. It gets
 //!   the same buttons in every run of its kind (see [`Buttons`]), so the same build does the same
 //!   each time.
+//! - **What shows that a game responds:** every five seconds, it goes on from one state without
+//!   buttons and with different ones, and the pictures are compared. Then the run goes on from
+//!   that state, as if nothing was measured.
 //! - **What is not a result:** a file that cannot be read. It says nothing about the game, so it is
 //!   left out, and has no record.
 //! - **What is kept:** a record and a few pictures. Neither has anything of the game's file.
@@ -18,8 +22,8 @@ pub mod games;
 mod play;
 mod record;
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
@@ -28,9 +32,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use forge_lab::batch::{self, Found};
-use forge_lab::data;
+use forge_lab::data::{self, Movie};
 use forge_lab::queue::{self, Ended};
-use forge_lab::report::{Outcome, signature};
+use forge_lab::report::{Outcome, Stage, Who, signature};
+use serde::Deserialize;
 
 use games::Game;
 pub use play::{Buttons, Machine, Picture};
@@ -86,6 +91,12 @@ impl Lab {
       --again, those this build has not run
   {0}-lab summary [--out DIR]
       what the runs found, failures grouped by cause
+  {0}-lab vouch FILE --by agent|person [--out DIR]
+      notes what was seen of this build's runs. FILE is JSON:
+      {{\"in-game\": [RUN...], \"playable\": {{RUN: MOVIE}}}}. RUN is a run's
+      folder, and MOVIE is as in forge's data::Movie. In game needs a proof
+      that the directions work, and somebody who saw in control.jpg that they
+      were measured in the game. Playable needs a movie whose ending was seen
   {0}-lab pack FOLDER --database DIR [--out DIR]
       write what is published of this build's runs to a new folder: a batch for
       results/, its pictures for a release, and titles.json; look at them first
@@ -225,6 +236,42 @@ named in it. Only what pack writes is to be shared.",
         Ok(())
     }
 
+    /// Notes what somebody saw. Nothing is written when anything is wrong.
+    fn vouch(&self, args: &Args) -> Result<(), String> {
+        let path = args.one()?;
+        let by = match args.options.get("by").map(String::as_str) {
+            Some("agent") => Who::Agent,
+            Some("person") => Who::Person,
+            _ => return Err("--by agent or --by person is needed".into()),
+        };
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let seen: Seen = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut records: BTreeMap<String, (PathBuf, Record)> = record::all(&args.out())
+            .into_iter()
+            .filter(|(_, record)| record.commit == self.commit)
+            .map(|(folder, record)| (format!("{}-{}", record.id, record.release), (folder, record)))
+            .collect();
+        let names: BTreeSet<&String> = seen.in_game.iter().chain(seen.playable.keys()).collect();
+        for &name in &names {
+            let (_, record) =
+                records.get_mut(name).ok_or_else(|| format!("{name}: no such run"))?;
+            record.movie = seen.playable.get(name).cloned();
+            if record.movie.is_none() && !record.control.is_some_and(|c| c.proven()) {
+                return Err(format!("{name}: nothing proves that its controls work"));
+            }
+            if record.movie.is_none() && !record.directions {
+                return Err(format!("{name}: no direction did anything, as in a demo"));
+            }
+            record.vouched = Some(by);
+        }
+        for name in names {
+            let (folder, record) = &records[name];
+            record.write(folder)?;
+        }
+        println!("in game: {}, playable: {}", seen.in_game.len(), seen.playable.len());
+        Ok(())
+    }
+
     fn pack(&self, args: &Args) -> Result<(), String> {
         let to = args.one()?;
         let database = args.options.get("database").ok_or("--database is needed")?;
@@ -268,6 +315,14 @@ named in it. Only what pack writes is to be shared.",
     }
 }
 
+/// What somebody saw of some runs.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct Seen {
+    in_game: BTreeSet<String>,
+    playable: BTreeMap<String, Movie>,
+}
+
 /// Runs the lab with the program's arguments. It is all that an emulator's lab does.
 pub fn main(lab: &Lab) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -280,6 +335,7 @@ pub fn main(lab: &Lab) -> ExitCode {
         "sweep" => read(&["jobs", "seconds", "again", "out"]).and_then(|a| lab.sweep(&a)),
         "sweep-one" => read(&["seconds", "out"]).and_then(|a| lab.sweep_one(&a)),
         "summary" => read(&["out"]).map(|a| summary(&a.out())),
+        "vouch" => read(&["by", "out"]).and_then(|a| lab.vouch(&a)),
         "pack" => read(&["database", "out"]).and_then(|a| lab.pack(&a)),
         "identify" => read(&["jobs"]).and_then(|a| lab.identify(&a)),
         "help" | "--help" | "-h" => {
@@ -372,6 +428,9 @@ fn sweep_game(
     for old in play::scenes(folder) {
         std::fs::remove_file(old).map_err(|e| e.to_string())?;
     }
+    if play::measured(folder).is_file() {
+        std::fs::remove_file(play::measured(folder)).map_err(|e| e.to_string())?;
+    }
     record.write(folder)?;
     let mut command = Command::new(program);
     command
@@ -399,6 +458,10 @@ fn sweep_game(
 
 fn summary(out: &Path) {
     let records = record::all(out);
+    for stage in Stage::ALL {
+        let runs = records.iter().filter(|(_, r)| r.run().stage == stage).count();
+        println!("{runs:5}  {}", stage.name());
+    }
     let pictures = records.iter().filter(|(_, r)| r.first_picture.is_some()).count();
     let mut causes: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();
     for (_, r) in &records {
@@ -421,6 +484,7 @@ fn summary(out: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_lab::picture::Control;
 
     const LAB: Lab = Lab {
         emulator: "testemu",
@@ -462,6 +526,51 @@ mod tests {
         // And when there is none already
         gone.run_one(game, 1, &folder).unwrap();
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn what_was_seen_needs_its_evidence_and_is_written_only_when_all_of_it_is_right() {
+        let out = std::env::temp_dir().join(format!("forge-sweep-vouch-{}", std::process::id()));
+        let game = games::all(LAB.games).into_values().next().unwrap();
+        // The controls of the first two were proven, and only the first one's directions
+        for (n, id) in ["a", "b", "c"].into_iter().enumerate() {
+            let mut record = Record::new(LAB.commit, &game);
+            (record.id, record.outcome) = (id.into(), Outcome::Running);
+            record.first_picture = Some(1.0);
+            record.control =
+                (n < 2).then_some(Control { noise: 0.0, left_right: 20.0, idle_input: 20.0 });
+            record.directions = n == 0;
+            let folder = record.folder(&out);
+            std::fs::create_dir_all(&folder).unwrap();
+            record.write(&folder).unwrap();
+        }
+        let vouch = |lab: &Lab, text: &str| {
+            let file = out.join("seen.json");
+            std::fs::write(&file, text).unwrap();
+            let (file, out) = (file.display().to_string(), out.display().to_string());
+            let list = [&file, "--by", "agent", "--out", &out].map(str::to_owned);
+            lab.vouch(&Args::read(&list, &["by", "out"])?)
+        };
+        let stages = || -> Vec<Stage> {
+            record::all(&out).iter().map(|(_, record)| record.run().stage).collect()
+        };
+        let before = [Stage::Responds, Stage::Responds, Stage::Picture];
+        assert_eq!(stages(), before);
+        let [a, b, c] = ["a", "b", "c"].map(|id| format!("{id}-{}", game.release));
+        assert!(vouch(&LAB, &format!(r#"{{"in-game": ["{a}", "{b}"]}}"#)).is_err());
+        assert!(vouch(&LAB, &format!(r#"{{"in-game": ["{a}", "{c}"]}}"#)).is_err());
+        assert!(vouch(&LAB, r#"{"in-game": ["nothing"]}"#).is_err());
+        let other = Lab { commit: "ba9876543210", ..LAB };
+        assert!(vouch(&other, &format!(r#"{{"in-game": ["{a}"]}}"#)).is_err(), "another build");
+        assert_eq!(stages(), before, "nothing was written");
+        let movie = format!(
+            r#"{{"sha256": "{}", "frames": 9, "authors": ["Somebody"], "license": "cc-by-4.0",
+                "source": "https://example.org/1"}}"#,
+            "a".repeat(64)
+        );
+        vouch(&LAB, &format!(r#"{{"in-game": ["{a}"], "playable": {{"{c}": {movie}}}}}"#)).unwrap();
+        assert_eq!(stages(), [Stage::InGame, Stage::Responds, Stage::Playable]);
+        let _ = std::fs::remove_dir_all(out);
     }
 
     #[test]

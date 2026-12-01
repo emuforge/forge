@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use forge_lab::picture::Print;
+use forge_lab::picture::{Control, Print};
 use forge_lab::report::Outcome;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
@@ -19,10 +19,19 @@ const PRINT: (usize, usize) = (32, 24);
 /// Pictures are a bonus, so they are small. The site makes smaller ones of them.
 const QUALITY: u8 = 80;
 
+/// How long after the first picture the first button is pressed, in frames.
+const FIRST_PRESS: u32 = 240;
+/// How often the controls are measured, and for how long something is held, in frames.
+const MEASURE_EVERY: u32 = 300;
+const HOLD: u32 = 60;
+/// How many dots have to change for a measurement: more than a counter's last digit.
+const CHANGED: usize = 32;
+
 /// What is held. Nothing is for the first four seconds after the first picture. Then it is
 /// [`start`](Self::start) and [`yes`](Self::yes) in turn, which is enough for many menus. In the
 /// second half of the run it is [`right`](Self::right), with [`yes`](Self::yes) and
-/// [`no`](Self::no), as Start pauses many games.
+/// [`no`](Self::no), as Start pauses many games. The other directions are only held to measure
+/// what the controls do. What else can be plugged in should do different things for each, too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Buttons {
     /// Start.
@@ -33,7 +42,34 @@ pub struct Buttons {
     pub no: bool,
     /// To the right.
     pub right: bool,
+    /// To the left.
+    pub left: bool,
+    /// Up.
+    pub up: bool,
+    /// Down.
+    pub down: bool,
 }
+
+impl Buttons {
+    const NONE: Self = Self {
+        start: false,
+        yes: false,
+        no: false,
+        right: false,
+        left: false,
+        up: false,
+        down: false,
+    };
+}
+
+/// The pairs of different inputs that are measured, those that tell the most first.
+const PAIRS: [[Buttons; 2]; 3] = [
+    [Buttons { left: true, ..Buttons::NONE }, Buttons { right: true, ..Buttons::NONE }],
+    [Buttons { up: true, ..Buttons::NONE }, Buttons { down: true, ..Buttons::NONE }],
+    [Buttons { yes: true, ..Buttons::NONE }, Buttons { start: true, ..Buttons::NONE }],
+];
+/// How many of them are directions.
+const DIRECTIONS: usize = 2;
 
 /// A picture.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -58,13 +94,88 @@ pub trait Machine {
     /// reason that a game cannot be started.
     fn run_frame(&mut self, held: Buttons) -> Result<(), String>;
 
-    /// The picture of the last frame.
+    /// The picture of the last frame. It is not asked for between [`load_state`](Self::load_state)
+    /// and the next frame, as a state may not have it.
     fn picture(&self) -> Picture;
+
+    /// Everything that the game goes on from. The same state and buttons always give the same.
+    fn save_state(&mut self) -> Vec<u8>;
+
+    /// Goes on from a state of this run.
+    ///
+    /// # Errors
+    /// Why it cannot be used.
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String>;
+}
+
+/// The picture after this is held from a state on.
+fn after(machine: &mut dyn Machine, state: &[u8], held: Buttons) -> Option<Picture> {
+    machine.load_state(state).ok()?;
+    (0..HOLD).try_for_each(|_| machine.run_frame(held)).ok()?;
+    Some(machine.picture())
+}
+
+/// Compares pictures after no input and after each of two. Only the dots that are not the same in
+/// all of them are compared, as a small thing that moves is not much of a whole picture. Pictures
+/// of different sizes are not compared. Each has two pictures, of two runs with the same input.
+fn compare(pictures: [&Picture; 6]) -> Option<Control> {
+    let size = |p: &Picture| (p.width, p.height, p.rgb.len());
+    if pictures.iter().any(|p| size(p) != size(pictures[0])) {
+        return None;
+    }
+    let dots = pictures.map(|p| p.rgb.as_chunks::<3>().0);
+    let changed: Vec<usize> =
+        (0..dots[0].len()).filter(|&i| dots.iter().any(|d| d[i] != dots[0][i])).collect();
+    if changed.len() < CHANGED {
+        return None;
+    }
+    let width = u32::try_from(changed.len()).ok()?;
+    let print = |dots: &[[u8; 3]]| {
+        let rgba = changed.iter().flat_map(|&i| [dots[i][0], dots[i][1], dots[i][2], 0xff]);
+        Print::from_rgba(width, 1, &rgba.collect::<Vec<u8>>())
+    };
+    let prints = dots.into_iter().map(print).collect::<Option<Vec<_>>>()?;
+    Control::measure(&prints[..2], &prints[2..4], &prints[4..])
+}
+
+/// Which of these pairs is the first that is proven to change the picture, and its measurement. It
+/// goes on from one state each time. The console does the same each time, so whatever differs
+/// is what the input did: the noise is measured as anywhere, and is 0. Then the run goes on as if
+/// nothing was measured.
+fn measure(
+    machine: &mut dyn Machine,
+    pairs: &[[Buttons; 2]],
+) -> Result<Option<(usize, Control)>, String> {
+    let state = machine.save_state();
+    let mut idle_again = None;
+    let found = after(machine, &state, Buttons::NONE).and_then(|idle| {
+        pairs.iter().enumerate().find_map(|(n, &[one, other])| {
+            let a = after(machine, &state, one)?;
+            let b = after(machine, &state, other)?;
+            // If these are no proof, the same again would not be one either: a difference
+            // between two runs of the same input only makes it harder
+            compare([&idle, &idle, &a, &a, &b, &b]).filter(Control::proven)?;
+            if idle_again.is_none() {
+                idle_again = Some(after(machine, &state, Buttons::NONE)?);
+            }
+            let a_again = after(machine, &state, one)?;
+            let b_again = after(machine, &state, other)?;
+            let control = compare([&idle, idle_again.as_ref()?, &a, &a_again, &b, &b_again])?;
+            control.proven().then_some((n, control))
+        })
+    });
+    machine.load_state(&state).map_err(|why| format!("its own state cannot be used: {why}"))?;
+    Ok(found)
+}
+
+/// The picture where the controls were measured, for whoever looks whether that was the game.
+pub(crate) fn measured(folder: &Path) -> PathBuf {
+    folder.join("control.jpg")
 }
 
 /// What is held, this many frames after the first picture came.
 fn held(since: u32, second_half: bool) -> Buttons {
-    let Some(time) = since.checked_sub(240) else { return Buttons::default() };
+    let Some(time) = since.checked_sub(FIRST_PRESS) else { return Buttons::default() };
     let (turn, at) = (time / 100, time % 100);
     let first = !second_half && at < 10;
     Buttons {
@@ -72,6 +183,7 @@ fn held(since: u32, second_half: bool) -> Buttons {
         yes: first && turn % 2 == 1 || second_half && at < 10,
         no: second_half && (50..60).contains(&at),
         right: second_half,
+        ..Buttons::NONE
     }
 }
 
@@ -135,6 +247,9 @@ pub(crate) fn play(
         }
     };
     let (mut seen, mut first) = (Vec::<Print>::new(), None);
+    // The best pair that was proven. Of the same pair the last counts, as it is the most likely
+    // to be in the game.
+    let mut best = PAIRS.len() - 1;
     let rate = machine.rate();
     let frames = (seconds as f64 * rate) as u32;
     record.outcome = Outcome::Running;
@@ -149,17 +264,28 @@ pub(crate) fn play(
         if !frame.is_multiple_of(LOOK_EVERY) {
             continue;
         }
+        // Measuring comes after the picture was taken, as a state may not have it
         let picture = machine.picture();
-        let Some(print) = print_of(&picture).filter(|print| !print.is_blank()) else { continue };
-        if first.is_none() {
-            first = Some(frame);
-            record.first_picture = Some(record.seconds);
-        }
-        if seen.iter().all(|other| other.distance(&print) > NEW_SCENE) {
-            if seen.len() < SCENES_KEPT {
-                write_picture(&scene(folder, seen.len()), &picture)?;
+        if let Some(print) = print_of(&picture).filter(|print| !print.is_blank()) {
+            if first.is_none() {
+                first = Some(frame);
+                record.first_picture = Some(record.seconds);
             }
-            seen.push(print);
+            if seen.iter().all(|other| other.distance(&print) > NEW_SCENE) {
+                if seen.len() < SCENES_KEPT {
+                    write_picture(&scene(folder, seen.len()), &picture)?;
+                }
+                seen.push(print);
+            }
+        }
+        if since >= FIRST_PRESS
+            && frame.is_multiple_of(MEASURE_EVERY)
+            && frame + HOLD <= frames
+            && let Some((pair, control)) = measure(&mut *machine, &PAIRS[..=best])?
+        {
+            best = pair;
+            (record.control, record.directions) = (Some(control), pair < DIRECTIONS);
+            write_picture(&measured(folder), &picture)?;
         }
     }
     // One colour is no picture, and the stage says so. It is still what the game shows.
@@ -179,11 +305,21 @@ mod tests {
 
     const LIST: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709\ta\tworld-da39a3ee\tA\t\t\t\n";
 
-    /// Shows `show` of its frame's number: its size, and how bright its left half is.
+    type Show = fn(u32, Buttons) -> ((usize, usize), u8);
+
+    /// Shows `show` of its frame's number and of what was held in the last frame: its size, and how
+    /// bright its left half is. Its picture is not in its state.
     struct Made {
         frame: u32,
         stops_at: u32,
-        show: fn(u32) -> ((usize, usize), u8),
+        shown: Option<((usize, usize), u8)>,
+        show: Show,
+    }
+
+    impl Made {
+        fn new(show: Show) -> Self {
+            Self { frame: 0, stops_at: 0, shown: Some(show(0, Buttons::NONE)), show }
+        }
     }
 
     impl Machine for Made {
@@ -191,8 +327,9 @@ mod tests {
             60.0
         }
 
-        fn run_frame(&mut self, _: Buttons) -> Result<(), String> {
+        fn run_frame(&mut self, held: Buttons) -> Result<(), String> {
             self.frame += 1;
+            self.shown = Some((self.show)(self.frame, held));
             if self.frame == self.stops_at {
                 Err("a processor stopped: cpu1".into())
             } else {
@@ -201,28 +338,48 @@ mod tests {
         }
 
         fn picture(&self) -> Picture {
-            let ((width, height), left) = (self.show)(self.frame);
+            let ((width, height), left) = self.shown.expect("a frame was run since the state");
             let dots =
                 (0..width * height).flat_map(|i| [if i % width < width / 2 { left } else { 0 }; 3]);
             Picture { width, height, rgb: dots.collect() }
         }
+
+        fn save_state(&mut self) -> Vec<u8> {
+            self.frame.to_le_bytes().into()
+        }
+
+        fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+            let frame = state.try_into().map_err(|_| "it is not a frame's number")?;
+            (self.frame, self.shown) = (u32::from_le_bytes(frame), None);
+            Ok(())
+        }
     }
 
     fn played(test: &str, started: Result<Box<dyn Machine>, String>) -> (Record, usize) {
+        let (record, kept, _) = played_for(2, test, started);
+        (record, kept)
+    }
+
+    /// The record, how many scenes were kept, and whether there is a picture of the measurement.
+    fn played_for(
+        seconds: u64,
+        test: &str,
+        started: Result<Box<dyn Machine>, String>,
+    ) -> (Record, usize, bool) {
         let folder =
             std::env::temp_dir().join(format!("forge-sweep-{}-{test}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut record =
             Record::new("0123456789ab", &games::all(LIST).into_values().next().unwrap());
-        play(started, 2, &folder, &mut record).unwrap();
-        let kept = scenes(&folder).len();
+        play(started, seconds, &folder, &mut record).unwrap();
+        let (kept, measured) = (scenes(&folder).len(), measured(&folder).is_file());
         let _ = std::fs::remove_dir_all(folder);
-        (record, kept)
+        (record, kept, measured)
     }
 
     #[test]
     fn a_game_that_shows_one_colour_runs_and_is_shown_but_that_is_not_a_picture() {
-        let made = Made { frame: 0, stops_at: 0, show: |_| ((320, 224), 0) };
+        let made = Made::new(|_, _| ((320, 224), 0));
         let (record, kept) = played("nothing", Ok(Box::new(made)));
         let run = record.run();
         assert_eq!((run.outcome, run.stage, kept), (Outcome::Running, Stage::Nothing, 1));
@@ -233,19 +390,19 @@ mod tests {
     #[test]
     fn scenes_are_counted_also_when_the_size_of_the_picture_changes() {
         // The same in two sizes, one of which is not a multiple of a print's, and then another
-        let show = |frame| match frame {
+        let show = |frame, _| match frame {
             0..=40 => ((320, 224), 200),
             41..=80 => ((255, 239), 200),
             _ => ((256, 448), 90),
         };
-        let (record, kept) = played("sizes", Ok(Box::new(Made { frame: 0, stops_at: 0, show })));
+        let (record, kept) = played("sizes", Ok(Box::new(Made::new(show))));
         assert_eq!((record.scenes, kept, record.run().stage), (2, 2, Stage::Picture));
         assert_eq!(record.first_picture, Some(0.5));
     }
 
     #[test]
     fn a_game_that_stops_is_not_one_that_runs() {
-        let made = Made { frame: 0, stops_at: 7, show: |_| ((320, 224), 0) };
+        let made = Made { stops_at: 7, ..Made::new(|_, _| ((320, 224), 0)) };
         let (record, _) = played("stops", Ok(Box::new(made)));
         assert_eq!(record.outcome, Outcome::Fatal);
         assert!(record.seconds < 0.2 && record.run().reason.ends_with("cpu1"));
@@ -258,6 +415,75 @@ mod tests {
         assert_eq!((run.outcome, kept), (Outcome::BootError, 0));
         assert!(run.reason.ends_with("mapper254"), "{}", run.reason);
         assert_eq!(run.reason, signature(&run.reason));
+    }
+
+    #[test]
+    fn a_game_that_shows_what_is_held_responds_and_says_whether_directions_did_it() {
+        let directions = |_, held: Buttons| {
+            ((320, 224), 100 + 50 * u8::from(held.left) + 100 * u8::from(held.right))
+        };
+        let (record, _, measured) =
+            played_for(12, "directions", Ok(Box::new(Made::new(directions))));
+        let run = record.run();
+        assert!(measured && record.directions && run.control.is_some_and(|c| c.noise == 0.0));
+        assert_eq!(run.stage, Stage::Responds);
+
+        let start = |_, held: Buttons| {
+            ((320, 224), 100 + 50 * u8::from(held.yes) + 100 * u8::from(held.start))
+        };
+        let (record, _, measured) = played_for(12, "start", Ok(Box::new(Made::new(start))));
+        assert!(measured && !record.directions);
+        assert_eq!(record.run().stage, Stage::Responds);
+    }
+
+    #[test]
+    fn a_picture_that_changes_by_itself_or_whose_size_changes_is_not_an_answer() {
+        let moves: Show = |frame, _| ((320, 224), 100 + (frame % 100) as u8);
+        let size: Show = |_, held| ((if held.left { 256 } else { 320 }, 224), 200);
+        for (test, show) in [("moves", moves), ("size", size)] {
+            let (record, _, measured) = played_for(12, test, Ok(Box::new(Made::new(show))));
+            assert!(!measured && record.control.is_none(), "{test}");
+            assert_eq!(record.run().stage, Stage::Picture);
+        }
+    }
+
+    #[test]
+    fn a_game_that_is_not_the_same_each_time_proves_nothing() {
+        /// Answers its controls, and is brighter each time that a state is loaded.
+        struct Unsteady(Made, u8);
+        impl Machine for Unsteady {
+            fn rate(&self) -> f64 {
+                self.0.rate()
+            }
+            fn run_frame(&mut self, held: Buttons) -> Result<(), String> {
+                self.0.run_frame(held)
+            }
+            fn picture(&self) -> Picture {
+                let mut picture = self.0.picture();
+                picture.rgb.iter_mut().for_each(|part| *part += self.1);
+                picture
+            }
+            fn save_state(&mut self) -> Vec<u8> {
+                self.0.save_state()
+            }
+            fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+                self.1 += 10;
+                self.0.load_state(state)
+            }
+        }
+        let show: Show =
+            |_, held| ((320, 224), 20 * u8::from(held.left) + 40 * u8::from(held.right));
+        assert!(measure(&mut Made::new(show), &PAIRS[..1]).unwrap().is_some());
+        assert_eq!(measure(&mut Unsteady(Made::new(show), 0), &PAIRS[..1]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_run_goes_on_as_if_nothing_was_measured() {
+        let mut made = Made::new(|frame, _| ((320, 224), (frame % 200) as u8));
+        (0..10).for_each(|_| made.run_frame(Buttons::NONE).unwrap());
+        assert_eq!(measure(&mut made, &PAIRS).unwrap(), None);
+        made.run_frame(Buttons::NONE).unwrap();
+        assert_eq!((made.frame, made.picture().rgb[0]), (11, 11));
     }
 
     #[test]

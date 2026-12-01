@@ -18,6 +18,7 @@ all = { level = "deny", priority = -1 }
 forge-disc = { path = "../forge-disc" }
 forge-menu = { path = "../forge-menu" }
 forge-state = { path = "../forge-state" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 log = "0.4.29"
 jpeg-encoder = "0.7"
 winit = "0.30.13"

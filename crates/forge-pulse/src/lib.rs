@@ -9,6 +9,8 @@
 //!
 //! The server is asked for the same format and buffers as `cpal`'s client asked it for.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::CString;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -181,8 +183,9 @@ pub struct Stream {
 
 impl Stream {
     /// Opens the default device for two channels of 16 bits. `period` is how many frames of sound
-    /// it is asked to take at once, and `fill` makes them.
-    pub fn open(rate: u32, period: u32, fill: impl Fill) -> Result<Self, String> {
+    /// it is asked to take at once, and `fill` makes them. Without one, the server decides, and
+    /// what it keeps can be up to seconds of sound.
+    pub fn open(rate: u32, period: Option<u32>, fill: impl Fill) -> Result<Self, String> {
         let path = pulseaudio::socket_path_from_env().ok_or("no server")?;
         let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
         let program = std::env::current_exe().ok();
@@ -195,9 +198,28 @@ impl Stream {
         path: &Path,
         name: &str,
         cookie: Vec<u8>,
-        (rate, period): (u32, u32),
+        (rate, period): (u32, Option<u32>),
         fill: impl Fill,
     ) -> Result<Self, String> {
+        let buffer_attr = match period {
+            // Two periods are kept there, and it asks for one at a time. With
+            // `adjust_latency`, the two are all the delay that there is up to the speaker.
+            Some(period) => {
+                let most = (protocol::MAX_MEMBLOCKQ_LENGTH / (2 * FRAME)) as u32;
+                if !(1..=most).contains(&period) {
+                    return Err(format!("{period} frames at once, and not 1 to {most}"));
+                }
+                let length = period * FRAME as u32;
+                protocol::stream::BufferAttr {
+                    max_length: 2 * length,
+                    target_length: 2 * length,
+                    minimum_request_length: length,
+                    ..Default::default()
+                }
+            }
+            None => Default::default(),
+        };
+
         // Neither connecting nor the first answers have a limit of their own. When there is none
         // in time, the thread is left behind, and closes the connection if it ever gets one.
         let (done, opened) = mpsc::channel();
@@ -210,7 +232,6 @@ impl Stream {
                 index: None,
                 name: Some(protocol::DEFAULT_SINK.to_owned()),
             }))?;
-        let length = period * FRAME as u32;
         let stream: protocol::CreatePlaybackStreamReply =
             server.ask(&Command::CreatePlaybackStream(protocol::PlaybackStreamParams {
                 sink_index: Some(sink.index),
@@ -223,17 +244,10 @@ impl Stream {
                     ChannelPosition::FrontLeft,
                     ChannelPosition::FrontRight,
                 ]),
-                // Two periods are kept there, and it asks for one at a time. With
-                // `adjust_latency`, the two are all the delay that there is up to the speaker.
-                buffer_attr: protocol::stream::BufferAttr {
-                    max_length: 2 * length,
-                    target_length: 2 * length,
-                    minimum_request_length: length,
-                    ..Default::default()
-                },
+                buffer_attr,
                 flags: protocol::stream::StreamFlags {
                     start_corked: true,
-                    adjust_latency: true,
+                    adjust_latency: period.is_some(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -491,7 +505,7 @@ mod tests {
     }
 
     fn open(path: &Path) -> Result<Stream, String> {
-        Stream::open_at(path, "test", vec![1, 2, 3], (48_000, 512), counting())
+        Stream::open_at(path, "test", vec![1, 2, 3], (48_000, Some(512)), counting())
     }
 
     fn cork(cork: bool) -> Command {
@@ -530,6 +544,34 @@ mod tests {
         // This waits for its thread, which waits for the server.
         drop(stream);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn without_a_period_the_server_decides_about_its_buffers() {
+        let folder = Folder::new("default");
+        let path = folder.0.join("native");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut peer, asked) = Peer::open(listener.accept().unwrap().0, 40_000);
+            let (asked, default) = (asked.buffer_attr, protocol::stream::BufferAttr::default());
+            assert_eq!(asked.max_length, default.max_length);
+            assert_eq!(asked.target_length, default.target_length);
+            assert_eq!(asked.minimum_request_length, default.minimum_request_length);
+            assert_eq!(peer.sound_and_command(1), (vec![40_000], cork(false)));
+        });
+        let stream =
+            Stream::open_at(&path, "test", vec![1, 2, 3], (48_000, None), counting()).unwrap();
+        server.join().unwrap();
+        drop(stream);
+    }
+
+    #[test]
+    fn a_period_that_no_server_can_have_is_refused() {
+        for period in [0, u32::MAX, u32::MAX / 8 + 1] {
+            let path = Path::new("/nowhere");
+            let open = Stream::open_at(path, "test", vec![], (48_000, Some(period)), counting());
+            assert!(open.err().unwrap().contains("frames at once"), "{period}");
+        }
     }
 
     #[test]

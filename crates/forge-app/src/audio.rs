@@ -1,4 +1,4 @@
-//! Sound through a PulseAudio server or PipeWire on Linux ([`crate::pulse`]), and through `cpal`
+//! Sound through a PulseAudio server or PipeWire on Linux (`forge-pulse`), and through `cpal`
 //! elsewhere and where there is no server. The game's samples go into a ring, and the device's
 //! callback takes them out. Neither side waits for the other.
 
@@ -98,7 +98,7 @@ impl Resampler {
 /// What takes the samples to the device.
 enum Output {
     #[cfg(target_os = "linux")]
-    Pulse(crate::pulse::Stream),
+    Pulse(forge_pulse::Stream),
     Cpal(cpal::Stream),
 }
 
@@ -146,7 +146,7 @@ impl Audio {
         #[cfg(target_os = "linux")]
         {
             let ring = Arc::new(Ring::new());
-            match crate::pulse::Stream::open(RATE, PERIOD, filler(2, ring.clone())) {
+            match forge_pulse::Stream::open(RATE, Some(PERIOD), filler(2, ring.clone())) {
                 Ok(stream) => return Ok(opened("PulseAudio", Output::Pulse(stream), ring, RATE)),
                 Err(e) => why.push(format!("PulseAudio: {e}")),
             }

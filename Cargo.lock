@@ -614,6 +614,7 @@ dependencies = [
  "cpal",
  "forge-disc",
  "forge-menu",
+ "forge-pulse",
  "forge-state",
  "gilrs",
  "glow",
@@ -622,7 +623,6 @@ dependencies = [
  "jiff",
  "jpeg-encoder",
  "log",
- "pulseaudio",
  "sha1",
  "winit",
  "zip",
@@ -667,6 +667,14 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
+
+[[package]]
+name = "forge-pulse"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "pulseaudio",
+]
 
 [[package]]
 name = "forge-state"

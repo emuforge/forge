@@ -4,7 +4,7 @@ description = "Compares a port with its base: memory, pictures, sound and speed,
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-license = "GPL-3.0-or-later"
+license = "MPL-2.0"
 repository = "https://github.com/emuforge/forge"
 publish = false
 

@@ -121,4 +121,17 @@ The repositories' own short workflows call them.
 - `unsafe` is used only in `forge-bench`'s `retro.rs`, for libretro's C interface,
   and in `forge-app`'s `video.rs`, for OpenGL.
 
-GPL-3.0-or-later (`COPYING`).
+## License
+
+**MPL-2.0** (`COPYING`), from the commit that says so here. Earlier commits are GPL-3.0-or-later, and stay
+that. It is copyleft for each file, so that a core under any license that allows it can use forge, and
+what is changed in forge's own files stays open. Emulators under the GPL can use it too: it has
+no "Incompatible With Secondary Licenses" notice.
+
+**No code in forge is known to be ported from another emulator,** and nothing under the GPL or LGPL can be put here.
+Some of it was first written for xbemu, nesemu or mdemu, as their own code and not from the projects that they
+are ported from: the encoding of savestates, the menu, and the app. The menu's font is in the public
+domain (`crates/forge-menu/src/font.rs`). Crates that forge uses keep their own licenses.
+
+Before code moves here from an emulator, find out where each part is from. What was ported stays with its
+emulator.

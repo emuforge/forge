@@ -4,6 +4,8 @@
 //!
 //! - `SUMMARY.md` has the contents: a heading starts a part, and a list of
 //!   links has the pages, in order. Every other `.md` file is in it once.
+//! - `overview.md` is not in the contents: it is the emulator's first page on
+//!   the site, which comes before its documentation.
 //! - A page starts with its one `#` heading. Headings have GitHub's
 //!   addresses, so that a link works there too.
 //! - A link to another file is relative. One to a file of the repository
@@ -31,10 +33,14 @@ const LARGEST: u64 = 1 << 20;
 /// The most files.
 const MOST: usize = 1000;
 
+/// The file of [`Book::overview`].
+const OVERVIEW: &str = "overview.md";
+
 /// Where documentation comes from, and where its pages are.
 #[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
-    /// The address of the first page. It ends with `/`.
+    /// The address of the first page. It ends with `/`. The emulator's own
+    /// page, with the overview, is the folder above it.
     pub base: &'a str,
     /// The repository on GitHub (`owner/name`).
     pub repository: &'a str,
@@ -49,6 +55,9 @@ pub struct Book {
     pub contents: Vec<Item>,
     /// Its pages, in the order of the contents.
     pub pages: Vec<Page>,
+    /// What the emulator's own page says. Its title is its heading, which its
+    /// HTML does not have, so that the site can put something between them.
+    pub overview: Option<Page>,
     /// The pictures its pages show, as paths in `docs`.
     pub pictures: BTreeSet<String>,
     /// The files outside `docs` that pages link to: the page's file, and the
@@ -111,7 +120,8 @@ impl Book {
         walk(docs, "", &mut files, &mut book.problems);
         let summary =
             files.remove("SUMMARY.md").flatten().ok_or("docs/SUMMARY.md cannot be read")?;
-        let texts = book.read_contents(&summary, &files);
+        let overview = files.remove(OVERVIEW).flatten();
+        let mut texts = book.read_contents(&summary, &files);
         if book.pages.is_empty() {
             return Err("docs/SUMMARY.md has no page that can be read".into());
         }
@@ -119,6 +129,21 @@ impl Book {
             if !book.pages.iter().any(|p| p.file == *file) {
                 book.problems.push(format!("docs/{file}: it is not in SUMMARY.md"));
             }
+        }
+        // It is written as the last page, so that links work to and from it.
+        if let Some(text) = &overview {
+            book.pages.push(Page {
+                file: OVERVIEW.into(),
+                path: "../".into(),
+                title: String::new(),
+                html: String::new(),
+                sections: Vec::new(),
+            });
+            texts.push(text);
+        } else {
+            book.problems.push(format!(
+                "docs/{OVERVIEW}: it cannot be read, and the emulator's page on the site needs it"
+            ));
         }
         // Every page's headings are known before the first link is followed.
         let known: BTreeMap<String, Known> = book
@@ -135,6 +160,9 @@ impl Book {
             let mut writer = Writer { source, files: &files, known: &known, book: &mut book, n };
             let html = writer.write(text);
             book.pages[n].html = html;
+        }
+        if overview.is_some() {
+            book.overview = book.pages.pop().map(Page::without_heading);
         }
         Ok(book)
     }
@@ -172,6 +200,12 @@ impl Book {
                 Event::End(TagEnd::Link) => {
                     let Some(file) = link.take() else { continue };
                     first = false;
+                    if file == OVERVIEW {
+                        self.problems.push(format!(
+                            "docs/SUMMARY.md: {OVERVIEW} is the emulator's page, and not in the contents"
+                        ));
+                        continue;
+                    }
                     let path = address(&file);
                     let text = files.get(&file).filter(|_| file.ends_with(".md"));
                     let Some(Some(text)) = text else {
@@ -206,6 +240,20 @@ impl Book {
             self.problems.push("docs/SUMMARY.md: the first page has to be README.md".into());
         }
         texts
+    }
+}
+
+impl Page {
+    /// This, with its first heading as its title and not in its HTML. One
+    /// that does not start with a heading, which is a problem, has no title.
+    fn without_heading(mut self) -> Self {
+        if let Some((_, rest)) =
+            self.html.split_once("</h1>").filter(|(start, _)| start.starts_with("<h1"))
+        {
+            self.html = rest.trim_start().to_owned();
+            self.title = self.sections.first().map_or_else(String::new, |s| s.title.clone());
+        }
+        self
     }
 }
 
@@ -541,7 +589,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// A folder of its own for each test, which goes when the test ends.
+    /// A folder of its own for each test, which goes when the test ends. It
+    /// has an overview unless a test has its own.
     struct Docs(PathBuf);
 
     impl Docs {
@@ -549,7 +598,7 @@ mod tests {
             let dir =
                 std::env::temp_dir().join(format!("forge-docs-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
-            for (file, text) in files {
+            for (file, text) in [(OVERVIEW, "# Emu")].iter().chain(files) {
                 let path = dir.join(file);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, text).unwrap();
@@ -607,6 +656,54 @@ mod tests {
             pages,
             [("", "emu"), ("hw/cpu/", "The CPU"), ("hw/timing/", "Timing"), ("last/", "Last")]
         );
+    }
+
+    #[test]
+    fn the_overview_is_a_page_of_its_own_before_the_documentation() {
+        let docs = Docs::new(
+            "overview",
+            &[
+                ("SUMMARY.md", "[emu](README.md)"),
+                ("README.md", "# emu\n\n[a](overview.md) [b](overview.md#whose-work-it-is)"),
+                (
+                    OVERVIEW,
+                    "<!-- c -->\n\n# The `A` & <b>\n\nWords.\n\n## Whose work it is\n\n[c](README.md#emu) [d](../ATTRIBUTION.md)",
+                ),
+            ],
+        );
+        let book = docs.load();
+        assert_eq!(
+            book.problems,
+            ["docs/overview.md: <b>: HTML is shown as text; put it in `backticks`"]
+        );
+        assert_eq!((book.pages.len(), book.contents.len()), (1, 1));
+        for to in ["/emulators/emu/docs/../", "/emulators/emu/docs/../#whose-work-it-is"] {
+            assert!(book.pages[0].html.contains(&format!("href=\"{to}\"")), "{to}");
+        }
+        let overview = book.overview.unwrap();
+        assert_eq!(overview.title, "The A & ");
+        assert!(overview.html.starts_with("<p>Words.</p>"), "{}", overview.html);
+        assert!(overview.html.contains("<h2 id=\"whose-work-it-is\">"));
+        for to in ["/emulators/emu/docs/#emu", "https://github.com/o/emu/blob/c0/ATTRIBUTION.md"] {
+            assert!(overview.html.contains(&format!("href=\"{to}\"")), "{to}");
+        }
+    }
+
+    #[test]
+    fn an_emulator_has_an_overview_that_starts_with_a_heading_and_is_not_in_the_contents() {
+        let summary = ("SUMMARY.md", "[emu](README.md)\n- [Overview](overview.md)");
+        let docs = Docs::new("listed", &[summary, ("README.md", "# emu"), (OVERVIEW, "Words.")]);
+        let book = docs.load();
+        assert_eq!(book.problems.len(), 2, "{:?}", book.problems);
+        let overview = book.overview.unwrap();
+        assert_eq!((&*overview.title, &*overview.html), ("", "<p>Words.</p>\n"));
+
+        let docs =
+            Docs::new("missing", &[("SUMMARY.md", "[emu](README.md)"), ("README.md", "# emu")]);
+        fs::remove_file(docs.0.join(OVERVIEW)).unwrap();
+        let book = docs.load();
+        assert_eq!((book.problems.len(), book.pages.len()), (1, 1), "{:?}", book.problems);
+        assert!(book.overview.is_none());
     }
 
     #[test]

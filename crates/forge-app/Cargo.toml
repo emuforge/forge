@@ -30,6 +30,7 @@ cpal = "0.18.2"
 sha1 = "0.10"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
-# PipeWire and PulseAudio are reached by cpal's own client, without a system library.
+# MIT. Its messages for PipeWire and PulseAudio, without a system library (src/pulse.rs). cpal's
+# own feature for them stays off.
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
+pulseaudio = "0.3.2"

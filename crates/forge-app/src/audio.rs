@@ -1,5 +1,6 @@
-//! Sound through `cpal`. The game's samples go into a ring, and the device's callback takes them
-//! out. Neither side waits for the other.
+//! Sound through a PulseAudio server or PipeWire on Linux ([`crate::pulse`]), and through `cpal`
+//! elsewhere and where there is no server. The game's samples go into a ring, and the device's
+//! callback takes them out. Neither side waits for the other.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -94,9 +95,16 @@ impl Resampler {
     }
 }
 
+/// What takes the samples to the device.
+enum Output {
+    #[cfg(target_os = "linux")]
+    Pulse(crate::pulse::Stream),
+    Cpal(cpal::Stream),
+}
+
 /// An open sound device. It closes when this is dropped.
 pub struct Audio {
-    stream: cpal::Stream,
+    output: Output,
     ring: Arc<Ring>,
     /// The rate of the game's sound, and the device's.
     from: f64,
@@ -122,25 +130,36 @@ impl Audio {
     }
 
     fn open_any(from: f64, volume: u8, stereo: bool) -> Result<Self, String> {
+        let opened = |name: &str, output: Output, ring: Arc<Ring>, rate: u32| {
+            log::info!(target: "audio", "{name}, {rate} Hz");
+            Self {
+                output,
+                ring,
+                from,
+                rate: f64::from(rate),
+                resampler: Resampler { last: [0.0; 2], at: 0.0 },
+                volume: f64::from(volume) / 100.0,
+                stereo,
+            }
+        };
+        let mut why = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            let ring = Arc::new(Ring::new());
+            match crate::pulse::Stream::open(RATE, PERIOD, filler(2, ring.clone())) {
+                Ok(stream) => return Ok(opened("PulseAudio", Output::Pulse(stream), ring, RATE)),
+                Err(e) => why.push(format!("PulseAudio: {e}")),
+            }
+        }
         let first = cpal::default_host();
         let id = first.id();
         let others = cpal::available_hosts().into_iter().filter(|other| *other != id);
-        let mut why = Vec::new();
         for host in std::iter::once(first).chain(others.filter_map(|h| cpal::host_from_id(h).ok()))
         {
             let ring = Arc::new(Ring::new());
             match open_on(&host, &ring) {
                 Ok((stream, rate)) => {
-                    log::info!(target: "audio", "{}, {rate} Hz", host.id().name());
-                    return Ok(Self {
-                        stream,
-                        ring,
-                        from,
-                        rate: f64::from(rate),
-                        resampler: Resampler { last: [0.0; 2], at: 0.0 },
-                        volume: f64::from(volume) / 100.0,
-                        stereo,
-                    });
+                    return Ok(opened(host.id().name(), Output::Cpal(stream), ring, rate));
                 }
                 Err(e) => why.push(format!("{}: {e}", host.id().name())),
             }
@@ -172,7 +191,12 @@ impl Audio {
     /// Stops or goes on, so that a paused game does not keep the device busy.
     pub fn pause(&self, paused: bool) {
         // A device that cannot pause plays silence.
-        let _ = if paused { self.stream.pause() } else { self.stream.play() };
+        match &self.output {
+            #[cfg(target_os = "linux")]
+            Output::Pulse(stream) => drop(stream.pause(paused)),
+            Output::Cpal(stream) if paused => drop(stream.pause()),
+            Output::Cpal(stream) => drop(stream.play()),
+        }
     }
 
     /// How many times the device did not get enough.
@@ -234,29 +258,37 @@ fn spread<T: SizedSample + FromSample<i16>>([left, right]: Sample, channels: &mu
     }
 }
 
+/// Makes what fills the device's buffers from the ring, with silence where there is too little.
+fn filler<T: SizedSample + FromSample<i16>>(
+    channels: usize,
+    ring: Arc<Ring>,
+) -> impl FnMut(&mut [T]) + Send + 'static {
+    let mut started = false;
+    move |out| {
+        let period = out.len() / channels;
+        ring.period.store(period, Relaxed);
+        // It starts, and starts again, only when there is enough to go on.
+        started = started && ring.len() >= period || ring.len() >= period + READY / 2;
+        for frame in out.chunks_mut(channels) {
+            let sample = if started { ring.take() } else { None };
+            spread(sample.unwrap_or_default(), frame);
+        }
+        if started && ring.len() == 0 {
+            started = false;
+            ring.short.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 fn build<T: SizedSample + FromSample<i16>>(
     device: &cpal::Device,
     config: StreamConfig,
     ring: Arc<Ring>,
 ) -> Result<cpal::Stream, cpal::Error> {
-    let channels = usize::from(config.channels);
-    let mut started = false;
+    let mut fill = filler(config.channels.into(), ring);
     device.build_output_stream(
         config,
-        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let period = out.len() / channels;
-            ring.period.store(period, Relaxed);
-            // It starts, and starts again, only when there is enough to go on.
-            started = started && ring.len() >= period || ring.len() >= period + READY / 2;
-            for frame in out.chunks_mut(channels) {
-                let sample = if started { ring.take() } else { None };
-                spread(sample.unwrap_or_default(), frame);
-            }
-            if started && ring.len() == 0 {
-                started = false;
-                ring.short.fetch_add(1, Relaxed);
-            }
-        },
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| fill(out),
         |e| log::warn!(target: "audio", "{e}"),
         None,
     )

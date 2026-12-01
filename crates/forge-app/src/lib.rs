@@ -11,6 +11,8 @@ pub mod clock;
 pub mod files;
 pub mod logger;
 pub mod overlay;
+#[cfg(target_os = "linux")]
+mod pulse;
 pub mod slots;
 pub mod standalone;
 pub mod video;

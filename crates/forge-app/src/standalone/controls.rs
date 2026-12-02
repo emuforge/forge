@@ -148,6 +148,8 @@ pub struct Controls {
     keys: Vec<Vec<KeyCode>>,
     /// Whether the left stick is the D-pad too, as no axis is on it.
     stick_is_dpad: bool,
+    /// Which of [`STICK_AXES`] something reads. The others are not read.
+    read: [bool; 4],
 }
 
 impl Controls {
@@ -179,7 +181,30 @@ impl Controls {
             keys
         };
         let (pad, keys) = (names.iter().map(pad).collect(), names.iter().enumerate().map(keys));
-        Self { buttons, axes, emulator, pad, keys: keys.collect(), stick_is_dpad }
+        let mut controls = Self {
+            buttons,
+            axes,
+            emulator,
+            pad,
+            keys: keys.collect(),
+            stick_is_dpad,
+            read: [false; 4],
+        };
+        controls.find_read();
+        controls
+    }
+
+    /// Finds which sticks are read: the left one where it is the console's D-pad, and those that
+    /// a control is on. The other stick of a gamepad is never asked for.
+    fn find_read(&mut self) {
+        let on = |axis: PadAxis| {
+            self.pad.iter().flatten().any(|source| matches!(source, S(a, _) if *a == axis))
+        };
+        let read = STICK_AXES.map(on);
+        let dpad = self.buttons.iter().any(|button| DIRECTIONS.contains(&button.pad));
+        let left = self.stick_is_dpad && dpad || read[0] || read[1];
+        let right = read[2] || read[3];
+        self.read = [left, left, right, right];
     }
 
     /// The name of a control.
@@ -212,7 +237,10 @@ impl Controls {
             let control = control.ok_or(wrong("the console does not have that button"))?;
             let values = values.split_whitespace();
             match kind {
-                "pad" => self.pad[control] = find(&PAD, values).map_err(|v| wrong(&v))?,
+                "pad" => {
+                    self.pad[control] = find(&PAD, values).map_err(|v| wrong(&v))?;
+                    self.find_read();
+                }
                 "key" => self.keys[control] = find(KEYS, values).map_err(|v| wrong(&v))?,
                 _ => return Err(wrong("pad or key comes first")),
             }
@@ -272,7 +300,9 @@ impl Controls {
     /// Makes a gamepad's button or a stick's direction this control, if it can be chosen.
     pub fn set_pad(&mut self, control: usize, to: Source) -> bool {
         let known = to != B(PadButton::Unknown) && PAD.iter().any(|(_, b)| *b == to);
-        known && replace(&mut self.pad, control, to)
+        let changed = known && replace(&mut self.pad, control, to);
+        self.find_read();
+        changed
     }
 
     /// Makes a key this control, if it can be chosen.
@@ -298,7 +328,12 @@ impl Controls {
 
     /// What a gamepad gives.
     pub fn gamepad(&self, pad: &Gamepad<'_>) -> Input {
-        let sticks = STICK_AXES.map(|axis| pad.value(axis));
+        let mut sticks = [0.0; 4];
+        for ((stick, axis), read) in sticks.iter_mut().zip(STICK_AXES).zip(self.read) {
+            if read {
+                *stick = pad.value(axis);
+            }
+        }
         self.held(|b| pad.is_pressed(b), sticks)
     }
 
@@ -556,6 +591,20 @@ key right = ArrowRight KeyD
             assert!(controls().read(text).unwrap_err().starts_with("line 2"), "{text}");
         }
         assert!(controls().read("\n\npad stick_up = left_up").unwrap_err().starts_with("line 3"));
+    }
+
+    #[test]
+    fn only_the_sticks_that_something_is_on_are_read() {
+        assert_eq!(controls().read, [true, true, false, false], "the left one is the D-pad");
+        assert_eq!(stick().read, [true; 4]);
+        static PLAIN: [Button; 1] = [Button { name: "a", pad: "south" }];
+        static RIGHT: [Axis; 1] = [Axis { names: ["l", "r"], pad: "right_x", keys: 1 }];
+        let mut right = Controls::new("right", &PLAIN, &RIGHT);
+        assert_eq!(right.read, [false, false, true, true]);
+        assert!(right.set_pad(0, S(PadAxis::LeftStickY, true)));
+        assert_eq!(right.read, [true; 4]);
+        let read = Controls::new("right", &PLAIN, &RIGHT).read("pad a = left_down").unwrap();
+        assert_eq!(read.read, [true; 4]);
     }
 
     #[test]

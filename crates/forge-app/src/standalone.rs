@@ -428,6 +428,8 @@ struct App {
     menu: Menu,
     navigator: Navigator,
     navigated: Instant,
+    /// When the menu was last told how much time passed.
+    ticked: Instant,
     /// What gamepads held for the menu, when it was last looked at.
     nav: u8,
     clicks: Clicks,
@@ -749,6 +751,7 @@ impl App {
         self.show_slots();
         self.menu.set_fps(self.rate.fps);
         self.menu.open();
+        self.ticked = Instant::now();
         self.keep_saves();
         self.rumble.stop();
         if let Some(audio) = &self.audio {
@@ -1168,6 +1171,9 @@ impl ApplicationHandler for App {
             let frame = Duration::from_secs_f64(1.0 / self.console.frame_rate());
             self.poll_gamepads();
             if self.menu.is_open() || self.stopped.is_some() {
+                // A text that does not fit scrolls.
+                self.menu.tick(now.saturating_duration_since(self.ticked));
+                self.ticked = now;
                 self.refresh();
                 let gamepad = self.players.iter().any(Option::is_some);
                 self.next = now + if gamepad { frame } else { NO_GAMEPAD };
@@ -1273,6 +1279,7 @@ fn open(
         menu,
         navigator: Navigator::default(),
         navigated: now,
+        ticked: now,
         nav: 0,
         clicks: Clicks::default(),
         keys: Vec::new(),

@@ -64,6 +64,22 @@ const PIC_H: i32 = PIC_W * 3 / 4;
 /// The columns of the controls, for gamepads and for the keyboard.
 const COLUMNS: [i32; 2] = [88, 200];
 const COLUMN_W: i32 = 104;
+/// How many letters a control's name has, and what it is.
+const NAME_ROOM: usize = 8;
+const CELL_ROOM: usize = 12;
+/// How many letters a row has from its left to where values end, and to its right.
+const ROW_ROOM: usize = ((VALUE_RIGHT - LEFT) / GLYPH_W) as usize;
+const WHOLE_ROOM: usize = ((RIGHT - LEFT) / GLYPH_W) as usize;
+/// Between a label and its value: room for `<` and two more.
+const GAP: usize = 4;
+/// What the `*` after a label takes.
+const STAR: usize = 2;
+/// The fewest letters that a label keeps beside a value that is too long.
+const LABEL_LEAST: usize = 12;
+/// The most letters of information.
+const INFO_ROOM: usize = 16;
+/// The most letters of what a status line is.
+const STATUS_LABEL: usize = 6;
 
 const _: () = assert!(FOOTER_Y + GLYPH_H <= PANEL_Y + PANEL_H - 2);
 const _: () = assert!(PIC_Y + SLOTS as i32 * TALL_ROW_H <= LEGEND_Y);
@@ -158,9 +174,47 @@ impl Menu {
         }
     }
 
+    /// A row's label and value (if it has one), and the letters that each of them has.
+    fn row_text(&self, i: usize) -> (&'static str, Option<(usize, usize)>, bool) {
+        let (label, row) = self.items[i];
+        match row {
+            Row::Setting(setting, values) => {
+                let star = self.restarts.contains(&setting);
+                (label, Some((values.shown_len(self.values[setting]), WHOLE_ROOM)), star)
+            }
+            Row::Info(info) => {
+                let value = self.info.get(info).map_or(0, |value| value.chars().count()).max(1);
+                (label, Some((value, INFO_ROOM)), false)
+            }
+            _ => (label, None, false),
+        }
+    }
+
+    /// How far the chosen row's text can scroll: 0 when all of it fits.
+    pub(crate) fn scroll_end(&self) -> usize {
+        match self.page {
+            Some(Page::Main) => {
+                let (label, value, star) = self.row_text(self.selected);
+                let label = label.chars().count();
+                let (label_room, value_room) = rooms(label, value, star);
+                let value = value.map_or(0, |(value, _)| last_at(value, value_room));
+                last_at(label, label_room).max(value)
+            }
+            Some(Page::Controls(row, column, waits)) => {
+                self.controls.get(row).map_or(0, |control| {
+                    let cell = if waits { 0 } else { control.is[column].chars().count() };
+                    last_at(control.name.chars().count(), NAME_ROOM).max(last_at(cell, CELL_ROOM))
+                })
+            }
+            _ => 0,
+        }
+    }
+
     fn render_main(&self, p: &mut Painter<'_, '_>, hints: &str) {
-        p.page(&self.title, hints, FAINT);
-        p.text_right(RIGHT, TITLE_Y, &format!("{} fps", self.fps), FAINT);
+        let fps = format!("{} fps", self.fps);
+        let title_room = WHOLE_ROOM.saturating_sub(fps.chars().count() + 2);
+        p.page(&fit(&self.title, title_room), hints, FAINT);
+        p.text_right(RIGHT, TITLE_Y, &fps, FAINT);
         let mut restarts = false;
         // As many as there is room for, around the one that is chosen.
         let first = (self.selected + 1).saturating_sub(MOST_ROWS);
@@ -176,15 +230,20 @@ impl Menu {
                 p.rect(PANEL_X + 4, y, PANEL_W - 8, ROW_H, CHOSEN);
             }
             let y = y + 1;
-            p.text(LEFT, y, label, ink);
+            let at = if chosen { self.scroll.at } else { 0 };
+            let (_, value, star) = self.row_text(i);
+            let (label_room, value_room) = rooms(label.chars().count(), value, star);
+            let label = seen(label, label_room, at);
+            p.text(LEFT, y, &label, ink);
             match row {
                 Row::Setting(setting, values) => {
-                    if self.restarts.contains(&setting) {
+                    if star {
                         restarts = true;
-                        p.text(LEFT + text_width(label, 1) + GLYPH_W / 2, y, "*", NOTE);
+                        p.text(LEFT + text_width(&label, 1) + GLYPH_W / 2, y, "*", NOTE);
                     }
                     let value = self.values[setting];
-                    let left = p.text_right(VALUE_RIGHT, y, &values.show(value), ink);
+                    let shown = seen(&values.show(value), value_room, at);
+                    let left = p.text_right(VALUE_RIGHT, y, &shown, ink);
                     if chosen && values.step(value, false, false) != value {
                         p.text(left - 2 * GLYPH_W, y, "<", ink);
                     }
@@ -194,7 +253,8 @@ impl Menu {
                 }
                 Row::Info(info) => {
                     let value = self.info.get(info).map_or("", String::as_str);
-                    p.text_right(VALUE_RIGHT, y, &or_dash(value, 16), ink);
+                    let value = if value.is_empty() { "-" } else { value };
+                    p.text_right(VALUE_RIGHT, y, &seen(value, value_room, at), ink);
                 }
                 _ => {}
             }
@@ -210,7 +270,7 @@ impl Menu {
         p.rect(LEFT, STATUS_Y - 4, RIGHT - LEFT, 1, RULE);
         let room = ((RIGHT - STATUS_X) / GLYPH_W) as usize;
         for (y, (label, value)) in [STATUS_Y, STATUS_Y + 10].into_iter().zip(&self.status) {
-            p.text(LEFT, y, label, FAINT);
+            p.text(LEFT, y, &fit(label, STATUS_LABEL), FAINT);
             p.text(STATUS_X, y, &or_dash(value, room), TEXT);
         }
     }
@@ -281,12 +341,13 @@ impl Menu {
                 p.text(LEFT, y + 2, "Back to the defaults", ink);
                 continue;
             };
-            p.text(LEFT, y + 2, &fit(&control.name, 8), TEXT);
+            let at = if i == row { self.scroll.at } else { 0 };
+            p.text(LEFT, y + 2, &seen(&control.name, NAME_ROOM, at), TEXT);
             for (c, x) in COLUMNS.into_iter().enumerate() {
                 let chosen = (i, c) == (row, column);
                 let ink = choose(p, x, y, COLUMN_W, chosen);
                 let is = if chosen && waits { "..." } else { &control.is[c] };
-                p.text(x + 4, y + 2, &fit(is, 12), ink);
+                p.text(x + 4, y + 2, &seen(is, CELL_ROOM, if chosen { at } else { 0 }), ink);
             }
         }
     }
@@ -335,16 +396,51 @@ fn or_dash(text: &str, room: usize) -> String {
 
 /// Text cut to this many letters, with two dots at its end if it was cut.
 fn fit(text: &str, room: usize) -> String {
-    if text.chars().count() <= room {
+    seen(text, room, 0)
+}
+
+/// How many letters a row's label and value have, when the label has this many, the value
+/// (if there is one) that many and at most so many, and whether a `*` comes after the label.
+/// When both fit, they are as long as they are. When not, the label keeps at least
+/// [`LABEL_LEAST`] and the value has the rest. Nothing is ever drawn over the other.
+fn rooms(label: usize, value: Option<(usize, usize)>, star: bool) -> (usize, usize) {
+    let Some((value, most)) = value else { return (label.min(WHOLE_ROOM), 0) };
+    let free = ROW_ROOM - GAP - if star { STAR } else { 0 };
+    if label + value.min(most) <= free {
+        return (label, most);
+    }
+    let label = label.min(LABEL_LEAST.max(free.saturating_sub(value.min(most))));
+    (label, (free - label).min(most))
+}
+
+/// The last letter that a text of `count` letters can scroll to in `room`: 0 when it fits.
+fn last_at(count: usize, room: usize) -> usize {
+    if count <= room || room < 5 { 0 } else { count - (room - 2) }
+}
+
+/// What is seen of a text in `room` letters when it has scrolled by `at`: all of it, when it
+/// fits, or else a part, with `..` before it and after it where more is.
+fn seen(text: &str, room: usize, at: usize) -> String {
+    let count = text.chars().count();
+    if count <= room {
         return text.to_owned();
     }
-    text.chars().take(room.saturating_sub(2)).chain("..".chars()).collect()
+    let at = at.min(last_at(count, room));
+    if at == 0 {
+        let cut = text.chars().take(room.saturating_sub(2)).chain("..".chars());
+        return cut.take(room).collect();
+    }
+    let rest = text.chars().skip(at);
+    if count - at <= room - 2 {
+        return "..".chars().chain(rest).collect();
+    }
+    "..".chars().chain(rest.take(room - 4)).chain("..".chars()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Control, Item, Outcome, Press, Slot, Values};
+    use crate::{Control, Item, Outcome, PAUSE, Press, STEP, Slot, Values};
 
     /// xbemu's rows.
     const XBEMU: [Item; 16] = [
@@ -473,6 +569,199 @@ mod tests {
                 assert_eq!(menu.press(Press::Right), Outcome::Changed(count - 1, 1));
             }
         }
+    }
+
+    /// Which of the grid's columns have dots of these colours, in these of its lines.
+    fn inked(
+        pixels: &[u8],
+        size: (u32, u32),
+        lines: std::ops::Range<i32>,
+        inks: &[Color],
+    ) -> Vec<bool> {
+        let (scale, x0, y0) = placement(size.0, size.1);
+        let at = |x: i32, y: i32| {
+            let (x, y) = (x0 + x * scale, y0 + y * scale);
+            let i = (y as usize * size.0 as usize + x as usize) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        (0..W).map(|x| lines.clone().any(|y| inks.contains(&at(x, y)))).collect()
+    }
+
+    /// Where text is in columns of the grid: from the first to after the last column of each
+    /// part, with parts that are less than two letters apart taken as one.
+    fn parts(inked: &[bool]) -> Vec<(i32, i32)> {
+        let mut parts: Vec<(i32, i32)> = Vec::new();
+        for x in (0..W).filter(|&x| inked[x as usize]) {
+            match parts.last_mut() {
+                Some((_, end)) if x - *end < 2 * GLYPH_W => *end = x + 1,
+                _ => parts.push((x, x + 1)),
+            }
+        }
+        parts
+    }
+
+    const LONG: &str = "Sixty letters of a label that never fits beside what it is.";
+    const WORD: &str = "Abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX";
+    const UNICODE: &str = "Région™ with letters that the font does not have: ™ é ü ß ✓";
+    const GPUS: [&str; 3] = [WORD, "Intel(R) Arc(tm) A750 Graphics (DG2)", UNICODE];
+
+    fn long_menu() -> Menu {
+        let items: [Item; 8] = [
+            ("Resume", Row::Resume),
+            (LONG, Row::Setting(0, Values::Choice(&GPUS))),
+            ("GPU", Row::Setting(1, Values::Choice(&GPUS))),
+            (UNICODE, Row::Setting(2, Values::Choice(&GPUS))),
+            ("Volume", Row::Setting(3, Values::Range(0, 100, 5, "%"))),
+            (LONG, Row::Info(0)),
+            ("Controls", Row::Controls),
+            (WORD, Row::Ask(0, "Quit?")),
+        ];
+        let mut menu = Menu::new(LONG, &items, &[0, 1, 2, 100]);
+        menu.set_restarts(&[0, 1]);
+        menu.set_info(vec![UNICODE.into()]);
+        menu.set_status([("Status", WORD.into()), ("Longer label", LONG.into())]);
+        menu.set_fps(60);
+        let control =
+            |name: &str, is: [&str; 2]| Control { name: name.into(), is: is.map(Into::into) };
+        menu.set_controls(vec![
+            control(LONG, [WORD, UNICODE]),
+            control("Stick right", ["left_right right_right", "KeyD ArrowRight"]),
+            control("A", ["south", "KeyZ"]),
+        ]);
+        menu.open();
+        menu
+    }
+
+    /// Checks by the picture that each text is in its own place, at each step of scrolling, or
+    /// with `every` false at the first, the second and the last.
+    fn check_places(menu: &mut Menu, size: (u32, u32), every: bool, what: &str) {
+        let inks = [TEXT, CHOSEN_TEXT, FAINT, NOTE, TITLE];
+        let mut steps = 0;
+        loop {
+            let pixels = draw(menu, size.0, size.1);
+            let at = menu.scroll.at;
+            let inked = |top: i32, inks: &[Color]| inked(&pixels, size, top..top + GLYPH_H, inks);
+            match menu.page {
+                Some(Page::Main) => {
+                    let title = parts(&inked(TITLE_Y, &inks));
+                    assert_eq!(title.len(), 2, "{what} at {at}: the title and the frame rate");
+                    for (row, (_, kind)) in menu.items.iter().enumerate() {
+                        let row_parts = parts(&inked(ROWS_Y + row as i32 * ROW_H + 1, &inks));
+                        let has_value = matches!(kind, Row::Setting(..) | Row::Info(_));
+                        let expected = if has_value { 2 } else { 1 };
+                        assert_eq!(row_parts.len(), expected, "{what} at {at}: row {row}");
+                        assert!(row_parts[0].0 >= LEFT && row_parts[expected - 1].1 <= RIGHT);
+                    }
+                    for line in [STATUS_Y, STATUS_Y + 10] {
+                        let status = inked(line, &inks);
+                        let label = (LEFT..STATUS_X - GLYPH_W / 2).any(|x| status[x as usize]);
+                        let between =
+                            (STATUS_X - GLYPH_W / 2..STATUS_X).any(|x| status[x as usize]);
+                        assert!(label && !between, "{what}: status {line}");
+                        assert!((RIGHT..W).all(|x| !status[x as usize]), "{what}: status {line}");
+                    }
+                }
+                Some(Page::Controls(..)) => {
+                    let places = [
+                        LEFT..LEFT + NAME_ROOM as i32 * GLYPH_W,
+                        COLUMNS[0] + 4..COLUMNS[0] + 4 + CELL_ROOM as i32 * GLYPH_W,
+                        COLUMNS[1] + 4..COLUMNS[1] + 4 + CELL_ROOM as i32 * GLYPH_W,
+                    ];
+                    for row in 0..menu.controls.len() {
+                        let line =
+                            inked(ROWS_Y + (row as i32 + 1) * TALL_ROW_H + 2, &[TEXT, CHOSEN_TEXT]);
+                        for x in (0..W).filter(|&x| line[x as usize]) {
+                            assert!(
+                                places.iter().any(|place| place.contains(&x)),
+                                "{what}: {row} {x}"
+                            );
+                        }
+                        assert!(places.iter().all(|place| place.clone().any(|x| line[x as usize])));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            // From the first letter to the last, and back to the first
+            steps += 1;
+            if menu.scroll_end() == 0 || steps > 1 && menu.scroll.at == 0 {
+                break;
+            }
+            if every || steps != 2 {
+                while !menu.tick(STEP) {}
+            } else {
+                // To the end
+                while menu.scroll.at < menu.scroll_end() {
+                    while !menu.tick(STEP) {}
+                }
+            }
+            assert!(steps < 100, "{what}: it comes back to the start");
+        }
+    }
+
+    #[test]
+    fn long_text_is_cut_and_scrolls_and_is_never_drawn_over_another() {
+        // The largest is only drawn a few times, as it is large.
+        for (size, every) in [((WIDTH, HEIGHT), true), ((WIDTH * 8, HEIGHT * 8), false)] {
+            let mut menu = long_menu();
+            for row in 0..menu.items.len() {
+                check_places(&mut menu, size, every, &format!("{size:?} row {row}"));
+                menu.press(Press::Down);
+            }
+            menu.selected = 6;
+            menu.press(Press::Select);
+            for column in [0, 1, 0] {
+                for row in 0..3 {
+                    let what = format!("{size:?} control {row} {column}");
+                    check_places(&mut menu, size, every, &what);
+                    menu.press(Press::Down);
+                }
+                menu.press(Press::Down);
+                menu.press(if column == 0 { Press::Right } else { Press::Left });
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_cut_shows_where_more_is_and_scrolls_to_its_end() {
+        assert_eq!(seen("Intel", 5, 3), "Intel");
+        assert_eq!(seen("abcdefghij", 6, 0), "abcd..");
+        assert_eq!(seen("abcdefghij", 6, 2), "..cd..");
+        assert_eq!(last_at(10, 6), 6);
+        assert_eq!(seen("abcdefghij", 6, 6), "..ghij");
+        assert_eq!(seen("abcdefghij", 6, 60), "..ghij", "never past the end");
+        assert_eq!(seen("™™™™™™™", 6, 0), "™™™™..", "a letter is a letter");
+        assert!((0..60).all(|at| seen(WORD, 13, at).chars().count() == 13));
+        assert_eq!(fit("ab", 1), ".", "never longer than its room");
+    }
+
+    #[test]
+    fn a_label_and_its_value_share_the_row_and_what_fits_keeps_its_place() {
+        let free = ROW_ROOM - GAP;
+        assert_eq!(rooms(6, Some((3, WHOLE_ROOM)), false), (6, WHOLE_ROOM));
+        assert_eq!(rooms(6, Some((36, WHOLE_ROOM)), false), (6, free - 6));
+        assert_eq!(
+            rooms(60, Some((60, WHOLE_ROOM)), true),
+            (LABEL_LEAST, free - STAR - LABEL_LEAST)
+        );
+        assert_eq!(rooms(60, Some((2, WHOLE_ROOM)), false), (free - 2, 2));
+        assert_eq!(rooms(60, Some((60, INFO_ROOM)), false), (free - INFO_ROOM, INFO_ROOM));
+        assert_eq!(rooms(60, None, false), (WHOLE_ROOM, 0));
+    }
+
+    #[test]
+    fn only_what_does_not_fit_scrolls_after_a_pause_and_another_row_starts_again() {
+        let mut menu = xbemu();
+        assert!(!menu.tick(PAUSE * 10), "all of xbemu's rows fit");
+        let mut menu = long_menu();
+        menu.press(Press::Down);
+        assert!(!menu.tick(PAUSE - STEP) && menu.tick(STEP), "it waits first");
+        assert!(menu.take_dirty());
+        assert!(!menu.tick(STEP / 2) && menu.tick(STEP / 2));
+        assert_eq!(menu.scroll.at, 2);
+        menu.press(Press::Down);
+        assert!(!menu.tick(STEP) && menu.scroll.at == 0, "another row");
+        menu.press(Press::Right);
+        assert!(!menu.tick(STEP) && menu.scroll.at == 0, "another value");
     }
 
     #[test]

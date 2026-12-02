@@ -673,3 +673,30 @@ fn a_console_with_many_settings_has_a_menu() {
     }
     assert!(app.menu.is_open());
 }
+
+#[test]
+fn the_menu_scrolls_a_long_value_without_allocating() {
+    static LONG: [Setting; 1] = [Setting {
+        name: "gpu",
+        label: "GPU",
+        values: Values::Choice(&["Auto", "Intel(R) Arc(tm) A750 Graphics (DG2) of a long name"]),
+        default: 1,
+        at_reset: true,
+    }];
+    static LONG_EMULATOR: Emulator = Emulator { settings: &LONG, ..EMULATOR };
+    let folder = folder("scroll");
+    std::fs::write(folder.join("game.bin"), "plain").unwrap();
+    let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
+    let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
+    let mut app = open(&LONG_EMULATOR, None, options, false).unwrap();
+    app.toggle_menu();
+    // Resume, the five settings that every app has, and then the GPU
+    for _ in 0..6 {
+        app.press(Press::Down);
+    }
+    app.menu.tick(Duration::ZERO);
+    let before = allocations();
+    let moved = (0..100).filter(|_| app.menu.tick(Duration::from_millis(200))).count();
+    assert_eq!(allocations() - before, 0);
+    assert!(moved > 20, "{moved}");
+}

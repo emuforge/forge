@@ -1,7 +1,11 @@
 //! The menu overlay: what presses do to it, and its picture.
 //!
 //! Its rows are data that it is given, and it knows no console. It has no clock, window or
-//! files. It is xbemu's menu, dot for dot: its layout, font and canvas are from xbemu's commit
+//! files: the time that passes is given to it ([`Menu::tick`]), as it is to [`Navigator`].
+//!
+//! **No text is drawn outside its place.** A label or a value that does not fit is cut, with
+//! `..` where more is. The chosen row's text scrolls sideways, slowly and with a pause at each
+//! end, so that all of it can be read. What fits is drawn as it always was. It is xbemu's menu, dot for dot: its layout, font and canvas are from xbemu's commit
 //! 1b98463. `font.rs` says where the font is from: it is in the public domain.
 #![forbid(unsafe_code)]
 
@@ -9,6 +13,8 @@ pub mod canvas;
 pub mod font;
 mod input;
 mod render;
+
+use std::time::Duration;
 
 pub use input::{Navigator, Press, nav, stick_nav};
 pub use render::{HEIGHT, MOST_ROWS, WIDTH, canvas_size, draw_line};
@@ -46,6 +52,26 @@ impl Values {
             (_, true) => (value + step).min(last),
             (_, false) if value == first && wrap => last,
             (_, false) => (value - step).max(first),
+        }
+    }
+
+    /// How many letters [`Values::show`] has for a value. It allocates nothing.
+    pub fn shown_len(self, value: i32) -> usize {
+        let (first, last, _) = self.ends();
+        let value = value.clamp(first, last);
+        match self {
+            Self::Toggle => {
+                if value != 0 {
+                    2
+                } else {
+                    3
+                }
+            }
+            Self::Choice(names) => names[value as usize].chars().count(),
+            Self::Range(_, _, _, unit) => {
+                let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+                digits + usize::from(value < 0) + unit.chars().count()
+            }
         }
     }
 
@@ -151,6 +177,21 @@ pub struct Menu {
     selected: usize,
     page: Option<Page>,
     dirty: bool,
+    scroll: Scroll,
+}
+
+/// How long the chosen row's text that does not fit waits at each end, and for each letter.
+const PAUSE: Duration = Duration::from_millis(1500);
+const STEP: Duration = Duration::from_millis(200);
+
+/// How far the chosen row's text that does not fit has scrolled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Scroll {
+    /// What it is for: the page, the row and its value. Another starts again.
+    on: (Option<Page>, usize, i32),
+    /// How many letters it has moved.
+    at: usize,
+    waited: Duration,
 }
 
 impl Menu {
@@ -172,6 +213,7 @@ impl Menu {
             selected: 0,
             page: None,
             dirty: true,
+            scroll: Scroll::default(),
         }
     }
 
@@ -245,6 +287,34 @@ impl Menu {
         self.slots = slots;
         self.slots_note = note;
         self.dirty = true;
+    }
+
+    /// Lets time pass, and says whether the menu has to be drawn again: the chosen row's text
+    /// that does not fit scrolls by one letter at a time, and waits at each end. It allocates
+    /// nothing, and does nothing while all of it fits.
+    pub fn tick(&mut self, elapsed: Duration) -> bool {
+        let value = match self.items.get(self.selected) {
+            Some((_, Row::Setting(setting, _))) => self.values[*setting],
+            _ => 0,
+        };
+        let on = (self.page, self.selected, value);
+        if self.scroll.on != on {
+            self.scroll = Scroll { on, ..Scroll::default() };
+        }
+        let last = self.scroll_end();
+        if last == 0 {
+            return false;
+        }
+        let scroll = &mut self.scroll;
+        scroll.waited += elapsed;
+        let wait = if scroll.at == 0 || scroll.at >= last { PAUSE } else { STEP };
+        if scroll.waited < wait {
+            return false;
+        }
+        scroll.waited = Duration::ZERO;
+        scroll.at = if scroll.at >= last { 0 } else { scroll.at + 1 };
+        self.dirty = true;
+        true
     }
 
     /// It no longer waits for a button: there was one, or it was given up.
@@ -391,6 +461,21 @@ mod tests {
 
     fn select(menu: &mut Menu, row: usize) {
         (0..row).for_each(|_| assert_eq!(menu.press(Press::Down), Outcome::None));
+    }
+
+    #[test]
+    fn the_length_of_a_value_is_that_of_what_is_shown() {
+        let all = [
+            Values::Toggle,
+            Values::Choice(&["4:3", "Intel(R) Arc(tm)", "Région™"]),
+            Values::Range(-120, 1000, 1, "%"),
+            Values::Range(0, 9, 1, ""),
+        ];
+        for values in all {
+            for value in -130..1010 {
+                assert_eq!(values.shown_len(value), values.show(value).chars().count(), "{value}");
+            }
+        }
     }
 
     #[test]

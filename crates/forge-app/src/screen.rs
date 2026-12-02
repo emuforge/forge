@@ -114,6 +114,12 @@ impl<'a> Screen<'a> {
         Self { video, memory, scratch, shown: None }
     }
 
+    /// A screen without a window, which keeps the pixels in `memory`: for tests, and for whatever runs a console without one.
+    /// [`Console::present`](crate::standalone::Console::present)'s default uses `scratch`.
+    pub fn in_memory(memory: &'a mut Vec<u8>, scratch: &'a mut Vec<u8>) -> Self {
+        Self::new(None, memory, scratch)
+    }
+
     /// Memory for a picture of this size, with four bytes for each dot (red, green, blue and
     /// 255), the top row first and no gaps. **Write it from start to end, once, and do not read
     /// it:** in a window it is the driver's memory, which can be slow to read, and what is in it

@@ -710,3 +710,34 @@ fn the_menu_scrolls_a_long_value_without_allocating() {
     assert_eq!(allocations() - before, 0);
     assert!(moved > 20, "{moved}");
 }
+
+#[test]
+fn the_render_scale_is_first_after_resume_as_in_xbemu() {
+    const SCALE: Values = Values::Choice(&["1x", "2x"]);
+    let own = [
+        Setting {
+            name: "gpu",
+            label: "GPU",
+            values: Values::Toggle,
+            default: 0,
+            at_reset: true,
+            on_controls: false,
+            excludes: "",
+        },
+        Setting {
+            name: "render_scale",
+            label: "Render scale",
+            values: SCALE,
+            default: 0,
+            at_reset: false,
+            on_controls: false,
+            excludes: "",
+        },
+    ];
+    let labels: Vec<&str> = settings::menu(&own, false).iter().map(|(label, _)| *label).collect();
+    assert_eq!(labels[..4], ["Resume", "Render scale", "Fullscreen", "Aspect"]);
+    assert_eq!(labels[6..8], ["Volume", "GPU"]);
+    // It keeps its place in the list of values
+    let at = settings::menu(&own, false)[1].1;
+    assert!(matches!(at, forge_menu::Row::Setting(i, _) if i == settings::OWN + 1));
+}

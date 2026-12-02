@@ -71,11 +71,18 @@ fn is_there(own: &[Setting], setting: usize, rumbles: bool) -> bool {
     setting != rumble(own) || rumbles
 }
 
-/// The menu's rows. Rumble is there only for a console that rumbles.
+/// **Standard settings of a console, by their names, that the menu shows first,** right after
+/// Resume, as xbemu does: the render scale of a console that draws in 3D.
+pub const FIRST: [&str; 1] = ["render_scale"];
+
+/// The menu's rows. Rumble is there only for a console that rumbles. A console's settings that
+/// are in [`FIRST`] come first, and the others after the app's.
 pub fn menu(own: &[Setting], rumbles: bool) -> Vec<Item> {
     let mut rows = vec![("Resume", Row::Resume)];
     let settings =
         all(own).enumerate().filter(|&(i, s)| is_there(own, i, rumbles) && !s.on_controls);
+    let (first, rest): (Vec<_>, Vec<_>) = settings.partition(|(_, s)| FIRST.contains(&s.name));
+    let settings = first.into_iter().chain(rest);
     rows.extend(settings.map(|(i, s)| (s.label, Row::Setting(i, s.values))));
     rows.extend([
         ("Controls", Row::Controls),

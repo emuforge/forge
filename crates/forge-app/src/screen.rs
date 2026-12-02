@@ -1,0 +1,207 @@
+//! Where a console puts its picture: **nothing is copied that does not have to be.**
+//!
+//! A core that draws on the CPU writes its picture once, into memory that the app gives it
+//! ([`Screen::pixels`]). In a window, that is memory of the GPU's driver, so the picture is not
+//! copied again on its way to the screen. A core that draws on the GPU with Vulkan shares buffers
+//! with the app's OpenGL ([`Screen::share`]): the picture never leaves the GPU. A core that puts
+//! nothing there says "the same as before", and the app shows its last picture again without
+//! uploading anything.
+//!
+//! The menu does not take part: it is drawn on the CPU only when it changes, and blended over
+//! the picture.
+
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+
+use crate::video::Video;
+
+/// One buffer of a GPU's memory that a core shares with the app, which imports it once. Its
+/// [`SharedPicture`]s are rows of RGBA, eight bits each, with the top row first.
+///
+/// **How the two take turns.** After the core has written a picture into the buffer, it
+/// releases the buffer to `VK_QUEUE_FAMILY_EXTERNAL` and signals `ready` in the same
+/// submission. The app waits on `ready` once, before it first draws that picture. When the app
+/// shows anything else after it (another shared picture, pixels, or the core's next set of
+/// buffers), it signals `released` once and flushes. So a buffer that the core handed out in one
+/// call is released before the second call after it begins. Before the core writes the buffer
+/// again, it waits on `released` and takes the buffer back from `VK_QUEUE_FAMILY_EXTERNAL`.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct SharedBuffer {
+    /// The core's name for it, in [`SharedPicture::id`].
+    pub id: u32,
+    /// The memory, exported as an opaque file descriptor (`VK_KHR_external_memory_fd`).
+    pub memory: OwnedFd,
+    /// The size of the allocation, in bytes.
+    pub allocation: u64,
+    /// The size of the buffer, in bytes, from the start of the memory.
+    pub size: u64,
+    /// Whether the memory is a dedicated allocation of this buffer.
+    pub dedicated: bool,
+    /// A binary semaphore, exported as an opaque file descriptor: the core signals it when a
+    /// picture in the buffer is done.
+    pub ready: OwnedFd,
+    /// A binary semaphore, exported likewise: the app signals it when it no longer reads the
+    /// buffer.
+    pub released: OwnedFd,
+}
+
+/// A picture in a [`SharedBuffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedPicture {
+    /// Which buffer it is in.
+    pub id: u32,
+    /// Its dots in a row, and its rows.
+    pub size: (u32, u32),
+    /// Where its first row starts in the buffer, in bytes: a multiple of 4.
+    pub offset: u64,
+    /// From the start of one row to the next, in bytes: a multiple of 4.
+    pub stride: u32,
+}
+
+/// The GPU that the app draws with, as Vulkan names it (`VkPhysicalDeviceIDProperties`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sharing {
+    /// The UUIDs of its devices.
+    pub devices: Vec<[u8; 16]>,
+    /// The UUID of its driver.
+    pub driver: [u8; 16],
+}
+
+impl Sharing {
+    /// Whether a Vulkan device with these UUIDs can share buffers with the app: only one of the
+    /// same driver can, as both have to see the memory in the same way.
+    pub fn accepts(&self, device: [u8; 16], driver: [u8; 16]) -> bool {
+        driver == self.driver && self.devices.contains(&device)
+    }
+}
+
+/// What the console put on the screen in one call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// Pixels of this size.
+    Pixels((u32, u32)),
+    /// A shared picture.
+    Shared(SharedPicture),
+}
+
+impl Shown {
+    pub(crate) fn size(self) -> (u32, u32) {
+        match self {
+            Shown::Pixels(size) => size,
+            Shown::Shared(picture) => picture.size,
+        }
+    }
+}
+
+/// Where a console puts the picture of the frame that it ran, in [`Console::present`]
+/// (crate::standalone::Console::present). It puts one there, or none for "the same as before".
+pub struct Screen<'a> {
+    video: Option<&'a mut Video>,
+    /// The pixels when there is no window.
+    memory: &'a mut Vec<u8>,
+    /// What the older [`Console::draw`](crate::standalone::Console::draw) writes into.
+    pub(crate) scratch: &'a mut Vec<u8>,
+    shown: Option<Shown>,
+}
+
+impl<'a> Screen<'a> {
+    pub(crate) fn new(
+        video: Option<&'a mut Video>,
+        memory: &'a mut Vec<u8>,
+        scratch: &'a mut Vec<u8>,
+    ) -> Self {
+        Self { video, memory, scratch, shown: None }
+    }
+
+    /// Memory for a picture of this size, with four bytes for each dot (red, green, blue and
+    /// 255), the top row first and no gaps. **Write it from start to end, once, and do not read
+    /// it:** in a window it is the driver's memory, which can be slow to read, and what is in it
+    /// before is not the last picture.
+    pub fn pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
+        self.shown = Some(Shown::Pixels((width, height)));
+        let bytes = width as usize * height as usize * 4;
+        match &mut self.video {
+            Some(video) => video.map_pixels((width, height)),
+            None => {
+                self.memory.resize(bytes, 0);
+                &mut self.memory[..]
+            }
+        }
+    }
+
+    /// Which GPU the app draws with, if it can share buffers with a core on it: only in a
+    /// window, and only where its OpenGL has `GL_EXT_memory_object_fd`, `GL_EXT_semaphore_fd`
+    /// and texture buffers.
+    pub fn sharing(&self) -> Option<Sharing> {
+        self.video.as_ref().and_then(|video| video.sharing())
+    }
+
+    /// Imports a new set of buffers, after the app has dropped all that it had (without
+    /// signaling them). It is done before a picture in them is shown.
+    ///
+    /// # Errors
+    /// There is no window, or OpenGL cannot import them. Then the app has no buffers, and the
+    /// core gives pixels instead.
+    #[cfg(unix)]
+    pub fn share(&mut self, buffers: Vec<SharedBuffer>) -> Result<(), String> {
+        match &mut self.video {
+            Some(video) => video.import(buffers),
+            None => Err("there is no window to share buffers with".into()),
+        }
+    }
+
+    /// Shows a picture in a buffer that was shared.
+    ///
+    /// # Errors
+    /// No buffer has its id, or it is too small for the picture.
+    pub fn shared(&mut self, picture: SharedPicture) -> Result<(), String> {
+        let Some(video) = &mut self.video else {
+            return Err("there is no window to share buffers with".into());
+        };
+        video.show_shared(picture)?;
+        self.shown = Some(Shown::Shared(picture));
+        Ok(())
+    }
+
+    /// What was put there, after the console is done.
+    pub(crate) fn finish(self) -> Option<Shown> {
+        if let (Some(video), Some(Shown::Pixels(_))) = (self.video, self.shown) {
+            video.upload_pixels();
+        }
+        self.shown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_device_of_the_same_driver_shares() {
+        let sharing = Sharing { devices: vec![[1; 16], [2; 16]], driver: [9; 16] };
+        assert!(sharing.accepts([2; 16], [9; 16]));
+        assert!(!sharing.accepts([3; 16], [9; 16]));
+        assert!(!sharing.accepts([1; 16], [8; 16]));
+    }
+
+    #[test]
+    fn without_a_window_pixels_are_kept_in_memory() {
+        let (mut memory, mut scratch) = (Vec::new(), Vec::new());
+        let mut screen = Screen::new(None, &mut memory, &mut scratch);
+        assert!(screen.sharing().is_none());
+        screen.pixels(2, 1).copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
+        let picture = SharedPicture { id: 0, size: (1, 1), offset: 0, stride: 4 };
+        assert!(screen.shared(picture).is_err());
+        assert_eq!(screen.finish(), Some(Shown::Pixels((2, 1))));
+        assert_eq!(memory, [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn a_console_that_puts_nothing_there_says_the_same_as_before() {
+        let (mut memory, mut scratch) = (vec![7; 4], Vec::new());
+        let screen = Screen::new(None, &mut memory, &mut scratch);
+        assert_eq!(screen.finish(), None);
+        assert_eq!(memory, [7; 4]);
+    }
+}

@@ -49,6 +49,7 @@ use crate::basics::{self, Action, Clicks, Line, Rate};
 use crate::files::{self, Battery};
 use crate::logger;
 use crate::overlay::{Change, Overlay};
+use crate::screen::Screen;
 use crate::slots::Slots;
 use crate::video::Video;
 use args::{Command, Options};
@@ -239,6 +240,28 @@ pub trait Console {
     /// The older form of [`Console::draw`].
     fn picture(&self, _rgba: &mut Vec<u8>) -> (u32, u32) {
         missing("draw", "picture")
+    }
+
+    /// **Puts the picture of the frames that were run on the screen,** after them, or nothing
+    /// there for "the same as before". A console writes its pixels once, into
+    /// [`Screen::pixels`], or shares a picture that is on the GPU ([`Screen::shared`]). The
+    /// default takes the picture from [`Console::draw`], and copies it there.
+    ///
+    /// # Errors
+    /// Why there is none, as for [`Console::step`].
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let mut rgba = std::mem::take(screen.scratch);
+        let drawn = self.draw(&mut rgba);
+        let shown = drawn.and_then(|(width, height)| {
+            let into = screen.pixels(width, height);
+            if into.len() != rgba.len() {
+                return Err(format!("a picture of {width} by {height} has {} bytes", rgba.len()));
+            }
+            into.copy_from_slice(&rgba);
+            Ok(())
+        });
+        *screen.scratch = rgba;
+        shown
     }
 
     /// The picture's width for its height when its dots are square. A console whose dots
@@ -457,7 +480,10 @@ struct App {
     hide: bool,
     audio: Option<Audio>,
     video: Option<Video>,
-    rgba: Vec<u8>,
+    /// The picture's pixels while there is no window.
+    memory: Vec<u8>,
+    /// What [`Console::draw`] writes into, for [`Console::present`].
+    scratch: Vec<u8>,
     size: (u32, u32),
     line: Line,
     overlay: Overlay,
@@ -547,7 +573,7 @@ impl App {
         }
         self.update_overlay();
         if let Some(video) = &self.video {
-            video.show(Some(&self.rgba));
+            video.show();
         }
         if self.options.screenshot_at == Some(self.frames) {
             self.screenshot();
@@ -609,12 +635,17 @@ impl App {
         self.plugged = now;
     }
 
-    /// Takes the console's picture, whose size and shape can have changed, and says whether
-    /// there is one.
+    /// Has the console put its picture on the screen, whose size and shape can have changed,
+    /// and says whether it could.
     fn take_picture(&mut self) -> bool {
-        match self.console.draw(&mut self.rgba) {
-            Ok(size) => {
-                self.set_size(size);
+        let mut screen = Screen::new(self.video.as_mut(), &mut self.memory, &mut self.scratch);
+        let presented = self.console.present(&mut screen);
+        let shown = screen.finish();
+        match presented {
+            Ok(()) => {
+                if let Some(shown) = shown {
+                    self.set_size(shown.size());
+                }
                 true
             }
             Err(why) => {
@@ -624,12 +655,20 @@ impl App {
         }
     }
 
+    /// The picture has this size now. Its shape can have changed too.
     fn set_size(&mut self, size: (u32, u32)) {
         if let Some(video) = &mut self.video {
-            video.set_size(size);
             video.set_shape(self.settings.shape(self.console.square()));
         }
         self.size = size;
+    }
+
+    /// The picture that is shown, at its own size, for the picture of a saved state.
+    fn shown_picture(&self) -> ((u32, u32), Vec<u8>) {
+        match &self.video {
+            Some(video) => video.picture().unwrap_or_default(),
+            None => (self.size, self.memory.clone()),
+        }
     }
 
     /// Brings what is over the picture up to date, and says whether it changed.
@@ -655,7 +694,7 @@ impl App {
             && self.update_overlay()
             && let Some(video) = &self.video
         {
-            video.show(None);
+            video.show();
         }
     }
 
@@ -663,7 +702,7 @@ impl App {
     fn redraw(&mut self) {
         self.update_overlay();
         if let Some(video) = &self.video {
-            video.show(None);
+            video.show();
         }
     }
 
@@ -950,7 +989,8 @@ impl App {
             None => self.console.save(),
         };
         let saved = state.and_then(|state| {
-            self.slots.save(slot, &state, self.size, &self.rgba).map_err(|e| e.to_string())
+            let (size, rgba) = self.shown_picture();
+            self.slots.save(slot, &state, size, &rgba).map_err(|e| e.to_string())
         });
         match saved {
             Ok(()) => {
@@ -1018,11 +1058,14 @@ impl App {
                 self.say(format!("Loaded slot {slot}{note}"));
                 // It is seen behind the menu too.
                 if let Some((size, rgba)) = self.slots.picture(slot) {
-                    self.rgba = rgba;
-                    self.set_size(size);
-                    if let Some(video) = &self.video {
-                        video.show(Some(&self.rgba));
+                    match &mut self.video {
+                        Some(video) => {
+                            video.set_pixels(size, &rgba);
+                            video.show();
+                        }
+                        None => self.memory = rgba,
                     }
+                    self.set_size(size);
                 }
             }
             Err(why) => {
@@ -1128,7 +1171,9 @@ impl ApplicationHandler for App {
         }
         let title = format!("{} - {}", self.name, self.emulator.name);
         match Video::new(events, &title, self.size, self.settings.is_on(FULLSCREEN)) {
-            Ok(video) => {
+            Ok(mut video) => {
+                // The picture that was there before the window.
+                video.set_pixels(self.size, &self.memory);
                 self.video = Some(video);
                 self.apply(SHAPE);
                 self.apply(VSYNC);
@@ -1286,8 +1331,10 @@ fn open(
     let rows = settings::menu(emulator.settings, rumbles);
     let mut menu = Menu::new(emulator.name, &rows, &settings.0);
     menu.set_status([("Title", name.clone()), console.about()]);
-    let mut rgba = Vec::new();
-    let size = console.draw(&mut rgba).map_err(|why| format!("there is no picture: {why}"))?;
+    let (mut memory, mut scratch) = (Vec::new(), Vec::new());
+    let mut screen = Screen::new(None, &mut memory, &mut scratch);
+    console.present(&mut screen).map_err(|why| format!("there is no picture: {why}"))?;
+    let size = screen.finish().map_or((0, 0), |shown| shown.size());
     menu.set_controls(controls.shown());
     menu.set_control_settings(settings::controls_rows(emulator.settings));
     let now = Instant::now();
@@ -1323,7 +1370,8 @@ fn open(
         hide: false,
         audio,
         video: None,
-        rgba,
+        memory,
+        scratch,
         size,
         line: Line::default(),
         overlay: Overlay::default(),

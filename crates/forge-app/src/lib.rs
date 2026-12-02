@@ -11,6 +11,7 @@ pub mod clock;
 pub mod files;
 pub mod logger;
 pub mod overlay;
+pub mod screen;
 pub mod slots;
 pub mod standalone;
 pub mod video;

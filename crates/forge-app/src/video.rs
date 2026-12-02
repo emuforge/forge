@@ -1,9 +1,13 @@
 //! The window, its picture and what is over it, with OpenGL.
 //!
-//! The picture is copied to four times its size without smoothing, and from there to the
-//! window's size with it, which keeps its dots sharp and even at any size. The menu and
-//! messages are one image with straight alpha that is blended over it, as in xbemu. This is
-//! the one module with `unsafe`, as every call to OpenGL is.
+//! **The picture is drawn in one pass** from where it is: a texture that the console's pixels
+//! were uploaded to straight from the driver's memory ([`Video::map_pixels`]), or a buffer that a
+//! core on the GPU shares ([`Video::import`]), which is never copied. Each pixel of the window is
+//! the average of the dots under it, weighed by how much of it each covers. So a dot's edge is
+//! blended over at most one pixel, and dots stay sharp and even at any size; a picture that is
+//! larger than its place is made smaller without leaving dots out. The menu and messages are one
+//! image with straight alpha that is blended over it, as in xbemu, and that is uploaded only when
+//! it changes. This is the one module with `unsafe`, as every call to OpenGL is.
 #![allow(unsafe_code)]
 
 use std::error::Error;
@@ -22,12 +26,14 @@ use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Fullscreen, Window};
 
-/// How many times its size the picture is copied to.
-const LARGE: i32 = 4;
+#[cfg(unix)]
+use crate::screen::SharedBuffer;
+use crate::screen::{SharedPicture, Sharing};
+
 /// The menu's shape.
 const MENU: f64 = 4.0 / 3.0;
 
-/// Draws a texture over the whole viewport. It needs no vertices.
+/// Covers the whole viewport. It needs no vertices.
 const VERTEX: &str = "
 out vec2 at;
 void main() {
@@ -35,25 +41,116 @@ void main() {
     at = vec2(corner.x, 1.0 - corner.y);
     gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
 }";
-const FRAGMENT: &str = "
+
+/// Draws a texture over the whole viewport.
+const OVERLAY: &str = "
 in vec2 at;
 out vec4 color;
 uniform sampler2D image;
 void main() { color = texture(image, at); }";
 
+/// Draws the picture into `place` (its left and bottom edges in the window, and its size): each
+/// pixel is the average of the dots under it, weighed by how much of the pixel each covers.
+/// `fetch` gives a dot, counted from the top left; what comes before this defines it.
+const PICTURE: &str = "
+out vec4 color;
+uniform ivec2 size;
+uniform vec4 place;
+// At most this many dots across a pixel, in each direction: a picture up to five times as
+// large as its place.
+const int MOST = 6;
+void main() {
+    vec2 dots = vec2(size);
+    vec2 per_pixel = dots / place.zw;
+    vec2 centre = vec2(gl_FragCoord.x - place.x, place.y + place.w - gl_FragCoord.y) * per_pixel;
+    vec2 low = centre - 0.5 * per_pixel;
+    vec2 high = centre + 0.5 * per_pixel;
+    ivec2 first = ivec2(floor(low));
+    ivec2 last = min(ivec2(floor(high)), first + (MOST - 1));
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int y = first.y; y <= last.y; y++) {
+        float cover_y = min(high.y, float(y + 1)) - max(low.y, float(y));
+        if (cover_y <= 0.0) continue;
+        for (int x = first.x; x <= last.x; x++) {
+            float weight = (min(high.x, float(x + 1)) - max(low.x, float(x))) * cover_y;
+            if (weight <= 0.0) continue;
+            sum += weight * fetch(clamp(ivec2(x, y), ivec2(0), size - 1)).rgb;
+            total += weight;
+        }
+    }
+    color = vec4(sum / max(total, 1e-6), 1.0);
+}";
+
+/// Dots from a texture.
+const FROM_TEXTURE: &str = "
+uniform sampler2D image;
+vec4 fetch(ivec2 at) { return texelFetch(image, at, 0); }";
+
+/// Dots from a texture buffer: `first` is the top left dot's texel, and `stride` the texels from
+/// one row to the next.
+const FROM_BUFFER: &str = "
+uniform highp samplerBuffer image;
+uniform int first;
+uniform int stride;
+vec4 fetch(ivec2 at) { return texelFetch(image, first + at.y * stride + at.x); }";
+
 /// A place in the window: its left and bottom edges, as OpenGL counts them, and its size.
 type Place = [i32; 4];
+
+/// A program that draws the picture, with where its uniforms are.
+struct PictureProgram {
+    program: glow::Program,
+    size: Option<glow::UniformLocation>,
+    place: Option<glow::UniformLocation>,
+    first: Option<glow::UniformLocation>,
+    stride: Option<glow::UniformLocation>,
+}
+
+/// Where the picture that is shown comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// The texture of pixels.
+    Pixels,
+    /// A shared buffer, by its place in the list, with its first texel and the texels in a row.
+    Shared { at: usize, first: i32, stride: i32 },
+}
+
+/// The memory that a console writes its pixels into now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mapped {
+    /// The driver's, for a picture of this size.
+    Driver((u32, u32)),
+    /// Ordinary memory, where the driver could not give its own.
+    Memory((u32, u32)),
+}
 
 /// A window with a picture, and perhaps something over it.
 pub struct Video {
     gl: glow::Context,
     /// The picture's size.
     size: (u32, u32),
-    /// The picture as it is, and larger.
-    buffers: [glow::Framebuffer; 2],
-    pictures: [glow::Texture; 2],
+    source: Source,
+    /// The last pixels, and the size that it has.
+    pixels: glow::Texture,
+    pixels_size: (u32, u32),
+    /// The driver's memory that pixels are written into, and from which the GPU copies them.
+    upload: glow::Buffer,
+    mapped: Option<Mapped>,
+    /// Pixels that go the long way, when the driver gave no memory.
+    spare: Vec<u8>,
     overlay: glow::Texture,
-    program: glow::Program,
+    overlay_program: glow::Program,
+    from_texture: PictureProgram,
+    /// For shared buffers, when OpenGL can import them.
+    from_buffer: Option<PictureProgram>,
+    #[cfg(unix)]
+    interop: Option<interop::Interop>,
+    #[cfg(unix)]
+    imported: Vec<interop::Imported>,
+    /// The shared buffer that is shown now, which is released when anything else is.
+    #[cfg(unix)]
+    holding: Option<usize>,
     /// Nothing is in it, but OpenGL asks for one.
     vertices: glow::VertexArray,
     overlay_is_on: bool,
@@ -95,6 +192,11 @@ fn dot_at(place: Place, size: (u32, u32), (x, y): (f64, f64)) -> (i32, i32) {
     let dot =
         |at: f64, length: f64, dots: u32| (at / length.max(1.0) * f64::from(dots)).floor() as i32;
     (dot(x - left, w, size.0), dot(y - top, h, size.1))
+}
+
+/// The bytes of a picture of this size.
+fn bytes((width, height): (u32, u32)) -> usize {
+    width as usize * height as usize * 4
 }
 
 impl Video {
@@ -141,28 +243,36 @@ impl Video {
         unsafe {
             let gl =
                 glow::Context::from_loader_function_cstr(|name| display.get_proc_address(name));
-            let mut made = Vec::new();
-            for scale in [1, LARGE] {
-                let texture = texture(&gl)?;
-                let (w, h) = (size.0 as i32 * scale, size.1 as i32 * scale);
-                allocate(&gl, w, h, None);
-                let buffer = gl.create_framebuffer()?;
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(buffer));
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    Some(texture),
-                    0,
-                );
-                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                    return Err("OpenGL cannot draw to a texture".into());
-                }
-                made.push((buffer, texture));
-            }
             let renderer = gl.get_parameter_string(glow::RENDERER);
             let version = gl.get_parameter_string(glow::VERSION);
             log::info!(target: "video", "{renderer}, OpenGL {version}");
+            #[cfg(unix)]
+            let interop = interop::Interop::load(&gl, |name| display.get_proc_address(name));
+            #[cfg(unix)]
+            match &interop {
+                Some(_) => log::info!(target: "video", "buffers of a GPU core can be shared"),
+                None => log::info!(target: "video", "OpenGL cannot share buffers here"),
+            }
+            #[cfg(unix)]
+            let shares = interop.is_some();
+            #[cfg(not(unix))]
+            let shares = false;
+            let from_buffer: Option<PictureProgram> = if shares {
+                match picture_program(&gl, FROM_BUFFER) {
+                    Ok(program) => Some(program),
+                    Err(e) => {
+                        log::warn!(target: "video", "no program for shared buffers: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(unix)]
+            let interop = interop.filter(|_| from_buffer.is_some());
+            let pixels = texture(&gl)?;
+            allocate(&gl, size.0 as i32, size.1 as i32, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             // Straight alpha. The window's own alpha stays as it is, or the desktop would be
             // seen through the menu where windows can be transparent.
@@ -174,10 +284,22 @@ impl Video {
             );
             Ok(Self {
                 size,
-                buffers: [made[0].0, made[1].0],
-                pictures: [made[0].1, made[1].1],
+                source: Source::Pixels,
+                pixels,
+                pixels_size: size,
+                upload: gl.create_buffer()?,
+                mapped: None,
+                spare: Vec::new(),
                 overlay: texture(&gl)?,
-                program: program(&gl)?,
+                overlay_program: program(&gl, OVERLAY)?,
+                from_texture: picture_program(&gl, FROM_TEXTURE)?,
+                from_buffer,
+                #[cfg(unix)]
+                interop,
+                #[cfg(unix)]
+                imported: Vec::new(),
+                #[cfg(unix)]
+                holding: None,
                 vertices: gl.create_vertex_array()?,
                 overlay_is_on: false,
                 shape: None,
@@ -219,21 +341,9 @@ impl Video {
         self.shape = shape;
     }
 
-    /// Sets the size of the pictures from now on, for a console that changes it. The next
-    /// [`Video::show`] has to have a picture. Its shape stays as it is.
-    pub fn set_size(&mut self, size: (u32, u32)) {
-        if self.size == size {
-            return;
-        }
-        self.size = size;
-        for (scale, texture) in [1, LARGE].into_iter().zip(self.pictures) {
-            // SAFETY: the context is current, and the texture was made with it. It gets a size
-            // and no image.
-            unsafe {
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                allocate(&self.gl, size.0 as i32 * scale, size.1 as i32 * scale, None);
-            }
-        }
+    /// The size of the picture that is shown.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
     /// Which dot of the picture is at this point of the window, for light guns and others that
@@ -266,9 +376,212 @@ impl Video {
         }
     }
 
-    /// Shows a new picture, or the last one again, with what is over it.
-    pub fn show(&self, rgba: Option<&[u8]>) {
-        if !self.draw(rgba) {
+    /// Memory for the next picture's pixels, of this size: the driver's, from which the GPU
+    /// copies them, so nothing else copies them. [`Video::upload_pixels`] shows them.
+    pub(crate) fn map_pixels(&mut self, size: (u32, u32)) -> &mut [u8] {
+        #[cfg(unix)]
+        self.release();
+        let length = bytes(size);
+        // SAFETY: the context is current, and the buffer was made with it. A mapping that was
+        // there is ended first. What the driver maps has `length` bytes, and it stays mapped
+        // until `upload_pixels` or the next call: both need `&mut self`, so the slice that is
+        // given here is gone by then. Nothing else uses the buffer while it is mapped.
+        unsafe {
+            let gl = &self.gl;
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.upload));
+            if let Some(Mapped::Driver(_)) = self.mapped.take() {
+                gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
+            }
+            let mut at = std::ptr::null_mut();
+            if length > 0
+                && let Ok(length) = i32::try_from(length)
+            {
+                // A new store, so the GPU can still copy from the last one.
+                gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, length, glow::STREAM_DRAW);
+                let access = glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_BUFFER_BIT;
+                at = gl.map_buffer_range(glow::PIXEL_UNPACK_BUFFER, 0, length, access);
+            }
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            if at.is_null() {
+                if length > 0 {
+                    log::warn!(target: "video", "the driver gave no memory for the picture");
+                }
+                self.mapped = Some(Mapped::Memory(size));
+                self.spare.resize(length, 0);
+                return &mut self.spare;
+            }
+            self.mapped = Some(Mapped::Driver(size));
+            std::slice::from_raw_parts_mut(at, length)
+        }
+    }
+
+    /// Shows the pixels that were written since [`Video::map_pixels`], from the next drawing on.
+    pub(crate) fn upload_pixels(&mut self) {
+        let Some(mapped) = self.mapped.take() else { return };
+        let (Mapped::Driver(size) | Mapped::Memory(size)) = mapped;
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        // SAFETY: the context is current, and everything was made with it. A mapped buffer is
+        // unmapped before the GPU reads it, and has the picture's bytes, as `spare` does.
+        unsafe {
+            let gl = &self.gl;
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.pixels));
+            if self.pixels_size != size {
+                allocate(gl, w, h, None);
+                self.pixels_size = size;
+            }
+            match mapped {
+                Mapped::Driver(_) => {
+                    gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.upload));
+                    gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
+                    let from = glow::PixelUnpackData::BufferOffset(0);
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        w,
+                        h,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        from,
+                    );
+                    gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                }
+                Mapped::Memory(_) if w > 0 && h > 0 => {
+                    let from = glow::PixelUnpackData::Slice(Some(&self.spare[..bytes(size)]));
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        w,
+                        h,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        from,
+                    );
+                }
+                Mapped::Memory(_) => {}
+            }
+        }
+        self.size = size;
+        self.source = Source::Pixels;
+    }
+
+    /// Shows these pixels, of this size, as [`Video::map_pixels`] and [`Video::upload_pixels`]
+    /// do. For a picture that is not the console's, such as that of a saved state.
+    pub fn set_pixels(&mut self, size: (u32, u32), rgba: &[u8]) {
+        let into = self.map_pixels(size);
+        if into.len() == rgba.len() {
+            into.copy_from_slice(rgba);
+        } else {
+            into.fill(0);
+        }
+        self.upload_pixels();
+    }
+
+    /// Which GPU OpenGL draws with, if it can share buffers with a core.
+    pub(crate) fn sharing(&self) -> Option<Sharing> {
+        #[cfg(unix)]
+        return self.interop.as_ref().map(|interop| interop.sharing.clone());
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// Drops the shared buffers (without releasing them) after the GPU is done with them, and
+    /// imports these.
+    #[cfg(unix)]
+    pub(crate) fn import(&mut self, buffers: Vec<SharedBuffer>) -> Result<(), String> {
+        let Some(interop) = &self.interop else {
+            return Err("OpenGL cannot share buffers here".into());
+        };
+        // SAFETY: the context is current, and what is deleted was made with it. `finish` waits
+        // until no command uses the old buffers.
+        unsafe {
+            self.gl.finish();
+            for imported in self.imported.drain(..) {
+                interop.delete(&self.gl, imported);
+            }
+        }
+        self.holding = None;
+        if let Source::Shared { .. } = self.source {
+            self.source = Source::Pixels;
+            self.size = self.pixels_size;
+        }
+        for buffer in buffers {
+            // SAFETY: as above. Each fd is given to OpenGL, which owns it from then on.
+            match unsafe { interop.import(&self.gl, buffer) } {
+                Ok(imported) => self.imported.push(imported),
+                Err(why) => {
+                    // SAFETY: as above.
+                    unsafe {
+                        for imported in self.imported.drain(..) {
+                            interop.delete(&self.gl, imported);
+                        }
+                    }
+                    return Err(why);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows a picture in a shared buffer from the next drawing on. Before the first drawing
+    /// of it, OpenGL waits for the core's GPU to be done with it, without waiting here.
+    pub(crate) fn show_shared(&mut self, picture: SharedPicture) -> Result<(), String> {
+        #[cfg(not(unix))]
+        return Err(format!("buffer {} was never shared", picture.id));
+        #[cfg(unix)]
+        {
+            if self.interop.is_none() {
+                return Err("OpenGL cannot share buffers here".into());
+            }
+            let Some(at) = self.imported.iter().position(|b| b.id == picture.id) else {
+                return Err(format!("buffer {} was never shared", picture.id));
+            };
+            let SharedPicture { size: (w, h), offset, stride, .. } = picture;
+            let rows = u64::from(h.saturating_sub(1)) * u64::from(stride);
+            let end = offset + rows + u64::from(w) * 4;
+            let texels = |n: u64| i32::try_from(n / 4).ok();
+            let (Some(first), Some(stride)) = (texels(offset), texels(stride.into())) else {
+                return Err("the picture is too far into its buffer".into());
+            };
+            if !offset.is_multiple_of(4)
+                || !picture.stride.is_multiple_of(4)
+                || u64::from(picture.stride) < u64::from(w) * 4
+                || (h > 0 && end > self.imported[at].size)
+            {
+                return Err(format!("the picture does not fit in buffer {}", picture.id));
+            }
+            if self.holding != Some(at) {
+                self.release();
+                if let Some(interop) = &self.interop {
+                    // SAFETY: the context is current, and the semaphore and buffer were made
+                    // with it.
+                    unsafe { interop.wait(&self.imported[at]) };
+                }
+                self.holding = Some(at);
+            }
+            self.source = Source::Shared { at, first, stride };
+            self.size = (w, h);
+            Ok(())
+        }
+    }
+
+    /// Gives the shared buffer that is shown back to the core.
+    #[cfg(unix)]
+    fn release(&mut self) {
+        let (Some(at), Some(interop)) = (self.holding.take(), &self.interop) else { return };
+        // SAFETY: the context is current, and the semaphore and buffer were made with it.
+        unsafe {
+            interop.signal(&self.imported[at]);
+            self.gl.flush();
+        }
+    }
+
+    /// Shows the picture again, with what is over it.
+    pub fn show(&self) {
+        if !self.draw() {
             return;
         }
         self.window.pre_present_notify();
@@ -280,7 +593,7 @@ impl Video {
     /// The last picture as it is in the window, with what is over it: its size, and three bytes
     /// for each dot.
     pub fn capture(&self) -> Option<((u32, u32), Vec<u8>)> {
-        if !self.draw(None) {
+        if !self.draw() {
             return None;
         }
         let window = self.window.inner_size();
@@ -302,49 +615,70 @@ impl Video {
         Some(((width, height), rgb))
     }
 
+    /// The picture that is shown, at its own size, with four bytes for each dot and the top row
+    /// first: for the picture of a saved state. It is read from the GPU only now.
+    pub fn picture(&self) -> Option<((u32, u32), Vec<u8>)> {
+        let (width, height) = self.size;
+        let (w, h) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let line = bytes((width, 1));
+        let mut rgba = vec![0; bytes(self.size)];
+        // SAFETY: the context is current, and what is made here is deleted here. At the size of
+        // the picture, each pixel is one dot. There is room for all that OpenGL writes.
+        unsafe {
+            let gl = &self.gl;
+            let target = texture(gl).ok()?;
+            allocate(gl, w, h, None);
+            let Ok(buffer) = gl.create_framebuffer() else {
+                gl.delete_texture(target);
+                return None;
+            };
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(buffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(target),
+                0,
+            );
+            let complete = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if complete == glow::FRAMEBUFFER_COMPLETE {
+                self.draw_picture([0, 0, w, h]);
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                let pixels = glow::PixelPackData::Slice(Some(&mut rgba));
+                gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, pixels);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(buffer);
+            gl.delete_texture(target);
+            if complete != glow::FRAMEBUFFER_COMPLETE {
+                return None;
+            }
+        }
+        // OpenGL starts with the bottom line.
+        let rgba = rgba.chunks_exact(line).rev().flatten().copied().collect();
+        Some((self.size, rgba))
+    }
+
     /// Draws all of the window, unless it has no size now.
-    fn draw(&self, rgba: Option<&[u8]>) -> bool {
+    fn draw(&self) -> bool {
         let window = self.window.inner_size();
         if window.width == 0 || window.height == 0 {
             return false;
         }
-        let [x, y, pw, ph] = place(window.width, window.height, self.shape);
-        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
-        let (lw, lh) = (w * LARGE, h * LARGE);
         let gl = &self.gl;
-        // SAFETY: the context is current, everything used was made with it, and the picture has
-        // as many bytes as OpenGL reads, which is checked first.
+        // SAFETY: the context is current, and everything used was made with it.
         unsafe {
-            if let Some(rgba) = rgba {
-                assert_eq!(rgba.len(), self.size.0 as usize * self.size.1 as usize * 4);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.pictures[0]));
-                gl.tex_sub_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    w,
-                    h,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(rgba)),
-                );
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.buffers[0]));
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.buffers[1]));
-                let bits = glow::COLOR_BUFFER_BIT;
-                gl.blit_framebuffer(0, 0, w, h, 0, 0, lw, lh, bits, glow::NEAREST);
-            }
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.buffers[1]));
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.clear(glow::COLOR_BUFFER_BIT);
-            // The picture's first line is its top one, and OpenGL's is the window's bottom one.
-            let bits = glow::COLOR_BUFFER_BIT;
-            gl.blit_framebuffer(0, lh, lw, 0, x, y, x + pw, y + ph, bits, glow::LINEAR);
+            self.draw_picture(place(window.width, window.height, self.shape));
             if self.overlay_is_on {
                 let [x, y, w, h] = place_overlay(window.width, window.height, self.shape);
                 gl.viewport(x, y, w, h);
                 gl.enable(glow::BLEND);
-                gl.use_program(Some(self.program));
+                gl.use_program(Some(self.overlay_program));
                 gl.bind_vertex_array(Some(self.vertices));
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
@@ -352,6 +686,45 @@ impl Video {
             }
         }
         true
+    }
+
+    /// Draws the picture into this place of the framebuffer that is bound.
+    ///
+    /// # Safety
+    /// The context has to be current.
+    unsafe fn draw_picture(&self, place: Place) {
+        let (width, height) = self.size;
+        let [x, y, w, h] = place;
+        if width == 0 || height == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let gl = &self.gl;
+        // SAFETY: the caller sees to it, and everything used was made with this context.
+        unsafe {
+            let program = match self.source {
+                Source::Pixels => {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.pixels));
+                    gl.use_program(Some(self.from_texture.program));
+                    &self.from_texture
+                }
+                #[cfg(unix)]
+                Source::Shared { at, first, stride } => {
+                    let Some(program) = &self.from_buffer else { return };
+                    gl.bind_texture(glow::TEXTURE_BUFFER, Some(self.imported[at].texture));
+                    gl.use_program(Some(program.program));
+                    gl.uniform_1_i32(program.first.as_ref(), first);
+                    gl.uniform_1_i32(program.stride.as_ref(), stride);
+                    program
+                }
+                #[cfg(not(unix))]
+                Source::Shared { .. } => return,
+            };
+            gl.viewport(x, y, w, h);
+            gl.uniform_2_i32(program.size.as_ref(), width as i32, height as i32);
+            gl.uniform_4_f32(program.place.as_ref(), x as f32, y as f32, w as f32, h as f32);
+            gl.bind_vertex_array(Some(self.vertices));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
     }
 
     /// Whether OpenGL has had an error, for checks.
@@ -406,22 +779,28 @@ unsafe fn allocate(gl: &glow::Context, width: i32, height: i32, rgba: Option<&[u
     }
 }
 
-/// Makes the program that draws what is over the picture.
+/// The first lines of a shader: the version of its language, and what an embedded one needs.
+/// Texture buffers need version 3.20 there.
+fn preamble(gl: &glow::Context, buffers: bool) -> &'static str {
+    match (gl.version().is_embedded, buffers) {
+        (true, false) => "#version 300 es\nprecision highp float;\nprecision highp int;\n",
+        (true, true) => "#version 320 es\nprecision highp float;\nprecision highp int;\n",
+        (false, _) => "#version 330 core\n",
+    }
+}
+
+/// Makes a program from [`VERTEX`] and this fragment shader.
 ///
 /// # Safety
 /// The context has to be current.
-unsafe fn program(gl: &glow::Context) -> Result<glow::Program, String> {
+unsafe fn program(gl: &glow::Context, fragment: &str) -> Result<glow::Program, String> {
+    let preamble = preamble(gl, fragment.contains("samplerBuffer"));
     // SAFETY: the caller sees to it.
     unsafe {
-        let version = if gl.version().is_embedded {
-            "#version 300 es\nprecision mediump float;"
-        } else {
-            "#version 330 core"
-        };
         let program = gl.create_program()?;
-        for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
+        for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, fragment)] {
             let shader = gl.create_shader(kind)?;
-            gl.shader_source(shader, &format!("{version}{source}"));
+            gl.shader_source(shader, &format!("{preamble}{source}"));
             gl.compile_shader(shader);
             if !gl.get_shader_compile_status(shader) {
                 return Err(gl.get_shader_info_log(shader));
@@ -438,8 +817,273 @@ unsafe fn program(gl: &glow::Context) -> Result<glow::Program, String> {
     }
 }
 
+/// Makes the program that draws the picture with dots from `fetch`.
+///
+/// # Safety
+/// The context has to be current.
+unsafe fn picture_program(gl: &glow::Context, fetch: &str) -> Result<PictureProgram, String> {
+    // SAFETY: the caller sees to it.
+    unsafe {
+        let program = program(gl, &format!("{fetch}{PICTURE}"))?;
+        let at = |name| gl.get_uniform_location(program, name);
+        Ok(PictureProgram {
+            size: at("size"),
+            place: at("place"),
+            first: at("first"),
+            stride: at("stride"),
+            program,
+        })
+    }
+}
+
 fn at_least_one(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN)
+}
+
+/// OpenGL's side of buffers that a core on the GPU shares: `GL_EXT_memory_object_fd` and
+/// `GL_EXT_semaphore_fd`, which glow does not have.
+#[cfg(unix)]
+mod interop {
+    use std::ffi::{CStr, c_void};
+    use std::os::fd::IntoRawFd;
+
+    use glow::HasContext;
+
+    use crate::screen::{SharedBuffer, Sharing};
+
+    const TEXTURE_BUFFER: u32 = 0x8C2A;
+    const MAX_TEXTURE_BUFFER_SIZE: u32 = 0x8C2B;
+    const RGBA8: u32 = 0x8058;
+    const DEDICATED_MEMORY_OBJECT: u32 = 0x9581;
+    const HANDLE_TYPE_OPAQUE_FD: u32 = 0x9586;
+    const NUM_DEVICE_UUIDS: u32 = 0x9596;
+    const DEVICE_UUID: u32 = 0x9597;
+    const DRIVER_UUID: u32 = 0x9598;
+
+    type Names = unsafe extern "system" fn(i32, *mut u32);
+    type Delete = unsafe extern "system" fn(i32, *const u32);
+    type Parameter = unsafe extern "system" fn(u32, u32, *const i32);
+    type ImportMemory = unsafe extern "system" fn(u32, u64, u32, i32);
+    type StorageMemory = unsafe extern "system" fn(u32, isize, u32, u64);
+    type ImportSemaphore = unsafe extern "system" fn(u32, u32, i32);
+    type Semaphore = unsafe extern "system" fn(u32, u32, *const u32, u32, *const u32, *const u32);
+    type Uuid = unsafe extern "system" fn(u32, *mut u8);
+    type IndexedUuid = unsafe extern "system" fn(u32, u32, *mut u8);
+    type TexBuffer = unsafe extern "system" fn(u32, u32, u32);
+
+    /// The functions, and what OpenGL draws with.
+    pub(super) struct Interop {
+        create_memory_objects: Names,
+        delete_memory_objects: Delete,
+        memory_object_parameter: Parameter,
+        import_memory: ImportMemory,
+        buffer_storage_memory: StorageMemory,
+        gen_semaphores: Names,
+        delete_semaphores: Delete,
+        import_semaphore: ImportSemaphore,
+        wait_semaphore: Semaphore,
+        signal_semaphore: Semaphore,
+        tex_buffer: TexBuffer,
+        /// The most texels in a texture buffer.
+        most: u64,
+        pub(super) sharing: Sharing,
+    }
+
+    /// A buffer that was imported.
+    pub(super) struct Imported {
+        pub(super) id: u32,
+        memory: u32,
+        buffer: glow::Buffer,
+        pub(super) texture: glow::Texture,
+        ready: u32,
+        released: u32,
+        pub(super) size: u64,
+    }
+
+    impl Interop {
+        /// The functions, where OpenGL has all that is needed: both extensions, and texture
+        /// buffers (OpenGL 3.1, or 3.2 when embedded).
+        ///
+        /// # Safety
+        /// The context has to be current, and `address` has to be its loader.
+        pub(super) unsafe fn load(
+            gl: &glow::Context,
+            address: impl Fn(&CStr) -> *const c_void,
+        ) -> Option<Self> {
+            let has = gl.supported_extensions();
+            let needs = ["GL_EXT_memory_object_fd", "GL_EXT_semaphore_fd"];
+            let version = gl.version();
+            let buffers = if version.is_embedded {
+                (version.major, version.minor) >= (3, 2)
+            } else {
+                (version.major, version.minor) >= (3, 1)
+            };
+            if !buffers || !needs.iter().all(|name| has.contains(*name)) {
+                return None;
+            }
+            macro_rules! load {
+                ($name:literal, $kind:ty) => {{
+                    let at = address($name);
+                    if at.is_null() {
+                        return None;
+                    }
+                    // SAFETY: OpenGL's loader gives this function, whose type is that of its
+                    // specification.
+                    unsafe { std::mem::transmute::<*const c_void, $kind>(at) }
+                }};
+            }
+            let get_uuid = load!(c"glGetUnsignedBytevEXT", Uuid);
+            let get_indexed_uuid = load!(c"glGetUnsignedBytei_vEXT", IndexedUuid);
+            // SAFETY: the caller sees to it; each call writes one UUID of 16 bytes.
+            let sharing = unsafe {
+                let mut driver = [0; 16];
+                get_uuid(DRIVER_UUID, driver.as_mut_ptr());
+                let count = gl.get_parameter_i32(NUM_DEVICE_UUIDS).max(0) as u32;
+                let devices = (0..count)
+                    .map(|n| {
+                        let mut device = [0; 16];
+                        get_indexed_uuid(DEVICE_UUID, n, device.as_mut_ptr());
+                        device
+                    })
+                    .collect();
+                Sharing { devices, driver }
+            };
+            // SAFETY: as above.
+            let most = unsafe { gl.get_parameter_i32(MAX_TEXTURE_BUFFER_SIZE) }.max(0) as u64;
+            // SAFETY: as above.
+            if unsafe { gl.get_error() } != glow::NO_ERROR || sharing.devices.is_empty() {
+                return None;
+            }
+            Some(Self {
+                create_memory_objects: load!(c"glCreateMemoryObjectsEXT", Names),
+                delete_memory_objects: load!(c"glDeleteMemoryObjectsEXT", Delete),
+                memory_object_parameter: load!(c"glMemoryObjectParameterivEXT", Parameter),
+                import_memory: load!(c"glImportMemoryFdEXT", ImportMemory),
+                buffer_storage_memory: load!(c"glBufferStorageMemEXT", StorageMemory),
+                gen_semaphores: load!(c"glGenSemaphoresEXT", Names),
+                delete_semaphores: load!(c"glDeleteSemaphoresEXT", Delete),
+                import_semaphore: load!(c"glImportSemaphoreFdEXT", ImportSemaphore),
+                wait_semaphore: load!(c"glWaitSemaphoreEXT", Semaphore),
+                signal_semaphore: load!(c"glSignalSemaphoreEXT", Semaphore),
+                tex_buffer: load!(c"glTexBuffer", TexBuffer),
+                most,
+                sharing,
+            })
+        }
+
+        /// Imports a buffer, which takes its fds, as a texture buffer of RGBA8.
+        ///
+        /// # Safety
+        /// The context has to be current.
+        pub(super) unsafe fn import(
+            &self,
+            gl: &glow::Context,
+            shared: SharedBuffer,
+        ) -> Result<Imported, String> {
+            let SharedBuffer { id, memory: fd, allocation, size, dedicated, ready, released } =
+                shared;
+            if size / 4 > self.most {
+                return Err(format!("a texture buffer has at most {} texels here", self.most));
+            }
+            let length = isize::try_from(size).map_err(|_| "the buffer is too large")?;
+            // SAFETY: the caller sees to it. Each name is made before it is used; each fd is
+            // OpenGL's once it is imported, and is not used here again.
+            unsafe {
+                while gl.get_error() != glow::NO_ERROR {}
+                let mut memory = 0;
+                (self.create_memory_objects)(1, &mut memory);
+                if dedicated {
+                    (self.memory_object_parameter)(memory, DEDICATED_MEMORY_OBJECT, &1);
+                }
+                (self.import_memory)(memory, allocation, HANDLE_TYPE_OPAQUE_FD, fd.into_raw_fd());
+                let buffer = gl.create_buffer()?;
+                gl.bind_buffer(TEXTURE_BUFFER, Some(buffer));
+                (self.buffer_storage_memory)(TEXTURE_BUFFER, length, memory, 0);
+                gl.bind_buffer(TEXTURE_BUFFER, None);
+                let texture = gl.create_texture()?;
+                gl.bind_texture(TEXTURE_BUFFER, Some(texture));
+                (self.tex_buffer)(TEXTURE_BUFFER, RGBA8, buffer.0.get());
+                gl.bind_texture(TEXTURE_BUFFER, None);
+                let mut semaphores = [0; 2];
+                (self.gen_semaphores)(2, semaphores.as_mut_ptr());
+                let [ready_name, released_name] = semaphores;
+                (self.import_semaphore)(ready_name, HANDLE_TYPE_OPAQUE_FD, ready.into_raw_fd());
+                (self.import_semaphore)(
+                    released_name,
+                    HANDLE_TYPE_OPAQUE_FD,
+                    released.into_raw_fd(),
+                );
+                let imported = Imported {
+                    id,
+                    memory,
+                    buffer,
+                    texture,
+                    ready: ready_name,
+                    released: released_name,
+                    size,
+                };
+                match gl.get_error() {
+                    glow::NO_ERROR => Ok(imported),
+                    e => {
+                        self.delete(gl, imported);
+                        Err(format!("OpenGL could not import buffer {id} (error {e:#x})"))
+                    }
+                }
+            }
+        }
+
+        /// Deletes what was imported.
+        ///
+        /// # Safety
+        /// The context has to be current, and no command that is still to run may use it.
+        pub(super) unsafe fn delete(&self, gl: &glow::Context, imported: Imported) {
+            // SAFETY: the caller sees to it.
+            unsafe {
+                gl.delete_texture(imported.texture);
+                gl.delete_buffer(imported.buffer);
+                (self.delete_memory_objects)(1, &imported.memory);
+                (self.delete_semaphores)(2, [imported.ready, imported.released].as_ptr());
+            }
+        }
+
+        /// Has the commands after this wait until the core's picture in the buffer is done.
+        ///
+        /// # Safety
+        /// The context has to be current.
+        pub(super) unsafe fn wait(&self, imported: &Imported) {
+            let buffer = imported.buffer.0.get();
+            // SAFETY: the caller sees to it; one buffer and no textures are named.
+            unsafe {
+                (self.wait_semaphore)(
+                    imported.ready,
+                    1,
+                    &buffer,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            }
+        }
+
+        /// Gives the buffer back to the core after the commands before this.
+        ///
+        /// # Safety
+        /// The context has to be current.
+        pub(super) unsafe fn signal(&self, imported: &Imported) {
+            let buffer = imported.buffer.0.get();
+            // SAFETY: the caller sees to it; one buffer and no textures are named.
+            unsafe {
+                (self.signal_semaphore)(
+                    imported.released,
+                    1,
+                    &buffer,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

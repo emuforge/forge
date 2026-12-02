@@ -248,6 +248,7 @@ static SETTINGS: [Setting; 1] = [Setting {
     values: Values::Choice(&["Auto", "PAL"]),
     default: 0,
     at_reset: true,
+    on_controls: false,
 }];
 
 const EMULATOR: Emulator = Emulator {
@@ -658,9 +659,14 @@ fn rumble_is_a_setting_only_for_a_console_that_rumbles() {
 
 #[test]
 fn a_console_with_many_settings_has_a_menu() {
-    static MANY: [Setting; 30] =
-        [Setting { name: "a", label: "A", values: Values::Toggle, default: 0, at_reset: false };
-            30];
+    static MANY: [Setting; 30] = [Setting {
+        name: "a",
+        label: "A",
+        values: Values::Toggle,
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+    }; 30];
     static MANY_EMULATOR: Emulator = Emulator { settings: &MANY, ..EMULATOR };
     let folder = folder("many");
     std::fs::write(folder.join("game.bin"), "rumble").unwrap();
@@ -682,6 +688,7 @@ fn the_menu_scrolls_a_long_value_without_allocating() {
         values: Values::Choice(&["Auto", "Intel(R) Arc(tm) A750 Graphics (DG2) of a long name"]),
         default: 1,
         at_reset: true,
+        on_controls: false,
     }];
     static LONG_EMULATOR: Emulator = Emulator { settings: &LONG, ..EMULATOR };
     let folder = folder("scroll");

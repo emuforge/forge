@@ -1261,6 +1261,7 @@ fn open(
     let mut rgba = Vec::new();
     let size = console.draw(&mut rgba).map_err(|why| format!("there is no picture: {why}"))?;
     menu.set_controls(controls.shown());
+    menu.set_control_settings(settings::controls_rows(emulator.settings));
     let now = Instant::now();
     let mut app = App {
         name,

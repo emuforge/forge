@@ -170,6 +170,8 @@ pub struct Menu {
     /// The settings that need a restart, by their numbers.
     restarts: Vec<usize>,
     info: Vec<String>,
+    /// Settings that are shown at the top of the controls, such as what is plugged into a controller: rows of [`Row::Setting`].
+    pads: Vec<Item>,
     controls: Vec<Control>,
     slots: [Option<Slot>; SLOTS],
     /// What is said under the savestates.
@@ -207,6 +209,7 @@ impl Menu {
             values: values.to_vec(),
             restarts: Vec::new(),
             info: Vec::new(),
+            pads: Vec::new(),
             controls: Vec::new(),
             slots: Default::default(),
             slots_note: "",
@@ -225,7 +228,7 @@ impl Menu {
     /// Whether it waits for a button: the control, and 0 for a gamepad or 1 for the keyboard.
     pub fn listens(&self) -> Option<(usize, usize)> {
         match self.page {
-            Some(Page::Controls(row, column, true)) => Some((row, column)),
+            Some(Page::Controls(row, column, true)) => Some((row - self.pads.len(), column)),
             _ => None,
         }
     }
@@ -274,6 +277,14 @@ impl Menu {
     pub fn set_fps(&mut self, fps: u32) {
         self.dirty |= self.fps != fps;
         self.fps = fps;
+    }
+
+    /// **Settings shown at the top of the controls** (rows of [`Row::Setting`], such as what is plugged into each controller), and not
+    /// on the main page. Left and Right change them, as on the main page.
+    pub fn set_control_settings(&mut self, items: Vec<Item>) {
+        assert!(items.iter().all(|item| matches!(item.1, Row::Setting(..))), "only settings");
+        self.pads = items;
+        self.dirty = true;
     }
 
     /// Follows the controls.
@@ -408,9 +419,22 @@ impl Menu {
         Outcome::None
     }
 
-    /// The row after the last control puts back the defaults.
+    /// The settings come first, then the controls, and the row after the last control puts back the defaults.
     fn press_controls(&mut self, press: Press, row: usize, column: usize) -> Outcome {
-        let defaults = self.controls.len();
+        let pads = self.pads.len();
+        let defaults = pads + self.controls.len();
+        if let Some(&(_, Row::Setting(setting, values))) = self.pads.get(row) {
+            let select = press == Press::Select;
+            if matches!(press, Press::Left | Press::Right | Press::Select) {
+                let before = self.values[setting];
+                let after = values.step(before, press != Press::Left, select);
+                if after != before {
+                    self.set_value(setting, after);
+                    return Outcome::Changed(setting, after);
+                }
+                return Outcome::None;
+            }
+        }
         match press {
             Press::Up | Press::Down => {
                 let row = next(row, defaults + 1, press == Press::Down);
@@ -422,7 +446,7 @@ impl Menu {
             Press::Select if row == defaults => return Outcome::DefaultControls,
             Press::Select => {
                 self.go(Some(Page::Controls(row, column, true)));
-                return Outcome::Listen(row, column);
+                return Outcome::Listen(row - pads, column);
             }
             _ => {}
         }
@@ -547,6 +571,22 @@ mod tests {
         assert_eq!(menu.press(Press::Select), Outcome::DefaultControls);
         menu.press(Press::Back);
         assert!(menu.is_open(), "back on the main page");
+    }
+
+    #[test]
+    fn settings_on_the_controls_page_change_with_left_and_right_and_the_controls_keep_their_numbers()
+     {
+        let mut menu = menu();
+        menu.set_control_settings(vec![("Player 1", Row::Setting(1, Values::Choice(&["A", "B"])))]);
+        select(&mut menu, 2);
+        menu.press(Press::Select);
+        let before = menu.values[1];
+        assert_eq!(menu.press(Press::Right), Outcome::Changed(1, 1 - before));
+        assert_eq!(menu.press(Press::Left), Outcome::Changed(1, before));
+        // The first control is below the setting, and is still control 0
+        menu.press(Press::Down);
+        assert_eq!(menu.press(Press::Select), Outcome::Listen(0, 0));
+        assert_eq!(menu.listens(), Some((0, 0)));
     }
 
     #[test]

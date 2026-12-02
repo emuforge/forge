@@ -16,6 +16,9 @@ pub struct Setting {
     pub default: i32,
     /// Whether it waits until the game is reset, as the console cannot change it while it runs.
     pub at_reset: bool,
+    /// **Whether it is shown at the top of the controls,** and not on the main page: what is plugged into a controller, for
+    /// example. It is kept in the settings file like the others.
+    pub on_controls: bool,
 }
 
 pub const FULLSCREEN: usize = 0;
@@ -30,7 +33,7 @@ pub const RESET: usize = 0;
 pub const QUIT: usize = 1;
 
 const fn setting(name: &'static str, label: &'static str, values: Values, default: i32) -> Setting {
-    Setting { name, label, values, default, at_reset: false }
+    Setting { name, label, values, default, at_reset: false, on_controls: false }
 }
 
 /// What every app has.
@@ -68,7 +71,8 @@ fn is_there(own: &[Setting], setting: usize, rumbles: bool) -> bool {
 /// The menu's rows. Rumble is there only for a console that rumbles.
 pub fn menu(own: &[Setting], rumbles: bool) -> Vec<Item> {
     let mut rows = vec![("Resume", Row::Resume)];
-    let settings = all(own).enumerate().filter(|&(i, _)| is_there(own, i, rumbles));
+    let settings =
+        all(own).enumerate().filter(|&(i, s)| is_there(own, i, rumbles) && !s.on_controls);
     rows.extend(settings.map(|(i, s)| (s.label, Row::Setting(i, s.values))));
     rows.extend([
         ("Controls", Row::Controls),
@@ -77,6 +81,15 @@ pub fn menu(own: &[Setting], rumbles: bool) -> Vec<Item> {
         ("Quit", Row::Ask(QUIT, "Quit?")),
     ]);
     rows
+}
+
+/// The rows at the top of the controls: the console's settings that are shown there ([`Setting::on_controls`]).
+pub fn controls_rows(own: &[Setting]) -> Vec<Item> {
+    all(own)
+        .enumerate()
+        .filter(|(_, s)| s.on_controls)
+        .map(|(i, s)| (s.label, Row::Setting(i, s.values)))
+        .collect()
 }
 
 impl Settings {
@@ -148,7 +161,16 @@ mod tests {
         values: Values::Choice(&["Auto", "Europe"]),
         default: 0,
         at_reset: true,
+        on_controls: false,
     }];
+
+    #[test]
+    fn a_setting_on_the_controls_page_is_not_on_the_main_page() {
+        let own = [Setting { on_controls: true, ..OWN_SETTINGS[0] }];
+        let main = menu(&own, false);
+        assert!(main.iter().all(|(label, _)| *label != "Region"));
+        assert_eq!(controls_rows(&own), [("Region", Row::Setting(OWN, own[0].values))]);
+    }
 
     #[test]
     fn settings_are_the_same_after_they_are_written_and_read() {

@@ -201,6 +201,7 @@ impl Menu {
                 last_at(label, label_room).max(value)
             }
             Some(Page::Controls(row, column, waits)) => {
+                let Some(row) = row.checked_sub(self.pads.len()) else { return 0 };
                 self.controls.get(row).map_or(0, |control| {
                     let cell = if waits { 0 } else { control.is[column].chars().count() };
                     last_at(control.name.chars().count(), NAME_ROOM).max(last_at(cell, CELL_ROOM))
@@ -328,15 +329,27 @@ impl Menu {
         for (x, name) in COLUMNS.into_iter().zip(["Gamepad", "Keyboard"]) {
             p.text(x + 4, ROWS_Y + 1, name, FAINT);
         }
-        // As many as there is room for, around the one that is chosen.
-        let count = self.controls.len() + 1;
+        // As many as there is room for, around the one that is chosen: the settings, the controls and the defaults.
+        let pads = self.pads.len();
+        let count = pads + self.controls.len() + 1;
         let shown = ((LEGEND_Y - ROWS_Y) / TALL_ROW_H - 1) as usize;
         let first = (row + 1).saturating_sub(shown);
         for (y, i) in (ROWS_Y + TALL_ROW_H..).step_by(TALL_ROW_H as usize).zip(first..count) {
             if i >= first + shown {
                 break;
             }
-            let Some(control) = self.controls.get(i) else {
+            if let Some(&(label, Row::Setting(setting, values))) = self.pads.get(i) {
+                p.text(LEFT, y + 2, &fit(label, NAME_ROOM), TEXT);
+                let ink = choose(p, COLUMNS[0], y, 2 * COLUMN_W, i == row);
+                p.text(
+                    COLUMNS[0] + 4,
+                    y + 2,
+                    &fit(&values.show(self.values[setting]), 2 * CELL_ROOM),
+                    ink,
+                );
+                continue;
+            }
+            let Some(control) = self.controls.get(i - pads) else {
                 let ink = choose(p, PANEL_X + 4, y, PANEL_W - 8, i == row);
                 p.text(LEFT, y + 2, "Back to the defaults", ink);
                 continue;

@@ -1,0 +1,138 @@
+//! Rumble on gamepads, with gilrs' force feedback. Each player's gamepad has one effect, made
+//! when it first rumbles, whose strength changes only when the console's does.
+
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
+use gilrs::{GamepadId, Gilrs};
+
+use super::PLAYERS;
+
+/// What has to be done to a gamepad's motor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// It starts, this strongly.
+    Start(f32),
+    /// It goes on, this strongly.
+    Strength(f32),
+    Stop,
+}
+
+/// What changes when a motor that was this strong is to be that strong. Nothing changes for the
+/// same strength.
+fn change(before: f32, now: f32) -> Option<Change> {
+    match (before > 0.0, now > 0.0) {
+        _ if before == now => None,
+        (false, true) => Some(Change::Start(now)),
+        (true, true) => Some(Change::Strength(now)),
+        (true, false) => Some(Change::Stop),
+        (false, false) => None,
+    }
+}
+
+/// How strong a console says that its controller rumbles: from 0 to 1, and 0 for what is not a
+/// number.
+fn strength(value: f32) -> f32 {
+    if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) }
+}
+
+#[derive(Default)]
+struct Motor {
+    /// The gamepad and its effect, once it has rumbled.
+    effect: Option<(GamepadId, Effect)>,
+    strength: f32,
+    /// A gamepad that cannot rumble, so that it is not tried again.
+    cannot: Option<GamepadId>,
+}
+
+/// The players' gamepads that rumble.
+#[derive(Default)]
+pub struct Rumble {
+    motors: [Motor; PLAYERS],
+}
+
+impl Rumble {
+    /// Lets a player's gamepad rumble this strongly. Nothing is done when that is what it does.
+    pub fn set(&mut self, gilrs: &mut Gilrs, player: usize, pad: Option<GamepadId>, value: f32) {
+        let motor = &mut self.motors[player];
+        if motor.effect.as_ref().is_some_and(|(id, _)| Some(*id) != pad) {
+            // It has another gamepad now, or none.
+            stop(motor);
+            motor.effect = None;
+        }
+        let Some(change) = change(motor.strength, strength(value)) else { return };
+        let Some(pad) = pad.filter(|pad| motor.cannot != Some(*pad)) else { return };
+        if motor.effect.is_none() {
+            match effect(gilrs, pad) {
+                Ok(effect) => motor.effect = Some((pad, effect)),
+                Err(e) => {
+                    log::info!(target: "app", "player {}'s gamepad cannot rumble: {e}", player + 1);
+                    motor.cannot = Some(pad);
+                    return;
+                }
+            }
+        }
+        let Some((_, effect)) = &motor.effect else { return };
+        let done = match change {
+            Change::Start(gain) => effect.set_gain(gain).and_then(|()| effect.play()),
+            Change::Strength(gain) => effect.set_gain(gain),
+            Change::Stop => effect.stop(),
+        };
+        if let Err(e) = done {
+            log::warn!(target: "app", "player {}'s gamepad: {e}", player + 1);
+        }
+        motor.strength = strength(value);
+    }
+
+    /// Stops every gamepad: the menu is open, the game stopped or the program ends.
+    pub fn stop(&mut self) {
+        self.motors.iter_mut().for_each(stop);
+    }
+}
+
+fn stop(motor: &mut Motor) {
+    if motor.strength > 0.0
+        && let Some((_, effect)) = &motor.effect
+        && let Err(e) = effect.stop()
+    {
+        log::warn!(target: "app", "a gamepad does not stop rumbling: {e}");
+    }
+    motor.strength = 0.0;
+}
+
+/// An effect that rumbles until it is stopped, as strongly as its gain.
+fn effect(gilrs: &mut Gilrs, pad: GamepadId) -> Result<Effect, gilrs::ff::Error> {
+    let scheduling = Replay { play_for: Ticks::from_ms(1000), ..Replay::default() };
+    let motor = |kind| BaseEffect { kind, scheduling, ..BaseEffect::default() };
+    EffectBuilder::new()
+        .add_effect(motor(BaseEffectType::Strong { magnitude: u16::MAX }))
+        .add_effect(motor(BaseEffectType::Weak { magnitude: u16::MAX }))
+        .gamepads(&[pad])
+        .gain(0.0)
+        .finish(gilrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_motor_is_told_only_what_changes() {
+        assert_eq!(change(0.0, 0.0), None);
+        assert_eq!(change(0.5, 0.5), None);
+        assert_eq!(change(0.0, 1.0), Some(Change::Start(1.0)));
+        assert_eq!(change(1.0, 0.25), Some(Change::Strength(0.25)));
+        assert_eq!(change(0.25, 0.0), Some(Change::Stop));
+    }
+
+    #[test]
+    fn what_a_console_says_is_from_0_to_1() {
+        assert_eq!([-1.0, 0.5, 7.0, f32::NAN].map(strength), [0.0, 0.5, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn stopping_what_never_rumbled_does_nothing() {
+        let mut rumble = Rumble::default();
+        rumble.motors[1].strength = 0.5;
+        rumble.stop();
+        assert!(rumble.motors.iter().all(|motor| motor.strength == 0.0));
+    }
+}

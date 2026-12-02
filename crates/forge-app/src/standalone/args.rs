@@ -30,9 +30,12 @@ An option's value can also be written as --name=value.
 The menu changes them, and has all the settings. Each player can have a gamepad.
   F1, Escape, guide   the menu           F2, F4   save and load a state
   Tab (hold)          fast forward       F6, F7   choose the state's slot
+  F9                  the console's reset button, where it has one
   F11, Alt+Enter, double click: fullscreen         F12: screenshot
 States and the game's own saves are kept. Before a state with another save is
 loaded, the save is copied beside itself (saves/*.before-state-*.sav).
+The status at the end is 0, 1 when the game did not start, 2 when the command
+line is wrong, or 3 when the game stopped with an error.
 ",
         name = emulator.name,
         files = emulator.files.iter().map(|f| format!(".{f}")).collect::<Vec<_>>().join(", "),

@@ -12,7 +12,7 @@ use crate::{Menu, Page, Row, SLOTS};
 pub const WIDTH: u32 = 320;
 /// The grid's height: 30 letters.
 pub const HEIGHT: u32 = 240;
-/// The most rows that the menu can have.
+/// The most rows that the menu shows at once. When there are more, it scrolls.
 pub const MOST_ROWS: usize = 16;
 
 const W: i32 = WIDTH as i32;
@@ -162,9 +162,10 @@ impl Menu {
         p.page(&self.title, hints, FAINT);
         p.text_right(RIGHT, TITLE_Y, &format!("{} fps", self.fps), FAINT);
         let mut restarts = false;
-        for (y, (i, &(label, row))) in
-            (ROWS_Y..).step_by(ROW_H as usize).zip(self.items.iter().enumerate())
-        {
+        // As many as there is room for, around the one that is chosen.
+        let first = (self.selected + 1).saturating_sub(MOST_ROWS);
+        let shown = self.items.iter().enumerate().skip(first).take(MOST_ROWS);
+        for (y, (i, &(label, row))) in (ROWS_Y..).step_by(ROW_H as usize).zip(shown) {
             let chosen = i == self.selected;
             let ink = match (chosen, row) {
                 (true, _) => CHOSEN_TEXT,
@@ -200,6 +201,11 @@ impl Menu {
         }
         if restarts {
             p.text(LEFT, LEGEND_Y, "* applies at next boot", NOTE);
+        }
+        let count = self.items.len();
+        if count > MOST_ROWS {
+            let last = first + MOST_ROWS;
+            p.text_right(RIGHT, LEGEND_Y, &format!("{}-{last} of {count}", first + 1), FAINT);
         }
         p.rect(LEFT, STATUS_Y - 4, RIGHT - LEFT, 1, RULE);
         let room = ((RIGHT - STATUS_X) / GLYPH_W) as usize;
@@ -338,7 +344,7 @@ fn fit(text: &str, room: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Control, Item, Press, Slot, Values};
+    use crate::{Control, Item, Outcome, Press, Slot, Values};
 
     /// xbemu's rows.
     const XBEMU: [Item; 16] = [
@@ -442,6 +448,30 @@ mod tests {
                 menu.press(Press::Down);
             }
             assert!(!seen.insert(hash(&draw(&menu, WIDTH, HEIGHT))), "around to the first");
+        }
+    }
+
+    #[test]
+    fn all_rows_can_be_reached_however_many_there_are() {
+        let labels: Vec<&'static str> =
+            (0..40).map(|i| &*Box::leak(format!("Setting {i}").into_boxed_str())).collect();
+        for count in [1, MOST_ROWS, MOST_ROWS + 1, 40] {
+            let mut items = vec![("Resume", Row::Resume)];
+            let values = Values::Range(0, 100, 1, "");
+            items.extend((1..count).map(|i| (labels[i], Row::Setting(i, values))));
+            let mut menu = Menu::new("test", &items, &vec![0; count]);
+            menu.open();
+            let mut seen = std::collections::HashSet::new();
+            for row in 0..count {
+                assert!(seen.insert(hash(&draw(&menu, WIDTH, HEIGHT))), "{count}: {row}");
+                menu.press(Press::Down);
+            }
+            assert_eq!(menu.selected, 0, "around to the first");
+            // The last one is seen, and changed, from the end
+            menu.press(Press::Up);
+            if count > 1 {
+                assert_eq!(menu.press(Press::Right), Outcome::Changed(count - 1, 1));
+            }
         }
     }
 

@@ -20,6 +20,8 @@ pub enum Action {
     SlotBefore,
     /// F7.
     NextSlot,
+    /// F9: the console's reset button, where it has one.
+    Reset,
     /// F11, Alt with either Enter, and a double click.
     Fullscreen,
     /// F12.
@@ -34,6 +36,7 @@ pub fn action(key: KeyCode, modifiers: ModifiersState) -> Option<Action> {
         KeyCode::F4 => Action::LoadState,
         KeyCode::F6 => Action::SlotBefore,
         KeyCode::F7 => Action::NextSlot,
+        KeyCode::F9 => Action::Reset,
         KeyCode::F11 => Action::Fullscreen,
         KeyCode::F12 => Action::Screenshot,
         KeyCode::Enter | KeyCode::NumpadEnter if modifiers.alt_key() => Action::Fullscreen,
@@ -163,6 +166,11 @@ impl Line {
         self.message = Some((message.into(), now + MESSAGE));
     }
 
+    /// Whether a message is shown now.
+    pub fn is_saying(&self, now: Instant) -> bool {
+        self.message.as_ref().is_some_and(|(_, until)| now < *until)
+    }
+
     /// What the line says now. The frame rate is `None` when it is not to be shown.
     pub fn text(&self, now: Instant, fps: Option<u32>) -> String {
         match (&self.message, fps) {
@@ -245,6 +253,7 @@ mod tests {
             (KeyCode::F4, Action::LoadState),
             (KeyCode::F6, Action::SlotBefore),
             (KeyCode::F7, Action::NextSlot),
+            (KeyCode::F9, Action::Reset),
             (KeyCode::F11, Action::Fullscreen),
             (KeyCode::F12, Action::Screenshot),
         ] {
@@ -290,7 +299,9 @@ mod tests {
         assert_eq!((line.text(now, None), line.text(now, Some(60))), ("".into(), "60 FPS".into()));
         line.say("Saved to slot 3", now);
         assert_eq!(line.text(now + Duration::from_millis(1999), Some(60)), "Saved to slot 3");
+        assert!(line.is_saying(now + Duration::from_millis(1999)));
         assert_eq!(line.text(now + MESSAGE, Some(60)), "60 FPS");
+        assert!(!line.is_saying(now + MESSAGE));
     }
 
     #[test]

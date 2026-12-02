@@ -154,10 +154,10 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// A closed menu of these rows, for the emulator with this name. There are at most
-    /// [`MOST_ROWS`], and the first is not information.
+    /// A closed menu of these rows, for the emulator with this name. The first is not
+    /// information. [`MOST_ROWS`] are seen at once, and the page scrolls when there are more.
     pub fn new(title: &str, items: &[Item], values: &[i32]) -> Self {
-        assert!(items.len() <= MOST_ROWS && items.first().is_none_or(|i| selectable(i.1)));
+        assert!(items.first().is_none_or(|i| selectable(i.1)), "the first row is information");
         Self {
             title: title.to_owned(),
             status: Default::default(),

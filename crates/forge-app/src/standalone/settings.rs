@@ -47,15 +47,29 @@ const ALL: [Setting; OWN] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings(pub Vec<i32>);
 
-/// All of the settings, with the console's own.
-pub fn all(own: &[Setting]) -> impl Iterator<Item = &Setting> {
-    ALL.iter().chain(own)
+/// What every app has after the console's own, when the console has what it is for.
+const LATE: [Setting; 1] = [setting("rumble", "Rumble", Values::Toggle, 1)];
+
+/// Where rumble is: after the console's own.
+pub fn rumble(own: &[Setting]) -> usize {
+    OWN + own.len()
 }
 
-/// The menu's rows.
-pub fn menu(own: &[Setting]) -> Vec<Item> {
+/// All of the settings, with the console's own.
+pub fn all(own: &[Setting]) -> impl Iterator<Item = &Setting> {
+    ALL.iter().chain(own).chain(&LATE)
+}
+
+/// Whether a setting is there for a console, which rumbles or not.
+fn is_there(own: &[Setting], setting: usize, rumbles: bool) -> bool {
+    setting != rumble(own) || rumbles
+}
+
+/// The menu's rows. Rumble is there only for a console that rumbles.
+pub fn menu(own: &[Setting], rumbles: bool) -> Vec<Item> {
     let mut rows = vec![("Resume", Row::Resume)];
-    rows.extend(all(own).enumerate().map(|(i, s)| (s.label, Row::Setting(i, s.values))));
+    let settings = all(own).enumerate().filter(|&(i, _)| is_there(own, i, rumbles));
+    rows.extend(settings.map(|(i, s)| (s.label, Row::Setting(i, s.values))));
     rows.extend([
         ("Controls", Row::Controls),
         ("Save states", Row::Slots),
@@ -88,11 +102,13 @@ impl Settings {
         Self(values)
     }
 
-    /// The settings as a file.
-    pub fn write(&self, own: &[Setting]) -> String {
+    /// The settings as a file. Rumble is in it only for a console that rumbles.
+    pub fn write(&self, own: &[Setting], rumbles: bool) -> String {
         all(own)
             .zip(&self.0)
-            .map(|(setting, &value)| match setting.values {
+            .enumerate()
+            .filter(|&(i, _)| is_there(own, i, rumbles))
+            .map(|(_, (setting, &value))| match setting.values {
                 // By its name, so that new choices can be put anywhere.
                 Values::Choice(_) => {
                     format!("{} = {}\n", setting.name, setting.values.show(value))
@@ -117,8 +133,8 @@ impl Settings {
     }
 
     /// The console's own.
-    pub fn own(&self) -> &[i32] {
-        &self.0[OWN..]
+    pub fn own(&self, own: &[Setting]) -> &[i32] {
+        &self.0[OWN..OWN + own.len()]
     }
 }
 
@@ -136,23 +152,44 @@ mod tests {
 
     #[test]
     fn settings_are_the_same_after_they_are_written_and_read() {
-        let settings = Settings(vec![1, 2, 1, 1, 35, 1]);
-        assert_eq!(Settings::read(&OWN_SETTINGS, &settings.write(&OWN_SETTINGS)), settings);
-        assert_eq!(settings.own(), [1]);
+        let settings = Settings(vec![1, 2, 1, 1, 35, 1, 0]);
+        assert_eq!(Settings::read(&OWN_SETTINGS, &settings.write(&OWN_SETTINGS, true)), settings);
+        assert_eq!(settings.own(&OWN_SETTINGS), [1]);
+        // Without rumble, it is not written, and its default is read
+        let text = settings.write(&OWN_SETTINGS, false);
+        assert!(!text.contains("rumble"));
+        assert_eq!(Settings::read(&OWN_SETTINGS, &text).0[6], 1);
     }
 
     #[test]
     fn what_cannot_be_is_the_default() {
         let text = "volume = 900\naspect=Square\nodd\nfullscreen = yes\nnew = 4\nregion = 1";
         let read = Settings::read(&OWN_SETTINGS, text);
-        assert_eq!(read, Settings(vec![0, 1, 0, 0, 100, 0]), "a choice's number is not its name");
+        assert_eq!(
+            read,
+            Settings(vec![0, 1, 0, 0, 100, 0, 1]),
+            "a choice's number is not its name"
+        );
     }
 
     #[test]
-    fn every_setting_is_in_the_menu() {
-        let menu = menu(&OWN_SETTINGS);
+    fn every_setting_is_in_the_menu_and_rumble_only_where_there_is_some() {
+        let menu = menu(&OWN_SETTINGS, true);
         for (i, setting) in all(&OWN_SETTINGS).enumerate() {
             assert!(menu.contains(&(setting.label, Row::Setting(i, setting.values))));
         }
+        assert_eq!(menu[menu.len() - 5].0, "Rumble", "before the controls");
+        let without = super::menu(&OWN_SETTINGS, false);
+        assert_eq!(without.len() + 1, menu.len());
+        assert!(!without.iter().any(|(label, _)| *label == "Rumble"));
+    }
+
+    #[test]
+    fn a_file_from_before_rumble_is_read_as_it_was() {
+        // What forge wrote at 226274a
+        let text = "fullscreen = 1\naspect = Square\nvsync = 0\nshow_fps = 1\nvolume = 40\nregion = Europe\n";
+        let read = Settings::read(&OWN_SETTINGS, text);
+        assert_eq!(read, Settings(vec![1, 1, 0, 1, 40, 1, 1]));
+        assert_eq!(read.write(&OWN_SETTINGS, false), text);
     }
 }

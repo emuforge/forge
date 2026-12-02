@@ -42,8 +42,11 @@ impl Slots {
     /// Saves a state, and the game's picture, which has four bytes for each dot.
     ///
     /// # Errors
-    /// The state cannot be written. The slot is as it was then.
+    /// The state is empty, or it cannot be written. The slot is as it was then.
     pub fn save(&self, slot: usize, state: &[u8], size: (u32, u32), rgba: &[u8]) -> io::Result<()> {
+        if state.is_empty() {
+            return Err(io::Error::other("the console gave no state"));
+        }
         let file = forge_state::pack(self.emulator, &self.game, state);
         replace(&self.path(slot, "state"), &file)?;
         // Without its picture, the state is still good. One of another state is not left there.
@@ -147,6 +150,11 @@ mod tests {
     fn what_is_wrong_with_a_slot_is_said() {
         let slots = slots("wrong");
         assert_eq!(slots.load(0).unwrap_err(), "the slot is empty");
+        let empty = slots.save(0, &[], (1, 1), &[0; 4]).unwrap_err();
+        assert_eq!(
+            (empty.to_string(), slots.is_used(0)),
+            ("the console gave no state".into(), false)
+        );
         assert_eq!(slots.load_named("none.state").unwrap_err(), "there is no such file");
         slots.save(1, &[1], (1, 1), &[0; 4]).unwrap();
         fs::write(slots.path(1, "state"), "not a state").unwrap();

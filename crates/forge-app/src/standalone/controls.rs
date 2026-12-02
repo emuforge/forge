@@ -1,12 +1,17 @@
 //! Which keys and gamepad buttons are which of the console's, and the file that says so.
 //!
-//! A gamepad's buttons have names by position, as in emuforge's button mapping. There is one
-//! mapping for all games and gamepads until all of that is there.
+//! A gamepad's buttons have names by position, as in emuforge's button mapping, and so do the
+//! directions of its sticks (`left_up`, `right_left` and so on). There is one mapping for all
+//! games and gamepads until all of that is there.
+//!
+//! The console's controls are its buttons, and then the two directions of each of its axes: the
+//! one below zero first. Each can be any of a gamepad's buttons or a stick's directions, and keys.
 
 use forge_menu::Control;
-use gilrs::{Axis, Button as PadButton, Gamepad};
+use gilrs::{Axis as PadAxis, Button as PadButton, Gamepad};
 use winit::keyboard::KeyCode;
 
+use super::{AXES, Input};
 use crate::basics::standard_keys;
 
 /// A button of the console's controller. Its bit is its place in the list.
@@ -14,32 +19,84 @@ use crate::basics::standard_keys;
 pub struct Button {
     /// Its name, in lower case, for the file and the menu.
     pub name: &'static str,
-    /// Which one it is on the standard pad, by position. Its keys are that one's.
+    /// Which one it is on the standard pad, by position. Its keys are that one's. It can be a
+    /// direction of a stick too, such as `right_up`: then it is held while the stick is pushed
+    /// more than half of the way.
     pub pad: &'static str,
 }
 
-/// The directions, and which way the left stick goes for them.
-const DIRECTIONS: [&str; 4] = ["up", "down", "left", "right"];
+/// An axis of the console's controller, such as a stick's x. Its value is in [`Input::axes`], in
+/// the order of the console's list.
+///
+/// A value goes from -32767 to 32767, and up and right are above zero. **The console scales it
+/// to what its own controller gives.** A gamepad's stick gives all of that range, with a round
+/// dead zone in the middle, a button gives an end, and a key gives [`Axis::keys`].
+#[derive(Clone, Copy, Debug)]
+pub struct Axis {
+    /// Its two directions, for the file and the menu: the one below zero first, such as
+    /// `["stick_left", "stick_right"]`. Each can be mapped again like a button.
+    pub names: [&'static str; 2],
+    /// Which axis of the standard pad it is by default: `left_x`, `left_y`, `right_x` or
+    /// `right_y`. Its keys are where the standard keyboard has that stick.
+    pub pad: &'static str,
+    /// How far a key moves it, in the same units as the axis: 32767 is all of the way. A
+    /// console whose controller is seldom at its very end can choose less.
+    pub keys: i16,
+}
 
-const PAD: [(&str, PadButton); 17] = [
-    ("south", PadButton::South),
-    ("east", PadButton::East),
-    ("west", PadButton::West),
-    ("north", PadButton::North),
-    ("up", PadButton::DPadUp),
-    ("down", PadButton::DPadDown),
-    ("left", PadButton::DPadLeft),
-    ("right", PadButton::DPadRight),
-    ("l1", PadButton::LeftTrigger),
-    ("r1", PadButton::RightTrigger),
-    ("l2", PadButton::LeftTrigger2),
-    ("r2", PadButton::RightTrigger2),
-    ("l3", PadButton::LeftThumb),
-    ("r3", PadButton::RightThumb),
-    ("start", PadButton::Start),
-    ("select", PadButton::Select),
-    ("none", PadButton::Unknown),
+/// Where a control can come from on a gamepad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// One of its buttons. `Unknown` is none.
+    Button(PadButton),
+    /// A stick's axis, and whether it is the direction above zero.
+    Stick(PadAxis, bool),
+}
+
+use Source::{Button as B, Stick as S};
+
+const PAD: [(&str, Source); 25] = [
+    ("south", B(PadButton::South)),
+    ("east", B(PadButton::East)),
+    ("west", B(PadButton::West)),
+    ("north", B(PadButton::North)),
+    ("up", B(PadButton::DPadUp)),
+    ("down", B(PadButton::DPadDown)),
+    ("left", B(PadButton::DPadLeft)),
+    ("right", B(PadButton::DPadRight)),
+    ("l1", B(PadButton::LeftTrigger)),
+    ("r1", B(PadButton::RightTrigger)),
+    ("l2", B(PadButton::LeftTrigger2)),
+    ("r2", B(PadButton::RightTrigger2)),
+    ("l3", B(PadButton::LeftThumb)),
+    ("r3", B(PadButton::RightThumb)),
+    ("start", B(PadButton::Start)),
+    ("select", B(PadButton::Select)),
+    ("left_up", S(PadAxis::LeftStickY, true)),
+    ("left_down", S(PadAxis::LeftStickY, false)),
+    ("left_left", S(PadAxis::LeftStickX, false)),
+    ("left_right", S(PadAxis::LeftStickX, true)),
+    ("right_up", S(PadAxis::RightStickY, true)),
+    ("right_down", S(PadAxis::RightStickY, false)),
+    ("right_left", S(PadAxis::RightStickX, false)),
+    ("right_right", S(PadAxis::RightStickX, true)),
+    ("none", B(PadButton::Unknown)),
 ];
+
+/// The standard pad's axes, and the names of their directions: the one below zero first.
+const PAD_AXES: [(&str, [&str; 2]); 4] = [
+    ("left_x", ["left_left", "left_right"]),
+    ("left_y", ["left_down", "left_up"]),
+    ("right_x", ["right_left", "right_right"]),
+    ("right_y", ["right_down", "right_up"]),
+];
+
+/// The sticks' axes, in the order of [`Sticks`].
+pub const STICK_AXES: [PadAxis; 4] =
+    [PadAxis::LeftStickX, PadAxis::LeftStickY, PadAxis::RightStickX, PadAxis::RightStickY];
+
+/// Where the left stick is the D-pad too, the directions that it is.
+const DIRECTIONS: [&str; 4] = ["up", "down", "left", "right"];
 
 macro_rules! keys {
     ($($key:ident)*) => { [$((stringify!($key), KeyCode::$key)),*] };
@@ -55,34 +112,86 @@ const KEYS: &[(&str, KeyCode)] = &keys!(
     AltLeft
 );
 
-/// How far a stick has to be moved to count as a direction.
+/// How far a stick has to be moved to be a button.
 const STICK: f32 = 0.5;
+/// How far a stick has to be moved to be chosen in the menu as a control.
+pub const CHOOSE: f32 = 0.75;
+/// The middle of a stick that is nothing, as a part of the whole way. It is round, so a stick
+/// keeps its direction, and what is outside it is stretched to all of the way.
+pub const DEAD_ZONE: f32 = 0.15;
+/// The end of an axis.
+const END: i16 = i16::MAX;
 
-/// What each of the console's buttons is.
+/// Where the two sticks of a gamepad are: left x and y, right x and y, from -1 to 1, with up
+/// above zero.
+pub type Sticks = [f32; 4];
+
+/// A stick without its dead zone: the same direction, with the rest of the way stretched to all
+/// of it. Beyond the edge it is at the edge.
+pub fn without_dead_zone(x: f32, y: f32) -> (f32, f32) {
+    let length = x.hypot(y);
+    if length <= DEAD_ZONE || !length.is_finite() {
+        return (0.0, 0.0);
+    }
+    let scale = ((length.min(1.0) - DEAD_ZONE) / (1.0 - DEAD_ZONE)) / length;
+    (x * scale, y * scale)
+}
+
+/// What each of the console's controls is.
 #[derive(Clone, Debug)]
 pub struct Controls {
     buttons: &'static [Button],
+    axes: &'static [Axis],
     emulator: &'static str,
-    pad: Vec<Vec<PadButton>>,
+    /// For each control: the buttons, and then two for each axis.
+    pad: Vec<Vec<Source>>,
     keys: Vec<Vec<KeyCode>>,
+    /// Whether the left stick is the D-pad too, as no axis is on it.
+    stick_is_dpad: bool,
 }
 
 impl Controls {
     /// The defaults, which go by position.
-    pub fn new(emulator: &'static str, buttons: &'static [Button]) -> Self {
-        assert!(buttons.len() <= 16, "the buttons that are held are 16 bits");
-        let pad = |button: &Button| {
-            PAD.iter().filter(|(name, _)| *name == button.pad).map(|(_, pad)| *pad).collect()
+    ///
+    /// # Panics
+    /// When there are more than 32 buttons or 4 axes, or a name on the standard pad is not
+    /// known, as they are written in the emulator.
+    pub fn new(emulator: &'static str, buttons: &'static [Button], axes: &'static [Axis]) -> Self {
+        assert!(buttons.len() <= 32, "the buttons that are held are 32 bits");
+        assert!(axes.len() <= AXES, "a controller has at most {AXES} axes");
+        let stick_is_dpad = !axes.iter().any(|axis| axis.pad.starts_with("left_"));
+        let mut names: Vec<&str> = buttons.iter().map(|button| button.pad).collect();
+        for axis in axes {
+            let known = PAD_AXES.iter().find(|(name, _)| *name == axis.pad);
+            let (_, halves) = known.unwrap_or_else(|| panic!("there is no axis {}", axis.pad));
+            names.extend(halves);
+        }
+        let pad = |name: &&str| {
+            let found = PAD.iter().find(|(known, _)| known == name);
+            let (_, source) = found.unwrap_or_else(|| panic!("there is no {name} on a gamepad"));
+            vec![*source]
         };
-        let keys = |button: &Button| {
-            let mut keys = standard_keys(button.pad);
-            if DIRECTIONS.contains(&button.pad) {
-                keys.extend(standard_keys(&format!("left_{}", button.pad)));
+        let keys = |(i, name): (usize, &&str)| {
+            let mut keys = standard_keys(name);
+            if stick_is_dpad && i < buttons.len() && DIRECTIONS.contains(name) {
+                keys.extend(standard_keys(&format!("left_{name}")));
             }
             keys
         };
-        let (pad, keys) = (buttons.iter().map(pad).collect(), buttons.iter().map(keys).collect());
-        Self { buttons, emulator, pad, keys }
+        let (pad, keys) = (names.iter().map(pad).collect(), names.iter().enumerate().map(keys));
+        Self { buttons, axes, emulator, pad, keys: keys.collect(), stick_is_dpad }
+    }
+
+    /// The name of a control.
+    fn name(&self, control: usize) -> &'static str {
+        match control.checked_sub(self.buttons.len()) {
+            None => self.buttons[control].name,
+            Some(half) => self.axes[half / 2].names[half % 2],
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.buttons.len() + 2 * self.axes.len()
     }
 
     /// Changes what a controls file names, and nothing else.
@@ -99,12 +208,12 @@ impl Controls {
             let (name, values) = line.split_once('=').ok_or(wrong("there is no ="))?;
             let (kind, name) =
                 name.trim().split_once(' ').ok_or(wrong("pad or key comes first"))?;
-            let button = self.buttons.iter().position(|b| b.name == name.trim());
-            let button = button.ok_or(wrong("the console does not have that button"))?;
+            let control = (0..self.count()).find(|&c| self.name(c) == name.trim());
+            let control = control.ok_or(wrong("the console does not have that button"))?;
             let values = values.split_whitespace();
             match kind {
-                "pad" => self.pad[button] = find(&PAD, values).map_err(|v| wrong(&v))?,
-                "key" => self.keys[button] = find(KEYS, values).map_err(|v| wrong(&v))?,
+                "pad" => self.pad[control] = find(&PAD, values).map_err(|v| wrong(&v))?,
+                "key" => self.keys[control] = find(KEYS, values).map_err(|v| wrong(&v))?,
                 _ => return Err(wrong("pad or key comes first")),
             }
         }
@@ -115,70 +224,130 @@ impl Controls {
     pub fn write(&self) -> String {
         let mut text = format!(
             "\
-# {}'s controls, version 1. A button can have several, with spaces between them.
+# {}'s controls, version 2. A button can have several, with spaces between them.
 # The menu changes this file. Delete it to get the defaults back.
 #
 # Gamepad buttons, by where they are: south (Xbox A, PlayStation cross), east, west, north, up,
-# down, left, right, l1, r1, l2, r2, l3, r3, start, select, or none.
-# The left stick is always the D-pad too.
+# down, left, right, l1, r1, l2, r2, l3, r3, start, select, or none. The sticks' directions are
+# left_up, left_down, left_left, left_right, right_up, right_down, right_left and right_right.
 ",
             self.emulator
         );
-        for (button, pad) in self.buttons.iter().zip(&self.pad) {
+        if self.stick_is_dpad {
+            text += "# The left stick is always the D-pad too.\n";
+        }
+        if !self.axes.is_empty() {
+            text += "\
+# A stick of the console has a line for each way. A button or a key moves it to its end,
+# or as far as the console says, and a gamepad's stick as far as that goes.
+";
+        }
+        for (control, pad) in self.pad.iter().enumerate() {
             let names = if pad.is_empty() { "none".into() } else { names(&PAD, pad) };
-            text += &format!("pad {} = {names}\n", button.name);
+            text += &format!("pad {} = {names}\n", self.name(control));
         }
         text += "\
 #
 # Keys, by where they are on a US keyboard: KeyA, Digit1, ArrowUp, Enter, Space, ShiftLeft,
 # Numpad1 and so on. They are the first player's.
 ";
-        for (button, keys) in self.buttons.iter().zip(&self.keys) {
-            text += &format!("key {} = {}\n", button.name, names(KEYS, keys));
+        for (control, keys) in self.keys.iter().enumerate() {
+            text += &format!("key {} = {}\n", self.name(control), names(KEYS, keys));
         }
         text
     }
 
     /// What the menu shows.
     pub fn shown(&self) -> Vec<Control> {
-        let shown = |i: usize| Control {
-            name: self.buttons[i].name[..1].to_uppercase() + &self.buttons[i].name[1..],
-            is: [names(&PAD, &self.pad[i]), names(KEYS, &self.keys[i])],
+        let shown = |i: usize| {
+            let name = self.name(i).replace('_', " ");
+            Control {
+                name: name[..1].to_uppercase() + &name[1..],
+                is: [names(&PAD, &self.pad[i]), names(KEYS, &self.keys[i])],
+            }
         };
-        (0..self.buttons.len()).map(shown).collect()
+        (0..self.count()).map(shown).collect()
     }
 
-    /// Makes a gamepad's button this one of the console's, if it can be chosen.
-    pub fn set_pad(&mut self, button: usize, to: PadButton) -> bool {
-        let known = to != PadButton::Unknown && PAD.iter().any(|(_, b)| *b == to);
-        known && replace(&mut self.pad, button, to)
+    /// Makes a gamepad's button or a stick's direction this control, if it can be chosen.
+    pub fn set_pad(&mut self, control: usize, to: Source) -> bool {
+        let known = to != B(PadButton::Unknown) && PAD.iter().any(|(_, b)| *b == to);
+        known && replace(&mut self.pad, control, to)
     }
 
-    /// Makes a key this one of the console's buttons, if it can be chosen.
-    pub fn set_key(&mut self, button: usize, to: KeyCode) -> bool {
-        KEYS.iter().any(|(_, k)| *k == to) && replace(&mut self.keys, button, to)
+    /// Makes a key this control, if it can be chosen.
+    pub fn set_key(&mut self, control: usize, to: KeyCode) -> bool {
+        KEYS.iter().any(|(_, k)| *k == to) && replace(&mut self.keys, control, to)
     }
 
-    /// The console's buttons that this key is.
-    pub fn key(&self, key: KeyCode) -> u16 {
-        self.bits(|i| self.keys[i].contains(&key))
+    /// Whether the console has axes. Without any, nothing is done for them.
+    pub fn has_axes(&self) -> bool {
+        !self.axes.is_empty()
     }
 
-    /// The console's buttons that are held on a gamepad.
-    pub fn gamepad(&self, pad: &Gamepad<'_>) -> u16 {
-        self.held(|b| pad.is_pressed(b), (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)))
+    /// What the keys that are held give: the console's buttons, and its axes.
+    pub fn keyboard(&self, held: &[KeyCode]) -> Input {
+        let pressed = |c: usize| held.iter().any(|key| self.keys[c].contains(key));
+        let mut input = Input { buttons: self.bits(pressed), ..Input::default() };
+        for (a, axis) in self.axes.iter().enumerate() {
+            let [low, high] = [0, 1].map(|side| pressed(self.buttons.len() + 2 * a + side));
+            input.axes[a] = axis.keys * (i16::from(high) - i16::from(low));
+        }
+        input
     }
 
-    fn held(&self, pressed: impl Fn(PadButton) -> bool, (x, y): (f32, f32)) -> u16 {
-        let stick = [y > STICK, y < -STICK, x < -STICK, x > STICK];
-        self.bits(|i| {
-            self.pad[i].iter().any(|&b| b != PadButton::Unknown && pressed(b))
-                || DIRECTIONS.iter().zip(stick).any(|(d, held)| held && *d == self.buttons[i].pad)
-        })
+    /// What a gamepad gives.
+    pub fn gamepad(&self, pad: &Gamepad<'_>) -> Input {
+        let sticks = STICK_AXES.map(|axis| pad.value(axis));
+        self.held(|b| pad.is_pressed(b), sticks)
     }
 
-    fn bits(&self, on: impl Fn(usize) -> bool) -> u16 {
-        (0..self.buttons.len()).fold(0, |all, i| all | u16::from(on(i)) << i)
+    /// What a gamepad gives, when these of its buttons are pressed and its sticks are here.
+    pub fn held(&self, pressed: impl Fn(PadButton) -> bool, sticks: Sticks) -> Input {
+        let at = |axis: PadAxis, up: bool, sticks: &Sticks| {
+            let at = STICK_AXES.iter().position(|a| *a == axis).map_or(0.0, |i| sticks[i]);
+            if up { at } else { -at }
+        };
+        let on = |source: &Source| match *source {
+            B(PadButton::Unknown) => false,
+            B(button) => pressed(button),
+            S(axis, up) => at(axis, up, &sticks) > STICK,
+        };
+        let (x, y) = (sticks[0], sticks[1]);
+        let dpad = [y > STICK, y < -STICK, x < -STICK, x > STICK];
+        let buttons = self.bits(|i| {
+            self.pad[i].iter().any(on)
+                || self.stick_is_dpad
+                    && DIRECTIONS
+                        .iter()
+                        .zip(dpad)
+                        .any(|(d, held)| held && *d == self.buttons[i].pad)
+        });
+        let mut input = Input { buttons, ..Input::default() };
+        if self.axes.is_empty() {
+            return input;
+        }
+        let (lx, ly) = without_dead_zone(sticks[0], sticks[1]);
+        let (rx, ry) = without_dead_zone(sticks[2], sticks[3]);
+        let live = [lx, ly, rx, ry];
+        // How far one way goes, from 0 to 1.
+        let amount = |source: &Source| match *source {
+            B(PadButton::Unknown) => 0.0,
+            B(button) => f32::from(u8::from(pressed(button))),
+            S(axis, up) => at(axis, up, &live).max(0.0),
+        };
+        for a in 0..self.axes.len() {
+            let [low, high] = [0, 1].map(|side| {
+                let sources = &self.pad[self.buttons.len() + 2 * a + side];
+                sources.iter().map(amount).fold(0.0, f32::max).min(1.0)
+            });
+            input.axes[a] = ((high - low) * f32::from(END)).round() as i16;
+        }
+        input
+    }
+
+    fn bits(&self, on: impl Fn(usize) -> bool) -> u32 {
+        (0..self.buttons.len()).fold(0, |all, i| all | u32::from(on(i)) << i)
     }
 }
 
@@ -195,12 +364,12 @@ pub fn held_keys(names: &[&str], held: &[KeyCode]) -> u128 {
     })
 }
 
-/// Gives a button something new. What else had it gets what this one had, if it would have
-/// nothing left, so that every button can still be pressed.
-fn replace<T: Copy + PartialEq>(all: &mut [Vec<T>], button: usize, to: T) -> bool {
-    let old = std::mem::replace(&mut all[button], vec![to]);
+/// Gives a control something new. What else had it gets what this one had, if it would have
+/// nothing left, so that every control can still be used.
+fn replace<T: Copy + PartialEq>(all: &mut [Vec<T>], control: usize, to: T) -> bool {
+    let old = std::mem::replace(&mut all[control], vec![to]);
     for (i, other) in all.iter_mut().enumerate() {
-        if i != button && other.contains(&to) {
+        if i != control && other.contains(&to) {
             other.retain(|b| *b != to);
             if other.is_empty() {
                 other.clone_from(&old);
@@ -240,8 +409,26 @@ mod tests {
         Button { name: "right", pad: "right" },
     ];
 
+    /// A controller like the N64's: a D-pad, buttons on the right stick, and a stick.
+    const STICK_BUTTONS: [Button; 4] = [
+        Button { name: "up", pad: "up" },
+        Button { name: "c_up", pad: "right_up" },
+        Button { name: "c_left", pad: "right_left" },
+        Button { name: "a", pad: "south" },
+    ];
+    const AXES_XY: [Axis; 2] = [
+        Axis { names: ["stick_left", "stick_right"], pad: "left_x", keys: 20_000 },
+        Axis { names: ["stick_down", "stick_up"], pad: "left_y", keys: 20_000 },
+    ];
+
+    const NO_STICKS: Sticks = [0.0; 4];
+
     fn controls() -> Controls {
-        Controls::new("testemu", &BUTTONS)
+        Controls::new("testemu", &BUTTONS, &[])
+    }
+
+    fn stick() -> Controls {
+        Controls::new("n64", &STICK_BUTTONS, &AXES_XY)
     }
 
     /// What the parts of two are, as text.
@@ -249,13 +436,22 @@ mod tests {
         (&one.pad, &one.keys) == (&two.pad, &two.keys)
     }
 
+    fn buttons(controls: &Controls, pressed: impl Fn(PadButton) -> bool, sticks: Sticks) -> u32 {
+        controls.held(pressed, sticks).buttons
+    }
+
     #[test]
     fn every_button_can_be_reached_by_default_on_a_gamepad_and_the_keyboard() {
         let controls = controls();
         assert!(controls.pad.iter().all(|pad| pad.len() == 1));
         assert!(controls.keys.iter().all(|keys| !keys.is_empty()));
-        assert_eq!(controls.held(|b| b == PadButton::South, (0.0, 0.0)), 2);
-        assert_eq!(controls.held(|_| false, (1.0, -1.0)), 0x30, "down and right, with the stick");
+        assert_eq!(buttons(&controls, |b| b == PadButton::South, NO_STICKS), 2);
+        let down_right = [1.0, -1.0, 0.0, 0.0];
+        assert_eq!(buttons(&controls, |_| false, down_right), 0x30, "with the stick");
+        assert_eq!(controls.held(|_| false, down_right).axes, [0; 4], "it has no axes");
+        let stick = stick();
+        assert!(stick.pad.iter().all(|pad| pad.len() == 1));
+        assert!(stick.keys.iter().all(|keys| !keys.is_empty()));
     }
 
     #[test]
@@ -269,7 +465,7 @@ mod tests {
             (KeyCode::ArrowDown, 0x10),
             (KeyCode::KeyD, 0x20),
         ] {
-            assert_eq!(controls.key(key), bit, "{key:?}");
+            assert_eq!(controls.keyboard(&[key]).buttons, bit, "{key:?}");
         }
     }
 
@@ -277,30 +473,81 @@ mod tests {
     fn a_file_changes_only_what_it_names() {
         let text = "pad a = south west # two\nkey start=Space\npad b = none";
         let controls = controls().read(text).unwrap();
-        assert_eq!(controls.held(|b| b == PadButton::West, (0.0, 0.0)), 1);
-        assert_eq!(controls.held(|b| b == PadButton::East, (0.0, 0.0)), 0);
-        assert_eq!((controls.key(KeyCode::Space), controls.key(KeyCode::Enter)), (4, 0));
-        assert_eq!(controls.key(KeyCode::ArrowDown), 0x10);
+        assert_eq!(buttons(&controls, |b| b == PadButton::West, NO_STICKS), 1);
+        assert_eq!(buttons(&controls, |b| b == PadButton::East, NO_STICKS), 0);
+        let key = |key| controls.keyboard(&[key]).buttons;
+        assert_eq!((key(KeyCode::Space), key(KeyCode::Enter)), (4, 0));
+        assert_eq!(key(KeyCode::ArrowDown), 0x10);
+    }
+
+    /// What forge wrote before there were axes, at 226274a, for the buttons above, after the
+    /// player chose west for a and Space for start.
+    const FILE_OF_226274A: &str = "\
+# testemu's controls, version 1. A button can have several, with spaces between them.
+# The menu changes this file. Delete it to get the defaults back.
+#
+# Gamepad buttons, by where they are: south (Xbox A, PlayStation cross), east, west, north, up,
+# down, left, right, l1, r1, l2, r2, l3, r3, start, select, or none.
+# The left stick is always the D-pad too.
+pad a = west
+pad b = south
+pad start = start
+pad fire = l1
+pad down = down
+pad right = right
+#
+# Keys, by where they are on a US keyboard: KeyA, Digit1, ArrowUp, Enter, Space, ShiftLeft,
+# Numpad1 and so on. They are the first player's.
+key a = KeyX
+key b = KeyZ
+key start = Space
+key fire = Digit1
+key down = ArrowDown KeyS
+key right = ArrowRight KeyD
+";
+
+    #[test]
+    fn a_file_from_before_axes_is_read_as_it_was() {
+        let read = controls().read(FILE_OF_226274A).unwrap();
+        let mut expected = controls();
+        assert!(expected.set_pad(0, B(PadButton::West)) && expected.set_key(2, KeyCode::Space));
+        assert!(same(&read, &expected));
+        // The left stick is still the D-pad, as it was not in the file
+        assert_eq!(buttons(&read, |_| false, [0.0, -0.9, 0.0, 0.0]), 0x10);
+        // What is written now has the same lines for the controls, which forge read before
+        let lines = |text: &str| -> Vec<String> {
+            text.lines().filter(|l| !l.starts_with('#')).map(str::to_owned).collect()
+        };
+        assert_eq!(lines(&read.write()), lines(FILE_OF_226274A));
     }
 
     #[test]
     fn controls_are_the_same_after_they_are_written_and_read() {
         let mut changed = controls();
-        assert!(changed.set_pad(0, PadButton::West) && changed.set_key(2, KeyCode::Space));
+        assert!(changed.set_pad(0, B(PadButton::West)) && changed.set_key(2, KeyCode::Space));
         assert!(!same(&changed, &controls()));
         assert!(same(&controls().read(&changed.write()).unwrap(), &changed));
         assert_eq!(changed.shown()[0].is, ["west", "KeyX"]);
         assert_eq!(changed.shown()[3].name, "Fire");
+
+        let mut stick = stick();
+        assert!(stick.set_pad(5, S(PadAxis::RightStickY, true)));
+        assert!(stick.set_key(4, KeyCode::KeyQ));
+        assert!(same(&self::stick().read(&stick.write()).unwrap(), &stick));
+        assert_eq!(stick.shown()[5].name, "Stick right");
+        assert_eq!(stick.shown()[5].is, ["right_up", "KeyD"]);
+        assert_eq!(stick.shown()[1].name, "C up");
     }
 
     #[test]
     fn two_buttons_that_trade_places_can_both_still_be_pressed() {
         let mut controls = controls();
-        assert!(controls.set_pad(0, PadButton::South));
-        assert_eq!(controls.pad[..2], [vec![PadButton::South], vec![PadButton::East]]);
+        assert!(controls.set_pad(0, B(PadButton::South)));
+        assert_eq!(controls.pad[..2], [vec![B(PadButton::South)], vec![B(PadButton::East)]]);
         assert!(controls.set_key(0, KeyCode::Enter), "start still has the other Enter");
         assert_eq!(controls.keys[2], [KeyCode::NumpadEnter]);
-        assert!(!controls.set_key(0, KeyCode::F1) && !controls.set_pad(0, PadButton::Mode));
+        assert!(!controls.set_key(0, KeyCode::F1) && !controls.set_pad(0, B(PadButton::Mode)));
+        assert!(!controls.set_pad(0, S(PadAxis::LeftZ, true)), "only the sticks");
     }
 
     #[test]
@@ -308,6 +555,102 @@ mod tests {
         for text in ["\npad c = east", "\npad a = easst", "\npad a", "\nmouse a = east"] {
             assert!(controls().read(text).unwrap_err().starts_with("line 2"), "{text}");
         }
+        assert!(controls().read("\n\npad stick_up = left_up").unwrap_err().starts_with("line 3"));
+    }
+
+    #[test]
+    fn a_stick_s_direction_can_be_a_button() {
+        let controls = stick();
+        let at = |sticks| buttons(&controls, |_| false, sticks);
+        assert_eq!(at([0.0, 0.0, 0.0, 0.51]), 0b0010, "c up");
+        assert_eq!(at([0.0, 0.0, -0.6, 0.6]), 0b0110, "c up and c left");
+        assert_eq!(at([0.0, 0.0, 0.0, 0.49]), 0, "not half of the way");
+        assert_eq!(controls.keyboard(&[KeyCode::KeyI, KeyCode::KeyJ]).buttons, 0b0110);
+    }
+
+    #[test]
+    fn with_an_axis_on_the_left_stick_it_is_not_the_d_pad() {
+        let controls = stick();
+        assert!(!controls.stick_is_dpad);
+        assert_eq!(buttons(&controls, |_| false, [0.0, 1.0, 0.0, 0.0]), 0, "up is the D-pad's");
+        assert_eq!(buttons(&controls, |b| b == PadButton::DPadUp, NO_STICKS), 1);
+        assert_eq!(controls.keys[0], [KeyCode::ArrowUp], "W is the stick's");
+        assert!(!controls.write().contains("always the D-pad"));
+        assert!(self::controls().write().contains("always the D-pad"));
+    }
+
+    #[test]
+    fn a_gamepad_s_stick_is_an_axis_and_a_button_is_its_end() {
+        let controls = stick();
+        let axes = |sticks| controls.held(|_| false, sticks).axes;
+        assert_eq!(axes([1.0, 0.0, 0.0, 0.0]), [END, 0, 0, 0]);
+        assert_eq!(axes([0.0, -1.0, 0.0, 0.0]), [0, -END, 0, 0]);
+        assert_eq!(axes([0.0, 0.0, 1.0, 1.0]), [0; 4], "the other stick");
+        let mut controls = controls.clone();
+        assert!(controls.set_pad(5, B(PadButton::DPadRight)), "the stick's right is a button");
+        assert_eq!(controls.held(|b| b == PadButton::DPadRight, NO_STICKS).axes[0], END);
+        // Two things that push one way are never past the end
+        assert!(controls.set_key(5, KeyCode::KeyL));
+        let both = controls.held(|b| b == PadButton::DPadRight, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(both.axes[0], END);
+    }
+
+    #[test]
+    fn keys_move_an_axis_as_far_as_the_console_says_and_two_ways_are_none() {
+        let controls = stick();
+        let axes = |keys: &[KeyCode]| controls.keyboard(keys).axes;
+        assert_eq!(axes(&[KeyCode::KeyD]), [20_000, 0, 0, 0]);
+        assert_eq!(axes(&[KeyCode::KeyA, KeyCode::KeyS]), [-20_000, -20_000, 0, 0]);
+        assert_eq!(axes(&[KeyCode::KeyA, KeyCode::KeyD]), [0; 4]);
+        assert_eq!(axes(&[KeyCode::KeyW]), [0, 20_000, 0, 0]);
+    }
+
+    #[test]
+    fn the_dead_zone_is_round_and_the_rest_reaches_the_end() {
+        let length = |(x, y): (f32, f32)| x.hypot(y);
+        assert_eq!(without_dead_zone(0.0, 0.0), (0.0, 0.0));
+        // Just inside it, in any direction, is nothing
+        let inside = DEAD_ZONE - 0.001;
+        let half = inside / 2f32.sqrt();
+        for (x, y) in [(inside, 0.0), (0.0, -inside), (half, half), (-half, half)] {
+            assert_eq!(without_dead_zone(x, y), (0.0, 0.0), "{x} {y}");
+        }
+        // A diagonal that is in it, though each of its axes is near its edge
+        let (x, y) = (DEAD_ZONE * 0.75, DEAD_ZONE * 0.65);
+        assert_eq!(without_dead_zone(x, y), (0.0, 0.0));
+        // Just outside it is a little, and keeps its direction
+        let (x, y) = without_dead_zone(0.0, DEAD_ZONE + 0.01);
+        assert!(x == 0.0 && y > 0.0 && y < 0.02, "{y}");
+        let just = (DEAD_ZONE + 0.01) / 2f32.sqrt();
+        let (x, y) = without_dead_zone(-just, just);
+        assert!(x < 0.0 && (x + y).abs() < 1e-6 && length((x, y)) < 0.02, "{x} {y}");
+        // A diagonal that is all of the way is at the edge, and so is more than that
+        let corner = 1.0 / 2f32.sqrt();
+        let (x, y) = without_dead_zone(corner, -corner);
+        assert!((length((x, y)) - 1.0).abs() < 1e-5 && (x + y).abs() < 1e-6, "{x} {y}");
+        let (x, y) = without_dead_zone(1.0, 1.0);
+        assert!((length((x, y)) - 1.0).abs() < 1e-5 && (x - y).abs() < 1e-6, "{x} {y}");
+        assert_eq!(without_dead_zone(f32::NAN, 0.0), (0.0, 0.0));
+        // The most of each way gives the end of the axis, and never more
+        let controls = stick();
+        let ends = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (-1.0, -1.0), (1.0, 1.0)];
+        for (x, y) in ends {
+            let axes = controls.held(|_| false, [x, y, 0.0, 0.0]).axes;
+            assert!(axes[..2].iter().all(|v| *v != i16::MIN), "{axes:?}");
+        }
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let axes = controls.held(|_| false, [x, y, 0.0, 0.0]).axes;
+            assert!(axes[..2].iter().any(|v| v.abs() == END), "{x} {y} {axes:?}");
+        }
+        let diagonal = controls.held(|_| false, [corner, corner, 0.0, 0.0]).axes;
+        assert!((f32::from(diagonal[0]) - f32::from(END) * corner).abs() < 2.0, "{diagonal:?}");
+    }
+
+    #[test]
+    fn more_than_16_buttons_have_their_own_bits() {
+        static MANY: [Button; 32] = [Button { name: "b", pad: "south" }; 32];
+        let controls = Controls::new("many", &MANY, &[]);
+        assert_eq!(controls.keyboard(&[KeyCode::KeyZ]).buttons, u32::MAX);
     }
 
     #[test]
@@ -323,5 +666,12 @@ mod tests {
     #[should_panic(expected = "there is no key F1")]
     fn a_key_that_is_the_apps_cannot_be_one_of_them() {
         held_keys(&["F1"], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "there is no axis left_z")]
+    fn an_axis_is_one_of_a_stick_s() {
+        static ODD: [Axis; 1] = [Axis { names: ["a", "b"], pad: "left_z", keys: 1 }];
+        Controls::new("odd", &[], &ODD);
     }
 }

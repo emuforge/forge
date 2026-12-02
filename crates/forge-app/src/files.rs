@@ -75,7 +75,7 @@ pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(&new, path)
 }
 
-/// The memory that a game's battery keeps, as a file.
+/// The memory that a game's battery keeps, as a file, or the player's own save for a port.
 pub struct Battery {
     path: PathBuf,
     written: Vec<u8>,
@@ -100,6 +100,12 @@ impl Battery {
             }
             Err(e) => Err(format!("cannot read the save {}: {e}", path.display())),
         }
+    }
+
+    /// A save that was read already: `written` is what the file has, or what the console has
+    /// when there is no file yet. Only what differs from it is written.
+    pub fn read_before(path: PathBuf, written: Vec<u8>) -> Self {
+        Self { path, written }
     }
 
     /// Keeps a copy of this save beside it, before a state with another one is loaded. The last

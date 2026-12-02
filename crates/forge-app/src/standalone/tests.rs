@@ -1,0 +1,675 @@
+//! The app without a window, sound or gamepads: a console that does what its game's data says.
+#![allow(unsafe_code)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+
+use super::*;
+
+/// Counts what each thread allocates, so that a test can say that a frame allocates nothing.
+struct Counting;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count() {
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
+
+// SAFETY: it only counts, and leaves the work to the system's allocator.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        // SAFETY: as the caller promised.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: as the caller promised.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count();
+        // SAFETY: as the caller promised.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
+/// What the test console was asked, on this thread.
+#[derive(Default)]
+struct Seen {
+    turned_on: usize,
+    steps: usize,
+    input: [Input; PLAYERS],
+    plugs: Vec<(usize, bool)>,
+    rumble_reads: usize,
+    resets: usize,
+    battery_loads: usize,
+}
+
+thread_local! {
+    static SEEN: RefCell<Seen> = RefCell::default();
+}
+
+fn seen<T>(look: impl FnOnce(&mut Seen) -> T) -> T {
+    SEEN.with_borrow_mut(look)
+}
+
+static STICK: [Axis; 2] = [
+    Axis { names: ["stick_left", "stick_right"], pad: "left_x", keys: 80 * 256 },
+    Axis { names: ["stick_down", "stick_up"], pad: "left_y", keys: 80 * 256 },
+];
+
+/// A console that does what the words in its game's data say:
+/// - `fail`: a frame after the third fails;
+/// - `asks`: it asks for its save and the player's own saves for ports 1 and 2, and writes the
+///   frame's number into them;
+/// - `battery`: it has a save that it does not ask for;
+/// - `nosave`: its states are empty;
+/// - `reset`: it has a reset button;
+/// - `rumble` and `axes`.
+struct Test {
+    game: Vec<u8>,
+    frames: u8,
+    battery: Option<Vec<u8>>,
+    cards: [Option<Vec<u8>>; 2],
+    rgba: Vec<u8>,
+}
+
+impl Test {
+    fn has(&self, word: &str) -> bool {
+        has(&self.game, word)
+    }
+
+    fn load(game: &[u8], start: &Start) -> Result<Box<dyn Console>, String> {
+        seen(|seen| seen.turned_on += 1);
+        let mut test = Self {
+            game: game.to_vec(),
+            frames: 0,
+            battery: None,
+            cards: [None, None],
+            rgba: vec![9; 4 * 4],
+        };
+        if test.has("asks") {
+            let battery = start.battery(game)?.unwrap_or(vec![0; 4]);
+            if battery.len() != 4 {
+                return Err(start.wrong_save("it has 4 bytes"));
+            }
+            test.battery = Some(battery);
+            for (port, card) in test.cards.iter_mut().enumerate() {
+                *card = Some(start.card(port)?.unwrap_or(vec![0; 8]));
+            }
+        } else if test.has("battery") {
+            test.battery = Some(vec![0; 4]);
+        }
+        Ok(Box::new(test))
+    }
+}
+
+fn has(game: &[u8], word: &str) -> bool {
+    game.windows(word.len()).any(|w| w == word.as_bytes())
+}
+
+impl Console for Test {
+    fn data(&self) -> Vec<u8> {
+        self.game.clone()
+    }
+
+    fn about(&self) -> (&'static str, String) {
+        ("Test", String::new())
+    }
+
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        if self.has("fail") && self.frames >= 3 {
+            return Err("a fault".into());
+        }
+        self.frames += 1;
+        let frames = self.frames;
+        seen(|seen| (seen.steps, seen.input) = (seen.steps + 1, *input));
+        if self.has("asks") {
+            let saves = self.battery.iter_mut().chain(self.cards.iter_mut().flatten());
+            saves.for_each(|save| save[0] = frames);
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, rgba: &mut Vec<u8>) -> Result<(u32, u32), String> {
+        rgba.clone_from(&self.rgba);
+        Ok((2, 2))
+    }
+
+    fn axes(&self) -> &'static [Axis] {
+        if self.has("axes") { &STICK } else { &[] }
+    }
+
+    fn rumbles(&self) -> bool {
+        self.has("rumble")
+    }
+
+    fn rumble(&self, _player: usize) -> f32 {
+        seen(|seen| seen.rumble_reads += 1);
+        1.0
+    }
+
+    fn plug(&mut self, player: usize, plugged: bool) {
+        seen(|seen| seen.plugs.push((player, plugged)));
+    }
+
+    fn reset(&mut self) -> bool {
+        seen(|seen| seen.resets += 1);
+        self.has("reset")
+    }
+
+    fn square(&self) -> f64 {
+        1.0
+    }
+
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+
+    fn sound_rate(&self) -> f64 {
+        48_000.0
+    }
+
+    fn frame_rate(&self) -> f64 {
+        60.0
+    }
+
+    fn set(&mut self, _setting: usize, _value: i32) {}
+
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        if self.has("nosave") {
+            return Ok(Vec::new());
+        }
+        let mut state = vec![self.frames];
+        state.extend(self.battery.iter().chain(self.cards.iter().flatten()).flatten());
+        Ok(state)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let (&frames, mut rest) = state.split_first().ok_or("an empty state")?;
+        self.frames = frames;
+        for save in self.battery.iter_mut().chain(self.cards.iter_mut().flatten()) {
+            let (this, after) = rest.split_at(save.len());
+            save.copy_from_slice(this);
+            rest = after;
+        }
+        Ok(())
+    }
+
+    fn battery(&self) -> Option<&[u8]> {
+        self.battery.as_deref()
+    }
+
+    fn load_battery(&mut self, kept: &[u8]) -> bool {
+        seen(|seen| seen.battery_loads += 1);
+        let fits = kept.len() == 4;
+        if fits {
+            self.battery = Some(kept.to_vec());
+        }
+        fits
+    }
+
+    fn card(&self, port: usize) -> Option<&[u8]> {
+        self.cards.get(port)?.as_deref()
+    }
+}
+
+static BUTTONS: [Button; 18] = {
+    let mut buttons = [Button { name: "", pad: "south" }; 18];
+    buttons[0] = Button { name: "a", pad: "south" };
+    buttons[17] = Button { name: "c_up", pad: "right_up" };
+    let mut i = 1;
+    while i < 17 {
+        buttons[i] = Button { name: NAMES[i], pad: "none" };
+        i += 1;
+    }
+    buttons
+};
+const NAMES: [&str; 17] = [
+    "", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "b13", "b14",
+    "b15", "b16",
+];
+
+static SETTINGS: [Setting; 1] = [Setting {
+    name: "region",
+    label: "Region",
+    values: Values::Choice(&["Auto", "PAL"]),
+    default: 0,
+    at_reset: true,
+}];
+
+const EMULATOR: Emulator = Emulator {
+    name: "test",
+    version: "1",
+    commit: None,
+    files: &["bin"],
+    buttons: &BUTTONS,
+    settings: &SETTINGS,
+    help: "",
+    load: Test::load,
+};
+
+/// A folder of its own for each test.
+fn folder(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("forge-app-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// The app with a game whose data is this, in this folder.
+fn app(folder: &Path, game: &str, more: &[&str]) -> Result<App, String> {
+    let file = folder.join("game.bin");
+    std::fs::write(&file, game).unwrap();
+    let mut args: Vec<OsString> =
+        vec![file.into(), "--data-dir".into(), folder.join("data").into()];
+    args.extend(more.iter().map(OsString::from));
+    let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
+    open(&EMULATOR, None, options, false)
+}
+
+fn frames(app: &mut App, count: usize) {
+    for _ in 0..count {
+        app.run_frame();
+    }
+}
+
+#[test]
+fn a_disc_is_opened_each_time_and_only_when_the_console_has_them() {
+    static EMULATOR: Emulator = Emulator {
+        name: "test",
+        version: "1",
+        commit: None,
+        files: &["bin"],
+        buttons: &[],
+        settings: &[],
+        help: "",
+        load: |_, _| Err("a file".into()),
+    };
+    let folder = folder("disc");
+    let sheet = folder.join("a.CUE");
+    let text = "FILE \"a.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    std::fs::write(&sheet, text).unwrap();
+    std::fs::write(folder.join("a.bin"), vec![0; 4 * 2352]).unwrap();
+    let load: LoadDisc = |disc, _| Err(format!("a disc of {} sectors", disc.sectors()));
+    let start = Start::for_tests(&[]);
+
+    let turn_on = |path: &Path, discs| {
+        Game::read(path, &EMULATOR, discs)?.turn_on(&EMULATOR, &start).map(|_| ())
+    };
+    assert_eq!(turn_on(&sheet, Some(load)), Err("a disc of 4 sectors".into()));
+    assert_eq!(turn_on(&sheet, None), Err("a file".into()));
+    assert_eq!(turn_on(&folder.join("a.bin"), Some(load)), Err("a file".into()));
+
+    // A zip with a disc is one, and a zip with a cartridge is not
+    let zip = |name, files: &[(&str, &[u8])]| {
+        let path = folder.join(name);
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, data) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zip, data).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    };
+    let disc = zip("disc.zip", &[("a.bin", &[0; 5 * 2352]), ("a.cue", text.as_bytes())]);
+    assert_eq!(turn_on(&disc, Some(load)), Err("a disc of 5 sectors".into()));
+    assert_eq!(turn_on(&disc, None), Err("a file".into()));
+    let cartridge = zip("cartridge.ZIP", &[("a.bin", &[0; 100])]);
+    assert_eq!(turn_on(&cartridge, Some(load)), Err("a file".into()));
+
+    let game = Game::read(&sheet, &EMULATOR, Some(load)).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let gone = game.turn_on(&EMULATOR, &start).map(|_| ()).unwrap_err();
+    assert!(gone.starts_with("cannot read"), "{gone}");
+
+    assert!(args::usage(&EMULATOR, true).contains(".chd"));
+    assert!(!args::usage(&EMULATOR, false).contains(".chd"));
+}
+
+/// A console of the older kind, which has neither form of three methods.
+struct Bare;
+
+impl Console for Bare {
+    fn data(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn about(&self) -> (&'static str, String) {
+        ("", String::new())
+    }
+    fn square(&self) -> f64 {
+        1.0
+    }
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+    fn sound_rate(&self) -> f64 {
+        1.0
+    }
+    fn frame_rate(&self) -> f64 {
+        1.0
+    }
+    fn set(&mut self, _: usize, _: i32) {}
+    fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn battery(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+#[test]
+fn a_console_without_either_form_of_a_method_says_which_to_implement_at_its_first_call() {
+    let message = |call: fn(&mut Bare)| {
+        let panic = std::panic::catch_unwind(|| call(&mut Bare)).unwrap_err();
+        panic.downcast_ref::<String>().cloned().unwrap()
+    };
+    let step = message(|bare| {
+        let _ = bare.step(&[Input::default(); PLAYERS]);
+    });
+    assert!(step.contains("Console::step nor the older Console::run_frame: implement step"));
+    let draw = message(|bare| {
+        let _ = bare.draw(&mut Vec::new());
+    });
+    assert!(draw.contains("Console::draw nor the older Console::picture: implement draw"));
+    let save = message(|bare| {
+        let _ = bare.save();
+    });
+    assert!(save.contains("Console::save nor the older Console::save_state: implement save"));
+    // The app draws the picture when the console is turned on, so it fails then
+    static BARE: Emulator = Emulator { load: |_, _| Ok(Box::new(Bare)), ..EMULATOR };
+    let folder = folder("bare");
+    std::fs::write(folder.join("game.bin"), "").unwrap();
+    let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
+    let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
+    let opened = std::panic::catch_unwind(|| open(&BARE, None, options, false).map(|_| ()));
+    let panic = opened.unwrap_err();
+    assert!(panic.downcast_ref::<String>().unwrap().contains("implement draw"));
+}
+
+/// A console of the older kind, as the apps before had them.
+struct Older {
+    held: [u16; PLAYERS],
+}
+
+impl Console for Older {
+    fn data(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn about(&self) -> (&'static str, String) {
+        ("", String::new())
+    }
+    fn run_frame(&mut self, held: [u16; PLAYERS]) {
+        self.held = held;
+    }
+    fn picture(&self, rgba: &mut Vec<u8>) -> (u32, u32) {
+        rgba.clear();
+        rgba.extend([1, 2, 3, 4]);
+        (1, 1)
+    }
+    fn square(&self) -> f64 {
+        1.0
+    }
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+    fn sound_rate(&self) -> f64 {
+        1.0
+    }
+    fn frame_rate(&self) -> f64 {
+        1.0
+    }
+    fn set(&mut self, _: usize, _: i32) {}
+    fn save_state(&mut self) -> Vec<u8> {
+        vec![7]
+    }
+    fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn battery(&self) -> Option<&[u8]> {
+        None
+    }
+    fn load_battery(&mut self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_console_of_the_older_kind_works_through_the_new_methods() {
+    let mut older = Older { held: [0; PLAYERS] };
+    let input = Input { buttons: 0x0001_8005, axes: [5; AXES] };
+    older.step(&[input, Input::default(), input, Input::default()]).unwrap();
+    assert_eq!(older.held, [0x8005, 0, 0x8005, 0]);
+    let mut rgba = Vec::new();
+    assert_eq!((older.draw(&mut rgba), rgba), (Ok((1, 1)), vec![1, 2, 3, 4]));
+    assert_eq!(older.save(), Ok(vec![7]));
+    // And the settings that it was given before are what it is given now
+    fn load(_game: &[u8], settings: &[i32]) -> i32 {
+        settings[1]
+    }
+    let new: Load = |game, settings| {
+        assert_eq!(load(game, settings), 5);
+        Ok(Box::new(Older { held: [0; PLAYERS] }))
+    };
+    assert!(new(&[], &Start::for_tests(&[4, 5])).is_ok());
+}
+
+#[test]
+fn a_frame_allocates_nothing_and_does_nothing_for_what_the_console_does_not_have() {
+    let folder = folder("lean");
+    let counted = allocations();
+    drop(std::hint::black_box(vec![1]));
+    assert_eq!(allocations(), counted + 1, "the allocator counts");
+    for (game, keys) in [("plain", &[][..]), ("axes rumble", &[KeyCode::KeyD, KeyCode::KeyZ][..])] {
+        let mut app = app(&folder, game, &[]).unwrap();
+        app.keys = keys.to_vec();
+        frames(&mut app, 3);
+        seen(|seen| *seen = Seen::default());
+        let before = allocations();
+        frames(&mut app, 2 * KEEP_EVERY as usize);
+        assert_eq!(allocations() - before, 0, "{game}");
+        seen(|seen| {
+            assert_eq!(seen.steps, 2 * KEEP_EVERY as usize);
+            assert_eq!((seen.rumble_reads, seen.plugs.len(), seen.resets), (0, 0, 0), "{game}");
+        });
+    }
+}
+
+#[test]
+fn keys_move_the_console_s_stick_and_a_stick_held_in_the_menu_is_hidden_until_let_go() {
+    let folder = folder("stick");
+    let mut app = app(&folder, "axes", &[]).unwrap();
+    app.keys = vec![KeyCode::KeyD, KeyCode::KeyW, KeyCode::KeyI, KeyCode::ArrowUp];
+    frames(&mut app, 1);
+    let input = seen(|seen| seen.input);
+    assert_eq!(input[0].axes, [80 * 256, 80 * 256, 0, 0]);
+    assert_eq!(input[0].buttons, 1 << 17, "c up is a stick's direction, and up is no button");
+    app.hide = true;
+    app.keys = vec![KeyCode::KeyD];
+    frames(&mut app, 1);
+    assert_eq!(seen(|seen| seen.input[0].axes), [0; AXES], "it was held when the menu closed");
+    app.keys = vec![KeyCode::KeyA];
+    frames(&mut app, 1);
+    assert_eq!(seen(|seen| seen.input[0].axes)[0], -80 * 256, "the other way is not hidden");
+}
+
+#[test]
+fn every_player_is_told_whether_they_are_plugged_in_before_the_first_frame() {
+    let folder = folder("plug");
+    seen(|seen| seen.plugs.clear());
+    let mut app = app(&folder, "plain", &[]).unwrap();
+    let plugs = seen(|seen| std::mem::take(&mut seen.plugs));
+    assert_eq!(plugs, [(0, true), (1, false), (2, false), (3, false)]);
+    app.plug(false);
+    assert!(seen(|seen| seen.plugs.is_empty()), "nothing changed");
+    app.plugged[2] = true;
+    app.plug(false);
+    assert_eq!(seen(|seen| std::mem::take(&mut seen.plugs)), [(2, false)]);
+}
+
+#[test]
+fn an_error_stops_the_frames_writes_no_state_and_a_state_from_before_goes_on() {
+    let folder = folder("stop");
+    let mut app = app(&folder, "fail", &[]).unwrap();
+    frames(&mut app, 2);
+    app.slot = 1;
+    app.save_state();
+    seen(|seen| seen.steps = 0);
+    frames(&mut app, 10);
+    assert_eq!(seen(|seen| seen.steps), 1, "it stopped at the fourth frame");
+    assert_eq!(app.stopped.as_deref(), Some("a fault"));
+    assert!(app.menu.is_open() && !app.quit && app.status() == STOPPED);
+    app.slot = 2;
+    app.save_state();
+    assert!(!app.slots.is_used(2), "no state is written");
+    app.slot = 1;
+    app.load_state();
+    assert_eq!((app.stopped.as_ref(), app.status()), (None, 0));
+    seen(|seen| seen.steps = 0);
+    frames(&mut app, 3);
+    assert_eq!(seen(|seen| seen.steps), 1, "two frames after the state, it stops again");
+    app.reset();
+    assert!(app.stopped.is_none(), "a reset turns it on again");
+
+    // With --frames, nobody can choose what to do
+    let mut app = self::app(&folder, "fail", &["--frames", "100"]).unwrap();
+    frames(&mut app, 10);
+    assert!(app.quit && app.status() == STOPPED && !app.menu.is_open());
+}
+
+#[test]
+fn an_empty_state_is_never_written_as_a_slot() {
+    let folder = folder("empty");
+    let mut app = app(&folder, "nosave", &[]).unwrap();
+    frames(&mut app, 1);
+    app.save_state();
+    assert!(!app.slots.is_used(0));
+}
+
+#[test]
+fn the_player_s_own_saves_are_kept_after_a_change_and_copied_before_a_state() {
+    let folder = folder("cards");
+    let data = folder.join("data");
+    let card = |port: usize| data.join(format!("cards/port{port}.sav"));
+    std::fs::create_dir_all(data.join("cards")).unwrap();
+    std::fs::write(card(2), [9; 8]).unwrap();
+    let mut app = app(&folder, "asks", &[]).unwrap();
+    assert_eq!(app.kept.len(), 3, "the battery and two cards");
+    app.keep_saves();
+    assert!(!card(1).exists(), "nothing has changed yet");
+    frames(&mut app, 2);
+    app.save_state();
+    frames(&mut app, 3);
+    app.toggle_menu();
+    assert_eq!(std::fs::read(card(1)).unwrap()[..2], [5, 0], "written when the menu opens");
+    assert_eq!(std::fs::read(card(2)).unwrap()[..2], [5, 9]);
+    app.load_state();
+    let copy = |port: usize| data.join(format!("cards/port{port}.before-state-0.sav"));
+    assert_eq!(std::fs::read(copy(1)).unwrap()[..2], [5, 0]);
+    assert_eq!(std::fs::read(copy(2)).unwrap()[..2], [5, 9]);
+    assert!(app.line.text(Instant::now(), None).contains("saved games differ"));
+    app.keep_saves();
+    assert_eq!(std::fs::read(card(1)).unwrap()[..2], [2, 0], "the state's from now on");
+    // Turned off and on, it has what it had, and not what the files had
+    frames(&mut app, 1);
+    app.turn_on_again();
+    assert_eq!(app.console.card(0).unwrap()[0], 3);
+    assert_eq!(std::fs::read(card(1)).unwrap()[0], 3, "kept before");
+}
+
+#[test]
+fn a_save_that_cannot_be_read_or_used_is_left_alone_and_the_player_told_why() {
+    let folder = folder("unreadable");
+    let data = folder.join("data");
+    std::fs::create_dir_all(data.join("cards/port2.sav")).unwrap();
+    let why = app(&folder, "asks", &[]).map(|_| ()).unwrap_err();
+    assert!(why.starts_with("cannot read the player's save for port 2"), "{why}");
+    std::fs::remove_dir(data.join("cards/port2.sav")).unwrap();
+    let id = files::game_id(b"asks");
+    std::fs::create_dir_all(data.join("saves")).unwrap();
+    std::fs::write(data.join(format!("saves/{id}.sav")), [1; 3]).unwrap();
+    let why = app(&folder, "asks", &[]).map(|_| ()).unwrap_err();
+    assert!(why.contains("does not fit this game: it has 4 bytes"), "{why}");
+    assert_eq!(std::fs::read(data.join(format!("saves/{id}.sav"))).unwrap(), [1; 3]);
+    assert!(!data.join("cards/port1.sav").exists());
+}
+
+#[test]
+fn a_console_that_does_not_ask_gets_its_save_as_before() {
+    let folder = folder("older-save");
+    let data = folder.join("data");
+    let id = files::game_id(b"battery");
+    std::fs::create_dir_all(data.join("saves")).unwrap();
+    std::fs::write(data.join(format!("saves/{id}.sav")), [4; 4]).unwrap();
+    seen(|seen| seen.battery_loads = 0);
+    let mut app = app(&folder, "battery", &[]).unwrap();
+    assert_eq!(app.console.battery(), Some(&[4; 4][..]));
+    app.turn_on_again();
+    assert_eq!(app.console.battery(), Some(&[4; 4][..]));
+    assert_eq!(seen(|seen| seen.battery_loads), 2);
+}
+
+#[test]
+fn the_reset_button_is_the_console_s_where_it_has_one() {
+    let folder = folder("reset");
+    for (game, resets, turned_on) in [("reset", 1, 0), ("plain", 1, 1)] {
+        let mut app = app(&folder, game, &[]).unwrap();
+        seen(|seen| (seen.resets, seen.turned_on) = (0, 0));
+        app.reset();
+        assert_eq!(seen(|seen| (seen.resets, seen.turned_on)), (resets, turned_on), "{game}");
+        // The key never turns it off and on
+        app.press_reset();
+        assert_eq!(seen(|seen| seen.turned_on), turned_on, "{game}");
+    }
+    // A setting that waits for a reset needs the console turned on again
+    let mut app = app(&folder, "reset", &[]).unwrap();
+    app.set(OWN, 1);
+    seen(|seen| (seen.resets, seen.turned_on) = (0, 0));
+    app.reset();
+    assert_eq!(seen(|seen| (seen.resets, seen.turned_on)), (0, 1));
+    app.reset();
+    assert_eq!(seen(|seen| (seen.resets, seen.turned_on)), (1, 1), "not after that");
+}
+
+#[test]
+fn rumble_is_a_setting_only_for_a_console_that_rumbles() {
+    let folder = folder("rumble");
+    let rows = |app: &App| settings::menu(app.emulator.settings, app.rumbles).len();
+    let plain = app(&folder, "plain", &[]).unwrap();
+    let rumble = app(&folder, "rumble", &[]).unwrap();
+    assert_eq!(rows(&rumble), rows(&plain) + 1);
+    let mut rumble = rumble;
+    rumble.set(settings::rumble(&SETTINGS), 0);
+    let text = std::fs::read_to_string(folder.join("data/settings.txt")).unwrap();
+    assert!(text.contains("rumble = 0"));
+}
+
+#[test]
+fn a_console_with_many_settings_has_a_menu() {
+    static MANY: [Setting; 30] =
+        [Setting { name: "a", label: "A", values: Values::Toggle, default: 0, at_reset: false };
+            30];
+    static MANY_EMULATOR: Emulator = Emulator { settings: &MANY, ..EMULATOR };
+    let folder = folder("many");
+    std::fs::write(folder.join("game.bin"), "rumble").unwrap();
+    let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
+    let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
+    let mut app = open(&MANY_EMULATOR, None, options, false).unwrap();
+    app.toggle_menu();
+    for _ in 0..50 {
+        app.press(Press::Down);
+    }
+    assert!(app.menu.is_open());
+}

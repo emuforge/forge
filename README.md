@@ -59,7 +59,7 @@ cargo test --workspace --locked
 
 | | What |
 |---|---|
-| [`forge-app`](crates/forge-app) | what standalone apps share: the [basics](https://github.com/emuforge/harness/blob/main/guides/frontends.md#the-basics) (keys, double click, keyboard, messages, title), the window, sound, the log, savestate slots, screenshots, saves and other files, and the player's local time, for cartridges and consoles with a clock. Its `standalone` is the whole app for a stepped console: an emulator gives it a description of itself and its core. The core can also have the mouse, for light guns and paddles, and more keys, and discs, which it opens with `forge-disc`. On Linux, it reaches PulseAudio and PipeWire through `forge-pulse`. `cpal` plays through ALSA where there is no such server, and on other systems. On Linux it needs `libasound2-dev` and `libudev-dev` |
+| [`forge-app`](crates/forge-app) | what standalone apps share: the [basics](https://github.com/emuforge/harness/blob/main/guides/frontends.md#the-basics) (keys, double click, keyboard, messages, title), the window, sound, the log, savestate slots, screenshots, saves and other files, and the player's local time, for cartridges and consoles with a clock. Its `standalone` is the whole app for a stepped console: an emulator gives it a description of itself and its core. The core can also have sticks, with up to 32 buttons, which can be a stick's directions too; rumble; a reset button (F9); controllers that are plugged in and out; the player's own saves for each port (memory cards, Controller Paks); the mouse, for light guns and paddles; more keys; and discs, which it opens with `forge-disc`. A core that has none of them does no work for them in a frame. Its frames, pictures and states can fail: the app then stops the game, says why and writes no state. The program ends with 0, 1 when the game did not start, 2 when the command line is wrong, or 3 when the game stopped with an error (at once with `--frames`). On Linux, it reaches PulseAudio and PipeWire through `forge-pulse`. `cpal` plays through ALSA where there is no such server, and on other systems. On Linux it needs `libasound2-dev` and `libudev-dev` |
 | [`forge-pulse`](crates/forge-pulse) | sound on Linux through PulseAudio and PipeWire, also for an app that does not use `forge-app`, such as xbemu's. It has the messages of the `pulseaudio` crate (MIT) and no system library. Its thread makes one read and one write for each request for sound |
 | [`forge-disc`](crates/forge-disc) | CD images for any console: a cue sheet with its files, or a CHD, as tracks and raw sectors. Both can be in a ZIP, which is not unpacked as a whole. `Disc::open` reads a ZIP through once and finds damage, and is what runs a disc. `Disc::open_start` only finds out which disc it is, without that. A front end opens one, and a core only asks for sectors |
 | [`forge-state`](crates/forge-state) | savestates: one function for each type saves and loads it, in sections with versions, and files that name their game and show damage |
@@ -121,7 +121,8 @@ The repositories' own short workflows call them.
   them. The packs in releases stay, so the pictures can be made again.
 - No game data, savestates or logs, anywhere.
 - `unsafe` is used only in `forge-bench`'s `retro.rs`, for libretro's C interface,
-  and in `forge-app`'s `video.rs`, for OpenGL.
+  in `forge-app`'s `video.rs`, for OpenGL, and in a test of `forge-app` that counts what a frame
+  allocates.
 
 ## License
 

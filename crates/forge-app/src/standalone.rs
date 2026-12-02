@@ -7,15 +7,29 @@
 //! only what has changed.
 //!
 //! A console can also have the mouse ([`Console::set_pointer`]) and more keys
-//! ([`Console::keys`]), for devices that are not its controller. What they are is the console's
-//! to say. One that has none of them needs nothing for it.
+//! ([`Console::keys`]), for devices that are not its controller, and sticks
+//! ([`Console::axes`]), rumble ([`Console::rumble`]), a reset button ([`Console::reset`]),
+//! controllers that are plugged in and out ([`Console::plug`]) and the player's own saves for
+//! each port ([`Start::card`]). What they are is the console's to say. **One that has none of
+//! them does no work for them in a frame.**
 //!
 //! A console with discs calls [`main_with_discs`], which opens them.
+//!
+//! When the program ends, its status is 0, 1 when the game did not start, 2 when the command
+//! line is wrong, or 3 when the game stopped with an error ([`Console::step`]). With `--frames`,
+//! such a stop ends it at once.
+//!
+//! A setting whose values are only known when the program runs, such as the names of the
+//! machine's GPUs, has them in a list that `main` makes and leaks once (`Box::leak`), with the
+//! [`Emulator`] that names it. A value that is kept is kept by its name, so a list that changes
+//! later does not choose another one.
 
 mod args;
 mod controls;
 mod mouse;
+mod rumble;
 mod settings;
+mod start;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,23 +52,62 @@ use crate::overlay::{Change, Overlay};
 use crate::slots::Slots;
 use crate::video::Video;
 use args::{Command, Options};
-use controls::Controls;
+use controls::{CHOOSE, Controls, Source};
 use mouse::Mouse;
+use rumble::Rumble;
 use settings::{FULLSCREEN, OWN, QUIT, RESET, SHAPE, SHOW_FPS, Settings, VOLUME, VSYNC};
+use start::{Asked, Now};
 
-pub use controls::Button;
+pub use controls::{Axis, Button, DEAD_ZONE};
 pub use forge_menu::Values;
 pub use mouse::Pointer;
 pub use settings::Setting;
+pub use start::Start;
 
 /// The most players that can have a gamepad.
 pub const PLAYERS: usize = 4;
 
-/// Turns a console on with a game, and the values of its own settings.
-pub type Load = fn(game: &[u8], settings: &[i32]) -> Result<Box<dyn Console>, String>;
+/// The most axes that a console's controller can have.
+pub const AXES: usize = 4;
+
+/// What one player holds in a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Input {
+    /// A bit for each of the console's buttons, in the order of [`Emulator::buttons`].
+    pub buttons: u32,
+    /// Each of the console's axes ([`Console::axes`]), in their order, from -32767 to 32767,
+    /// with up and right above zero. Those that it does not have are 0. The console scales
+    /// them to its own controller's.
+    pub axes: [i16; AXES],
+}
+
+impl Input {
+    /// What two give together: the buttons of both, and the axes added, up to their ends.
+    fn with(self, other: Self) -> Self {
+        let mut axes = self.axes;
+        for (axis, other) in axes.iter_mut().zip(other.axes) {
+            *axis = axis.saturating_add(other).max(-i16::MAX);
+        }
+        Self { buttons: self.buttons | other.buttons, axes }
+    }
+
+    /// Which ways of each axis are held: bit 2n for below zero, and 2n + 1 for above.
+    fn ways(&self) -> u8 {
+        self.axes.iter().enumerate().fold(0, |all, (n, &axis)| {
+            all | u8::from(axis < 0) << (2 * n) | u8::from(axis > 0) << (2 * n + 1)
+        })
+    }
+}
+
+/// Turns a console on with a game. The console asks [`Start`] for the values of its settings
+/// and for its saves.
+///
+/// It was given only the settings' values before, and `Start` is still those
+/// (`|game, settings| Game::load(game, settings)` turns a console on as it did).
+pub type Load = fn(game: &[u8], start: &Start) -> Result<Box<dyn Console>, String>;
 
 /// The same with a disc. It is never read as a whole: the console asks it for sectors.
-pub type LoadDisc = fn(disc: Disc, settings: &[i32]) -> Result<Box<dyn Console>, String>;
+pub type LoadDisc = fn(disc: Disc, start: &Start) -> Result<Box<dyn Console>, String>;
 
 /// What an emulator is, as data.
 #[derive(Clone, Copy)]
@@ -67,9 +120,10 @@ pub struct Emulator {
     pub commit: Option<&'static str>,
     /// How the names of its games' files can end, without the dot.
     pub files: &'static [&'static str],
-    /// The controller's buttons. At most 16.
+    /// The controller's buttons. At most 32.
     pub buttons: &'static [Button],
-    /// The console's own settings, which come after those that every app has.
+    /// The console's own settings, which come after those that every app has. There can be any
+    /// number of them: the menu scrolls.
     pub settings: &'static [Setting],
     /// What `--help` says of the keys, gamepads and whatever else is the console's own.
     pub help: &'static str,
@@ -78,6 +132,17 @@ pub struct Emulator {
 }
 
 /// A console that is on. It is a stepped core with a thin wrapper.
+///
+/// **A console implements [`Console::step`], [`Console::draw`] and [`Console::save`]**, which
+/// can fail. `run_frame`, `picture` and `save_state` are the older forms of them, which cannot,
+/// and are only for the apps that were written before. Each new one calls its older one unless
+/// it is implemented, and an older one that is not implemented either stops the program at its
+/// first call, with a message that names what is missing. (`draw` is first called when the
+/// console is turned on.)
+///
+/// What is new has a default that is nothing: axes, rumble, a reset button, plugs and the
+/// player's own saves for each port. A console that has none of them gets no calls for them in
+/// a frame.
 pub trait Console {
     /// The data of the game that its id is made from: all of it, without what a dumper added. For
     /// a disc, it is enough of it to tell discs apart, and the same from each kind of image.
@@ -86,8 +151,23 @@ pub trait Console {
     /// What the menu says about the game: a name of at most six letters, and what it is.
     fn about(&self) -> (&'static str, String);
 
-    /// Runs for one frame. `held` has a bit for each of the buttons, for each player.
-    fn run_frame(&mut self, held: [u16; PLAYERS]);
+    /// Runs for one frame, with what each player holds.
+    ///
+    /// # Errors
+    /// Why the console cannot go on, in words for the player. The app says so, opens the menu,
+    /// and runs no more frames, saves no state and lets no gamepad rumble, until a state is
+    /// loaded or the game is reset.
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        // The older consoles have at most 16 buttons.
+        self.run_frame(input.map(|input| input.buttons as u16));
+        Ok(())
+    }
+
+    /// The older form of [`Console::step`]: `held` has a bit for each of the buttons, for each
+    /// player.
+    fn run_frame(&mut self, _held: [u16; PLAYERS]) {
+        missing("step", "run_frame");
+    }
 
     /// Whether the mouse is a device now. Then two quick clicks are not a double click, in the
     /// menu either.
@@ -108,8 +188,51 @@ pub trait Console {
     /// that are run with them, if there are any keys.
     fn set_keys(&mut self, _held: u128) {}
 
+    /// The axes of the controller, such as those of a stick: at most [`AXES`]. They are mapped
+    /// like its buttons, and their values are in [`Input::axes`]. It is asked when the console
+    /// is turned on.
+    fn axes(&self) -> &'static [Axis] {
+        &[]
+    }
+
+    /// Whether its controllers can rumble. It is asked when the console is turned on. Only then
+    /// is [`Console::rumble`] read, and the app has a setting that turns rumble off.
+    fn rumbles(&self) -> bool {
+        false
+    }
+
+    /// How strongly a player's controller rumbles now, from 0 to 1. It is read after each frame,
+    /// when the console rumbles. The app stops the gamepads while the menu is open, after an
+    /// error, and when it ends.
+    fn rumble(&self, _player: usize) -> f32 {
+        0.0
+    }
+
+    /// A player's controller is plugged in or out. Before the first frame, it is told for each
+    /// player, and then for each change, and again after a state is loaded or it is turned on
+    /// again. The first player is always plugged in, as the keyboard is that one's. The others are
+    /// while they have a gamepad.
+    fn plug(&mut self, _player: usize, _plugged: bool) {}
+
+    /// Presses the console's reset button, and says whether it has one. Then the game sees it.
+    /// Without one, the menu turns the console off and on, as it does when a setting waits for a
+    /// reset.
+    fn reset(&mut self) -> bool {
+        false
+    }
+
     /// Puts the last picture into `rgba`, with four bytes for each dot, and gives its size.
-    fn picture(&self, rgba: &mut Vec<u8>) -> (u32, u32);
+    ///
+    /// # Errors
+    /// Why there is none, as for [`Console::step`].
+    fn draw(&mut self, rgba: &mut Vec<u8>) -> Result<(u32, u32), String> {
+        Ok(self.picture(rgba))
+    }
+
+    /// The older form of [`Console::draw`].
+    fn picture(&self, _rgba: &mut Vec<u8>) -> (u32, u32) {
+        missing("draw", "picture")
+    }
 
     /// The picture's width for its height when its dots are square. A console whose dots
     /// are drawn at half their height says so here.
@@ -129,7 +252,17 @@ pub trait Console {
     fn set(&mut self, setting: usize, value: i32);
 
     /// Its whole state.
-    fn save_state(&mut self) -> Vec<u8>;
+    ///
+    /// # Errors
+    /// Why it cannot be saved. Nothing is written then. (An empty state is never written either.)
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        Ok(self.save_state())
+    }
+
+    /// The older form of [`Console::save`].
+    fn save_state(&mut self) -> Vec<u8> {
+        missing("save", "save_state")
+    }
 
     /// Goes on from a state. One that cannot be used changes nothing.
     ///
@@ -137,11 +270,31 @@ pub trait Console {
     /// Why it cannot be used.
     fn load_state(&mut self, state: &[u8]) -> Result<(), String>;
 
-    /// What has to be kept when the console is off, if there is anything.
+    /// What has to be kept of the game when the console is off, if there is anything: its
+    /// battery.
     fn battery(&self) -> Option<&[u8]>;
 
-    /// Puts that back, and says whether it fits.
-    fn load_battery(&mut self, kept: &[u8]) -> bool;
+    /// Puts that back, and says whether it fits. It is only for a console that did not ask
+    /// [`Start::battery`] for it.
+    fn load_battery(&mut self, _kept: &[u8]) -> bool {
+        false
+    }
+
+    /// The player's own save for a port as it is now, if the console has one there: what a memory
+    /// card or a Controller Pak keeps. It is kept for a port that the console asked
+    /// [`Start::card`] for, and is part of a state, as the battery is.
+    fn card(&self, _port: usize) -> Option<&[u8]> {
+        None
+    }
+}
+
+/// What a console that has neither form of a method does.
+#[track_caller]
+fn missing(new: &str, old: &str) -> ! {
+    panic!(
+        "the console implements neither Console::{new} nor the older Console::{old}: \
+         implement {new}"
+    )
 }
 
 /// How often the menu looks for new gamepads while there are none.
@@ -150,6 +303,8 @@ const NO_GAMEPAD: Duration = Duration::from_millis(100);
 const KEEP_EVERY: u64 = 120;
 /// How many frames are run for each one shown, when they go fast.
 const FAST: u32 = 4;
+/// The status of a run that ended after the game stopped with an error.
+const STOPPED: u8 = 3;
 
 /// How the names of discs can end.
 const DISCS: [&str; 2] = ["cue", "chd"];
@@ -175,16 +330,79 @@ impl Game {
         }
     }
 
-    fn turn_on(&self, emulator: &Emulator, settings: &[i32]) -> Result<Box<dyn Console>, String> {
+    fn turn_on(&self, emulator: &Emulator, start: &Start) -> Result<Box<dyn Console>, String> {
         match self {
-            Self::File(game) => (emulator.load)(game, settings),
+            Self::File(game) => (emulator.load)(game, start),
             Self::Disc(path, load) => {
                 let disc =
                     Disc::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                load(disc, settings)
+                load(disc, start)
             }
         }
     }
+}
+
+/// Which of the saves that are kept as files it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    /// The game's own.
+    Battery,
+    /// The player's own for a port.
+    Card(usize),
+}
+
+/// A save that is kept as a file.
+struct Kept {
+    which: Which,
+    file: Battery,
+}
+
+/// What a console has now of a save.
+fn kept_now(console: &dyn Console, which: Which) -> Option<&[u8]> {
+    match which {
+        Which::Battery => console.battery(),
+        Which::Card(port) => console.card(port),
+    }
+}
+
+/// The saves that are kept for a console that was just turned on, with those that were kept
+/// before it where it still has them. `save` is where its game's save is.
+fn keep_saves(
+    console: &mut dyn Console,
+    asked: Asked,
+    save: PathBuf,
+    mut before: Vec<Kept>,
+) -> Result<Vec<Kept>, String> {
+    let mut take = |which| {
+        let at = before.iter().position(|kept| kept.which == which)?;
+        Some(before.swap_remove(at).file)
+    };
+    let mut kept = Vec::new();
+    if let Some(now) = console.battery().map(<[u8]>::to_vec) {
+        let file = match (take(Which::Battery), asked.battery) {
+            (Some(file), _) => file,
+            (None, Some((path, given))) => Battery::read_before(path, given.unwrap_or(now)),
+            (None, None) => Battery::open(save, &now, |kept| console.load_battery(kept))?,
+        };
+        kept.push(Kept { which: Which::Battery, file });
+    }
+    for (port, asked) in asked.cards.into_iter().enumerate() {
+        if let (Some((path, given)), Some(now)) = (asked, console.card(port)) {
+            let which = Which::Card(port);
+            let given = given.unwrap_or_else(|| now.to_vec());
+            let file = take(which).unwrap_or_else(|| Battery::read_before(path, given));
+            kept.push(Kept { which, file });
+        }
+    }
+    Ok(kept)
+}
+
+/// What a player holds that the game does not see.
+#[derive(Clone, Copy, Debug, Default)]
+struct Hidden {
+    buttons: u32,
+    /// The ways of the axes, as [`Input::ways`] has them.
+    ways: u8,
 }
 
 struct App {
@@ -195,7 +413,8 @@ struct App {
     game: Game,
     console: Box<dyn Console>,
     emulator: &'static Emulator,
-    battery: Option<Battery>,
+    /// The game's save, and the player's own for the ports.
+    kept: Vec<Kept>,
     slots: Slots,
     /// The game's id.
     id: String,
@@ -203,6 +422,8 @@ struct App {
     /// What is used now, and what the file has: the command line changes only the first.
     settings: Settings,
     saved: Settings,
+    /// The console's own settings when it was turned on.
+    turned_on_with: Vec<i32>,
     controls: Controls,
     menu: Menu,
     navigator: Navigator,
@@ -216,9 +437,14 @@ struct App {
     gamepads: Option<Gilrs>,
     /// Which gamepad each player has.
     players: [Option<GamepadId>; PLAYERS],
-    /// The buttons that the game does not see until they are let go, as they were the menu's.
-    /// They are taken when the next frame begins.
-    hidden: [u16; PLAYERS],
+    /// Which players the console was told are plugged in.
+    plugged: [bool; PLAYERS],
+    /// Whether the console's controllers rumble.
+    rumbles: bool,
+    rumble: Rumble,
+    /// What the game does not see until it is let go, as it was the menu's. It is taken when
+    /// the next frame begins.
+    hidden: [Hidden; PLAYERS],
     hide: bool,
     audio: Option<Audio>,
     video: Option<Video>,
@@ -233,33 +459,55 @@ struct App {
     fast: bool,
     quit: bool,
     failed: bool,
+    /// Why the game stopped, if it did. No frames are run then.
+    stopped: Option<String>,
 }
 
 impl App {
     /// What each player holds.
-    fn buttons(&self) -> [u16; PLAYERS] {
-        let keys = self.keys.iter().fold(0, |all, &key| all | self.controls.key(key));
-        let mut buttons = [keys, 0, 0, 0];
+    fn input(&self) -> [Input; PLAYERS] {
+        let mut input = [Input::default(); PLAYERS];
+        input[0] = self.controls.keyboard(&self.keys);
         if let Some(gamepads) = &self.gamepads {
-            for (buttons, id) in buttons.iter_mut().zip(self.players) {
+            for (input, id) in input.iter_mut().zip(self.players) {
                 if let Some(pad) = id.and_then(|id| gamepads.connected_gamepad(id)) {
-                    *buttons |= self.controls.gamepad(&pad);
+                    *input = input.with(self.controls.gamepad(&pad));
                 }
             }
         }
-        buttons
+        input
+    }
+
+    /// What the game sees of what is held: not what was the menu's.
+    fn seen(&mut self) -> [Input; PLAYERS] {
+        let mut input = self.input();
+        let axes = self.controls.has_axes();
+        if std::mem::take(&mut self.hide) {
+            for (hidden, input) in self.hidden.iter_mut().zip(&input) {
+                let ways = if axes { input.ways() } else { 0 };
+                *hidden = Hidden { buttons: input.buttons, ways };
+            }
+        }
+        for (hidden, input) in self.hidden.iter_mut().zip(&mut input) {
+            hidden.buttons &= input.buttons;
+            input.buttons &= !hidden.buttons;
+            if axes {
+                hidden.ways &= input.ways();
+                for (n, axis) in input.axes.iter_mut().enumerate() {
+                    if hidden.ways >> (2 * n) & 3 != 0 {
+                        *axis = 0;
+                    }
+                }
+            }
+        }
+        input
     }
 
     fn run_frame(&mut self) {
-        let held = self.buttons();
-        if std::mem::take(&mut self.hide) {
-            self.hidden = held;
+        if self.stopped.is_some() {
+            return;
         }
-        let mut seen = [0; PLAYERS];
-        for i in 0..PLAYERS {
-            self.hidden[i] &= held[i];
-            seen[i] = held[i] & !self.hidden[i];
-        }
+        let seen = self.seen();
         let dot = self.mouse.at.zip(self.video.as_ref()).map(|(at, video)| video.dot_at(at));
         self.console.set_pointer(self.mouse.frame(dot));
         let keys = self.console.keys();
@@ -267,13 +515,18 @@ impl App {
             self.console.set_keys(controls::held_keys(keys, &self.keys));
         }
         for _ in 0..if self.fast { FAST } else { 1 } {
-            self.console.run_frame(seen);
+            if let Err(why) = self.console.step(&seen) {
+                return self.stop(why);
+            }
         }
         self.frames += 1;
+        self.rumble();
         if let Some(audio) = &mut self.audio {
             audio.play(self.console.sound());
         }
-        self.take_picture();
+        if !self.take_picture() {
+            return;
+        }
         if self.rate.frame(Instant::now())
             && let Some(video) = &self.video
         {
@@ -291,14 +544,75 @@ impl App {
             self.screenshot();
         }
         if self.frames.is_multiple_of(KEEP_EVERY) {
-            self.keep_battery();
+            self.keep_saves();
         }
     }
 
-    /// Takes the console's picture, whose size and shape can have changed.
-    fn take_picture(&mut self) {
-        let size = self.console.picture(&mut self.rgba);
-        self.set_size(size);
+    /// Lets each player's gamepad rumble as the console says, if it does, and nobody turned it
+    /// off.
+    fn rumble(&mut self) {
+        if !self.rumbles || !self.settings.is_on(settings::rumble(self.emulator.settings)) {
+            return;
+        }
+        let Some(gamepads) = &mut self.gamepads else { return };
+        for (player, id) in self.players.into_iter().enumerate() {
+            self.rumble.set(gamepads, player, id, self.console.rumble(player));
+        }
+    }
+
+    /// The game has stopped with an error. Nothing runs until a state is loaded or it is reset.
+    fn stop(&mut self, why: String) {
+        log::error!(target: "core", "the game stopped: {why}");
+        self.rumble.stop();
+        self.say(format!("Stopped: {why}"));
+        self.menu.set_status([("Title", self.name.clone()), ("Error", why.clone())]);
+        self.stopped = Some(why);
+        if let Some(audio) = &self.audio {
+            audio.pause(true);
+        }
+        // Nobody is there to see it.
+        if self.options.frames.is_some() {
+            self.quit = true;
+        } else if !self.menu.is_open() {
+            self.toggle_menu();
+        }
+    }
+
+    /// The game can go on again.
+    fn go_on(&mut self) {
+        if self.stopped.take().is_some() {
+            self.menu.set_status([("Title", self.name.clone()), self.console.about()]);
+            if let Some(audio) = &self.audio {
+                audio.pause(self.menu.is_open());
+            }
+        }
+    }
+
+    /// Tells the console which players are plugged in: all of them, or what changed.
+    fn plug(&mut self, all: bool) {
+        let now: [bool; PLAYERS] =
+            std::array::from_fn(|player| player == 0 || self.players[player].is_some());
+        for (player, (&now, before)) in now.iter().zip(self.plugged).enumerate() {
+            if all || now != before {
+                self.console.plug(player, now);
+            }
+        }
+        self.plugged = now;
+    }
+
+    /// Takes the console's picture, whose size and shape can have changed, and says whether
+    /// there is one.
+    fn take_picture(&mut self) -> bool {
+        match self.console.draw(&mut self.rgba) {
+            Ok(size) => {
+                self.set_size(size);
+                true
+            }
+            Err(why) => {
+                self.stop(why);
+                false
+            }
+        }
     }
 
     fn set_size(&mut self, size: (u32, u32)) {
@@ -313,7 +627,11 @@ impl App {
     fn update_overlay(&mut self) -> bool {
         let Some(video) = &mut self.video else { return false };
         let fps = self.settings.is_on(SHOW_FPS).then_some(self.rate.fps);
-        let line = self.line.text(Instant::now(), fps);
+        let now = Instant::now();
+        let line = match &self.stopped {
+            Some(why) if !self.line.is_saying(now) => format!("Stopped: {why}"),
+            _ => self.line.text(now, fps),
+        };
         match self.overlay.update(&mut self.menu, &line, video.overlay_size()) {
             Change::None => return false,
             Change::Hide => video.set_overlay(None),
@@ -324,7 +642,7 @@ impl App {
 
     /// Shows what has changed while the game is paused.
     fn refresh(&mut self) {
-        if self.menu.is_open()
+        if (self.menu.is_open() || self.stopped.is_some())
             && self.update_overlay()
             && let Some(video) = &self.video
         {
@@ -344,9 +662,12 @@ impl App {
         self.line.say(what, Instant::now());
     }
 
-    fn keep_battery(&mut self) {
-        if let (Some(battery), Some(now)) = (&mut self.battery, self.console.battery()) {
-            battery.keep(now);
+    /// Writes the saves that have changed.
+    fn keep_saves(&mut self) {
+        for kept in &mut self.kept {
+            if let Some(now) = kept_now(&*self.console, kept.which) {
+                kept.file.keep(now);
+            }
         }
     }
 
@@ -363,12 +684,21 @@ impl App {
         // A button that was just made one of the console's is not a press in the menu as well.
         let mut taken = false;
         let mut held = 0;
-        let mut pressed = Vec::new();
+        let listens = self.menu.listens().filter(|&(_, device)| device == 0);
+        let mut pressed = None;
+        let before = self.players;
         if let Some(gamepads) = &mut self.gamepads {
             while let Some(event) = gamepads.next_event() {
                 match event.event {
                     EventType::ButtonPressed(PadButton::Mode, _) => toggle = !toggle,
-                    EventType::ButtonPressed(button, _) => pressed.push(button),
+                    EventType::ButtonPressed(button, _) if listens.is_some() => {
+                        pressed = pressed.or(Some(Source::Button(button)));
+                    }
+                    EventType::AxisChanged(axis, value, _)
+                        if listens.is_some() && axis.is_stick() && value.abs() > CHOOSE =>
+                    {
+                        pressed = pressed.or(Some(Source::Stick(axis, value > 0.0)));
+                    }
                     EventType::Disconnected => {
                         for player in self.players.iter_mut().filter(|p| **p == Some(event.id)) {
                             *player = None;
@@ -386,11 +716,12 @@ impl App {
                 }
             }
         }
-        if let Some((button, 0)) = self.menu.listens()
-            && let Some(&to) = pressed.first()
-        {
+        if self.players != before {
+            self.plug(false);
+        }
+        if let (Some((control, _)), Some(to)) = (listens, pressed) {
             taken = true;
-            if self.controls.set_pad(button, to) {
+            if self.controls.set_pad(control, to) {
                 self.controls_changed();
             }
         }
@@ -418,7 +749,8 @@ impl App {
         self.show_slots();
         self.menu.set_fps(self.rate.fps);
         self.menu.open();
-        self.keep_battery();
+        self.keep_saves();
+        self.rumble.stop();
         if let Some(audio) = &self.audio {
             audio.pause(true);
         }
@@ -436,7 +768,7 @@ impl App {
         self.next = Instant::now();
         self.rate.restart(self.next);
         if let Some(audio) = &self.audio {
-            audio.pause(false);
+            audio.pause(self.stopped.is_some());
         }
     }
 
@@ -461,11 +793,15 @@ impl App {
             Outcome::Do(QUIT) => self.quit = true,
             Outcome::Do(_) => {}
             Outcome::DefaultControls => {
-                self.controls = Controls::new(self.emulator.name, self.emulator.buttons);
+                self.controls = self.default_controls();
                 self.controls_changed();
             }
         }
         self.refresh();
+    }
+
+    fn default_controls(&self) -> Controls {
+        Controls::new(self.emulator.name, self.emulator.buttons, self.console.axes())
     }
 
     fn controls_changed(&mut self) {
@@ -481,13 +817,14 @@ impl App {
         self.apply(setting);
         if self.saved.0[setting] != value {
             self.saved.0[setting] = value;
-            let text = self.saved.write(self.emulator.settings);
+            let text = self.saved.write(self.emulator.settings, self.rumbles);
             self.keep("settings.txt", &text);
         }
     }
 
     fn apply(&mut self, setting: usize) {
         let value = self.settings.0[setting];
+        let rumble = settings::rumble(self.emulator.settings);
         match (setting, &mut self.video, &mut self.audio) {
             (FULLSCREEN, Some(video), _) => video.set_fullscreen(value != 0),
             (SHAPE, Some(video), _) => {
@@ -496,7 +833,8 @@ impl App {
             }
             (VSYNC, Some(video), _) => video.set_vsync(value != 0),
             (VOLUME, _, Some(audio)) => audio.set_volume(value as u8),
-            (OWN.., ..) => self.apply_own(setting - OWN, value),
+            (s, ..) if s == rumble && value == 0 => self.rumble.stop(),
+            (OWN.., ..) if setting < rumble => self.apply_own(setting - OWN, value),
             _ => {}
         }
     }
@@ -509,37 +847,91 @@ impl App {
         }
     }
 
-    /// Turns the console off and on. What the battery keeps stays. The sound's rate can be
-    /// another one, as the settings that waited are used.
+    /// Whether a setting that the console cannot change while it runs has another value now.
+    fn waits_for_reset(&self) -> bool {
+        let own = self.settings.own(self.emulator.settings);
+        let changed = own.iter().zip(&self.turned_on_with).map(|(now, then)| now != then);
+        let mut settings = self.emulator.settings.iter().zip(changed);
+        settings.any(|(setting, changed)| setting.at_reset && changed)
+    }
+
+    /// The menu's reset: the console's reset button, or else it is turned off and on.
     fn reset(&mut self) {
-        let mut console = match self.game.turn_on(self.emulator, self.settings.own()) {
+        if self.stopped.is_some() || self.waits_for_reset() || !self.console.reset() {
+            self.turn_on_again();
+        }
+    }
+
+    /// The key for the console's reset button. It never turns the console off, as a key can be
+    /// pressed by mistake.
+    fn press_reset(&mut self) {
+        if self.stopped.is_none() && self.console.reset() {
+            log::info!(target: "core", "reset");
+            self.say("Reset");
+        } else {
+            self.say("Reset game is in the menu");
+        }
+    }
+
+    /// Turns the console off and on. What it keeps stays. The sound's rate can be another one,
+    /// as the settings that waited are used.
+    fn turn_on_again(&mut self) {
+        self.keep_saves();
+        let now = Now {
+            battery: self.console.battery().map(<[u8]>::to_vec),
+            cards: std::array::from_fn(|port| self.console.card(port).map(<[u8]>::to_vec)),
+        };
+        let own = self.settings.own(self.emulator.settings).to_vec();
+        let start = Start::new(&own, &self.data_dir, Some(now.clone()));
+        let mut console = match self.game.turn_on(self.emulator, &start) {
             Ok(console) => console,
             Err(e) => return self.say(e),
         };
-        if let Some(kept) = self.console.battery() {
+        let asked = start.asked();
+        if asked.battery.is_none()
+            && let Some(kept) = &now.battery
+        {
             console.load_battery(kept);
         }
+        let save = self.data_dir.join("saves").join(format!("{}.sav", self.id));
+        let before = std::mem::take(&mut self.kept);
+        self.kept = match keep_saves(&mut *console, asked, save, before) {
+            Ok(kept) => kept,
+            Err(e) => return self.say(e),
+        };
         let rate = self.console.sound_rate();
+        self.rumble.stop();
         self.console = console;
+        self.turned_on_with = own;
+        self.rumbles = self.console.rumbles();
+        self.stopped = None;
         self.menu.set_status([("Title", self.name.clone()), self.console.about()]);
+        self.plug(true);
         if self.console.sound_rate() != rate && self.audio.is_some() {
             self.audio = open_audio(&*self.console, &self.settings);
-            if let Some(audio) = &self.audio {
-                audio.pause(self.menu.is_open());
-            }
+        }
+        if let Some(audio) = &self.audio {
+            audio.pause(self.menu.is_open());
         }
     }
 
     fn save_state(&mut self) {
-        let (slot, state) = (self.slot, self.console.save_state());
-        match self.slots.save(slot, &state, self.size, &self.rgba) {
+        let slot = self.slot;
+        let state = match &self.stopped {
+            Some(_) => Err("the game has stopped".to_owned()),
+            None => self.console.save(),
+        };
+        let saved = state.and_then(|state| {
+            self.slots.save(slot, &state, self.size, &self.rgba).map_err(|e| e.to_string())
+        });
+        match saved {
             Ok(()) => {
                 log::info!(target: "state", "state saved to slot {slot}");
                 self.say(format!("Saved to slot {slot}"));
             }
             Err(e) => {
                 log::warn!(target: "state", "slot {slot} not saved: {e}");
-                self.say(format!("Slot {slot} not saved"));
+                self.say(format!("Slot {slot} not saved: {e}"));
             }
         }
         // They are read from the disk, so only when they are seen.
@@ -548,21 +940,45 @@ impl App {
         }
     }
 
-    /// Goes on from a state, and says whether the battery had another save. It is the state's
-    /// from now on, as the game works with that memory too, and the one before is kept.
+    /// Goes on from a state, and says whether a save that is kept was another. Those are the
+    /// state's from now on, as the game works with that memory too, and each one from before
+    /// is copied beside itself first.
     fn go_on_from(&mut self, state: &[u8]) -> Result<bool, String> {
-        let before = self.console.battery().map(<[u8]>::to_vec);
-        let undo = self.console.save_state();
+        let before: Vec<Option<Vec<u8>>> = (self.kept.iter())
+            .map(|kept| kept_now(&*self.console, kept.which).map(<[u8]>::to_vec))
+            .collect();
+        let cannot_keep = |e: std::io::Error| format!("the save cannot be kept: {e}");
+        // A console that has stopped may have no state to go back to, so the saves are copied
+        // before.
+        let undo = match self.stopped {
+            None => self.console.save().ok().filter(|undo| !undo.is_empty()),
+            Some(_) => None,
+        };
+        if undo.is_none() {
+            for (kept, before) in self.kept.iter().zip(&before) {
+                if let Some(before) = before {
+                    kept.file.back_up(before).map_err(cannot_keep)?;
+                }
+            }
+        }
         self.console.load_state(state)?;
-        let (Some(before), Some(battery)) = (before, &self.battery) else { return Ok(false) };
-        if self.console.battery() == Some(&*before) {
-            return Ok(false);
+        let mut differs = false;
+        for (kept, before) in self.kept.iter().zip(&before) {
+            let Some(before) = before else { continue };
+            if kept_now(&*self.console, kept.which) == Some(before) {
+                continue;
+            }
+            differs = true;
+            if let Some(undo) = &undo
+                && let Err(e) = kept.file.back_up(before)
+            {
+                self.console.load_state(undo)?;
+                return Err(cannot_keep(e));
+            }
         }
-        if let Err(e) = battery.back_up(&before) {
-            self.console.load_state(&undo)?;
-            return Err(format!("the save cannot be kept: {e}"));
-        }
-        Ok(true)
+        self.go_on();
+        self.plug(true);
+        Ok(differs)
     }
 
     fn load_state(&mut self) {
@@ -622,6 +1038,7 @@ impl App {
             Action::LoadState => self.load_state(),
             Action::SlotBefore => self.choose_slot(false),
             Action::NextSlot => self.choose_slot(true),
+            Action::Reset => self.press_reset(),
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Screenshot => self.screenshot(),
         }
@@ -645,13 +1062,13 @@ impl App {
         if !pressed {
             return;
         }
-        if let Some((button, device)) = listens {
+        if let Some((control, device)) = listens {
             if repeat {
                 return;
             }
             if matches!(key, KeyCode::Escape | KeyCode::F1) {
                 self.menu.heard();
-            } else if device == 1 && self.controls.set_key(button, key) {
+            } else if device == 1 && self.controls.set_key(control, key) {
                 self.controls_changed();
             }
             return self.refresh();
@@ -668,6 +1085,11 @@ impl App {
                 self.press(press);
             }
         }
+    }
+
+    /// The program's status when it ends.
+    fn status(&self) -> u8 {
+        if self.stopped.is_some() { STOPPED } else { u8::from(self.failed) }
     }
 }
 
@@ -745,7 +1167,7 @@ impl ApplicationHandler for App {
         if now >= self.next {
             let frame = Duration::from_secs_f64(1.0 / self.console.frame_rate());
             self.poll_gamepads();
-            if self.menu.is_open() {
+            if self.menu.is_open() || self.stopped.is_some() {
                 self.refresh();
                 let gamepad = self.players.iter().any(Option::is_some);
                 self.next = now + if gamepad { frame } else { NO_GAMEPAD };
@@ -773,25 +1195,32 @@ fn open_audio(console: &dyn Console, settings: &Settings) -> Option<Audio> {
         .ok()
 }
 
-fn start(
+/// Turns the console on, with its files, settings and controls. `devices` is whether the sound
+/// device and the gamepads are opened.
+fn open(
     emulator: &'static Emulator,
     discs: Option<LoadDisc>,
     options: Options,
-) -> Result<bool, String> {
+    devices: bool,
+) -> Result<App, String> {
     let data_dir = options.data_dir.clone().or_else(|| files::default_data_dir(emulator.name));
     let data_dir = data_dir.ok_or("there is no home folder: use --data-dir")?;
     let game = Game::read(&options.game, emulator, discs)?;
     let text = std::fs::read_to_string(data_dir.join("settings.txt")).unwrap_or_default();
     let mut saved = Settings::read(emulator.settings, &text);
-    let mut console = game.turn_on(emulator, saved.own())?;
+    let start = Start::new(saved.own(emulator.settings), &data_dir, None);
+    let mut console = game.turn_on(emulator, &start)?;
     let id = files::game_id(&console.data());
     let save = data_dir.join("saves").join(format!("{id}.sav"));
-    let battery = match console.battery().map(<[u8]>::to_vec) {
-        Some(now) => Some(Battery::open(save, &now, |kept| console.load_battery(kept))?),
-        None => None,
-    };
+    let asked = start.asked();
+    if let Some((path, _)) = &asked.battery
+        && *path != save
+    {
+        log::warn!(target: "app", "the console asked for the save of other data than its own");
+    }
+    let kept = keep_saves(&mut *console, asked, save, Vec::new())?;
     let path = data_dir.join("controls.txt");
-    let defaults = Controls::new(emulator.name, emulator.buttons);
+    let defaults = Controls::new(emulator.name, emulator.buttons, console.axes());
     if !path.exists()
         && let Err(e) = files::replace(&path, defaults.write().as_bytes())
     {
@@ -799,11 +1228,12 @@ fn start(
     }
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let controls = defaults.read(&text).map_err(|e| format!("{}, {e}", path.display()))?;
+    let rumbles = console.rumbles();
     if options.fullscreen && !saved.is_on(FULLSCREEN) {
         saved.0[FULLSCREEN] = 1;
         if let Err(e) = files::replace(
             &data_dir.join("settings.txt"),
-            saved.write(emulator.settings).as_bytes(),
+            saved.write(emulator.settings, rumbles).as_bytes(),
         ) {
             log::warn!(target: "app", "cannot write settings.txt: {e}");
         }
@@ -812,15 +1242,19 @@ fn start(
     if let Some(volume) = options.volume {
         settings.0[VOLUME] = volume.into();
     }
-    let audio = open_audio(&*console, &settings);
-    let gamepads = Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok();
+    let audio = if devices { open_audio(&*console, &settings) } else { None };
+    let gamepads = if devices {
+        Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok()
+    } else {
+        None
+    };
     let name = options.game.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let mut menu = Menu::new(emulator.name, &settings::menu(emulator.settings), &settings.0);
+    let rows = settings::menu(emulator.settings, rumbles);
+    let mut menu = Menu::new(emulator.name, &rows, &settings.0);
     menu.set_status([("Title", name.clone()), console.about()]);
     let mut rgba = Vec::new();
-    let size = console.picture(&mut rgba);
+    let size = console.draw(&mut rgba).map_err(|why| format!("there is no picture: {why}"))?;
     menu.set_controls(controls.shown());
-    let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
     let now = Instant::now();
     let mut app = App {
         name,
@@ -830,8 +1264,9 @@ fn start(
         game,
         console,
         emulator,
-        battery,
+        kept,
         slot: 0,
+        turned_on_with: settings.own(emulator.settings).to_vec(),
         settings,
         saved,
         controls,
@@ -845,7 +1280,10 @@ fn start(
         modifiers: ModifiersState::empty(),
         gamepads,
         players: [None; PLAYERS],
-        hidden: [0; PLAYERS],
+        plugged: [false; PLAYERS],
+        rumbles,
+        rumble: Rumble::default(),
+        hidden: [Hidden::default(); PLAYERS],
         hide: false,
         audio,
         video: None,
@@ -860,8 +1298,10 @@ fn start(
         fast: false,
         quit: false,
         failed: false,
+        stopped: None,
         options,
     };
+    app.plug(true);
     log::info!(target: "app", "{}", args::version(emulator));
     log::info!(target: "core", "running '{}' ({})", app.name, &app.id[..8]);
     if let Some(name) = app.options.state.clone() {
@@ -872,9 +1312,20 @@ fn start(
             }
         }
     }
+    Ok(app)
+}
+
+fn start(
+    emulator: &'static Emulator,
+    discs: Option<LoadDisc>,
+    options: Options,
+) -> Result<u8, String> {
+    let mut app = open(emulator, discs, options, true)?;
+    let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
     let began = Instant::now();
     let result = events.run_app(&mut app);
-    app.keep_battery();
+    app.keep_saves();
+    app.rumble.stop();
     if app.options.frames.is_some() {
         let pads = app.players.iter().flatten().count();
         eprintln!(
@@ -888,8 +1339,11 @@ fn start(
             app.video.as_ref().and_then(Video::error),
         );
     }
+    if let Some(why) = &app.stopped {
+        eprintln!("{}: the game stopped: {why}", emulator.name);
+    }
     result.map_err(|e| e.to_string())?;
-    Ok(!app.failed)
+    Ok(app.status())
 }
 
 /// Does all that the program does. Its `main` only calls this.
@@ -924,8 +1378,7 @@ fn run(emulator: &'static Emulator, discs: Option<LoadDisc>) -> ExitCode {
         }
     };
     match result {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(status) => ExitCode::from(status),
         Err(e) => {
             eprintln!("{}: {e}", emulator.name);
             ExitCode::FAILURE
@@ -934,60 +1387,4 @@ fn run(emulator: &'static Emulator, discs: Option<LoadDisc>) -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    static EMULATOR: Emulator = Emulator {
-        name: "test",
-        version: "1",
-        commit: None,
-        files: &["bin"],
-        buttons: &[],
-        settings: &[],
-        help: "",
-        load: |_, _| Err("a file".into()),
-    };
-
-    #[test]
-    fn a_disc_is_opened_each_time_and_only_when_the_console_has_them() {
-        let folder = std::env::temp_dir().join(format!("forge-app-{}-disc", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let sheet = folder.join("a.CUE");
-        let text = "FILE \"a.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
-        std::fs::write(&sheet, text).unwrap();
-        std::fs::write(folder.join("a.bin"), vec![0; 4 * 2352]).unwrap();
-        let load: LoadDisc = |disc, _| Err(format!("a disc of {} sectors", disc.sectors()));
-
-        let turn_on = |path: &Path, discs| {
-            Game::read(path, &EMULATOR, discs)?.turn_on(&EMULATOR, &[]).map(|_| ())
-        };
-        assert_eq!(turn_on(&sheet, Some(load)), Err("a disc of 4 sectors".into()));
-        assert_eq!(turn_on(&sheet, None), Err("a file".into()));
-        assert_eq!(turn_on(&folder.join("a.bin"), Some(load)), Err("a file".into()));
-
-        // A zip with a disc is one, and a zip with a cartridge is not
-        let zip = |name, files: &[(&str, &[u8])]| {
-            let path = folder.join(name);
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-            for (name, data) in files {
-                zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-                std::io::Write::write_all(&mut zip, data).unwrap();
-            }
-            zip.finish().unwrap();
-            path
-        };
-        let disc = zip("disc.zip", &[("a.bin", &[0; 5 * 2352]), ("a.cue", text.as_bytes())]);
-        assert_eq!(turn_on(&disc, Some(load)), Err("a disc of 5 sectors".into()));
-        assert_eq!(turn_on(&disc, None), Err("a file".into()));
-        let cartridge = zip("cartridge.ZIP", &[("a.bin", &[0; 100])]);
-        assert_eq!(turn_on(&cartridge, Some(load)), Err("a file".into()));
-
-        let game = Game::read(&sheet, &EMULATOR, Some(load)).unwrap();
-        std::fs::remove_dir_all(&folder).unwrap();
-        let gone = game.turn_on(&EMULATOR, &[]).map(|_| ()).unwrap_err();
-        assert!(gone.starts_with("cannot read"), "{gone}");
-
-        assert!(args::usage(&EMULATOR, true).contains(".chd"));
-        assert!(!args::usage(&EMULATOR, false).contains(".chd"));
-    }
-}
+mod tests;

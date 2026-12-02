@@ -332,7 +332,8 @@ impl Menu {
         // As many as there is room for, around the one that is chosen: the settings, the controls and the defaults.
         let pads = self.pads.len();
         let count = pads + self.controls.len() + 1;
-        let shown = ((LEGEND_Y - ROWS_Y) / TALL_ROW_H - 1) as usize;
+        // It has no legend or status, so its rows go down to the line above the footer
+        let shown = ((FOOTER_Y - 4 - ROWS_Y) / TALL_ROW_H - 1) as usize;
         let first = (row + 1).saturating_sub(shown);
         for (y, i) in (ROWS_Y + TALL_ROW_H..).step_by(TALL_ROW_H as usize).zip(first..count) {
             if i >= first + shown {

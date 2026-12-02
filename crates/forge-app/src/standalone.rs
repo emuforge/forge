@@ -201,6 +201,13 @@ pub trait Console {
         false
     }
 
+    /// **The app's Rumble setting,** for a console that rumbles: whether it is on, after the console
+    /// is turned on and whenever it changes. A console can follow it, as with what is plugged into
+    /// its controllers. The default does nothing.
+    fn set_rumble(&mut self, on: bool) {
+        let _ = on;
+    }
+
     /// How strongly a player's controller rumbles now, from 0 to 1. It is read after each frame,
     /// when the console rumbles. The app stops the gamepads while the menu is open, after an
     /// error, and when it ends.
@@ -816,6 +823,15 @@ impl App {
 
     /// Changes a setting, and keeps it.
     fn set(&mut self, setting: usize, value: i32) {
+        // What it excludes goes off first, so that the console never has both
+        if value != 0 {
+            for other in settings::excluded(self.emulator.settings, setting) {
+                if self.settings.0[other] != 0 {
+                    self.menu.set_value(other, 0);
+                    self.set(other, 0);
+                }
+            }
+        }
         self.settings.0[setting] = value;
         self.apply(setting);
         if self.saved.0[setting] != value {
@@ -836,7 +852,12 @@ impl App {
             }
             (VSYNC, Some(video), _) => video.set_vsync(value != 0),
             (VOLUME, _, Some(audio)) => audio.set_volume(value as u8),
-            (s, ..) if s == rumble && value == 0 => self.rumble.stop(),
+            (s, ..) if s == rumble => {
+                if value == 0 {
+                    self.rumble.stop();
+                }
+                self.console.set_rumble(value != 0);
+            }
             (OWN.., ..) if setting < rumble => self.apply_own(setting - OWN, value),
             _ => {}
         }
@@ -907,6 +928,10 @@ impl App {
         self.console = console;
         self.turned_on_with = own;
         self.rumbles = self.console.rumbles();
+        if self.rumbles {
+            let on = self.settings.is_on(settings::rumble(self.emulator.settings));
+            self.console.set_rumble(on);
+        }
         self.stopped = None;
         self.menu.set_status([("Title", self.name.clone()), self.console.about()]);
         self.plug(true);
@@ -1235,6 +1260,9 @@ fn open(
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let controls = defaults.read(&text).map_err(|e| format!("{}, {e}", path.display()))?;
     let rumbles = console.rumbles();
+    if rumbles {
+        console.set_rumble(saved.is_on(settings::rumble(emulator.settings)));
+    }
     if options.fullscreen && !saved.is_on(FULLSCREEN) {
         saved.0[FULLSCREEN] = 1;
         if let Err(e) = files::replace(

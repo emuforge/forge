@@ -19,6 +19,9 @@ pub struct Setting {
     /// **Whether it is shown at the top of the controls,** and not on the main page: what is plugged into a controller, for
     /// example. It is kept in the settings file like the others.
     pub on_controls: bool,
+    /// **The name of a setting that this one excludes** (its own console's, or the app's, such as `rumble`), or "". Only one of
+    /// the two is on at a time: turning either on turns the other off.
+    pub excludes: &'static str,
 }
 
 pub const FULLSCREEN: usize = 0;
@@ -33,7 +36,7 @@ pub const RESET: usize = 0;
 pub const QUIT: usize = 1;
 
 const fn setting(name: &'static str, label: &'static str, values: Values, default: i32) -> Setting {
-    Setting { name, label, values, default, at_reset: false, on_controls: false }
+    Setting { name, label, values, default, at_reset: false, on_controls: false, excludes: "" }
 }
 
 /// What every app has.
@@ -89,6 +92,18 @@ pub fn controls_rows(own: &[Setting]) -> Vec<Item> {
         .enumerate()
         .filter(|(_, s)| s.on_controls)
         .map(|(i, s)| (s.label, Row::Setting(i, s.values)))
+        .collect()
+}
+
+/// The settings that turning this one on turns off: those that it excludes, and those that exclude it.
+pub fn excluded(own: &[Setting], setting: usize) -> Vec<usize> {
+    let Some(this) = all(own).nth(setting) else { return Vec::new() };
+    all(own)
+        .enumerate()
+        .filter(|&(i, other)| {
+            i != setting && (other.name == this.excludes || other.excludes == this.name)
+        })
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -162,7 +177,17 @@ mod tests {
         default: 0,
         at_reset: true,
         on_controls: false,
+        excludes: "",
     }];
+
+    #[test]
+    fn a_setting_that_excludes_rumble_and_rumble_turn_each_other_off() {
+        let own = [Setting { name: "pak", excludes: "rumble", ..OWN_SETTINGS[0] }, OWN_SETTINGS[0]];
+        let (pak, rumble) = (OWN, rumble(&own));
+        assert_eq!(excluded(&own, pak), [rumble]);
+        assert_eq!(excluded(&own, rumble), [pak]);
+        assert!(excluded(&own, OWN + 1).is_empty());
+    }
 
     #[test]
     fn a_setting_on_the_controls_page_is_not_on_the_main_page() {

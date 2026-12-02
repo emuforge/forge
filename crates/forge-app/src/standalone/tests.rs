@@ -249,6 +249,7 @@ static SETTINGS: [Setting; 1] = [Setting {
     default: 0,
     at_reset: true,
     on_controls: false,
+    excludes: "",
 }];
 
 const EMULATOR: Emulator = Emulator {
@@ -666,6 +667,7 @@ fn a_console_with_many_settings_has_a_menu() {
         default: 0,
         at_reset: false,
         on_controls: false,
+        excludes: "",
     }; 30];
     static MANY_EMULATOR: Emulator = Emulator { settings: &MANY, ..EMULATOR };
     let folder = folder("many");
@@ -689,6 +691,7 @@ fn the_menu_scrolls_a_long_value_without_allocating() {
         default: 1,
         at_reset: true,
         on_controls: false,
+        excludes: "",
     }];
     static LONG_EMULATOR: Emulator = Emulator { settings: &LONG, ..EMULATOR };
     let folder = folder("scroll");

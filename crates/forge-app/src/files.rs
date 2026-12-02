@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use sha1::{Digest, Sha1};
 
-/// More than any cartridge has.
-const LARGEST: u64 = 16 << 20;
+/// More than any cartridge has: the largest of the Nintendo 64's are 64 MiB. It only keeps a file that is not a game from filling memory.
+const LARGEST: u64 = 256 << 20;
 
 /// Reads a game from a file, or from a `.zip`: the first file whose name ends with a dot and one of
 /// these kinds. When there are several, the kind that comes first here is what counts first. (A
@@ -215,6 +215,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("forge-app-{}-{name}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_cartridge_of_64_mib_is_read_and_one_larger_than_the_limit_is_not() {
+        let mut big = io::repeat(0).take(64 << 20);
+        assert_eq!(read(&mut big).unwrap().len(), 64 << 20);
+        let mut too_big = io::repeat(0).take(LARGEST + 1);
+        assert!(read(&mut too_big).is_err());
     }
 
     #[test]

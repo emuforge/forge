@@ -1,9 +1,14 @@
 //! Sound through a PulseAudio server or PipeWire on Linux (`forge-pulse`), and through `cpal`
 //! elsewhere and where there is no server. The game's samples go into a ring, and the device's
 //! callback takes them out. Neither side waits for the other.
+//!
+//! A stepped console's sound is given to the app after each frame ([`Audio::play`]), and the
+//! app keeps the ring as full as it should be by playing it a little faster or slower. A console
+//! that runs by itself pushes its sound from its own thread instead ([`SoundFeed`]), and keeps
+//! to the device's pace: the device's clock is its sound's, and nothing is played faster.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
@@ -30,7 +35,14 @@ struct Ring {
     period: AtomicUsize,
     /// How many times there were too few.
     short: AtomicU64,
+    /// The volume of what a [`SoundFeed`] pushes, from 0 to 1, as the bits of an `f32`.
+    volume: AtomicU32,
+    /// Told whenever the device has taken samples, for a [`SoundFeed`].
+    drained: RwLock<Option<Drained>>,
 }
+
+/// What a [`SoundFeed`]'s console is told when the device has taken samples.
+type Drained = Arc<dyn Fn() + Send + Sync>;
 
 impl Ring {
     fn new() -> Self {
@@ -40,6 +52,18 @@ impl Ring {
             taken: AtomicUsize::new(0),
             period: AtomicUsize::new(PERIOD as usize),
             short: AtomicU64::new(0),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            drained: RwLock::new(None),
+        }
+    }
+
+    /// Tells the console of a [`SoundFeed`] that the device has taken samples. It never waits:
+    /// while the console changes what is told, this time nobody is.
+    fn tell_drained(&self) {
+        if let Ok(drained) = self.drained.try_read()
+            && let Some(drained) = drained.as_ref()
+        {
+            drained();
         }
     }
 
@@ -132,6 +156,7 @@ impl Audio {
     fn open_any(from: f64, volume: u8, stereo: bool) -> Result<Self, String> {
         let opened = |name: &str, output: Output, ring: Arc<Ring>, rate: u32| {
             log::info!(target: "audio", "{name}, {rate} Hz");
+            ring.volume.store((f32::from(volume) / 100.0).to_bits(), Relaxed);
             Self {
                 output,
                 ring,
@@ -186,6 +211,20 @@ impl Audio {
     /// Sets the volume, from 0 to 100.
     pub fn set_volume(&mut self, volume: u8) {
         self.volume = f64::from(volume) / 100.0;
+        self.ring.volume.store((self.volume as f32).to_bits(), Relaxed);
+    }
+
+    /// **Where a console that runs by itself pushes its sound,** from its own thread, at the rate
+    /// of sound that the device was opened for. Nothing should be given to [`Audio::play`] then.
+    /// The volume and the pause are still the app's.
+    #[must_use]
+    pub fn feed(&self) -> SoundFeed {
+        SoundFeed {
+            ring: self.ring.clone(),
+            step: self.from / self.rate,
+            stereo: self.stereo,
+            resampler: Arc::new(Mutex::new(Resampler { last: [0.0; 2], at: 0.0 })),
+        }
     }
 
     /// Stops or goes on, so that a paused game does not keep the device busy.
@@ -277,6 +316,63 @@ fn filler<T: SizedSample + FromSample<i16>>(
             started = false;
             ring.short.fetch_add(1, Relaxed);
         }
+        ring.tell_drained();
+    }
+}
+
+/// **Where a console that runs by itself pushes its sound** ([`Audio::feed`]): stereo frames,
+/// left and right in turn, at the console's rate of sound. It is changed to the device's rate at
+/// a fixed ratio, so the console keeps to the device's clock: it pushes while [`SoundFeed::queued`]
+/// is below what it wants, and waits for [`SoundFeed::on_drained`] otherwise. A frame that has no
+/// room is dropped.
+///
+/// **Only one thread may push** (the ring has one writer). Clones share the ring, for the
+/// console's other threads to ask how full it is.
+#[derive(Clone)]
+pub struct SoundFeed {
+    ring: Arc<Ring>,
+    /// How many of the console's samples there are for each of the device's.
+    step: f64,
+    stereo: bool,
+    resampler: Arc<Mutex<Resampler>>,
+}
+
+impl SoundFeed {
+    /// Puts samples in: left and right in turn (or one channel, for a feed of [`Audio::open`]).
+    pub fn push(&self, samples: &[i16]) {
+        let volume = f64::from(f32::from_bits(self.ring.volume.load(Relaxed)));
+        let ring = &self.ring;
+        let put = |sample: [f64; 2]| ring.put(sample.map(|side| (side * volume) as i16));
+        let mut resampler = self.resampler.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stereo {
+            resampler.run(samples.as_chunks::<2>().0.iter().copied(), self.step, put);
+        } else {
+            resampler.run(samples.iter().map(|&sample| [sample; 2]), self.step, put);
+        }
+    }
+
+    /// How many of the console's frames of sound are pushed and not yet taken by the device.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        (self.ring.len() as f64 * self.step).round() as usize
+    }
+
+    /// How many of the console's frames of sound the device takes at once.
+    #[must_use]
+    pub fn period(&self) -> usize {
+        (self.ring.period.load(Relaxed) as f64 * self.step).round() as usize
+    }
+
+    /// The most of the console's frames of sound that fit.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        (self.ring.samples.len() as f64 * self.step) as usize
+    }
+
+    /// What the device's thread calls each time it has taken samples. It must return at once.
+    /// It replaces what was told before.
+    pub fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>) {
+        *self.ring.drained.write().unwrap_or_else(PoisonError::into_inner) = Some(drained);
     }
 }
 
@@ -320,6 +416,33 @@ mod tests {
             }
             assert!(i32::abs_diff(count, expected) <= 2, "{step}: {count}");
         }
+    }
+
+    #[test]
+    fn a_feed_keeps_the_rate_and_says_how_full_it_is() {
+        let ring = Arc::new(Ring::new());
+        let feed = SoundFeed {
+            ring: ring.clone(),
+            step: 1.0,
+            stereo: true,
+            resampler: Arc::new(Mutex::new(Resampler { last: [0.0; 2], at: 0.0 })),
+        };
+        feed.push(&[100, -100].repeat(256));
+        assert_eq!((feed.queued(), feed.period(), feed.capacity()), (256, 512, 16384));
+        ring.volume.store(0.5f32.to_bits(), Relaxed);
+        feed.push(&[100, -100]);
+        assert_eq!(ring.len(), 257);
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = told.clone();
+        feed.on_drained(Arc::new(move || {
+            count.fetch_add(1, Relaxed);
+        }));
+        let mut fill = filler::<i16>(2, ring.clone());
+        let mut out = vec![0; 2 * 512];
+        fill(&mut out);
+        assert_eq!(told.load(Relaxed), 1);
+        // Too little to start: silence, and nothing taken
+        assert_eq!((out[0], ring.len()), (0, 257));
     }
 
     #[test]

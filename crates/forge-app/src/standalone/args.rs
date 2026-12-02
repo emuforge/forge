@@ -6,17 +6,46 @@ use std::path::PathBuf;
 use log::LevelFilter;
 
 use super::Emulator;
+use super::settings::CPU;
 
-/// What `--help` says. `discs` is whether a game can be one.
-pub fn usage(emulator: &Emulator, discs: bool) -> String {
+/// What a game can be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Games {
+    /// A file that is read whole, or one in a `.zip`.
+    Files,
+    /// That, or a disc.
+    Discs,
+    /// A file that the console opens itself, such as a disc image of a DVD.
+    Paths,
+}
+
+/// What `--help` says.
+pub fn usage(emulator: &Emulator, games: Games) -> String {
+    let files = emulator.files.iter().map(|f| format!(".{f}")).collect::<Vec<_>>().join(", ");
+    let game = match games {
+        Games::Files => format!("a game: a {files} file, or a .zip with one in it"),
+        Games::Discs => format!(
+            "a game: a {files} file, or a .zip with one in it.\n                      A disc is a .cue file, with its files beside it, a .chd file,\n                      or a .zip with one of them"
+        ),
+        Games::Paths => format!("a disc image: a {files} file"),
+    };
+    let cpu = match emulator.settings.iter().find(|s| s.name == CPU).map(|s| s.values) {
+        Some(forge_menu::Values::Choice(names)) => {
+            format!(
+                "  --cpu NAME          the CPU for this run: {}\n",
+                names.join(", ").to_lowercase()
+            )
+        }
+        _ => String::new(),
+    };
     format!(
         "\
 usage: {name} GAME [options]
 
-  GAME                a game: a {files} file, or a .zip with one in it{discs}
+  GAME                {game}
   --fullscreen        start in fullscreen, and keep the setting
   --volume N          0 to 100, for this run
-  --state STATE       start from a savestate: a slot's number (0 to 9) or a file
+{cpu}  --state STATE       start from a savestate: a slot's number (0 to 9) or a file
   --data-dir DIR      where saves, states, screenshots and settings are
   --log LEVEL         off, error, warn, info (default), debug or trace
   --frames N          end after N frames
@@ -38,12 +67,6 @@ The status at the end is 0, 1 when the game did not start, 2 when the command
 line is wrong, or 3 when the game stopped with an error.
 ",
         name = emulator.name,
-        files = emulator.files.iter().map(|f| format!(".{f}")).collect::<Vec<_>>().join(", "),
-        discs = if discs {
-            ".\n                      A disc is a .cue file, with its files beside it, a .chd file,\n                      or a .zip with one of them"
-        } else {
-            ""
-        },
         help = emulator.help.trim_end(),
     )
 }
@@ -59,6 +82,8 @@ pub struct Options {
     pub screenshot_dir: Option<PathBuf>,
     pub state: Option<String>,
     pub log: LevelFilter,
+    /// The console's CPU for this run, by name.
+    pub cpu: Option<String>,
 }
 
 /// The version, and the commit in a build that was told it.
@@ -90,6 +115,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         screenshot_dir: None,
         state: None,
         log: LevelFilter::Info,
+        cpu: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -121,6 +147,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             "--state" => {
                 let state = value()?.into_string();
                 o.state = Some(state.map_err(|_| "--state cannot be read")?);
+            }
+            "--cpu" => {
+                let cpu = value()?.into_string();
+                o.cpu = Some(cpu.map_err(|_| "--cpu cannot be read")?);
             }
             "--log" => o.log = number(&name, &value()?).map_err(|_| "there is no such --log")?,
             "--" => plain = true,
@@ -168,8 +198,11 @@ mod tests {
         }
         assert!(run(&["--", "--odd=1.bin"]).is_ok());
         assert!(run(&["a=b.bin", "--frames=5", "--screenshot-at", "3"]).is_ok());
-        let Ok(Command::Run(o)) = run(&["a", "--state=3", "--log", "debug"]) else { panic!() };
+        let Ok(Command::Run(o)) = run(&["a", "--state=3", "--log", "debug", "--cpu", "kvm"]) else {
+            panic!()
+        };
         assert_eq!((o.state.as_deref(), o.log), (Some("3"), LevelFilter::Debug));
+        assert_eq!(o.cpu.as_deref(), Some("kvm"));
         assert!(run(&["a", "--log", "loud"]).is_err());
     }
 }

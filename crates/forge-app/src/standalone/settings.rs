@@ -42,7 +42,8 @@ const fn setting(name: &'static str, label: &'static str, values: Values, defaul
 /// What every app has.
 const ALL: [Setting; OWN] = [
     setting("fullscreen", "Fullscreen", Values::Toggle, 0),
-    setting("aspect", "Aspect", Values::Choice(&["4:3", "Square", "Stretch"]), 0),
+    // "Console" is the console's own shape (Console::square), which was called "Square" before.
+    setting("aspect", "Aspect", Values::Choice(&["4:3", "Console", "Stretch", "16:9"]), 0),
     // A console's rate is not quite a screen's, so the game keeps the time by itself.
     setting("vsync", "VSync", Values::Toggle, 0),
     setting("show_fps", "Show FPS", Values::Toggle, 0),
@@ -52,6 +53,30 @@ const ALL: [Setting; OWN] = [
 /// The settings' values, by their numbers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings(pub Vec<i32>);
+
+/// The names of the settings that a settings file has.
+pub fn named(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(|line| line.split_once('=')).map(|(name, _)| name.trim())
+}
+
+/// **The standard name of a console's setting that chooses its CPU,** which `--cpu` sets for one
+/// run. Its values are its choices' names, in any case.
+pub const CPU: &str = "cpu";
+
+/// The value of the console's own setting [`CPU`] that `--cpu` names, and where it is.
+pub fn cpu(own: &[Setting], name: &str) -> Result<(usize, i32), String> {
+    let found = own.iter().enumerate().find(|(_, s)| s.name == CPU);
+    let Some((i, Setting { values: Values::Choice(names), .. })) = found else {
+        return Err("this console has no choice of CPU (--cpu)".into());
+    };
+    match names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
+        Some(value) => Ok((OWN + i, value as i32)),
+        None => {
+            let names: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+            Err(format!("--cpu is one of: {}", names.join(", ")))
+        }
+    }
+}
 
 /// What every app has after the console's own, when the console has what it is for.
 const LATE: [Setting; 1] = [setting("rumble", "Rumble", Values::Toggle, 1)];
@@ -125,6 +150,7 @@ impl Settings {
                 let read = match setting.values {
                     Values::Toggle => number().filter(|n| (0..=1).contains(n)),
                     Values::Choice(names) => {
+                        let value = if i == SHAPE && value == "Square" { "Console" } else { value };
                         names.iter().position(|n| *n == value).map(|n| n as i32)
                     }
                     Values::Range(first, last, ..) => {
@@ -159,6 +185,7 @@ impl Settings {
         match self.0[SHAPE] {
             0 => Some(4.0 / 3.0),
             1 => Some(square),
+            3 => Some(16.0 / 9.0),
             _ => None,
         }
     }
@@ -244,6 +271,24 @@ mod tests {
         let text = "fullscreen = 1\naspect = Square\nvsync = 0\nshow_fps = 1\nvolume = 40\nregion = Europe\n";
         let read = Settings::read(&OWN_SETTINGS, text);
         assert_eq!(read, Settings(vec![1, 1, 0, 1, 40, 1, 1]));
-        assert_eq!(read.write(&OWN_SETTINGS, false), text);
+        assert_eq!(read.write(&OWN_SETTINGS, false), text.replace("Square", "Console"));
+        assert_eq!(named(text).collect::<Vec<_>>()[..2], ["fullscreen", "aspect"]);
+    }
+
+    #[test]
+    fn the_shapes_are_four_by_three_the_console_s_the_window_s_and_sixteen_by_nine() {
+        let shape = |n| Settings(vec![0, n, 0, 0, 100]).shape(1.25);
+        assert_eq!([0, 1, 2, 3].map(shape), [Some(4.0 / 3.0), Some(1.25), None, Some(16.0 / 9.0)]);
+    }
+
+    #[test]
+    fn cpu_names_a_choice_of_the_console_s_cpu_setting_in_any_case() {
+        let own = [
+            OWN_SETTINGS[0],
+            Setting { name: CPU, values: Values::Choice(&["Auto", "KVM"]), ..OWN_SETTINGS[0] },
+        ];
+        assert_eq!(cpu(&own, "kvm"), Ok((OWN + 1, 1)));
+        assert_eq!(cpu(&own, "x").unwrap_err(), "--cpu is one of: auto, kvm");
+        assert!(cpu(&OWN_SETTINGS, "kvm").is_err());
     }
 }

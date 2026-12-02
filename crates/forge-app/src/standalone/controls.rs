@@ -11,7 +11,7 @@ use forge_menu::Control;
 use gilrs::{Axis as PadAxis, Button as PadButton, Gamepad};
 use winit::keyboard::KeyCode;
 
-use super::{AXES, Input};
+use super::{ANALOG, AXES, Input};
 use crate::basics::standard_keys;
 
 /// A button of the console's controller. Its bit is its place in the list.
@@ -150,6 +150,8 @@ pub struct Controls {
     stick_is_dpad: bool,
     /// Which of [`STICK_AXES`] something reads. The others are not read.
     read: [bool; 4],
+    /// The buttons that say how far they are pressed, by their places ([`super::Console::analog`]).
+    analog: &'static [usize],
 }
 
 impl Controls {
@@ -189,9 +191,23 @@ impl Controls {
             keys: keys.collect(),
             stick_is_dpad,
             read: [false; 4],
+            analog: &[],
         };
         controls.find_read();
         controls
+    }
+
+    /// Which buttons say how far they are pressed, in [`Input::pressure`].
+    ///
+    /// # Panics
+    /// When there are more than [`ANALOG`], or one is not a button, as they are written in the
+    /// emulator.
+    #[must_use]
+    pub fn with_analog(mut self, analog: &'static [usize]) -> Self {
+        assert!(analog.len() <= ANALOG, "at most {ANALOG} buttons say how far they are pressed");
+        assert!(analog.iter().all(|&b| b < self.buttons.len()), "only a button is pressed");
+        self.analog = analog;
+        self
     }
 
     /// Finds which sticks are read: the left one where it is the console's D-pad, and those that
@@ -319,6 +335,9 @@ impl Controls {
     pub fn keyboard(&self, held: &[KeyCode]) -> Input {
         let pressed = |c: usize| held.iter().any(|key| self.keys[c].contains(key));
         let mut input = Input { buttons: self.bits(pressed), ..Input::default() };
+        for (pressure, &button) in input.pressure.iter_mut().zip(self.analog) {
+            *pressure = if pressed(button) { u8::MAX } else { 0 };
+        }
         for (a, axis) in self.axes.iter().enumerate() {
             let [low, high] = [0, 1].map(|side| pressed(self.buttons.len() + 2 * a + side));
             input.axes[a] = axis.keys * (i16::from(high) - i16::from(low));
@@ -334,7 +353,34 @@ impl Controls {
                 *stick = pad.value(axis);
             }
         }
-        self.held(|b| pad.is_pressed(b), sticks)
+        let mut input = self.held(|b| pad.is_pressed(b), sticks);
+        if !self.analog.is_empty() {
+            let value = |b| pad.button_data(b).map_or(0.0, gilrs::ev::state::ButtonData::value);
+            self.press(&mut input, value, sticks);
+        }
+        input
+    }
+
+    /// How far each of the buttons in [`Controls::with_analog`] is pressed, from the gamepad's
+    /// buttons' values (from 0 to 1: a trigger gives all of them) and its sticks. A button that
+    /// is held is pressed at least past the middle.
+    pub fn press(&self, input: &mut Input, value: impl Fn(PadButton) -> f32, sticks: Sticks) {
+        let amount = |source: &Source| match *source {
+            B(PadButton::Unknown) => 0.0,
+            B(button) => value(button),
+            S(axis, up) => {
+                let at = STICK_AXES.iter().position(|a| *a == axis).map_or(0.0, |i| sticks[i]);
+                if up { at } else { -at }
+            }
+        };
+        for (pressure, &button) in input.pressure.iter_mut().zip(self.analog) {
+            let most = self.pad[button].iter().map(amount).fold(0.0, f32::max).clamp(0.0, 1.0);
+            let mut at = (most * f32::from(u8::MAX)).round() as u8;
+            if input.buttons >> button & 1 != 0 {
+                at = at.max(u8::MAX / 2 + 1);
+            }
+            *pressure = at;
+        }
     }
 
     /// What a gamepad gives, when these of its buttons are pressed and its sticks are here.
@@ -457,6 +503,23 @@ mod tests {
     ];
 
     const NO_STICKS: Sticks = [0.0; 4];
+
+    #[test]
+    fn a_button_says_how_far_it_is_pressed_by_a_trigger_a_stick_a_button_or_a_key() {
+        static PRESSURE: [Button; 3] = [
+            Button { name: "trigger", pad: "r2" },
+            Button { name: "a", pad: "south" },
+            Button { name: "c_up", pad: "right_up" },
+        ];
+        let controls = Controls::new("emu", &PRESSURE, &[]).with_analog(&[0, 2]);
+        let sticks = [0.0, 0.0, 0.0, 0.5];
+        let mut input = controls.held(|b| b == PadButton::South, sticks);
+        let value = |b| if b == PadButton::RightTrigger2 { 0.25 } else { 0.0 };
+        controls.press(&mut input, value, sticks);
+        assert_eq!(input.pressure[..3], [64, 128, 0], "c up is under half, a is not analog");
+        let keys = controls.keyboard(&[KeyCode::KeyI, KeyCode::KeyQ]);
+        assert_eq!(keys.pressure[..2], [0, 255]);
+    }
 
     fn controls() -> Controls {
         Controls::new("testemu", &BUTTONS, &[])

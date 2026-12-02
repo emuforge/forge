@@ -1,5 +1,6 @@
-//! Rumble on gamepads, with gilrs' force feedback. Each player's gamepad has one effect, made
-//! when it first rumbles, whose strength changes only when the console's does.
+//! Rumble on gamepads, with gilrs' force feedback. Each player's gamepad has two effects, one for
+//! its strong (low) motor and one for its weak (high) motor, made when it first rumbles. A
+//! motor's strength changes only when the console's does.
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
 use gilrs::{GamepadId, Gilrs};
@@ -36,9 +37,10 @@ fn strength(value: f32) -> f32 {
 
 #[derive(Default)]
 struct Motor {
-    /// The gamepad and its effect, once it has rumbled.
-    effect: Option<(GamepadId, Effect)>,
-    strength: f32,
+    /// The gamepad and its effects, strong and weak, once it has rumbled.
+    effect: Option<(GamepadId, [Effect; 2])>,
+    /// How strong each is now.
+    strength: [f32; 2],
     /// A gamepad that cannot rumble, so that it is not tried again.
     cannot: Option<GamepadId>,
 }
@@ -50,19 +52,30 @@ pub struct Rumble {
 }
 
 impl Rumble {
-    /// Lets a player's gamepad rumble this strongly. Nothing is done when that is what it does.
-    pub fn set(&mut self, gilrs: &mut Gilrs, player: usize, pad: Option<GamepadId>, value: f32) {
+    /// Lets a player's gamepad's motors, strong and weak, rumble this strongly. Nothing is done
+    /// for one that does that already.
+    pub fn set(
+        &mut self,
+        gilrs: &mut Gilrs,
+        player: usize,
+        pad: Option<GamepadId>,
+        values: [f32; 2],
+    ) {
         let motor = &mut self.motors[player];
         if motor.effect.as_ref().is_some_and(|(id, _)| Some(*id) != pad) {
             // It has another gamepad now, or none.
             stop(motor);
             motor.effect = None;
         }
-        let Some(change) = change(motor.strength, strength(value)) else { return };
+        let values = values.map(strength);
+        let changes = [0, 1].map(|m| change(motor.strength[m], values[m]));
+        if changes == [None, None] {
+            return;
+        }
         let Some(pad) = pad.filter(|pad| motor.cannot != Some(*pad)) else { return };
         if motor.effect.is_none() {
-            match effect(gilrs, pad) {
-                Ok(effect) => motor.effect = Some((pad, effect)),
+            match effects(gilrs, pad) {
+                Ok(effects) => motor.effect = Some((pad, effects)),
                 Err(e) => {
                     log::info!(target: "app", "player {}'s gamepad cannot rumble: {e}", player + 1);
                     motor.cannot = Some(pad);
@@ -70,16 +83,19 @@ impl Rumble {
                 }
             }
         }
-        let Some((_, effect)) = &motor.effect else { return };
-        let done = match change {
-            Change::Start(gain) => effect.set_gain(gain).and_then(|()| effect.play()),
-            Change::Strength(gain) => effect.set_gain(gain),
-            Change::Stop => effect.stop(),
-        };
-        if let Err(e) = done {
-            log::warn!(target: "app", "player {}'s gamepad: {e}", player + 1);
+        let Some((_, effects)) = &motor.effect else { return };
+        for (effect, change) in effects.iter().zip(changes) {
+            let done = match change {
+                None => Ok(()),
+                Some(Change::Start(gain)) => effect.set_gain(gain).and_then(|()| effect.play()),
+                Some(Change::Strength(gain)) => effect.set_gain(gain),
+                Some(Change::Stop) => effect.stop(),
+            };
+            if let Err(e) = done {
+                log::warn!(target: "app", "player {}'s gamepad: {e}", player + 1);
+            }
         }
-        motor.strength = strength(value);
+        motor.strength = values;
     }
 
     /// Stops every gamepad: the menu is open, the game stopped or the program ends.
@@ -89,25 +105,32 @@ impl Rumble {
 }
 
 fn stop(motor: &mut Motor) {
-    if motor.strength > 0.0
-        && let Some((_, effect)) = &motor.effect
-        && let Err(e) = effect.stop()
-    {
-        log::warn!(target: "app", "a gamepad does not stop rumbling: {e}");
+    if let Some((_, effects)) = &motor.effect {
+        for (effect, strength) in effects.iter().zip(motor.strength) {
+            if strength > 0.0
+                && let Err(e) = effect.stop()
+            {
+                log::warn!(target: "app", "a gamepad does not stop rumbling: {e}");
+            }
+        }
     }
-    motor.strength = 0.0;
+    motor.strength = [0.0; 2];
 }
 
-/// An effect that rumbles until it is stopped, as strongly as its gain.
-fn effect(gilrs: &mut Gilrs, pad: GamepadId) -> Result<Effect, gilrs::ff::Error> {
+/// Two effects that rumble until they are stopped, as strongly as their gains: the strong
+/// motor's, and the weak one's.
+fn effects(gilrs: &mut Gilrs, pad: GamepadId) -> Result<[Effect; 2], gilrs::ff::Error> {
     let scheduling = Replay { play_for: Ticks::from_ms(1000), ..Replay::default() };
-    let motor = |kind| BaseEffect { kind, scheduling, ..BaseEffect::default() };
-    EffectBuilder::new()
-        .add_effect(motor(BaseEffectType::Strong { magnitude: u16::MAX }))
-        .add_effect(motor(BaseEffectType::Weak { magnitude: u16::MAX }))
-        .gamepads(&[pad])
-        .gain(0.0)
-        .finish(gilrs)
+    let effect = |gilrs: &mut Gilrs, kind| {
+        EffectBuilder::new()
+            .add_effect(BaseEffect { kind, scheduling, ..BaseEffect::default() })
+            .gamepads(&[pad])
+            .gain(0.0)
+            .finish(gilrs)
+    };
+    let strong = effect(gilrs, BaseEffectType::Strong { magnitude: u16::MAX })?;
+    let weak = effect(gilrs, BaseEffectType::Weak { magnitude: u16::MAX })?;
+    Ok([strong, weak])
 }
 
 #[cfg(test)]
@@ -131,8 +154,8 @@ mod tests {
     #[test]
     fn stopping_what_never_rumbled_does_nothing() {
         let mut rumble = Rumble::default();
-        rumble.motors[1].strength = 0.5;
+        rumble.motors[1].strength = [0.5, 0.25];
         rumble.stop();
-        assert!(rumble.motors.iter().all(|motor| motor.strength == 0.0));
+        assert!(rumble.motors.iter().all(|motor| motor.strength == [0.0; 2]));
     }
 }

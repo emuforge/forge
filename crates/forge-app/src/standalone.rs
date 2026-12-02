@@ -13,7 +13,17 @@
 //! each port ([`Start::card`]). What they are is the console's to say. **One that has none of
 //! them does no work for them in a frame.**
 //!
-//! A console with discs calls [`main_with_discs`], which opens them.
+//! A console with discs calls [`main_with_discs`], which opens them. One whose games are too
+//! large to read, such as a DVD's images, calls [`main_with_paths`] and opens them itself.
+//!
+//! **A console that runs by itself** ([`Pace::Own`]), on threads of its own as a console with a
+//! dynamic recompiler or a high-level kernel does, is not stepped: [`Console::step`] only gives
+//! it what is held, and the app wakes when it has a new picture ([`Start::waker`]), shows that,
+//! and draws nothing when nothing is new. Its sound comes from its own threads too
+//! ([`Console::sound_feed`]), and the menu stops it ([`Console::run`]). Its buttons can say how
+//! far they are pressed ([`Console::analog`]), and its controllers can have two motors
+//! ([`Console::motors`]). Its savestates can keep large files beside them, once
+//! ([`Console::save_into`]), and it has a folder of its own ([`Start::folder`]).
 //!
 //! When the program ends, its status is 0, 1 when the game did not start, 2 when the command
 //! line is wrong, or 3 when the game stopped with an error ([`Console::step`]). With `--frames`,
@@ -33,6 +43,8 @@ mod start;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use forge_disc::Disc;
@@ -40,7 +52,7 @@ use forge_menu::{Menu, Navigator, Outcome, Press};
 use gilrs::{Button as PadButton, EventType, GamepadId, Gilrs};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId;
 
@@ -52,13 +64,14 @@ use crate::overlay::{Change, Overlay};
 use crate::screen::Screen;
 use crate::slots::Slots;
 use crate::video::Video;
-use args::{Command, Options};
+use args::{Command, Games, Options};
 use controls::{CHOOSE, Controls, Source};
 use mouse::Mouse;
 use rumble::Rumble;
 use settings::{FULLSCREEN, OWN, QUIT, RESET, SHAPE, SHOW_FPS, Settings, VOLUME, VSYNC};
 use start::{Asked, Now};
 
+pub use crate::audio::SoundFeed;
 pub use controls::{Axis, Button, DEAD_ZONE};
 pub use forge_menu::Values;
 pub use mouse::Pointer;
@@ -71,6 +84,9 @@ pub const PLAYERS: usize = 4;
 /// The most axes that a console's controller can have.
 pub const AXES: usize = 4;
 
+/// The most buttons that can say how far they are pressed ([`Console::analog`]).
+pub const ANALOG: usize = 16;
+
 /// What one player holds in a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Input {
@@ -80,16 +96,25 @@ pub struct Input {
     /// with up and right above zero. Those that it does not have are 0. The console scales
     /// them to its own controller's.
     pub axes: [i16; AXES],
+    /// How far each of the buttons in [`Console::analog`] is pressed, in that order, from 0 to
+    /// 255. A key or a button that has only on and off gives 255. A button's bit is set too when
+    /// it is pressed more than half of the way.
+    pub pressure: [u8; ANALOG],
 }
 
 impl Input {
-    /// What two give together: the buttons of both, and the axes added, up to their ends.
+    /// What two give together: the buttons of both, the axes added, up to their ends, and the
+    /// more of each pressure.
     fn with(self, other: Self) -> Self {
         let mut axes = self.axes;
         for (axis, other) in axes.iter_mut().zip(other.axes) {
             *axis = axis.saturating_add(other).max(-i16::MAX);
         }
-        Self { buttons: self.buttons | other.buttons, axes }
+        let mut pressure = self.pressure;
+        for (pressure, other) in pressure.iter_mut().zip(other.pressure) {
+            *pressure = (*pressure).max(other);
+        }
+        Self { buttons: self.buttons | other.buttons, axes, pressure }
     }
 
     /// Which ways of each axis are held: bit 2n for below zero, and 2n + 1 for above.
@@ -109,6 +134,62 @@ pub type Load = fn(game: &[u8], start: &Start) -> Result<Box<dyn Console>, Strin
 
 /// The same with a disc. It is never read as a whole: the console asks it for sectors.
 pub type LoadDisc = fn(disc: Disc, start: &Start) -> Result<Box<dyn Console>, String>;
+
+/// The same with the path of a game that the console opens and reads itself, with the files that
+/// it names beside it: a disc image of gigabytes, or one in parts.
+pub type LoadPath = fn(path: &Path, start: &Start) -> Result<Box<dyn Console>, String>;
+
+/// How a console keeps time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// The app runs it a frame at a time, at its [`Console::frame_rate`]. A console that is not
+    /// stepped does not run.
+    Steps,
+    /// It runs by itself, on its own threads. [`Console::step`] only gives it what is held, and
+    /// returns at once. The app wakes when it says that it has a new picture ([`Start::waker`]),
+    /// and at the latest after a frame of its [`Console::frame_rate`], to read the controllers.
+    /// The menu stops it with [`Console::run`]. There is no fast forward, and the FPS and
+    /// `--frames` count its pictures.
+    Own,
+}
+
+/// **What wakes the app** when a console that runs by itself has a new picture
+/// ([`Start::waker`]). It can be called from any thread, and costs nothing when the app was
+/// woken already and has not looked yet.
+#[derive(Clone)]
+pub struct Waker(Arc<dyn Fn() + Send + Sync>);
+
+impl Waker {
+    /// Wakes the app.
+    pub fn wake(&self) {
+        (self.0)();
+    }
+
+    /// One that wakes nobody: for a console without the app.
+    #[must_use]
+    pub fn none() -> Self {
+        Self(Arc::new(|| {}))
+    }
+
+    /// One that sends the app's event loop one event until the app has looked.
+    fn new(proxy: EventLoopProxy<()>) -> (Self, Arc<AtomicBool>) {
+        let pending = Arc::new(AtomicBool::new(false));
+        let (sent, proxy) = (pending.clone(), Mutex::new(proxy));
+        let wake = move || {
+            if !sent.swap(true, Ordering::AcqRel) {
+                let proxy = proxy.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = proxy.send_event(());
+            }
+        };
+        (Self(Arc::new(wake)), pending)
+    }
+}
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waker")
+    }
+}
 
 /// What an emulator is, as data.
 #[derive(Clone, Copy)]
@@ -196,6 +277,40 @@ pub trait Console {
         &[]
     }
 
+    /// **How it keeps time:** a frame at a time, or by itself. It is asked when the console is
+    /// turned on.
+    fn pace(&self) -> Pace {
+        Pace::Steps
+    }
+
+    /// **For a console that runs by itself:** whether it runs. It is told `false` when the menu
+    /// opens and when the game stops with an error, and `true` when it goes on. A stepped console
+    /// does not need it, as it is not stepped then.
+    fn run(&mut self, running: bool) {
+        let _ = running;
+    }
+
+    /// **For a console that runs by itself: where it pushes its sound,** from its own threads,
+    /// after the app has opened the sound device, and again for each one that it opens. Its
+    /// [`Console::sound`] gives nothing then. Without a device, it is never told, and its sound
+    /// goes nowhere.
+    fn sound_feed(&mut self, feed: SoundFeed) {
+        let _ = feed;
+    }
+
+    /// **The name of the game,** for the window and the menu, when the console knows it better
+    /// than the name of its file does. It is asked when the console is turned on.
+    fn title(&self) -> Option<String> {
+        None
+    }
+
+    /// Which of its buttons, by their places in [`Emulator::buttons`], say how far they are
+    /// pressed ([`Input::pressure`], in this order): at most [`ANALOG`]. It is asked when the
+    /// console is turned on.
+    fn analog(&self) -> &'static [usize] {
+        &[]
+    }
+
     /// Whether its controllers can rumble. It is asked when the console is turned on. Only then
     /// is [`Console::rumble`] read, and the app has a setting that turns rumble off.
     fn rumbles(&self) -> bool {
@@ -216,11 +331,24 @@ pub trait Console {
         0.0
     }
 
+    /// How strongly a player's controller's two motors rumble now, from 0 to 1: the strong (low)
+    /// one and the weak (high) one. By default, both are [`Console::rumble`].
+    fn motors(&self, player: usize) -> [f32; 2] {
+        let rumble = self.rumble(player);
+        [rumble, rumble]
+    }
+
     /// A player's controller is plugged in or out. Before the first frame, it is told for each
     /// player, and then for each change, and again after a state is loaded or it is turned on
     /// again. The first player is always plugged in, as the keyboard is that one's. The others are
     /// while they have a gamepad.
     fn plug(&mut self, _player: usize, _plugged: bool) {}
+
+    /// **For a console that can be on only once at a time:** it is turned off, before it is
+    /// turned on again from its game. Nothing is asked of it after this but to be dropped. By
+    /// default, the new console is turned on first, and this one is dropped only when that
+    /// worked.
+    fn turn_off(&mut self) {}
 
     /// Presses the console's reset button, and says whether it has one. Then the game sees it.
     /// Without one, the menu turns the console off and on, as it does when a setting waits for a
@@ -294,6 +422,29 @@ pub trait Console {
         missing("save", "save_state")
     }
 
+    /// **Its state for a slot,** whose large files, such as a hard disk's that change seldom,
+    /// are kept beside it in `files`, once each, under names of the console's own: it gives the
+    /// state, and the names of the files there that it needs. The app deletes those that no slot
+    /// needs. By default, it is [`Console::save`], whose state has all of it.
+    ///
+    /// # Errors
+    /// As for [`Console::save`].
+    fn save_into(&mut self, files: &Path) -> Result<(Vec<u8>, Vec<String>), String> {
+        let _ = files;
+        Ok((self.save()?, Vec::new()))
+    }
+
+    /// Goes on from a state, whose files are in `files` when it is a slot's, or in it when it is
+    /// one of [`Console::save`] (then `files` is `None`). By default, it is
+    /// [`Console::load_state`].
+    ///
+    /// # Errors
+    /// As for [`Console::load_state`].
+    fn load_from(&mut self, state: &[u8], files: Option<&Path>) -> Result<(), String> {
+        let _ = files;
+        self.load_state(state)
+    }
+
     /// Goes on from a state. One that cannot be used changes nothing.
     ///
     /// # Errors
@@ -339,22 +490,51 @@ const STOPPED: u8 = 3;
 /// How the names of discs can end.
 const DISCS: [&str; 2] = ["cue", "chd"];
 
+/// How an emulator's games are opened, besides as files that are read whole.
+#[derive(Clone, Copy)]
+enum Opens {
+    Files,
+    Discs(LoadDisc),
+    Paths(LoadPath),
+}
+
+impl Opens {
+    fn games(self) -> Games {
+        match self {
+            Self::Files => Games::Files,
+            Self::Discs(_) => Games::Discs,
+            Self::Paths(_) => Games::Paths,
+        }
+    }
+}
+
 /// What the console is turned on with.
 enum Game {
     File(Vec<u8>),
     /// It is opened each time.
     Disc(PathBuf, LoadDisc),
+    /// The console opens it, each time.
+    Path(PathBuf, LoadPath),
 }
 
 impl Game {
-    fn read(path: &Path, emulator: &Emulator, discs: Option<LoadDisc>) -> Result<Self, String> {
+    fn read(path: &Path, emulator: &Emulator, opens: Opens) -> Result<Self, String> {
         let end = path.extension().unwrap_or_default();
-        match discs {
-            Some(load)
+        match opens {
+            Opens::Discs(load)
                 if DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc))
                     || Disc::is_in_zip(path) =>
             {
                 Ok(Self::Disc(path.into(), load))
+            }
+            Opens::Paths(load) => {
+                if !emulator.files.iter().any(|kind| end.eq_ignore_ascii_case(kind)) {
+                    let kinds = emulator.files.join(" or .");
+                    return Err(format!("{} is not a .{kinds} file", path.display()));
+                }
+                std::fs::File::open(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                Ok(Self::Path(path.into(), load))
             }
             _ => files::read_game(path, emulator.files).map(Self::File),
         }
@@ -368,6 +548,7 @@ impl Game {
                     Disc::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
                 load(disc, start)
             }
+            Self::Path(path, load) => load(path, start),
         }
     }
 }
@@ -474,6 +655,15 @@ struct App {
     /// Whether the console's controllers rumble.
     rumbles: bool,
     rumble: Rumble,
+    /// How the console keeps time.
+    pace: Pace,
+    /// What a console that runs by itself is turned on with, and whether it woke the app.
+    waker: Waker,
+    woken: bool,
+    /// Whether the waker has sent an event that the app has not had.
+    pending: Arc<AtomicBool>,
+    /// The console's buttons that say how far they are pressed.
+    analog: &'static [usize],
     /// What the game does not see until it is let go, as it was the menu's. It is taken when
     /// the next frame begins.
     hidden: [Hidden; PLAYERS],
@@ -526,6 +716,11 @@ impl App {
         for (hidden, input) in self.hidden.iter_mut().zip(&mut input) {
             hidden.buttons &= input.buttons;
             input.buttons &= !hidden.buttons;
+            for (pressure, &button) in input.pressure.iter_mut().zip(self.analog) {
+                if hidden.buttons >> button & 1 != 0 {
+                    *pressure = 0;
+                }
+            }
             if axes {
                 hidden.ways &= input.ways();
                 for (n, axis) in input.axes.iter_mut().enumerate() {
@@ -549,18 +744,32 @@ impl App {
         if !keys.is_empty() {
             self.console.set_keys(controls::held_keys(keys, &self.keys));
         }
-        for _ in 0..if self.fast { FAST } else { 1 } {
+        let fast = self.fast && self.pace == Pace::Steps;
+        for _ in 0..if fast { FAST } else { 1 } {
             if let Err(why) = self.console.step(&seen) {
                 return self.stop(why);
             }
         }
-        self.frames += 1;
+        let own = self.pace == Pace::Own;
+        if !own {
+            self.frames += 1;
+        }
         self.rumble();
         if let Some(audio) = &mut self.audio {
             audio.play(self.console.sound());
         }
-        if !self.take_picture() {
-            return;
+        let Some(new) = self.take_picture() else { return };
+        if own {
+            // Nothing new is drawn again, unless what is over it changed.
+            if !new {
+                if self.update_overlay()
+                    && let Some(video) = &self.video
+                {
+                    video.show();
+                }
+                return;
+            }
+            self.frames += 1;
         }
         if self.rate.frame(Instant::now())
             && let Some(video) = &self.video
@@ -591,7 +800,7 @@ impl App {
         }
         let Some(gamepads) = &mut self.gamepads else { return };
         for (player, id) in self.players.into_iter().enumerate() {
-            self.rumble.set(gamepads, player, id, self.console.rumble(player));
+            self.rumble.set(gamepads, player, id, self.console.motors(player));
         }
     }
 
@@ -602,6 +811,7 @@ impl App {
         self.say(format!("Stopped: {why}"));
         self.menu.set_status([("Title", self.name.clone()), ("Error", why.clone())]);
         self.stopped = Some(why);
+        self.console.run(false);
         if let Some(audio) = &self.audio {
             audio.pause(true);
         }
@@ -620,6 +830,9 @@ impl App {
             if let Some(audio) = &self.audio {
                 audio.pause(self.menu.is_open());
             }
+            if !self.menu.is_open() {
+                self.console.run(true);
+            }
         }
     }
 
@@ -636,8 +849,8 @@ impl App {
     }
 
     /// Has the console put its picture on the screen, whose size and shape can have changed,
-    /// and says whether it could.
-    fn take_picture(&mut self) -> bool {
+    /// and says whether it put a new one there, or `None` when it could not.
+    fn take_picture(&mut self) -> Option<bool> {
         let mut screen = Screen::new(self.video.as_mut(), &mut self.memory, &mut self.scratch);
         let presented = self.console.present(&mut screen);
         let shown = screen.finish();
@@ -646,11 +859,11 @@ impl App {
                 if let Some(shown) = shown {
                     self.set_size(shown.size());
                 }
-                true
+                Some(shown.is_some())
             }
             Err(why) => {
                 self.stop(why);
-                false
+                None
             }
         }
     }
@@ -803,6 +1016,7 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.pause(true);
         }
+        self.console.run(false);
         self.refresh();
     }
 
@@ -818,6 +1032,9 @@ impl App {
         self.rate.restart(self.next);
         if let Some(audio) = &self.audio {
             audio.pause(self.stopped.is_some());
+        }
+        if self.stopped.is_none() {
+            self.console.run(true);
         }
     }
 
@@ -945,9 +1162,16 @@ impl App {
             cards: std::array::from_fn(|port| self.console.card(port).map(<[u8]>::to_vec)),
         };
         let own = self.settings.own(self.emulator.settings).to_vec();
-        let start = Start::new(&own, &self.data_dir, Some(now.clone()));
+        let start = Start::new(&own, &self.data_dir, Some(now.clone()), self.waker.clone());
+        // A console that runs by itself can be on only once.
+        let off = self.pace == Pace::Own;
+        if off {
+            self.rumble.stop();
+            self.console.turn_off();
+        }
         let mut console = match self.game.turn_on(self.emulator, &start) {
             Ok(console) => console,
+            Err(e) if off => return self.stop(format!("it cannot be turned on again: {e}")),
             Err(e) => return self.say(e),
         };
         let asked = start.asked();
@@ -964,8 +1188,15 @@ impl App {
         };
         let rate = self.console.sound_rate();
         self.rumble.stop();
-        self.console = console;
+        // The old console stops before the new one has the window and the sound.
+        drop(std::mem::replace(&mut self.console, console));
         self.turned_on_with = own;
+        self.pace = self.console.pace();
+        self.analog = self.console.analog();
+        self.controls = self.controls.clone().with_analog(self.analog);
+        if let Some(title) = self.console.title() {
+            self.name = title;
+        }
         self.rumbles = self.console.rumbles();
         if self.rumbles {
             let on = self.settings.is_on(settings::rumble(self.emulator.settings));
@@ -975,22 +1206,28 @@ impl App {
         self.menu.set_status([("Title", self.name.clone()), self.console.about()]);
         self.plug(true);
         if self.console.sound_rate() != rate && self.audio.is_some() {
-            self.audio = open_audio(&*self.console, &self.settings);
+            self.audio = open_device(&*self.console, &self.settings);
         }
         if let Some(audio) = &self.audio {
             audio.pause(self.menu.is_open());
+            self.console.sound_feed(audio.feed());
+        }
+        if self.menu.is_open() {
+            self.console.run(false);
         }
     }
 
     fn save_state(&mut self) {
         let slot = self.slot;
-        let state = match &self.stopped {
-            Some(_) => Err("the game has stopped".to_owned()),
-            None => self.console.save(),
+        let state = match (&self.stopped, self.slots.files()) {
+            (Some(_), _) => Err("the game has stopped".to_owned()),
+            (None, Err(e)) => Err(format!("there is no folder for its files: {e}")),
+            (None, Ok(files)) => self.console.save_into(&files),
         };
-        let saved = state.and_then(|state| {
+        let saved = state.and_then(|(state, needs)| {
             let (size, rgba) = self.shown_picture();
-            self.slots.save(slot, &state, size, &rgba).map_err(|e| e.to_string())
+            let slots = &self.slots;
+            slots.save_with(slot, &state, size, &rgba, &needs).map_err(|e| e.to_string())
         });
         match saved {
             Ok(()) => {
@@ -1011,16 +1248,18 @@ impl App {
     /// Goes on from a state, and says whether a save that is kept was another. Those are the
     /// state's from now on, as the game works with that memory too, and each one from before
     /// is copied beside itself first.
-    fn go_on_from(&mut self, state: &[u8]) -> Result<bool, String> {
+    fn go_on_from(&mut self, state: &[u8], files: Option<&Path>) -> Result<bool, String> {
         let before: Vec<Option<Vec<u8>>> = (self.kept.iter())
             .map(|kept| kept_now(&*self.console, kept.which).map(<[u8]>::to_vec))
             .collect();
         let cannot_keep = |e: std::io::Error| format!("the save cannot be kept: {e}");
         // A console that has stopped may have no state to go back to, so the saves are copied
-        // before.
+        // before. One without saves that are kept needs none.
         let undo = match self.stopped {
-            None => self.console.save().ok().filter(|undo| !undo.is_empty()),
-            Some(_) => None,
+            None if !self.kept.is_empty() => {
+                self.console.save().ok().filter(|undo| !undo.is_empty())
+            }
+            _ => None,
         };
         if undo.is_none() {
             for (kept, before) in self.kept.iter().zip(&before) {
@@ -1029,7 +1268,7 @@ impl App {
                 }
             }
         }
-        self.console.load_state(state)?;
+        self.console.load_from(state, files)?;
         let mut differs = false;
         for (kept, before) in self.kept.iter().zip(&before) {
             let Some(before) = before else { continue };
@@ -1051,7 +1290,8 @@ impl App {
 
     fn load_state(&mut self) {
         let slot = self.slot;
-        match self.slots.load(slot).and_then(|state| self.go_on_from(&state)) {
+        let files = self.slots.files().ok();
+        match self.slots.load(slot).and_then(|state| self.go_on_from(&state, files.as_deref())) {
             Ok(differs) => {
                 log::info!(target: "state", "state loaded from slot {slot}");
                 let note = if differs { " (saved games differ)" } else { "" };
@@ -1128,6 +1368,9 @@ impl App {
             }
             if key == KeyCode::Tab {
                 self.fast = pressed;
+                if pressed && self.pace == Pace::Own {
+                    self.say("No fast forward");
+                }
             }
         }
         if !pressed {
@@ -1165,6 +1408,12 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    /// A console that runs by itself has a new picture.
+    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+        self.pending.store(false, Ordering::Release);
+        self.woken = true;
+    }
+
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.video.is_some() {
             return;
@@ -1237,7 +1486,8 @@ impl ApplicationHandler for App {
             return;
         }
         let now = Instant::now();
-        if now >= self.next {
+        let woken = std::mem::take(&mut self.woken);
+        if now >= self.next || woken {
             let frame = Duration::from_secs_f64(1.0 / self.console.frame_rate());
             self.poll_gamepads();
             if self.menu.is_open() || self.stopped.is_some() {
@@ -1247,6 +1497,10 @@ impl ApplicationHandler for App {
                 self.refresh();
                 let gamepad = self.players.iter().any(Option::is_some);
                 self.next = now + if gamepad { frame } else { NO_GAMEPAD };
+            } else if self.pace == Pace::Own {
+                // It is woken by a picture, or reads the controllers after a frame without one.
+                self.run_frame();
+                self.next = now + frame;
             } else {
                 self.run_frame();
                 self.next += frame;
@@ -1264,28 +1518,61 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Opens the sound device, or says why there is none.
-fn open_audio(console: &dyn Console, settings: &Settings) -> Option<Audio> {
+/// Opens the sound device, or says why there is none. A console that runs by itself is given
+/// where to push its sound.
+fn open_audio(console: &mut dyn Console, settings: &Settings) -> Option<Audio> {
+    let audio = open_device(console, settings)?;
+    console.sound_feed(audio.feed());
+    Some(audio)
+}
+
+fn open_device(console: &dyn Console, settings: &Settings) -> Option<Audio> {
     Audio::open_stereo(console.sound_rate(), settings.0[VOLUME] as u8)
         .map_err(|e| log::warn!(target: "app", "no sound: {e}"))
         .ok()
 }
 
 /// Turns the console on, with its files, settings and controls. `devices` is whether the sound
-/// device and the gamepads are opened.
+/// device and the gamepads are opened, and `events` is the event loop of the window, if there
+/// is one.
 fn open(
     emulator: &'static Emulator,
-    discs: Option<LoadDisc>,
+    opens: Opens,
     options: Options,
     devices: bool,
+    events: Option<EventLoopProxy<()>>,
 ) -> Result<App, String> {
     let data_dir = options.data_dir.clone().or_else(|| files::default_data_dir(emulator.name));
     let data_dir = data_dir.ok_or("there is no home folder: use --data-dir")?;
-    let game = Game::read(&options.game, emulator, discs)?;
+    let game = Game::read(&options.game, emulator, opens)?;
     let text = std::fs::read_to_string(data_dir.join("settings.txt")).unwrap_or_default();
     let mut saved = Settings::read(emulator.settings, &text);
-    let start = Start::new(saved.own(emulator.settings), &data_dir, None);
+    // What the command line says is for this run only.
+    let mut settings = saved.clone();
+    if let Some(volume) = options.volume {
+        settings.0[VOLUME] = volume.into();
+    }
+    if let Some(cpu) = &options.cpu {
+        let (setting, value) = settings::cpu(emulator.settings, cpu)?;
+        settings.0[setting] = value;
+    }
+    let (waker, pending) = match events {
+        Some(proxy) => Waker::new(proxy),
+        None => (Waker::none(), Arc::default()),
+    };
+    let start = Start::new(settings.own(emulator.settings), &data_dir, None, waker.clone());
     let mut console = game.turn_on(emulator, &start)?;
+    let pace = console.pace();
+    if pace == Pace::Own {
+        // A console that runs by itself is shown in its own shape, which changes with its video
+        // mode, unless the player chose another. VSync stays off, as for every console: with it,
+        // a window that is hidden on Wayland gets no frames back, and the app would wait there.
+        let name = settings::all(emulator.settings).nth(SHAPE).map(|s| s.name);
+        if !settings::named(&text).any(|named| Some(named) == name) {
+            saved.0[SHAPE] = 1;
+            settings.0[SHAPE] = 1;
+        }
+    }
     let id = files::game_id(&console.data());
     let save = data_dir.join("saves").join(format!("{id}.sav"));
     let asked = start.asked();
@@ -1296,6 +1583,7 @@ fn open(
     }
     let kept = keep_saves(&mut *console, asked, save, Vec::new())?;
     let path = data_dir.join("controls.txt");
+    let analog = console.analog();
     let defaults = Controls::new(emulator.name, emulator.buttons, console.axes());
     if !path.exists()
         && let Err(e) = files::replace(&path, defaults.write().as_bytes())
@@ -1304,12 +1592,14 @@ fn open(
     }
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let controls = defaults.read(&text).map_err(|e| format!("{}, {e}", path.display()))?;
+    let controls = controls.with_analog(analog);
     let rumbles = console.rumbles();
     if rumbles {
         console.set_rumble(saved.is_on(settings::rumble(emulator.settings)));
     }
     if options.fullscreen && !saved.is_on(FULLSCREEN) {
         saved.0[FULLSCREEN] = 1;
+        settings.0[FULLSCREEN] = 1;
         if let Err(e) = files::replace(
             &data_dir.join("settings.txt"),
             saved.write(emulator.settings, rumbles).as_bytes(),
@@ -1317,17 +1607,14 @@ fn open(
             log::warn!(target: "app", "cannot write settings.txt: {e}");
         }
     }
-    let mut settings = saved.clone();
-    if let Some(volume) = options.volume {
-        settings.0[VOLUME] = volume.into();
-    }
-    let audio = if devices { open_audio(&*console, &settings) } else { None };
+    let audio = if devices { open_audio(&mut *console, &settings) } else { None };
     let gamepads = if devices {
         Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok()
     } else {
         None
     };
-    let name = options.game.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = || options.game.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let name = console.title().unwrap_or_else(stem);
     let rows = settings::menu(emulator.settings, rumbles);
     let mut menu = Menu::new(emulator.name, &rows, &settings.0);
     menu.set_status([("Title", name.clone()), console.about()]);
@@ -1366,6 +1653,11 @@ fn open(
         plugged: [false; PLAYERS],
         rumbles,
         rumble: Rumble::default(),
+        pace,
+        waker,
+        woken: false,
+        pending,
+        analog,
         hidden: [Hidden::default(); PLAYERS],
         hide: false,
         audio,
@@ -1389,7 +1681,10 @@ fn open(
     log::info!(target: "app", "{}", args::version(emulator));
     log::info!(target: "core", "running '{}' ({})", app.name, &app.id[..8]);
     if let Some(name) = app.options.state.clone() {
-        match app.slots.load_named(&name).and_then(|state| app.go_on_from(&state)) {
+        // A slot's state has its files beside it, and a file's has them in it.
+        let files = app.slots.files().ok().filter(|_| name.parse::<usize>().is_ok());
+        match app.slots.load_named(&name).and_then(|state| app.go_on_from(&state, files.as_deref()))
+        {
             Ok(_) => log::info!(target: "state", "started from the savestate {name}"),
             Err(why) => {
                 log::warn!(target: "state", "--state {name}: {why}; starting from the beginning");
@@ -1399,13 +1694,9 @@ fn open(
     Ok(app)
 }
 
-fn start(
-    emulator: &'static Emulator,
-    discs: Option<LoadDisc>,
-    options: Options,
-) -> Result<u8, String> {
-    let mut app = open(emulator, discs, options, true)?;
+fn start(emulator: &'static Emulator, opens: Opens, options: Options) -> Result<u8, String> {
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
+    let mut app = open(emulator, opens, options, true, Some(events.create_proxy()))?;
     let began = Instant::now();
     let result = events.run_app(&mut app);
     app.keep_saves();
@@ -1427,22 +1718,33 @@ fn start(
         eprintln!("{}: the game stopped: {why}", emulator.name);
     }
     result.map_err(|e| e.to_string())?;
-    Ok(app.status())
+    let status = app.status();
+    // The console stops before the sound device that it pushes to and the window that shows its
+    // pictures (the fields of App are dropped in their order).
+    drop(app);
+    Ok(status)
 }
 
 /// Does all that the program does. Its `main` only calls this.
 pub fn main(emulator: &'static Emulator) -> ExitCode {
-    run(emulator, None)
+    run(emulator, Opens::Files)
 }
 
 /// [`main`] for a console that has discs too. A game can also be a `.cue` file, with the files
 /// that it names beside it, a `.chd` file, or a `.zip` with one of them. `discs` turns the console on with one.
 pub fn main_with_discs(emulator: &'static Emulator, discs: LoadDisc) -> ExitCode {
-    run(emulator, Some(discs))
+    run(emulator, Opens::Discs(discs))
 }
 
-fn run(emulator: &'static Emulator, discs: Option<LoadDisc>) -> ExitCode {
-    let usage = || args::usage(emulator, discs.is_some());
+/// [`main`] for a console whose games it opens itself, by their paths: those whose names end as
+/// [`Emulator::files`] says. `open` turns the console on with one, each time; `Emulator::load` is
+/// never called.
+pub fn main_with_paths(emulator: &'static Emulator, open: LoadPath) -> ExitCode {
+    run(emulator, Opens::Paths(open))
+}
+
+fn run(emulator: &'static Emulator, opens: Opens) -> ExitCode {
+    let usage = || args::usage(emulator, opens.games());
     let result = match args::parse(std::env::args_os().skip(1)) {
         Ok(Command::Help) => {
             print!("{}", usage());
@@ -1454,7 +1756,7 @@ fn run(emulator: &'static Emulator, discs: Option<LoadDisc>) -> ExitCode {
         }
         Ok(Command::Run(options)) => {
             logger::init(options.log);
-            start(emulator, discs, options)
+            start(emulator, opens, options)
         }
         Err(e) => {
             eprintln!("{}: {e}\n\n{}", emulator.name, usage());

@@ -6,7 +6,7 @@ use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use super::PLAYERS;
+use super::{PLAYERS, Waker};
 use crate::files::game_id;
 
 /// What a console is turned on with: the values of its own settings, and its saves, which it asks
@@ -24,6 +24,7 @@ pub struct Start {
     /// What the console that is turned on again had: its battery and the player's own saves.
     now: Option<Now>,
     asked: RefCell<Asked>,
+    waker: Waker,
 }
 
 /// What a console had, when it is turned on again.
@@ -50,15 +51,42 @@ impl Deref for Start {
 
 impl Start {
     /// The console's settings, with its files in this folder.
-    pub(super) fn new(settings: &[i32], data_dir: &Path, now: Option<Now>) -> Self {
+    pub(super) fn new(settings: &[i32], data_dir: &Path, now: Option<Now>, waker: Waker) -> Self {
         let settings = settings.to_vec();
-        Self { settings, data_dir: data_dir.into(), now, asked: RefCell::default() }
+        Self { settings, data_dir: data_dir.into(), now, asked: RefCell::default(), waker }
     }
 
     /// For a console that is made only to test it: with these settings, and no saves.
     #[must_use]
     pub fn for_tests(settings: &[i32]) -> Self {
-        Self::new(settings, Path::new("/nonexistent/forge-app"), Some(Now::default()))
+        let nowhere = Path::new("/nonexistent/forge-app");
+        Self::new(settings, nowhere, Some(Now::default()), Waker::none())
+    }
+
+    /// **What wakes the app** when a console that runs by itself ([`super::Pace::Own`]) has a
+    /// new picture. It can be called from any thread.
+    #[must_use]
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
+    /// **A folder of the console's own** in the app's data folder, made if it is not there: for
+    /// what it keeps that is not a save of the game or of a port, such as a hard disk or caches.
+    /// What is in it is the console's to say. `--data-dir` moves it with the rest.
+    ///
+    /// # Errors
+    /// The name is not one plain name, or the folder cannot be made.
+    pub fn folder(&self, name: &str) -> Result<PathBuf, String> {
+        let plain = !name.is_empty()
+            && Path::new(name).components().count() == 1
+            && Path::new(name).file_name().is_some_and(|n| n == name);
+        if !plain {
+            return Err(format!("'{name}' is not one plain name of a folder"));
+        }
+        let path = self.data_dir.join(name);
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("cannot make the folder {}: {e}", path.display()))?;
+        Ok(path)
     }
 
     /// The values of the console's own settings, by their places in its list.
@@ -185,7 +213,7 @@ mod tests {
         std::fs::write(folder.join("saves").join(format!("{id}.sav")), [1, 2]).unwrap();
         std::fs::create_dir_all(folder.join("cards")).unwrap();
         std::fs::write(folder.join("cards/port2.sav"), [7]).unwrap();
-        let start = Start::new(&[], &folder, None);
+        let start = Start::new(&[], &folder, None, Waker::none());
         assert_eq!(start.battery(b"game").unwrap(), Some(vec![1, 2]));
         assert_eq!(start.card(0).unwrap(), None);
         assert_eq!(start.card(1).unwrap(), Some(vec![7]));
@@ -204,16 +232,27 @@ mod tests {
         let folder = folder("unreadable");
         // A folder where the file should be cannot be read as one
         std::fs::create_dir_all(folder.join("cards/port1.sav")).unwrap();
-        let start = Start::new(&[], &folder, None);
+        let start = Start::new(&[], &folder, None, Waker::none());
         let why = start.card(0).unwrap_err();
         assert!(why.starts_with("cannot read the player's save for port 1"), "{why}");
         assert!(start.asked().cards[0].is_none(), "it is never kept");
     }
 
     #[test]
+    fn a_console_s_folder_is_one_plain_name_in_the_data_folder() {
+        let folder = folder("own");
+        let start = Start::new(&[], &folder, None, Waker::none());
+        assert_eq!(start.folder("hdd").unwrap(), folder.join("hdd"));
+        assert!(folder.join("hdd").is_dir());
+        for wrong in ["", "..", ".", "a/b", "/abs"] {
+            assert!(start.folder(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn turned_on_again_it_has_what_the_console_had_and_reads_no_file() {
         let now = Now { battery: Some(vec![5]), cards: [None, Some(vec![6]), None, None] };
-        let start = Start::new(&[], Path::new("/nonexistent"), Some(now));
+        let start = Start::new(&[], Path::new("/nonexistent"), Some(now), Waker::none());
         assert_eq!(start.battery(b"x").unwrap(), Some(vec![5]));
         assert_eq!(start.card(1).unwrap(), Some(vec![6]));
         assert_eq!(start.card(0).unwrap(), None);

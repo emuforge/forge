@@ -55,6 +55,12 @@ struct Seen {
     rumble_reads: usize,
     resets: usize,
     battery_loads: usize,
+    /// What a console that runs by itself was told.
+    runs: Vec<bool>,
+    turned_off: usize,
+    /// Whether it has a new picture.
+    ready: bool,
+    pictures: usize,
 }
 
 thread_local! {
@@ -279,7 +285,7 @@ fn app(folder: &Path, game: &str, more: &[&str]) -> Result<App, String> {
         vec![file.into(), "--data-dir".into(), folder.join("data").into()];
     args.extend(more.iter().map(OsString::from));
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    open(&EMULATOR, None, options, false)
+    open(&EMULATOR, Opens::Files, options, false, None)
 }
 
 fn frames(app: &mut App, count: usize) {
@@ -311,9 +317,9 @@ fn a_disc_is_opened_each_time_and_only_when_the_console_has_them() {
     let turn_on = |path: &Path, discs| {
         Game::read(path, &EMULATOR, discs)?.turn_on(&EMULATOR, &start).map(|_| ())
     };
-    assert_eq!(turn_on(&sheet, Some(load)), Err("a disc of 4 sectors".into()));
-    assert_eq!(turn_on(&sheet, None), Err("a file".into()));
-    assert_eq!(turn_on(&folder.join("a.bin"), Some(load)), Err("a file".into()));
+    assert_eq!(turn_on(&sheet, Opens::Discs(load)), Err("a disc of 4 sectors".into()));
+    assert_eq!(turn_on(&sheet, Opens::Files), Err("a file".into()));
+    assert_eq!(turn_on(&folder.join("a.bin"), Opens::Discs(load)), Err("a file".into()));
 
     // A zip with a disc is one, and a zip with a cartridge is not
     let zip = |name, files: &[(&str, &[u8])]| {
@@ -327,18 +333,46 @@ fn a_disc_is_opened_each_time_and_only_when_the_console_has_them() {
         path
     };
     let disc = zip("disc.zip", &[("a.bin", &[0; 5 * 2352]), ("a.cue", text.as_bytes())]);
-    assert_eq!(turn_on(&disc, Some(load)), Err("a disc of 5 sectors".into()));
-    assert_eq!(turn_on(&disc, None), Err("a file".into()));
+    assert_eq!(turn_on(&disc, Opens::Discs(load)), Err("a disc of 5 sectors".into()));
+    assert_eq!(turn_on(&disc, Opens::Files), Err("a file".into()));
     let cartridge = zip("cartridge.ZIP", &[("a.bin", &[0; 100])]);
-    assert_eq!(turn_on(&cartridge, Some(load)), Err("a file".into()));
+    assert_eq!(turn_on(&cartridge, Opens::Discs(load)), Err("a file".into()));
 
-    let game = Game::read(&sheet, &EMULATOR, Some(load)).unwrap();
+    let game = Game::read(&sheet, &EMULATOR, Opens::Discs(load)).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
     let gone = game.turn_on(&EMULATOR, &start).map(|_| ()).unwrap_err();
     assert!(gone.starts_with("cannot read"), "{gone}");
 
-    assert!(args::usage(&EMULATOR, true).contains(".chd"));
-    assert!(!args::usage(&EMULATOR, false).contains(".chd"));
+    assert!(args::usage(&EMULATOR, Games::Discs).contains(".chd"));
+    assert!(!args::usage(&EMULATOR, Games::Files).contains(".chd"));
+}
+
+#[test]
+fn a_game_by_its_path_is_opened_by_the_console_each_time() {
+    static EMULATOR: Emulator = Emulator {
+        name: "test",
+        version: "1",
+        commit: None,
+        files: &["iso"],
+        buttons: &[],
+        settings: &[],
+        help: "",
+        load: |_, _| Err("read whole".into()),
+    };
+    let folder = folder("path");
+    let image = folder.join("a.ISO");
+    std::fs::write(&image, [0; 16]).unwrap();
+    let load: LoadPath = |path, _| Err(format!("opened {}", path.display()));
+    let start = Start::for_tests(&[]);
+    let game = Game::read(&image, &EMULATOR, Opens::Paths(load)).unwrap();
+    let opened = game.turn_on(&EMULATOR, &start).map(|_| ()).unwrap_err();
+    assert_eq!(opened, format!("opened {}", image.display()));
+    let wrong = Game::read(&folder.join("a.bin"), &EMULATOR, Opens::Paths(load)).err().unwrap();
+    assert!(wrong.ends_with("is not a .iso file"), "{wrong}");
+    let missing = Game::read(&folder.join("b.iso"), &EMULATOR, Opens::Paths(load)).err().unwrap();
+    assert!(missing.starts_with("cannot read"), "{missing}");
+    let usage = args::usage(&EMULATOR, Games::Paths);
+    assert!(usage.contains("a disc image: a .iso file") && !usage.contains(".zip"), "{usage}");
 }
 
 /// A console of the older kind, which has neither form of three methods.
@@ -396,7 +430,8 @@ fn a_console_without_either_form_of_a_method_says_which_to_implement_at_its_firs
     std::fs::write(folder.join("game.bin"), "").unwrap();
     let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    let opened = std::panic::catch_unwind(|| open(&BARE, None, options, false).map(|_| ()));
+    let opened =
+        std::panic::catch_unwind(|| open(&BARE, Opens::Files, options, false, None).map(|_| ()));
     let panic = opened.unwrap_err();
     assert!(panic.downcast_ref::<String>().unwrap().contains("implement draw"));
 }
@@ -451,7 +486,7 @@ impl Console for Older {
 #[test]
 fn a_console_of_the_older_kind_works_through_the_new_methods() {
     let mut older = Older { held: [0; PLAYERS] };
-    let input = Input { buttons: 0x0001_8005, axes: [5; AXES] };
+    let input = Input { buttons: 0x0001_8005, axes: [5; AXES], ..Input::default() };
     older.step(&[input, Input::default(), input, Input::default()]).unwrap();
     assert_eq!(older.held, [0x8005, 0, 0x8005, 0]);
     let mut rgba = Vec::new();
@@ -674,7 +709,7 @@ fn a_console_with_many_settings_has_a_menu() {
     std::fs::write(folder.join("game.bin"), "rumble").unwrap();
     let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    let mut app = open(&MANY_EMULATOR, None, options, false).unwrap();
+    let mut app = open(&MANY_EMULATOR, Opens::Files, options, false, None).unwrap();
     app.toggle_menu();
     for _ in 0..50 {
         app.press(Press::Down);
@@ -698,7 +733,7 @@ fn the_menu_scrolls_a_long_value_without_allocating() {
     std::fs::write(folder.join("game.bin"), "plain").unwrap();
     let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    let mut app = open(&LONG_EMULATOR, None, options, false).unwrap();
+    let mut app = open(&LONG_EMULATOR, Opens::Files, options, false, None).unwrap();
     app.toggle_menu();
     // Resume, the five settings that every app has, and then the GPU
     for _ in 0..6 {
@@ -740,4 +775,211 @@ fn the_render_scale_is_first_after_resume_as_in_xbemu() {
     // It keeps its place in the list of values
     let at = settings::menu(&own, false)[1].1;
     assert!(matches!(at, forge_menu::Row::Setting(i, _) if i == settings::OWN + 1));
+}
+
+/// A console that runs by itself: it has a new picture when [`Seen::ready`] says so, two
+/// buttons that say how far they are pressed, a CPU setting, a title, and a state whose large
+/// part is kept beside it.
+struct Live {
+    disk: Vec<u8>,
+}
+
+static LIVE_BUTTONS: [Button; 3] = [
+    Button { name: "a", pad: "south" },
+    Button { name: "b", pad: "east" },
+    Button { name: "trigger", pad: "r2" },
+];
+
+static LIVE_SETTINGS: [Setting; 1] = [Setting {
+    name: "cpu",
+    label: "CPU",
+    values: Values::Choice(&["Auto", "KVM"]),
+    default: 0,
+    at_reset: true,
+    on_controls: false,
+    excludes: "",
+}];
+
+static LIVE: Emulator = Emulator {
+    name: "live",
+    version: "1",
+    commit: None,
+    files: &["bin"],
+    buttons: &LIVE_BUTTONS,
+    settings: &LIVE_SETTINGS,
+    help: "",
+    load: |game, start| {
+        seen(|seen| seen.turned_on += 1);
+        let folder = start.folder("disk")?;
+        std::fs::write(folder.join("cpu"), start[0].to_string()).map_err(|e| e.to_string())?;
+        Ok(Box::new(Live { disk: game.to_vec() }))
+    },
+};
+
+impl Console for Live {
+    fn data(&self) -> Vec<u8> {
+        b"live".to_vec()
+    }
+
+    fn about(&self) -> (&'static str, String) {
+        ("Live", String::new())
+    }
+
+    fn pace(&self) -> Pace {
+        Pace::Own
+    }
+
+    fn run(&mut self, running: bool) {
+        seen(|seen| seen.runs.push(running));
+    }
+
+    fn turn_off(&mut self) {
+        seen(|seen| seen.turned_off += 1);
+    }
+
+    fn title(&self) -> Option<String> {
+        Some("Live Title".into())
+    }
+
+    fn analog(&self) -> &'static [usize] {
+        &[2, 0]
+    }
+
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        seen(|seen| (seen.steps, seen.input) = (seen.steps + 1, *input));
+        Ok(())
+    }
+
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        if seen(|seen| std::mem::take(&mut seen.ready)) {
+            seen(|seen| seen.pictures += 1);
+            screen.pixels(1, 1).copy_from_slice(&[1, 2, 3, 255]);
+        }
+        Ok(())
+    }
+
+    fn square(&self) -> f64 {
+        16.0 / 9.0
+    }
+
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+
+    fn sound_rate(&self) -> f64 {
+        48_000.0
+    }
+
+    fn frame_rate(&self) -> f64 {
+        60.0
+    }
+
+    fn set(&mut self, _: usize, _: i32) {}
+
+    fn save_into(&mut self, files: &Path) -> Result<(Vec<u8>, Vec<String>), String> {
+        std::fs::write(files.join("disk"), &self.disk).map_err(|e| e.to_string())?;
+        Ok((b"state".to_vec(), vec!["disk".into()]))
+    }
+
+    fn load_from(&mut self, state: &[u8], files: Option<&Path>) -> Result<(), String> {
+        let files = files.ok_or("a slot's state needs its files")?;
+        assert_eq!(state, b"state");
+        self.disk = std::fs::read(files.join("disk")).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+        Err("a slot's state needs its files".into())
+    }
+
+    fn battery(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+fn live(folder: &Path, more: &[&str]) -> Result<App, String> {
+    let file = folder.join("disc.bin");
+    std::fs::write(&file, "a hard disk").unwrap();
+    let mut args: Vec<OsString> =
+        vec![file.into(), "--data-dir".into(), folder.join("data").into()];
+    args.extend(more.iter().map(OsString::from));
+    let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
+    open(&LIVE, Opens::Files, options, false, None)
+}
+
+#[test]
+fn a_console_that_runs_by_itself_is_shown_only_what_is_new_and_stopped_by_the_menu() {
+    let folder = folder("live");
+    seen(|seen| *seen = Seen::default());
+    let mut app = live(&folder, &[]).unwrap();
+    assert_eq!(app.name, "Live Title");
+    assert_eq!((app.settings.0[VSYNC], app.settings.0[SHAPE]), (0, 1), "its own shape");
+    frames(&mut app, 3);
+    assert_eq!((app.frames, seen(|seen| seen.steps)), (0, 3), "no picture, no frame");
+    seen(|seen| seen.ready = true);
+    frames(&mut app, 2);
+    assert_eq!((app.frames, seen(|seen| seen.pictures)), (1, 1));
+    // No fast forward
+    app.key(KeyCode::Tab, true, false);
+    frames(&mut app, 1);
+    assert_eq!(seen(|seen| seen.steps), 6);
+    app.key(KeyCode::Tab, false, false);
+    app.toggle_menu();
+    app.press(Press::Close);
+    assert_eq!(seen(|seen| seen.runs.clone()), [false, true]);
+    // What the player chose is kept
+    app.set(SHAPE, 0);
+    let again = live(&folder, &[]).unwrap();
+    assert_eq!(again.settings.0[SHAPE], 0);
+}
+
+#[test]
+fn a_console_that_runs_by_itself_is_turned_off_before_it_is_turned_on_again() {
+    let folder = folder("live-again");
+    seen(|seen| *seen = Seen::default());
+    let mut app = live(&folder, &[]).unwrap();
+    app.turn_on_again();
+    assert_eq!(seen(|seen| (seen.turned_on, seen.turned_off)), (2, 1));
+    assert!(app.stopped.is_none());
+}
+
+#[test]
+fn cpu_is_for_one_run_and_the_console_has_a_folder_of_its_own() {
+    let folder = folder("live-cpu");
+    let app = live(&folder, &["--cpu", "KVM"]).unwrap();
+    assert_eq!(app.settings.0[settings::OWN], 1);
+    assert_eq!(app.saved.0[settings::OWN], 0, "it is not saved");
+    assert_eq!(std::fs::read_to_string(folder.join("data/disk/cpu")).unwrap(), "1");
+    drop(app);
+    let wrong = live(&folder, &["--cpu", "z80"]).err().unwrap();
+    assert_eq!(wrong, "--cpu is one of: auto, kvm");
+}
+
+#[test]
+fn a_slot_keeps_a_console_s_large_files_beside_its_state() {
+    let folder = folder("live-store");
+    let mut app = live(&folder, &[]).unwrap();
+    app.slot = 4;
+    app.save_state();
+    assert!(app.slots.is_used(4));
+    app.load_state();
+    let files = app.slots.files().unwrap();
+    assert_eq!(std::fs::read(files.join("disk")).unwrap(), b"a hard disk");
+    assert!(app.line.text(Instant::now(), None).starts_with("Loaded slot 4"));
+}
+
+#[test]
+fn pressure_comes_from_the_keys_and_is_hidden_with_its_button_after_the_menu() {
+    let folder = folder("live-pressure");
+    seen(|seen| *seen = Seen::default());
+    let mut app = live(&folder, &[]).unwrap();
+    app.keys = vec![KeyCode::KeyE, KeyCode::KeyZ];
+    frames(&mut app, 1);
+    let input = seen(|seen| seen.input[0]);
+    assert_eq!((input.buttons, &input.pressure[..3]), (0b101, &[255, 255, 0][..]));
+    app.toggle_menu();
+    app.press(Press::Close);
+    frames(&mut app, 1);
+    let input = seen(|seen| seen.input[0]);
+    assert_eq!((input.buttons, &input.pressure[..2]), (0, &[0, 0][..]), "held from the menu");
 }

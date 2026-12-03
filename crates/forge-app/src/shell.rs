@@ -11,6 +11,9 @@
 //!   `east`, C and V for `west` and `north`, 1 and 2 for `l1` and `r1`, Q, E, Page Up and Page
 //!   Down for `l2` and `r2`, Tab for `select` and Space for `start`). Directions and the shoulder
 //!   buttons repeat while they are held.
+//! - **Text** is typed into a view that takes it ([`View::typing`]), as a search does; Ctrl+F or
+//!   `/` asks a view to find something ([`View::find`]). A view is made for a gamepad first: the
+//!   keyboard is a quicker way, where there is one.
 //! - On the desktop, [`run`] has the window until the view leaves or the window is closed. On
 //!   Android, `Activity::show` has it until the view leaves, and a game can then be played in it.
 
@@ -167,6 +170,24 @@ pub trait View {
     /// unless it says otherwise.
     fn close(&mut self) -> Flow {
         Flow::Leave
+    }
+
+    /// Whether it takes text now, as a search does. Then the keys that type, letters, digits and
+    /// the space among them, give [`View::text`] and are no buttons; arrows, Enter, Backspace,
+    /// Escape and Tab are still buttons.
+    fn typing(&self) -> bool {
+        false
+    }
+
+    /// Text that was typed on a keyboard, while it takes text.
+    fn text(&mut self, text: &str) -> Flow {
+        let _ = text;
+        Flow::Stay
+    }
+
+    /// The keyboard's key to find something (Ctrl+F or `/`), while it takes no text.
+    fn find(&mut self) -> Flow {
+        Flow::Stay
     }
 }
 
@@ -381,9 +402,30 @@ mod desktop {
             video.show();
         }
 
-        fn key(&mut self, events: &ActiveEventLoop, key: KeyCode, down: bool, repeat: bool) {
+        fn key(
+            &mut self,
+            events: &ActiveEventLoop,
+            (key, text): (KeyCode, Option<&str>),
+            down: bool,
+            repeat: bool,
+        ) {
             if down && let Some(Action::Fullscreen) = basics::action(key, self.modifiers) {
                 self.toggle_fullscreen();
+                return;
+            }
+            let plain = !self.modifiers.control_key() && !self.modifiers.alt_key();
+            if down && self.view.typing() {
+                if let Some(text) = text.filter(|t| plain && t.chars().all(|c| !c.is_control())) {
+                    let flow = self.view.text(text);
+                    self.flow(events, flow);
+                    return;
+                }
+            } else if down
+                && !repeat
+                && (key == KeyCode::Slash || (self.modifiers.control_key() && key == KeyCode::KeyF))
+            {
+                let flow = self.view.find();
+                self.flow(events, flow);
                 return;
             }
             let Some(button) = key_button(key) else { return };
@@ -482,7 +524,7 @@ mod desktop {
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let PhysicalKey::Code(key) = event.physical_key {
                         let down = event.state == ElementState::Pressed;
-                        self.key(events, key, down, event.repeat);
+                        self.key(events, (key, event.text.as_deref()), down, event.repeat);
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {

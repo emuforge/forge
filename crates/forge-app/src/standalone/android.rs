@@ -37,6 +37,7 @@ use super::args::{self, Command};
 use super::pads::Gamepads;
 use super::settings::{SHAPE, VSYNC};
 use super::{App, Core, Emulator, LoadDisc, LoadPath, Opens, Waker, open};
+use crate::shell::{Flow, Held, PAD_TURN, Point, Touch, Touched, View, pad_held as pad_held_bits};
 use crate::video::Video;
 use crate::{basics, logger};
 
@@ -394,6 +395,7 @@ impl Activity {
                         finish(&app);
                         InputStatus::Handled
                     }
+                    Heard::Touch(..) => InputStatus::Handled,
                     Heard::Pad(status) => status,
                 }) {}
             }
@@ -413,6 +415,111 @@ impl Activity {
             }
             if picked.is_some() {
                 return picked;
+            }
+        }
+    }
+
+    /// **Shows a front end's own view** ([`crate::shell`]) until it leaves, and says whether it
+    /// did: `false` when the activity is going away. A game can be played in the window after.
+    /// Android's Back is [`View::close`].
+    pub fn show(&mut self, view: &mut dyn View) -> bool {
+        let app = self.app.clone();
+        let sender = app.create_waker();
+        let (waker, pending) = Waker::once(move || sender.wake());
+        view.shown(waker);
+        let mut video: Option<Video> = None;
+        let mut drawn = (0, 0);
+        let mut pads = Gamepads::default();
+        let (mut held, mut pad_held) = (Held::default(), 0);
+        let mut touch = Touch::default();
+        let came = |video: &mut Option<Video>| {
+            let Some(window) = app.native_window() else { return };
+            *video = None;
+            match Video::on_android(window, (1, 1)) {
+                Ok(new) => *video = Some(new),
+                Err(e) => log::error!(target: "video", "cannot draw in the window: {e}"),
+            }
+        };
+        came(&mut video);
+        loop {
+            let mut flows = Vec::new();
+            let mut redraw = false;
+            let moves = view.next().map(|at| at.saturating_duration_since(Instant::now()));
+            // Without a gamepad or anything that moves, it sleeps until an event comes.
+            let wait = [pads.any().then_some(PAD_TURN), moves].into_iter().flatten().min();
+            app.poll_events(wait, |event| match event {
+                PollEvent::Wake => {
+                    pending.store(false, Ordering::Release);
+                    flows.push(view.woken());
+                }
+                PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                    came(&mut video);
+                    redraw = true;
+                }
+                PollEvent::Main(MainEvent::TerminateWindow { .. }) => video = None,
+                PollEvent::Main(
+                    MainEvent::WindowResized { .. }
+                    | MainEvent::ContentRectChanged { .. }
+                    | MainEvent::ConfigChanged { .. }
+                    | MainEvent::RedrawNeeded { .. },
+                ) => {
+                    if let (Some(video), Some(window)) = (&video, app.native_window()) {
+                        video.resize(window.width() as u32, window.height() as u32);
+                    }
+                    redraw = true;
+                }
+                PollEvent::Main(MainEvent::Destroy) => self.destroyed = true,
+                _ => {}
+            });
+            if self.destroyed {
+                return false;
+            }
+            if let Ok(mut events) = app.input_events_iter() {
+                while events.next(|event| match activity_input(&mut pads, event) {
+                    Heard::Touch(true, at) => {
+                        touch.down(at);
+                        InputStatus::Handled
+                    }
+                    Heard::Touch(false, at) => {
+                        if let Touched::Scroll(by) = touch.moved(at) {
+                            flows.push(view.scroll(by));
+                        }
+                        InputStatus::Handled
+                    }
+                    Heard::Tap(at) => {
+                        match touch.up(at) {
+                            Touched::Scroll(by) => flows.push(view.scroll(by)),
+                            Touched::Tap(at) => flows.push(view.point(at, Point::Touch)),
+                            Touched::Nothing => {}
+                        }
+                        InputStatus::Handled
+                    }
+                    Heard::Back => {
+                        flows.push(view.close());
+                        InputStatus::Handled
+                    }
+                    Heard::Pad(status) => status,
+                }) {}
+            }
+            while pads.next_event().is_some() {}
+            let mut now_held = 0;
+            pads.each(|_, pad| now_held |= pad_held_bits(pad, pad_held));
+            pad_held = now_held;
+            for button in held.update(now_held, Instant::now()) {
+                flows.push(view.press(button));
+            }
+            if let Some(video) = &mut video {
+                let size = video.window_pixels();
+                if size.0 > 0 && size.1 > 0 && (redraw || size != drawn || view.changed()) {
+                    drawn = size;
+                    let pixels = video.map_pixels(size);
+                    view.draw(pixels, size);
+                    video.upload_pixels();
+                    video.show();
+                }
+            }
+            if flows.contains(&Flow::Leave) {
+                return true;
             }
         }
     }
@@ -635,7 +742,7 @@ impl App {
                 InputStatus::Handled
             }
             // A tap does nothing in a game, until there are touch controls.
-            Heard::Tap(_) => InputStatus::Handled,
+            Heard::Tap(_) | Heard::Touch(..) => InputStatus::Handled,
             Heard::Pad(status) => status,
         }) {}
     }
@@ -645,8 +752,10 @@ impl App {
 enum Heard {
     /// Back was pressed.
     Back,
-    /// The screen was tapped here, in the window's pixels.
+    /// The screen was tapped here, in the window's pixels: a finger was lifted.
     Tap((f64, f64)),
+    /// A finger touched the screen here (`true`), or moved to here (`false`).
+    Touch(bool, (f64, f64)),
     /// A gamepad's, which the pads were told; or nothing that the app reads.
     Pad(InputStatus),
 }
@@ -700,9 +809,15 @@ fn activity_input(pads: &mut Gamepads, event: &InputEvent<'_>) -> Heard {
                 pads.button(device, PadButton::DPadDown, y > 0.5);
                 return Heard::Pad(InputStatus::Handled);
             }
-            if source & TOUCHSCREEN == TOUCHSCREEN && motion.action() == MotionAction::Up {
+            if source & TOUCHSCREEN == TOUCHSCREEN {
                 let pointer = motion.pointer_at_index(0);
-                return Heard::Tap((f64::from(pointer.x()), f64::from(pointer.y())));
+                let at = (f64::from(pointer.x()), f64::from(pointer.y()));
+                match motion.action() {
+                    MotionAction::Up => return Heard::Tap(at),
+                    MotionAction::Down => return Heard::Touch(true, at),
+                    MotionAction::Move => return Heard::Touch(false, at),
+                    _ => {}
+                }
             }
             Heard::Pad(InputStatus::Unhandled)
         }

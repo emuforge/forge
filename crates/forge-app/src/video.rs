@@ -408,6 +408,12 @@ impl Video {
         let _ = title;
     }
 
+    /// The window's size in pixels, which a picture of its own size fills dot for dot.
+    pub fn window_pixels(&self) -> (u32, u32) {
+        let size = self.window_size();
+        (size.width, size.height)
+    }
+
     /// The window's size in pixels.
     fn window_size(&self) -> PhysicalSize<u32> {
         #[cfg(not(target_os = "android"))]

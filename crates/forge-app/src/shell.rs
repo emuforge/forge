@@ -1,0 +1,559 @@
+//! **A front end's own screen**, such as its library of games, in the window that games are
+//! played in. A front end gives a [`View`]: it draws itself into pixels of the window's own size,
+//! and is told what the player does. The window, the gamepads, the keys, the mouse and touch are
+//! forge-app's, the same as in a game.
+//!
+//! - **Nothing runs while nothing changes.** A view is drawn only when it says that it changed,
+//!   or the window did. Without a gamepad, the app sleeps until an event comes; with one, it
+//!   looks at the gamepads 60 times a second, as gilrs and Android's sticks are only read.
+//! - **Buttons are by position** ([`Button`]): the same on every gamepad, and the keyboard has the
+//!   standard layout (arrows or W A S D, Enter or Z for `south`, Backspace, Escape or X for
+//!   `east`, C and V for `west` and `north`, 1 and 2 for `l1` and `r1`, Q, E, Page Up and Page
+//!   Down for `l2` and `r2`, Tab for `select` and Space for `start`). Directions and the shoulder
+//!   buttons repeat while they are held.
+//! - On the desktop, [`run`] has the window until the view leaves or the window is closed. On
+//!   Android, `Activity::show` has it until the view leaves, and a game can then be played in it.
+
+use std::time::{Duration, Instant};
+
+use forge_menu::stick_nav;
+use gilrs::{Axis, Button as PadButton};
+
+use crate::standalone::Waker;
+
+/// How long a button is held before it repeats, and how often it does then.
+const DELAY: Duration = Duration::from_millis(400);
+const INTERVAL: Duration = Duration::from_millis(90);
+
+/// How often the gamepads are looked at while there are any.
+pub(crate) const PAD_TURN: Duration = Duration::from_millis(16);
+
+/// How far a finger moves before a touch is a drag and not a tap, in pixels.
+const SLOP: f64 = 24.0;
+
+/// A button of the standard pad, by position, or the key in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Button {
+    /// Up: the D-pad, the left stick, or the arrow.
+    Up,
+    /// Down.
+    Down,
+    /// Left.
+    Left,
+    /// Right.
+    Right,
+    /// The lowest face button (A on most gamepads): it does what is chosen.
+    South,
+    /// The right face button: back.
+    East,
+    /// The left face button.
+    West,
+    /// The top face button.
+    North,
+    /// The left shoulder button.
+    L1,
+    /// The right shoulder button.
+    R1,
+    /// The left trigger.
+    L2,
+    /// The right trigger.
+    R2,
+    /// Start.
+    Start,
+    /// Select.
+    Select,
+}
+
+impl Button {
+    /// Every button, in the order of their bits.
+    const ALL: [Self; 14] = [
+        Self::Up,
+        Self::Down,
+        Self::Left,
+        Self::Right,
+        Self::South,
+        Self::East,
+        Self::West,
+        Self::North,
+        Self::L1,
+        Self::R1,
+        Self::L2,
+        Self::R2,
+        Self::Start,
+        Self::Select,
+    ];
+
+    fn bit(self) -> u16 {
+        1 << Self::ALL.iter().position(|&b| b == self).unwrap_or(0)
+    }
+
+    /// Whether it repeats while it is held.
+    fn repeats(self) -> bool {
+        matches!(
+            self,
+            Self::Up
+                | Self::Down
+                | Self::Left
+                | Self::Right
+                | Self::L1
+                | Self::R1
+                | Self::L2
+                | Self::R2
+        )
+    }
+}
+
+/// How a point of the window was chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// A finger was lifted there, without a drag.
+    Touch,
+    /// The mouse's left button was pressed there.
+    Click,
+    /// The second press of a double click.
+    DoubleClick,
+}
+
+/// Whether a view goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// It stays.
+    Stay,
+    /// It is done: [`run`] or `Activity::show` returns.
+    Leave,
+}
+
+/// A screen of a front end's own.
+pub trait View {
+    /// It is shown, and `waker` wakes the app when work of its own, on another thread, has
+    /// something to show: [`View::woken`] is called then.
+    fn shown(&mut self, waker: Waker) {
+        let _ = waker;
+    }
+
+    /// Whether it has to be drawn again. A view that is not asked to draw is never woken for it.
+    fn changed(&self) -> bool;
+
+    /// Draws itself: four bytes (red, green, blue and alpha) for each pixel of the window, which
+    /// is `size`.
+    fn draw(&mut self, rgba: &mut [u8], size: (u32, u32));
+
+    /// A button was pressed, or repeats.
+    fn press(&mut self, button: Button) -> Flow;
+
+    /// A point of the window, in its pixels, was chosen.
+    fn point(&mut self, at: (f64, f64), how: Point) -> Flow {
+        let _ = (at, how);
+        Flow::Stay
+    }
+
+    /// The wheel was turned or a finger dragged, by this many pixels: more is further down.
+    fn scroll(&mut self, by: f64) -> Flow {
+        let _ = by;
+        Flow::Stay
+    }
+
+    /// Work of its own woke the app, or time passed.
+    fn woken(&mut self) -> Flow {
+        Flow::Stay
+    }
+
+    /// When it wants to be woken next without an event, for something that moves.
+    fn next(&self) -> Option<Instant> {
+        None
+    }
+
+    /// The player asked to close it: the window's close button, or Android's Back. It leaves
+    /// unless it says otherwise.
+    fn close(&mut self) -> Flow {
+        Flow::Leave
+    }
+}
+
+/// Which buttons are held, and when they repeat.
+#[derive(Default)]
+pub(crate) struct Held {
+    held: u16,
+    since: Option<Instant>,
+    repeated: Option<Instant>,
+}
+
+impl Held {
+    /// What was pressed or repeats, from what is held now.
+    pub(crate) fn update(&mut self, now_held: u16, now: Instant) -> Vec<Button> {
+        let new = now_held & !self.held;
+        self.held = now_held;
+        let mut pressed: Vec<Button> =
+            Button::ALL.iter().copied().filter(|b| new & b.bit() != 0).collect();
+        if new != 0 {
+            self.since = Some(now);
+            self.repeated = None;
+        }
+        let repeating =
+            Button::ALL.iter().copied().filter(|b| b.repeats() && now_held & b.bit() != 0);
+        if let Some(since) = self.since
+            && now.duration_since(since) >= DELAY
+            && self.repeated.is_none_or(|at| now.duration_since(at) >= INTERVAL)
+        {
+            let all: Vec<Button> = repeating.collect();
+            if !all.is_empty() {
+                self.repeated = Some(now);
+                pressed.extend(all.into_iter().filter(|b| new & b.bit() == 0));
+            }
+        }
+        if now_held == 0 {
+            self.since = None;
+        }
+        pressed
+    }
+}
+
+/// What a gamepad holds, as [`Button`]s' bits, by position.
+pub(crate) fn pad_held(pad: &(impl crate::basics::PadRead + ?Sized), before: u16) -> u16 {
+    let stick = stick_nav(pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY), {
+        // The stick's own last state, in the menu's bits (up, down, left, right).
+        (before & 0xf) as u8
+    });
+    let mut held = u16::from(stick);
+    for (button, pad_button) in [
+        (Button::Up, PadButton::DPadUp),
+        (Button::Down, PadButton::DPadDown),
+        (Button::Left, PadButton::DPadLeft),
+        (Button::Right, PadButton::DPadRight),
+        (Button::South, PadButton::South),
+        (Button::East, PadButton::East),
+        (Button::West, PadButton::West),
+        (Button::North, PadButton::North),
+        (Button::L1, PadButton::LeftTrigger),
+        (Button::R1, PadButton::RightTrigger),
+        (Button::L2, PadButton::LeftTrigger2),
+        (Button::R2, PadButton::RightTrigger2),
+        (Button::Start, PadButton::Start),
+        (Button::Select, PadButton::Select),
+    ] {
+        if pad.is_pressed(pad_button) {
+            held |= button.bit();
+        }
+    }
+    held
+}
+
+/// A touch that may become a drag.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct Touch {
+    down: Option<(f64, f64)>,
+    last: f64,
+    dragged: bool,
+}
+
+/// What a touch did.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) enum Touched {
+    Nothing,
+    Scroll(f64),
+    Tap((f64, f64)),
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl Touch {
+    pub(crate) fn down(&mut self, at: (f64, f64)) {
+        *self = Self { down: Some(at), last: at.1, dragged: false };
+    }
+
+    pub(crate) fn moved(&mut self, at: (f64, f64)) -> Touched {
+        let Some(down) = self.down else { return Touched::Nothing };
+        if !self.dragged && ((at.0 - down.0).hypot(at.1 - down.1)) < SLOP {
+            return Touched::Nothing;
+        }
+        self.dragged = true;
+        let by = self.last - at.1;
+        self.last = at.1;
+        Touched::Scroll(by)
+    }
+
+    pub(crate) fn up(&mut self, at: (f64, f64)) -> Touched {
+        let touched = match self.moved(at) {
+            Touched::Scroll(by) if by != 0.0 => Touched::Scroll(by),
+            _ if self.dragged => Touched::Nothing,
+            _ => Touched::Tap(at),
+        };
+        self.down = None;
+        touched
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub use desktop::run;
+
+#[cfg(not(target_os = "android"))]
+mod desktop {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use gilrs::Gilrs;
+    use winit::application::ApplicationHandler;
+    use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+    use winit::window::WindowId;
+
+    use super::{Button, Flow, Held, PAD_TURN, Point, View, pad_held};
+    use crate::basics::{self, Action, Clicks};
+    use crate::standalone::Waker;
+    use crate::standalone::pads::Gamepads;
+    use crate::video::Video;
+
+    /// **Shows a view in a window of its own** until it leaves or the window is closed. It opens
+    /// in fullscreen when `fullscreen` says so; F11, Alt with Enter or a double click on nothing
+    /// that the view takes change it.
+    ///
+    /// # Errors
+    /// There is no display, or no window could be opened.
+    pub fn run(title: &str, fullscreen: bool, view: &mut dyn View) -> Result<(), String> {
+        let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
+        let proxy = std::sync::Mutex::new(events.create_proxy());
+        let (waker, pending) = Waker::once(move || {
+            let proxy = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = proxy.send_event(());
+        });
+        view.shown(waker);
+        let gilrs = Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok();
+        let mut shell = Shell {
+            title: title.to_owned(),
+            fullscreen,
+            view,
+            video: None,
+            drawn: (0, 0),
+            pads: Gamepads::new(gilrs),
+            pad_held: 0,
+            keys_held: 0,
+            held: Held::default(),
+            clicks: Clicks::default(),
+            pointer: None,
+            modifiers: ModifiersState::empty(),
+            pending,
+            failed: None,
+        };
+        events.run_app(&mut shell).map_err(|e| e.to_string())?;
+        shell.failed.map_or(Ok(()), Err)
+    }
+
+    struct Shell<'a> {
+        title: String,
+        fullscreen: bool,
+        view: &'a mut dyn View,
+        video: Option<Video>,
+        /// The size that the view was last drawn at.
+        drawn: (u32, u32),
+        pads: Gamepads,
+        pad_held: u16,
+        keys_held: u16,
+        held: Held,
+        clicks: Clicks,
+        pointer: Option<(f64, f64)>,
+        modifiers: ModifiersState,
+        pending: Arc<AtomicBool>,
+        failed: Option<String>,
+    }
+
+    impl Shell<'_> {
+        fn flow(&mut self, events: &ActiveEventLoop, flow: Flow) {
+            if flow == Flow::Leave {
+                events.exit();
+            }
+        }
+
+        fn draw(&mut self, force: bool) {
+            let Some(video) = &mut self.video else { return };
+            let size = video.window_pixels();
+            if size.0 == 0 || size.1 == 0 {
+                return;
+            }
+            if !force && size == self.drawn && !self.view.changed() {
+                return;
+            }
+            self.drawn = size;
+            let pixels = video.map_pixels(size);
+            self.view.draw(pixels, size);
+            video.upload_pixels();
+            video.show();
+        }
+
+        fn key(&mut self, events: &ActiveEventLoop, key: KeyCode, down: bool, repeat: bool) {
+            if down && let Some(Action::Fullscreen) = basics::action(key, self.modifiers) {
+                self.toggle_fullscreen();
+                return;
+            }
+            let Some(button) = key_button(key) else { return };
+            if down {
+                self.keys_held |= button.bit();
+                // The system repeats keys by itself.
+                if repeat && !button.repeats() {
+                    return;
+                }
+                let flow = self.view.press(button);
+                self.flow(events, flow);
+            } else {
+                self.keys_held &= !button.bit();
+            }
+        }
+
+        fn toggle_fullscreen(&mut self) {
+            if let Some(video) = &self.video {
+                self.fullscreen = !video.is_fullscreen();
+                video.set_fullscreen(self.fullscreen);
+            }
+        }
+
+        fn read_pads(&mut self, events: &ActiveEventLoop) {
+            while self.pads.next_event().is_some() {}
+            let mut held = 0;
+            let before = self.pad_held;
+            self.pads.each(|_, pad| held |= pad_held(pad, before));
+            self.pad_held = held;
+            for button in self.held.update(held, Instant::now()) {
+                let flow = self.view.press(button);
+                self.flow(events, flow);
+            }
+        }
+    }
+
+    /// The front end's button of a key, by the standard keyboard's layout.
+    fn key_button(key: KeyCode) -> Option<Button> {
+        Some(match key {
+            KeyCode::ArrowUp | KeyCode::KeyW => Button::Up,
+            KeyCode::ArrowDown | KeyCode::KeyS => Button::Down,
+            KeyCode::ArrowLeft | KeyCode::KeyA => Button::Left,
+            KeyCode::ArrowRight | KeyCode::KeyD => Button::Right,
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::KeyZ => Button::South,
+            KeyCode::Backspace | KeyCode::Escape | KeyCode::KeyX => Button::East,
+            KeyCode::KeyC => Button::West,
+            KeyCode::KeyV => Button::North,
+            KeyCode::Digit1 => Button::L1,
+            KeyCode::Digit2 => Button::R1,
+            KeyCode::KeyQ | KeyCode::PageUp => Button::L2,
+            KeyCode::KeyE | KeyCode::PageDown => Button::R2,
+            KeyCode::Space => Button::Start,
+            KeyCode::Tab => Button::Select,
+            _ => return None,
+        })
+    }
+
+    impl ApplicationHandler for Shell<'_> {
+        fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+            self.pending.store(false, Ordering::Release);
+            let flow = self.view.woken();
+            self.flow(events, flow);
+        }
+
+        fn resumed(&mut self, events: &ActiveEventLoop) {
+            if self.video.is_some() {
+                return;
+            }
+            match Video::new(events, &self.title, (1, 1), self.fullscreen) {
+                Ok(video) => {
+                    video.set_vsync(true);
+                    self.video = Some(video);
+                    self.draw(true);
+                }
+                Err(e) => {
+                    self.failed = Some(format!("cannot open a window: {e}"));
+                    events.exit();
+                }
+            }
+        }
+
+        fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+            match event {
+                WindowEvent::CloseRequested => {
+                    let flow = self.view.close();
+                    self.flow(events, flow);
+                }
+                WindowEvent::Resized(size) => {
+                    if let Some(video) = &self.video {
+                        video.resize(size.width, size.height);
+                    }
+                }
+                WindowEvent::RedrawRequested => self.draw(true),
+                WindowEvent::ModifiersChanged(new) => self.modifiers = new.state(),
+                WindowEvent::Focused(false) => self.keys_held = 0,
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if let PhysicalKey::Code(key) = event.physical_key {
+                        let down = event.state == ElementState::Pressed;
+                        self.key(events, key, down, event.repeat);
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.clicks.moved(position.x, position.y);
+                    self.pointer = Some((position.x, position.y));
+                }
+                WindowEvent::CursorLeft { .. } => self.pointer = None,
+                WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
+                    let Some(at) = self.pointer else { return };
+                    if button == MouseButton::Left {
+                        let how = if self.clicks.pressed(Instant::now()) {
+                            Point::DoubleClick
+                        } else {
+                            Point::Click
+                        };
+                        let flow = self.view.point(at, how);
+                        self.flow(events, flow);
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let by = match delta {
+                        MouseScrollDelta::LineDelta(_, lines) => -f64::from(lines) * 48.0,
+                        MouseScrollDelta::PixelDelta(at) => -at.y,
+                    };
+                    let flow = self.view.scroll(by);
+                    self.flow(events, flow);
+                }
+                _ => {}
+            }
+        }
+
+        fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            self.read_pads(events);
+            self.draw(false);
+            // Gamepads are only read, so they are looked at while there are any.
+            let pads = self.pads.any().then(|| Instant::now() + PAD_TURN);
+            let next = [pads, self.view.next()].into_iter().flatten().min();
+            events.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_direction_repeats_after_a_while_and_other_buttons_do_not() {
+        let mut held = Held::default();
+        let start = Instant::now();
+        let down = Button::Down.bit();
+        let south = Button::South.bit();
+        assert_eq!(held.update(down, start), vec![Button::Down]);
+        assert!(held.update(down, start + Duration::from_millis(100)).is_empty());
+        assert_eq!(held.update(down, start + DELAY), vec![Button::Down]);
+        assert!(held.update(down, start + DELAY + Duration::from_millis(10)).is_empty());
+        assert_eq!(held.update(down, start + DELAY + INTERVAL), vec![Button::Down]);
+        assert!(held.update(0, start + DELAY * 2).is_empty());
+        assert_eq!(held.update(south, start + DELAY * 3), vec![Button::South]);
+        assert!(held.update(south, start + DELAY * 5).is_empty());
+    }
+
+    #[test]
+    fn a_touch_that_moves_scrolls_and_one_that_does_not_is_a_tap() {
+        let mut touch = Touch::default();
+        touch.down((100.0, 100.0));
+        assert!(matches!(touch.moved((100.0, 110.0)), Touched::Nothing));
+        assert!(matches!(touch.up((101.0, 110.0)), Touched::Tap(_)));
+        touch.down((100.0, 300.0));
+        assert!(matches!(touch.moved((100.0, 250.0)), Touched::Scroll(by) if by == 50.0));
+        assert!(matches!(touch.moved((100.0, 240.0)), Touched::Scroll(by) if by == 10.0));
+        assert!(matches!(touch.up((100.0, 240.0)), Touched::Nothing));
+    }
+}

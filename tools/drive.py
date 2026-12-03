@@ -11,6 +11,8 @@ Steps run in order:
     KEY              presses and lets go of a key, by its X name: F1, Down, Return, BackSpace, k
     KEY:SECONDS      holds it for that long
     KEY+KEY          holds the first ones while it presses the last: Alt_L+Return
+    focus            gives the keyboard to the newest window again: for an app that opened
+                     another, as a front end does for a game
     click            clicks the left button in the middle of the screen
     double-click     clicks it twice
     expect:FILE:TEXT fails unless the file has this text, which is for what the app keeps
@@ -145,6 +147,8 @@ def main():
             elif name == "shot":
                 shot = ["import", "-display", display, "-window", "root", f"{out}/{value}.png"]
                 subprocess.run(shot, env=env, check=True)
+            elif name == "focus":
+                keys.focus()
             elif name in ("click", "double-click"):
                 keys.click(1 if name == "click" else 2)
             else:

@@ -42,7 +42,7 @@ mod android;
 mod args;
 mod controls;
 mod mouse;
-mod pads;
+pub(crate) mod pads;
 mod rumble;
 mod settings;
 mod start;
@@ -206,7 +206,7 @@ impl Waker {
     }
 
     /// One that calls `send` once until the app has looked.
-    fn once(send: impl Fn() + Send + Sync + 'static) -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn once(send: impl Fn() + Send + Sync + 'static) -> (Self, Arc<AtomicBool>) {
         let pending = Arc::new(AtomicBool::new(false));
         let sent = pending.clone();
         let wake = move || {
@@ -1806,10 +1806,27 @@ pub fn main_with_paths(emulator: &'static Emulator, open: LoadPath) -> ExitCode 
     run(emulator, Opens::Paths(open))
 }
 
+/// **Runs a core as its own program does**, with these arguments in place of the command line's
+/// (the game first): for a program with several cores in it, such as a front end, which starts
+/// itself again for each game.
+#[cfg(not(target_os = "android"))]
+pub fn main_core(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
+    run_with(core.emulator, core.opens, args)
+}
+
 #[cfg(not(target_os = "android"))]
 fn run(emulator: &'static Emulator, opens: Opens) -> ExitCode {
+    run_with(emulator, opens, std::env::args_os().skip(1))
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_with(
+    emulator: &'static Emulator,
+    opens: Opens,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> ExitCode {
     let usage = || args::usage(emulator, opens.games());
-    let result = match args::parse(std::env::args_os().skip(1)) {
+    let result = match args::parse(args) {
         Ok(Command::Help) => {
             print!("{}", usage());
             return ExitCode::SUCCESS;

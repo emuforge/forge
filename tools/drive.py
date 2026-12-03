@@ -19,7 +19,8 @@ Steps run in order:
     shot:NAME        writes OUT/NAME.png
     ended            fails unless the app has ended by itself, with status 0
 
-Give the app a data folder of its own and turn its sound off. Look at the pictures: that a step ran
+Give the app a data folder of its own and turn its sound off. It reads no gamepad
+(FORGE_NO_GAMEPADS), so the person's own cannot press anything in it. Look at the pictures: that a step ran
 does not say that it did what it should.
 """
 import ctypes
@@ -119,6 +120,8 @@ def main():
         display = f":{number}"
         env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
         env.update(DISPLAY=display, XDG_SESSION_TYPE="x11", LIBGL_ALWAYS_SOFTWARE="1")
+        # The person's own gamepad is theirs: a test takes no presses from it.
+        env["FORGE_NO_GAMEPADS"] = "1"
         env["__GLX_VENDOR_LIBRARY_NAME"] = "mesa"
         app = subprocess.Popen(command, env=env, stderr=log)
         time.sleep(4)

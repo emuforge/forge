@@ -37,7 +37,10 @@ use super::args::{self, Command};
 use super::pads::Gamepads;
 use super::settings::{SHAPE, VSYNC};
 use super::{App, Core, Emulator, LoadDisc, LoadPath, Opens, Waker, open};
-use crate::shell::{Flow, Held, PAD_TURN, Point, Touch, Touched, View, pad_held as pad_held_bits};
+use crate::shell::{
+    Ended as ShellEnded, Flow, Held, PAD_TURN, Point, Touch, Touched, View,
+    pad_held as pad_held_bits,
+};
 use crate::video::Video;
 use crate::{basics, logger};
 
@@ -520,6 +523,21 @@ impl Activity {
             }
             if flows.contains(&Flow::Leave) {
                 return true;
+            }
+            if let Some(game) = view.game() {
+                // The window has one drawer at a time: the game's, and then the view's again.
+                video = None;
+                let ended = match self.play(game.core, game.args) {
+                    Ended::Quit => ShellEnded::Quit,
+                    Ended::Failed(why) => ShellEnded::Failed(why),
+                    Ended::Destroyed => return false,
+                };
+                // What is held when the game ends is no press.
+                while pads.next_event().is_some() {}
+                let _ = held.update(pad_held, Instant::now());
+                view.ended(ended);
+                came(&mut video);
+                drawn = (0, 0);
             }
         }
     }

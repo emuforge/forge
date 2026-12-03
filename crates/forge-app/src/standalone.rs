@@ -662,7 +662,7 @@ struct Hidden {
     ways: u8,
 }
 
-struct App {
+pub(crate) struct App {
     options: Options,
     /// The game's name.
     name: String,
@@ -1457,39 +1457,29 @@ impl App {
     }
 }
 
+/// What the app does next, after a turn of its loop.
 #[cfg(not(target_os = "android"))]
-impl ApplicationHandler for App {
-    /// A console that runs by itself has a new picture.
-    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+pub(crate) enum Turn {
+    /// The game ends.
+    End,
+    /// It waits until then, or an event.
+    Until(Instant),
+    /// It has no window yet.
+    NoWindow,
+}
+
+#[cfg(not(target_os = "android"))]
+impl App {
+    /// The console woke the app: it has a new picture.
+    pub(crate) fn woke(&mut self) {
         self.pending.store(false, Ordering::Release);
         self.woken = true;
     }
 
-    fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.video.is_some() {
-            return;
-        }
-        let title = format!("{} - {}", self.name, self.emulator.name);
-        match Video::new(events, &title, self.size, self.settings.is_on(FULLSCREEN)) {
-            Ok(mut video) => {
-                // The picture that was there before the window.
-                video.set_pixels(self.size, &self.memory);
-                self.video = Some(video);
-                self.apply(SHAPE);
-                self.apply(VSYNC);
-            }
-            Err(e) => {
-                eprintln!("{}: cannot open a window: {e}", self.emulator.name);
-                self.failed = true;
-                events.exit();
-            }
-        }
-        self.next = Instant::now();
-    }
-
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    /// What the window says, and whether the app goes on: not after its close button.
+    pub(crate) fn on_window(&mut self, event: WindowEvent) -> bool {
         match event {
-            WindowEvent::CloseRequested => events.exit(),
+            WindowEvent::CloseRequested => return false,
             WindowEvent::Resized(size) => {
                 if let Some(video) = &self.video {
                     video.resize(size.width, size.height);
@@ -1530,16 +1520,107 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+        true
+    }
+
+    /// A turn of the loop, before it waits.
+    pub(crate) fn turn(&mut self) -> Turn {
+        if self.video.is_none() {
+            return Turn::NoWindow;
+        }
+        if !self.tick() {
+            return Turn::End;
+        }
+        Turn::Until(self.next)
+    }
+
+    /// **Takes a window that is there already**, a front end's, for the game. It gives it back
+    /// with [`App::give_back`].
+    pub(crate) fn take_window(&mut self, mut video: Video) {
+        video.set_title(&format!("{} - {}", self.name, self.emulator.name));
+        video.set_pixels(self.size, &self.memory);
+        self.video = Some(video);
+        self.apply(SHAPE);
+        self.apply(VSYNC);
+        self.next = Instant::now();
+        // The press that chose the game in the front end is not the game's.
+        self.hide = true;
+    }
+
+    /// Ends the game: keeps its saves, stops its rumble and gives the window back, and says why
+    /// it stopped, if it did.
+    pub(crate) fn give_back(mut self) -> (Option<Video>, Option<String>) {
+        self.keep_saves();
+        self.rumble.stop();
+        let stopped = self.stopped.take();
+        let mut video = self.video.take();
+        if let Some(video) = &mut video {
+            video.set_overlay(None);
+            video.set_shape(None);
+        }
+        // The console stops before the sound device that it pushes to.
+        drop(self);
+        (video, stopped)
+    }
+}
+
+/// **Opens a game in a core** with the command line's arguments (the game first), for a front
+/// end's window ([`App::take_window`]).
+#[cfg(not(target_os = "android"))]
+pub(crate) fn open_for(
+    core: Core,
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    waker: (Waker, Arc<AtomicBool>),
+) -> Result<App, String> {
+    let options = match args::parse(args)? {
+        Command::Run(options) => options,
+        _ => return Err("no game was given".into()),
+    };
+    log::set_max_level(options.log.max(log::max_level()));
+    open(core.emulator, core.opens, options, true, Some(waker))
+}
+
+#[cfg(not(target_os = "android"))]
+impl ApplicationHandler for App {
+    /// A console that runs by itself has a new picture.
+    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+        self.woke();
+    }
+
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.video.is_some() {
+            return;
+        }
+        let title = format!("{} - {}", self.name, self.emulator.name);
+        match Video::new(events, &title, self.size, self.settings.is_on(FULLSCREEN)) {
+            Ok(mut video) => {
+                // The picture that was there before the window.
+                video.set_pixels(self.size, &self.memory);
+                self.video = Some(video);
+                self.apply(SHAPE);
+                self.apply(VSYNC);
+            }
+            Err(e) => {
+                eprintln!("{}: cannot open a window: {e}", self.emulator.name);
+                self.failed = true;
+                events.exit();
+            }
+        }
+        self.next = Instant::now();
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if !self.on_window(event) {
+            events.exit();
+        }
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        if self.video.is_none() {
-            return;
+        match self.turn() {
+            Turn::End => events.exit(),
+            Turn::Until(next) => events.set_control_flow(ControlFlow::WaitUntil(next)),
+            Turn::NoWindow => {}
         }
-        if !self.tick() {
-            return events.exit();
-        }
-        events.set_control_flow(ControlFlow::WaitUntil(self.next));
     }
 }
 
@@ -1668,7 +1749,7 @@ fn open(
     }
     let audio = if devices { open_audio(&mut *console, &settings) } else { None };
     // gilrs has no Android: the app reads its gamepads itself there (`android.rs`).
-    let gilrs = (devices && !cfg!(target_os = "android"))
+    let gilrs = (devices && !cfg!(target_os = "android") && crate::basics::gamepads_allowed())
         .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
         .flatten();
     let gamepads = Gamepads::new(gilrs);

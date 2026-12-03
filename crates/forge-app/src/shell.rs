@@ -14,15 +14,18 @@
 //! - **Text** is typed into a view that takes it ([`View::typing`]), as a search does; Ctrl+F or
 //!   `/` asks a view to find something ([`View::find`]). A view is made for a gamepad first: the
 //!   keyboard is a quicker way, where there is one.
+//! - **A game is played in the same window** ([`View::game`]): its core's app has the window, as
+//!   its own program would, until its menu's Quit, and then the view has it again
+//!   ([`View::ended`]).
 //! - On the desktop, [`run`] has the window until the view leaves or the window is closed. On
-//!   Android, `Activity::show` has it until the view leaves, and a game can then be played in it.
+//!   Android, `Activity::show` has it until the view leaves.
 
 use std::time::{Duration, Instant};
 
 use forge_menu::stick_nav;
 use gilrs::{Axis, Button as PadButton};
 
-use crate::standalone::Waker;
+use crate::standalone::{Core, Waker};
 
 /// How long a button is held before it repeats, and how often it does then.
 const DELAY: Duration = Duration::from_millis(400);
@@ -117,6 +120,25 @@ pub enum Point {
     DoubleClick,
 }
 
+/// A game that a view chose: it is played in the same window, in its core, and the view comes
+/// back when it ends ([`View::ended`]).
+#[derive(Clone)]
+pub struct Game {
+    /// The core.
+    pub core: Core,
+    /// The arguments of the run, as the command line has them: the game first.
+    pub args: Vec<std::ffi::OsString>,
+}
+
+/// How a game that a view chose ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It was quit.
+    Quit,
+    /// It did not start, or stopped: why, in words for the player.
+    Failed(String),
+}
+
 /// Whether a view goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -188,6 +210,17 @@ pub trait View {
     /// The keyboard's key to find something (Ctrl+F or `/`), while it takes no text.
     fn find(&mut self) -> Flow {
         Flow::Stay
+    }
+
+    /// A game to play now, in the same window, if the view chose one. It is asked after
+    /// everything that the view is told.
+    fn game(&mut self) -> Option<Game> {
+        None
+    }
+
+    /// The game that it chose ended, and the view is shown again.
+    fn ended(&mut self, ended: Ended) {
+        let _ = ended;
     }
 }
 
@@ -320,10 +353,11 @@ mod desktop {
     use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
     use winit::window::WindowId;
 
-    use super::{Button, Flow, Held, PAD_TURN, Point, View, pad_held};
+    use super::{Button, Ended, Flow, Held, PAD_TURN, Point, View, pad_held};
     use crate::basics::{self, Action, Clicks};
     use crate::standalone::Waker;
     use crate::standalone::pads::Gamepads;
+    use crate::standalone::{App, Turn, open_for};
     use crate::video::Video;
 
     /// **Shows a view in a window of its own** until it leaves or the window is closed. It opens
@@ -334,13 +368,16 @@ mod desktop {
     /// There is no display, or no window could be opened.
     pub fn run(title: &str, fullscreen: bool, view: &mut dyn View) -> Result<(), String> {
         let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
+        let game_proxy = events.create_proxy();
         let proxy = std::sync::Mutex::new(events.create_proxy());
         let (waker, pending) = Waker::once(move || {
             let proxy = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = proxy.send_event(());
         });
         view.shown(waker);
-        let gilrs = Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok();
+        let gilrs = basics::gamepads_allowed()
+            .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
+            .flatten();
         let mut shell = Shell {
             title: title.to_owned(),
             fullscreen,
@@ -355,6 +392,9 @@ mod desktop {
             pointer: None,
             modifiers: ModifiersState::empty(),
             pending,
+            proxy: game_proxy,
+            playing: None,
+            woken_meanwhile: false,
             failed: None,
         };
         events.run_app(&mut shell).map_err(|e| e.to_string())?;
@@ -376,6 +416,12 @@ mod desktop {
         pointer: Option<(f64, f64)>,
         modifiers: ModifiersState,
         pending: Arc<AtomicBool>,
+        /// What a game's console wakes the app with.
+        proxy: winit::event_loop::EventLoopProxy<()>,
+        /// A game that is played in the window, which has it until the game ends.
+        playing: Option<App>,
+        /// Whether the view's work woke the app while a game was played.
+        woken_meanwhile: bool,
         failed: Option<String>,
     }
 
@@ -383,7 +429,55 @@ mod desktop {
         fn flow(&mut self, events: &ActiveEventLoop, flow: Flow) {
             if flow == Flow::Leave {
                 events.exit();
+                return;
             }
+            if let Some(game) = self.view.game() {
+                self.play(game);
+            }
+        }
+
+        /// Plays a game that the view chose, in its window.
+        fn play(&mut self, game: super::Game) {
+            let proxy = std::sync::Mutex::new(self.proxy.clone());
+            let waker = Waker::once(move || {
+                let proxy = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = proxy.send_event(());
+            });
+            let Some(video) = self.video.take() else { return };
+            match open_for(game.core, game.args, waker) {
+                Ok(mut app) => {
+                    app.take_window(video);
+                    self.playing = Some(app);
+                }
+                Err(e) => {
+                    self.video = Some(video);
+                    self.view.ended(Ended::Failed(e));
+                }
+            }
+        }
+
+        /// The game ended: the window is the view's again.
+        fn game_ended(&mut self) {
+            let Some(app) = self.playing.take() else { return };
+            let (video, stopped) = app.give_back();
+            if let Some(video) = video {
+                video.set_title(&self.title);
+                video.set_vsync(true);
+                self.video = Some(video);
+            }
+            // What is held when the game ends is no press: A that quit the game plays nothing.
+            while self.pads.next_event().is_some() {}
+            let mut held = 0;
+            let before = self.pad_held;
+            self.pads.each(|_, pad| held |= pad_held(pad, before));
+            self.pad_held = held;
+            let _ = self.held.update(held, Instant::now());
+            self.keys_held = 0;
+            self.view.ended(stopped.map_or(Ended::Quit, Ended::Failed));
+            if std::mem::take(&mut self.woken_meanwhile) {
+                let _ = self.view.woken();
+            }
+            self.draw(true);
         }
 
         fn draw(&mut self, force: bool) {
@@ -485,6 +579,14 @@ mod desktop {
 
     impl ApplicationHandler for Shell<'_> {
         fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+            if let Some(app) = &mut self.playing {
+                // The game's console and the view's work wake the app the same way.
+                app.woke();
+                if self.pending.swap(false, Ordering::AcqRel) {
+                    self.woken_meanwhile = true;
+                }
+                return;
+            }
             self.pending.store(false, Ordering::Release);
             let flow = self.view.woken();
             self.flow(events, flow);
@@ -508,6 +610,14 @@ mod desktop {
         }
 
         fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+            if let Some(app) = &mut self.playing {
+                // The window's close button ends the game, and then the app.
+                if !app.on_window(event) {
+                    self.game_ended();
+                    events.exit();
+                }
+                return;
+            }
             match event {
                 WindowEvent::CloseRequested => {
                     let flow = self.view.close();
@@ -557,6 +667,16 @@ mod desktop {
         }
 
         fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            if let Some(app) = &mut self.playing {
+                match app.turn() {
+                    Turn::End => self.game_ended(),
+                    Turn::Until(next) => {
+                        events.set_control_flow(ControlFlow::WaitUntil(next));
+                        return;
+                    }
+                    Turn::NoWindow => return,
+                }
+            }
             self.read_pads(events);
             self.draw(false);
             // Gamepads are only read, so they are looked at while there are any.

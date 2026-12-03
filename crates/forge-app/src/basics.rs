@@ -125,6 +125,13 @@ pub fn standard_keys(name: &str) -> Vec<KeyCode> {
     all.filter(|(_, known)| *known == name).map(|(key, _)| *key).collect()
 }
 
+/// Whether the app reads gamepads: not when `FORGE_NO_GAMEPADS` is set, as it is for a test on a
+/// hidden screen (`tools/drive.py`), which must not take presses from the gamepad of the person
+/// at the computer.
+pub fn gamepads_allowed() -> bool {
+    std::env::var_os("FORGE_NO_GAMEPADS").is_none()
+}
+
 /// What is held on a gamepad, for the menu. It is by position, and no mapping changes it.
 /// `before` is what was held.
 pub fn gamepad_nav(pad: &(impl PadRead + ?Sized), before: u8) -> u8 {

@@ -129,6 +129,9 @@ if [ -z "$keystore" ] && [ -f "$HOME/.android/emuforge.keystore" ]; then
     keystore=$HOME/.android/emuforge.keystore
     password=$(cat "$HOME/.android/emuforge.keystore.password")
 fi
+# A password that was stored from a file can end with its newline, which is not part of it.
+password=${password%$'\n'}
+password=${password%$'\r'}
 if [ -n "$keystore" ]; then
     EMUFORGE_PASSWORD=$password "$tools/apksigner" sign --ks "$keystore" --ks-key-alias emuforge \
         --ks-pass env:EMUFORGE_PASSWORD --key-pass env:EMUFORGE_PASSWORD \

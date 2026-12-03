@@ -817,10 +817,16 @@ impl App {
             }
             self.frames += 1;
         }
-        if self.rate.frame(Instant::now())
-            && let Some(video) = &self.video
-        {
-            video.set_title(&basics::window_title(self.emulator.name, &self.name, self.rate.fps));
+        if self.rate.frame(Instant::now()) {
+            // For timing runs where nobody sees the picture (`--log debug`).
+            log::debug!(target: "video", "{} FPS, {} frames", self.rate.fps, self.frames);
+            if let Some(video) = &self.video {
+                video.set_title(&basics::window_title(
+                    self.emulator.name,
+                    &self.name,
+                    self.rate.fps,
+                ));
+            }
         }
         self.update_overlay();
         if let Some(video) = &self.video {

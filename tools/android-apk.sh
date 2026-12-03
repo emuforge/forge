@@ -27,6 +27,9 @@
 # The activity is forge's (tools/android/ForgeActivity.java): NativeActivity, with the system's
 # file picker, which forge-app opens when it is started without a game.
 #
+# **For profiling:** ANDROID_PROFILEABLE=1 lets the shell profile the app (simpleperf's
+# `--app`), as a debuggable build would, without its slower code. Builds to publish leave it out.
+#
 # Install and start it, with a game or without (the run's arguments, as the command line has them):
 #   adb install -r out.apk
 #   adb shell am start -n <app id>/org.emuforge.app.ForgeActivity --esa args '<game>,--log,debug'
@@ -45,6 +48,11 @@ ndk=${ANDROID_NDK_HOME:-$(newest "$sdk/ndk" '*')}
 tools=$(newest "$sdk/build-tools" '*')
 platform=$(newest "$sdk/platforms" 'android-*')
 min_api=30
+profileable=
+if [ "${ANDROID_PROFILEABLE:-0}" = 1 ]; then
+    profileable='
+    <profileable android:shell="true" />'
+fi
 export ANDROID_NDK_HOME=$ndk ANDROID_NDK_ROOT=$ndk CMAKE_GENERATOR=${CMAKE_GENERATOR:-Ninja}
 
 # The app as a shared library: the package's lib, made a cdylib for this build only.
@@ -104,7 +112,7 @@ cat > "$work/AndroidManifest.xml" <<EOF
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <application android:label="$label" android:hasCode="true" android:isGame="true"$icon_attr
       android:appCategory="game" android:extractNativeLibs="false"
-      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">$profileable
     <activity android:name="org.emuforge.app.ForgeActivity" android:exported="true"
         android:screenOrientation="sensorLandscape" android:launchMode="singleTask"
         android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize">

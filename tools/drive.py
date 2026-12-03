@@ -20,7 +20,8 @@ Steps run in order:
     ended            fails unless the app has ended by itself, with status 0
 
 Give the app a data folder of its own and turn its sound off. It reads no gamepad
-(FORGE_NO_GAMEPADS), so the person's own cannot press anything in it. Look at the pictures: that a step ran
+(FORGE_NO_GAMEPADS), so the person's own cannot press anything in it, and plays no sound
+(FORGE_NO_SOUND). Look at the pictures: that a step ran
 does not say that it did what it should.
 """
 import ctypes
@@ -122,6 +123,8 @@ def main():
         env.update(DISPLAY=display, XDG_SESSION_TYPE="x11", LIBGL_ALWAYS_SOFTWARE="1")
         # The person's own gamepad is theirs: a test takes no presses from it.
         env["FORGE_NO_GAMEPADS"] = "1"
+        # Nor does it play on their speakers.
+        env["FORGE_NO_SOUND"] = "1"
         env["__GLX_VENDOR_LIBRARY_NAME"] = "mesa"
         app = subprocess.Popen(command, env=env, stderr=log)
         time.sleep(4)

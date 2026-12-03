@@ -1670,6 +1670,9 @@ fn open_audio(console: &mut dyn Console, settings: &Settings) -> Option<Audio> {
 }
 
 fn open_device(console: &dyn Console, settings: &Settings) -> Option<Audio> {
+    if !crate::basics::sound_allowed() {
+        return None;
+    }
     Audio::open_stereo(console.sound_rate(), settings.0[VOLUME] as u8)
         .map_err(|e| log::warn!(target: "app", "no sound: {e}"))
         .ok()

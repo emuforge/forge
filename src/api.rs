@@ -64,6 +64,13 @@ pub struct Entry {
     /// `-small.webp` at its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<String>,
+    /// Whether its pictures may be shown ([`crate::data::Title::pictures`]): off for what is for
+    /// adults. A front end then shows no picture of it from anywhere, not only none of ours.
+    #[serde(default = "crate::data::yes", skip_serializing_if = "crate::data::is_yes")]
+    pub pictures: bool,
+    /// The day of its newest run. Nothing when it was never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
 }
 
 /// A run, with what its batch says of it.
@@ -102,4 +109,23 @@ pub struct Everything {
     pub summary: Summary,
     /// Its titles.
     pub titles: Vec<Detail>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_says_when_its_pictures_may_not_be_shown_and_its_newest_day() {
+        let old: Entry = serde_json::from_str(
+            r#"{"id": "a", "name": "A", "stage": null, "outcome": null, "broke": false}"#,
+        )
+        .expect("an entry of before");
+        assert!(old.pictures);
+        assert_eq!(old.date, None);
+        assert!(!serde_json::to_string(&old).expect("JSON").contains("pictures"));
+        let adult = Entry { pictures: false, date: Some("2026-11-30".into()), ..old };
+        let text = serde_json::to_string(&adult).expect("JSON");
+        assert!(text.contains(r#""pictures":false"#) && text.contains(r#""date":"2026-11-30""#));
+    }
 }

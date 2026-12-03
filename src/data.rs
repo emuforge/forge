@@ -154,12 +154,12 @@ impl Problem {
 /// The most things that can be known to be wrong with a title.
 const KNOWN: usize = 12;
 
-const fn yes() -> bool {
+pub(crate) const fn yes() -> bool {
     true
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's signature")]
-const fn is_yes(value: &bool) -> bool {
+pub(crate) const fn is_yes(value: &bool) -> bool {
     *value
 }
 

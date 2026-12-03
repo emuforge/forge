@@ -71,7 +71,10 @@ fn run(core: Core, app: AndroidApp) {
     let given = intent_args(&app);
     let parsed = args::parse(given.iter().map(OsString::from));
     let level = match &parsed {
-        Ok(Command::Run(options)) => options.log,
+        Ok(Command::Run(options)) => {
+            options.set_env();
+            options.log
+        }
         _ => log::LevelFilter::Info,
     };
     let Some(mut activity) = Activity::new(app, level) else { return };

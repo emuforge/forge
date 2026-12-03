@@ -51,6 +51,8 @@ usage: {name} GAME [options]
   --frames N          end after N frames
   --screenshot-at N   save a screenshot after N frames
   --screenshot-dir DIR  where screenshots are (default: in the data folder)
+  --env NAME=VALUE    set an environment variable for this run: an emulator's
+                      developer switches, also on Android, which has no shell
   --version, --help
 
 An option's value can also be written as --name=value.
@@ -84,6 +86,22 @@ pub struct Options {
     pub log: LevelFilter,
     /// The console's CPU for this run, by name.
     pub cpu: Option<String>,
+    /// Environment variables to set for this run (`--env NAME=VALUE`), before the core starts.
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl Options {
+    /// Sets [`Options::env`]'s variables. Called once, before the core and its threads start.
+    pub fn set_env(&self) {
+        for (name, value) in &self.env {
+            // SAFETY: called before the emulator starts its threads, and nothing else in the app
+            // reads the environment while this runs.
+            #[expect(unsafe_code, reason = "std::env::set_var is unsafe where threads may run")]
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+    }
 }
 
 /// The version, and the commit in a build that was told it.
@@ -116,6 +134,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         state: None,
         log: LevelFilter::Info,
         cpu: None,
+        env: Vec::new(),
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -153,6 +172,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                 o.cpu = Some(cpu.map_err(|_| "--cpu cannot be read")?);
             }
             "--log" => o.log = number(&name, &value()?).map_err(|_| "there is no such --log")?,
+            "--env" => {
+                let pair = value()?.into_string().map_err(|_| "--env cannot be read")?;
+                match pair.split_once('=') {
+                    Some((name, value)) if !name.is_empty() => {
+                        o.env.push((name.into(), value.into()))
+                    }
+                    _ => return Err("--env needs NAME=VALUE".into()),
+                }
+            }
             "--" => plain = true,
             n if n.starts_with('-') => return Err(format!("there is no option {n}")),
             _ if game.is_some() => return Err("only one game can be given".into()),
@@ -204,5 +232,16 @@ mod tests {
         assert_eq!((o.state.as_deref(), o.log), (Some("3"), LevelFilter::Debug));
         assert_eq!(o.cpu.as_deref(), Some("kvm"));
         assert!(run(&["a", "--log", "loud"]).is_err());
+    }
+
+    #[test]
+    fn env_takes_name_value_pairs() {
+        let Ok(Command::Run(o)) = run(&["a", "--env", "X_ONE=1", "--env=X_TWO=a=b"]) else {
+            panic!()
+        };
+        assert_eq!(o.env, [("X_ONE".into(), "1".into()), ("X_TWO".into(), "a=b".into())]);
+        for bad in ["X", "=1"] {
+            assert!(run(&["a", "--env", bad]).is_err(), "{bad}");
+        }
     }
 }

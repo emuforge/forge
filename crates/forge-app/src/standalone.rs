@@ -1820,6 +1820,7 @@ fn run(emulator: &'static Emulator, opens: Opens) -> ExitCode {
         }
         Ok(Command::Run(options)) => {
             logger::init(options.log);
+            options.set_env();
             start(emulator, opens, options)
         }
         Err(e) => {

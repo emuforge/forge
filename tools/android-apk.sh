@@ -1,0 +1,145 @@
+#!/bin/bash
+# Builds an emulator's Android app: its standalone mode (forge-app) as a NativeActivity, in one
+# APK for arm64. Run it in the emulator's repository:
+#
+#   tools/android-apk.sh <package> <app id> <label> [out.apk]
+#
+#   <package>  the Cargo package of the app (xbemu), whose lib defines `android_main`
+#   <app id>   the Android application id (org.emuforge.xbemu)
+#   <label>    the name under its icon (xbemu)
+#
+# Needs the Android SDK (ANDROID_HOME, or ~/Android/Sdk) with a platform, build-tools and the
+# NDK, the aarch64-linux-android Rust target and cargo-ndk.
+#
+# **Its key:** emuforge's own for apps that are installed by hand, with no store
+# (EMUFORGE_KEYSTORE and EMUFORGE_KEYSTORE_PASSWORD, or ~/.android/emuforge.keystore with its
+# password in ~/.android/emuforge.keystore.password), so that a build from a pre-release and one
+# made here update each other. Without it, the debug key (~/.android/debug.keystore, made if
+# missing): a build to try, which a pre-release's cannot update.
+#
+# The library in the APK has no debug information, and is stored as it is, so that Android runs
+# it from the APK without unpacking it. target/aarch64-linux-android/release keeps it whole, for
+# reading a crash's addresses.
+#
+# Its icon is packaging/android/icon.png on packaging/android/background's colour, which
+# tools/android-icon.sh makes from the logo; without them, Android's default.
+#
+# The activity is forge's (tools/android/ForgeActivity.java): NativeActivity, with the system's
+# file picker, which forge-app opens when it is started without a game.
+#
+# Install and start it, with a game or without (the run's arguments, as the command line has them):
+#   adb install -r out.apk
+#   adb shell am start -n <app id>/org.emuforge.app.ForgeActivity --esa args '<game>,--log,debug'
+# Its data folder and log.txt are in /sdcard/Android/data/<app id>/files.
+set -euo pipefail
+
+package=${1:?package}
+app_id=${2:?app id}
+label=${3:?label}
+out=${4:-target/android/$package.apk}
+
+sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
+# The newest of what is in a folder of the SDK.
+newest() { find "$1" -mindepth 1 -maxdepth 1 -name "$2" | sort -V | tail -1; }
+ndk=${ANDROID_NDK_HOME:-$(newest "$sdk/ndk" '*')}
+tools=$(newest "$sdk/build-tools" '*')
+platform=$(newest "$sdk/platforms" 'android-*')
+min_api=30
+export ANDROID_NDK_HOME=$ndk ANDROID_NDK_ROOT=$ndk CMAKE_GENERATOR=${CMAKE_GENERATOR:-Ninja}
+
+# The app as a shared library: the package's lib, made a cdylib for this build only.
+cargo ndk -t arm64-v8a -P "$min_api" rustc --release -p "$package" --lib --crate-type cdylib
+lib_name=${package//-/_}
+lib=target/aarch64-linux-android/release/lib$lib_name.so
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/lib/arm64-v8a" "$work/classes" "$(dirname "$out")"
+llvm="$ndk"/toolchains/llvm/prebuilt/linux-x86_64/bin
+"$llvm/llvm-strip" --strip-unneeded -o "$work/lib/arm64-v8a/lib$lib_name.so" "$lib"
+# The C++ runtime, when a library needs it.
+if "$ndk"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -d "$lib" | grep -q 'libc++_shared.so'; then
+    cp "$ndk"/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
+        "$work/lib/arm64-v8a/"
+fi
+
+# The activity, in Java: NativeActivity and the file picker.
+forge=$(cd "$(dirname "$0")" && pwd)
+javac -nowarn -Xlint:-options --release 11 -classpath "$platform/android.jar" -d "$work/classes" \
+    "$forge/android/ForgeActivity.java"
+find "$work/classes" -name '*.class' -print0 |
+    xargs -0 "$tools/d8" --release --min-api "$min_api" --lib "$platform/android.jar" --output "$work"
+
+# The icon: an adaptive one, the logo on its plate's colour.
+icon_attr=
+res_args=()
+if [ -f packaging/android/icon.png ] && [ -f packaging/android/background ]; then
+    mkdir -p "$work/res/mipmap-xxxhdpi" "$work/res/mipmap-anydpi-v26" "$work/res/values" "$work/compiled"
+    cp packaging/android/icon.png "$work/res/mipmap-xxxhdpi/icon_foreground.png"
+    cat > "$work/res/values/colors.xml" <<COLORS
+<?xml version="1.0" encoding="utf-8"?>
+<resources><color name="icon_background">$(cat packaging/android/background)</color></resources>
+COLORS
+    cat > "$work/res/mipmap-anydpi-v26/icon.xml" <<ICON
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+  <background android:drawable="@color/icon_background" />
+  <foreground android:drawable="@mipmap/icon_foreground" />
+</adaptive-icon>
+ICON
+    "$tools/aapt2" compile --dir "$work/res" -o "$work/compiled/res.zip"
+    res_args=("$work/compiled/res.zip")
+    icon_attr=' android:icon="@mipmap/icon" android:roundIcon="@mipmap/icon"'
+fi
+
+cat > "$work/AndroidManifest.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="$app_id" android:versionCode="1" android:versionName="0.1.0">
+  <uses-sdk android:minSdkVersion="$min_api" android:targetSdkVersion="${platform##*-}" />
+  <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+  <!-- The gamepads' motors. -->
+  <uses-permission android:name="android.permission.VIBRATE" />
+  <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <application android:label="$label" android:hasCode="true" android:isGame="true"$icon_attr
+      android:appCategory="game" android:extractNativeLibs="false"
+      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+    <activity android:name="org.emuforge.app.ForgeActivity" android:exported="true"
+        android:screenOrientation="sensorLandscape" android:launchMode="singleTask"
+        android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize">
+      <meta-data android:name="android.app.lib_name" android:value="$lib_name" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+EOF
+
+"$tools/aapt2" link -o "$work/base.apk" --manifest "$work/AndroidManifest.xml" -I "$platform/android.jar" \
+    "${res_args[@]}"
+# The libraries stored, not packed: Android maps them from the APK.
+(cd "$work" && zip -qr0 base.apk lib && zip -qr base.apk classes.dex)
+"$tools/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
+keystore=${EMUFORGE_KEYSTORE:-}
+password=${EMUFORGE_KEYSTORE_PASSWORD:-}
+if [ -z "$keystore" ] && [ -f "$HOME/.android/emuforge.keystore" ]; then
+    keystore=$HOME/.android/emuforge.keystore
+    password=$(cat "$HOME/.android/emuforge.keystore.password")
+fi
+if [ -n "$keystore" ]; then
+    EMUFORGE_PASSWORD=$password "$tools/apksigner" sign --ks "$keystore" --ks-key-alias emuforge \
+        --ks-pass env:EMUFORGE_PASSWORD --key-pass env:EMUFORGE_PASSWORD \
+        --out "$out" "$work/aligned.apk"
+else
+    keystore=$HOME/.android/debug.keystore
+    if [ ! -f "$keystore" ]; then
+        keytool -genkeypair -keystore "$keystore" -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+    fi
+    "$tools/apksigner" sign --ks "$keystore" --ks-pass pass:android --key-pass pass:android \
+        --out "$out" "$work/aligned.apk"
+fi
+echo "$out"

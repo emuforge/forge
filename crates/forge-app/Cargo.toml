@@ -23,13 +23,23 @@ log = "0.4.29"
 jpeg-encoder = "0.7"
 winit = "0.30.13"
 glutin = "0.32.3"
-glutin-winit = "0.5.0"
 glow = "0.16"
 gilrs = "0.11.2"
 cpal = "0.18.2"
 sha1 = "0.10"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
+# The desktop's window, through winit. Android's is the activity's own.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+glutin-winit = "0.5.0"
+
 # PipeWire and PulseAudio, without a system library. cpal's own feature for them stays off.
 [target.'cfg(target_os = "linux")'.dependencies]
 forge-pulse = { path = "../forge-pulse" }
+
+# Android: the app runs in a NativeActivity, which it drives itself (`standalone/android.rs`):
+# winit's event loop there gives no gamepad sticks or triggers. MIT OR Apache-2.0, each.
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+ndk = { version = "0.9.0", features = ["rwh_06"] }
+jni = "0.21.1"

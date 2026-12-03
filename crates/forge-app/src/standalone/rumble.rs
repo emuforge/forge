@@ -1,11 +1,13 @@
-//! Rumble on gamepads, with gilrs' force feedback. Each player's gamepad has two effects, one for
-//! its strong (low) motor and one for its weak (high) motor, made when it first rumbles. A
-//! motor's strength changes only when the console's does.
+//! Rumble on gamepads: with gilrs' force feedback, or on Android with the input device's own
+//! vibrators (`android.rs`). A gilrs gamepad has two effects, one for its strong (low) motor and
+//! one for its weak (high) motor, made when it first rumbles. A motor's strength changes only
+//! when the console's does.
 
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
 use gilrs::{GamepadId, Gilrs};
 
 use super::PLAYERS;
+use super::pads::PadId;
 
 /// What has to be done to a gamepad's motor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,12 +39,14 @@ fn strength(value: f32) -> f32 {
 
 #[derive(Default)]
 struct Motor {
-    /// The gamepad and its effects, strong and weak, once it has rumbled.
+    /// The gilrs gamepad and its effects, strong and weak, once it has rumbled.
     effect: Option<(GamepadId, [Effect; 2])>,
+    /// The Android gamepad that rumbles, once it has.
+    android: Option<i32>,
     /// How strong each is now.
     strength: [f32; 2],
     /// A gamepad that cannot rumble, so that it is not tried again.
-    cannot: Option<GamepadId>,
+    cannot: Option<PadId>,
 }
 
 /// The players' gamepads that rumble.
@@ -56,16 +60,19 @@ impl Rumble {
     /// for one that does that already.
     pub fn set(
         &mut self,
-        gilrs: &mut Gilrs,
+        gilrs: Option<&mut Gilrs>,
         player: usize,
-        pad: Option<GamepadId>,
+        pad: Option<PadId>,
         values: [f32; 2],
     ) {
         let motor = &mut self.motors[player];
-        if motor.effect.as_ref().is_some_and(|(id, _)| Some(*id) != pad) {
+        let now = (motor.effect.as_ref().map(|(id, _)| PadId::Gilrs(*id)))
+            .or(motor.android.map(PadId::Android));
+        if now.is_some() && now != pad {
             // It has another gamepad now, or none.
             stop(motor);
             motor.effect = None;
+            motor.android = None;
         }
         let values = values.map(strength);
         let changes = [0, 1].map(|m| change(motor.strength[m], values[m]));
@@ -73,12 +80,29 @@ impl Rumble {
             return;
         }
         let Some(pad) = pad.filter(|pad| motor.cannot != Some(*pad)) else { return };
+        let (pad, gilrs) = match (pad, gilrs) {
+            (PadId::Gilrs(pad), Some(gilrs)) => (pad, gilrs),
+            (PadId::Android(device), _) => {
+                match vibrate(device, values) {
+                    Ok(()) => {
+                        motor.android = Some(device);
+                        motor.strength = values;
+                    }
+                    Err(e) => {
+                        log::info!(target: "app", "player {}'s gamepad cannot rumble: {e}", player + 1);
+                        motor.cannot = Some(PadId::Android(device));
+                    }
+                }
+                return;
+            }
+            (PadId::Gilrs(_), None) => return,
+        };
         if motor.effect.is_none() {
             match effects(gilrs, pad) {
                 Ok(effects) => motor.effect = Some((pad, effects)),
                 Err(e) => {
                     log::info!(target: "app", "player {}'s gamepad cannot rumble: {e}", player + 1);
-                    motor.cannot = Some(pad);
+                    motor.cannot = Some(PadId::Gilrs(pad));
                     return;
                 }
             }
@@ -105,6 +129,12 @@ impl Rumble {
 }
 
 fn stop(motor: &mut Motor) {
+    if let Some(device) = motor.android
+        && motor.strength != [0.0; 2]
+        && let Err(e) = vibrate(device, [0.0; 2])
+    {
+        log::warn!(target: "app", "a gamepad does not stop rumbling: {e}");
+    }
     if let Some((_, effects)) = &motor.effect {
         for (effect, strength) in effects.iter().zip(motor.strength) {
             if strength > 0.0
@@ -115,6 +145,18 @@ fn stop(motor: &mut Motor) {
         }
     }
     motor.strength = [0.0; 2];
+}
+
+/// Lets an Android gamepad's motors, strong and weak, rumble this strongly, until it is told
+/// again: none of them stops it.
+fn vibrate(device: i32, values: [f32; 2]) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return super::android::vibrate(device, values);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (device, values);
+        Err("there is no Android here".into())
+    }
 }
 
 /// Two effects that rumble until they are stopped, as strongly as their gains: the strong

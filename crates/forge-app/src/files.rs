@@ -14,7 +14,8 @@ const LARGEST: u64 = 256 << 20;
 /// game can come with another chip, whose file can be before its own.)
 pub fn read_game(path: &Path, kinds: &[&str]) -> Result<Vec<u8>, String> {
     let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
-    let mut file = File::open(path).map_err(|e| wrong(&e))?;
+    // A file that the player picked on Android is opened as the picker allows.
+    let mut file = forge_disc::opened::open(path).map_err(|e| wrong(&e))?;
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
         return read(&mut file).map_err(|e| wrong(&e));
     }

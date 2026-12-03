@@ -6,6 +6,7 @@
 
 use crate::canvas::{Canvas, Color, TRANSPARENT, text_width};
 use crate::font::{GLYPH_H, GLYPH_W};
+use crate::list::List;
 use crate::{Menu, Page, Row, SLOTS};
 
 /// The grid's width: 40 letters.
@@ -364,6 +365,68 @@ impl Menu {
                 p.text(x + 4, y + 2, &seen(is, CELL_ROOM, if chosen { at } else { 0 }), ink);
             }
         }
+    }
+}
+
+/// Behind a list: it is a page of its own, with nothing under it.
+const LIST_BACK: Color = [0x08, 0x0a, 0x0c, 0xff];
+
+impl List {
+    /// Draws the list over the whole canvas.
+    pub fn render(&self, canvas: &mut Canvas<'_>) {
+        canvas.clear(LIST_BACK);
+        let mut p = Painter::new(canvas);
+        p.page(&fit(&self.title, WHOLE_ROOM), self.hints, FAINT);
+        let first = self.first();
+        let shown = self.rows.iter().enumerate().skip(first).take(MOST_ROWS);
+        for (at, (i, (text, tag))) in shown.enumerate() {
+            let y = self.row_y(at);
+            let chosen = i == self.selected;
+            if chosen {
+                p.rect(PANEL_X + 4, y, PANEL_W - 8, ROW_H, CHOSEN);
+            }
+            let tag = fit(tag, WHOLE_ROOM / 3);
+            let room = WHOLE_ROOM.saturating_sub(tag.chars().count() + 1);
+            p.text(LEFT, y + 1, &fit(text, room), if chosen { CHOSEN_TEXT } else { TEXT });
+            p.text_right(RIGHT, y + 1, &tag, if chosen { CHOSEN_TEXT } else { FAINT });
+        }
+        let count = self.rows.len();
+        if count > MOST_ROWS {
+            let last = first + MOST_ROWS;
+            p.text_right(RIGHT, LEGEND_Y, &format!("{}-{last} of {count}", first + 1), FAINT);
+        }
+        if count == 0 {
+            for (y, line) in (ROWS_Y + 1..).step_by(ROW_H as usize).zip(&self.note) {
+                p.text(LEFT, y, &fit(line, WHOLE_ROOM), FAINT);
+            }
+        } else {
+            p.rect(LEFT, STATUS_Y - 4, RIGHT - LEFT, 1, RULE);
+            for (y, line) in [STATUS_Y, STATUS_Y + 10].into_iter().zip(&self.note) {
+                p.text(LEFT, y, &fit(line, WHOLE_ROOM), FAINT);
+            }
+        }
+    }
+
+    /// Where the row that is shown in this place is, on the grid.
+    pub(crate) fn row_y(&self, at: usize) -> i32 {
+        ROWS_Y + at as i32 * ROW_H
+    }
+
+    /// The row at this point of a canvas of this size that it was drawn on, if there is one.
+    pub fn row_at(&self, width: u32, height: u32, (x, y): (f64, f64)) -> Option<usize> {
+        let (scale, x0, y0) = placement(width, height);
+        let scale = f64::from(scale);
+        let gx = ((x - f64::from(x0)) / scale).floor();
+        let gy = ((y - f64::from(y0)) / scale).floor();
+        if gx < f64::from(PANEL_X) || gx >= f64::from(PANEL_X + PANEL_W) {
+            return None;
+        }
+        let below = gy - f64::from(ROWS_Y);
+        if below < 0.0 || below >= f64::from(MOST_ROWS as i32 * ROW_H) {
+            return None;
+        }
+        let row = self.first() + (below / f64::from(ROW_H)) as usize;
+        (row < self.rows.len()).then_some(row)
     }
 }
 

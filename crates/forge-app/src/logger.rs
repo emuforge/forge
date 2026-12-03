@@ -1,8 +1,9 @@
-//! The `log` backend: one line per record on stderr, with the time since the
-//! program started, the level and the target.
+//! The `log` backend: one line per record on stderr, or in a file where nobody sees stderr
+//! (Android), with the time since the program started, the level and the target.
 
+use std::fs::File;
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -11,6 +12,8 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 /// what a session log is read by; it needs no clock or time zone code.
 struct StderrLogger {
     start: Instant,
+    /// Where the lines go instead of stderr.
+    file: Option<Mutex<File>>,
 }
 
 impl Log for StderrLogger {
@@ -29,7 +32,15 @@ impl Log for StderrLogger {
             record.args(),
         );
         // One write per record, so lines from several threads do not mix.
-        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        match &self.file {
+            Some(file) => {
+                let _ =
+                    file.lock().unwrap_or_else(PoisonError::into_inner).write_all(line.as_bytes());
+            }
+            None => {
+                let _ = std::io::stderr().lock().write_all(line.as_bytes());
+            }
+        }
     }
 
     fn flush(&self) {}
@@ -71,8 +82,18 @@ fn format_line(seconds: f64, level: Level, target: &str, args: &std::fmt::Argume
 
 /// Installs the logger at `level`. Later calls do nothing.
 pub fn init(level: LevelFilter) {
+    install(level, None);
+}
+
+/// Installs the logger at `level`, writing to `file`. Later calls do nothing.
+pub fn init_file(level: LevelFilter, file: File) {
+    install(level, Some(file));
+}
+
+fn install(level: LevelFilter, file: Option<File>) {
     static LOGGER: OnceLock<StderrLogger> = OnceLock::new();
-    let logger = LOGGER.get_or_init(|| StderrLogger { start: Instant::now() });
+    let logger =
+        LOGGER.get_or_init(|| StderrLogger { start: Instant::now(), file: file.map(Mutex::new) });
     if log::set_logger(logger).is_ok() {
         log::set_max_level(level);
     }

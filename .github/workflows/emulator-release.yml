@@ -1,11 +1,16 @@
-# Builds an emulator's Linux packages, starts them on bare systems, and, for a push to its main
-# branch, publishes them as a pre-release that is named by the commit. An emulator's own ci.yml
-# calls this after its checks:
+# Builds an emulator's Linux packages and its Android app, starts the packages on bare systems,
+# and, for a push to its main branch, publishes them as a pre-release that is named by the commit.
+# An emulator's own ci.yml calls this after its checks:
 #
 #   release:
 #     needs: emulator
 #     permissions: { contents: write, id-token: write, attestations: write }
 #     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+#     secrets: inherit
+#
+# The Android app is signed with emuforge's key for apps installed by hand (the organization's
+# EMUFORGE_KEYSTORE_BASE64 and EMUFORGE_KEYSTORE_PASSWORD) only for a push to main; another run
+# signs it with a key of its own, so it installs but does not update a pre-release's.
 #
 # The scripts are forge's release/, the same as on anybody's machine. What they fetch is tried again
 # when it fails (release/retry.sh). Building, checking and publishing are not.
@@ -62,9 +67,36 @@ jobs:
           path: emulator/target/release-linux/dist/*
           if-no-files-found: error
           retention-days: 7
+  android:
+    name: Android / arm64
+    needs: label
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Build the app
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          EMUFORGE_KEYSTORE_BASE64: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_BASE64 || '' }}
+          EMUFORGE_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_PASSWORD || '' }}
+        run: forge/release/build-android.sh emulator "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-android
+          path: emulator/target/release-android/dist/*
+          if-no-files-found: error
+          retention-days: 7
   publish:
     name: Publish the pre-release
-    needs: [label, linux]
+    needs: [label, linux, android]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -77,21 +109,25 @@ jobs:
         id: files
         continue-on-error: true
         with:
-          name: dist-linux
+          pattern: dist-*
           path: dist
+          merge-multiple: true
       - name: Wait to get the files again
         if: steps.files.outcome == 'failure'
         run: sleep 30
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.files.outcome == 'failure'
         with:
-          name: dist-linux
+          pattern: dist-*
           path: dist
+          merge-multiple: true
       - name: Look at what is published
         run: |
           cd dist
-          ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz SHA256SUMS
+          ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz *-arm64-android.apk SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+          # The Linux packages' sums, and the app's.
+          sha256sum -- *-arm64-android.apk >> SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*

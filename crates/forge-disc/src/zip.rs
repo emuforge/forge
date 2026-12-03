@@ -57,7 +57,7 @@ fn wrong(what: impl Into<String>) -> io::Error {
 
 impl Zip {
     fn open(path: &Path) -> io::Result<Self> {
-        let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+        let mut zip = ZipArchive::new(BufReader::new(crate::opened::open(path)?))?;
         let mut entries = Vec::new();
         for i in 0..zip.len() {
             let file = zip.by_index_raw(i)?;
@@ -88,7 +88,7 @@ impl Zip {
         if entry.encrypted {
             return Err(wrong(format!("{} has a password", entry.name)));
         }
-        let file = File::open(&self.path)?;
+        let file = crate::opened::open(&self.path)?;
         match entry.method {
             CompressionMethod::Stored => {
                 let length = entry.packed;

@@ -34,44 +34,68 @@
 //! [`Emulator`] that names it. A value that is kept is kept by its name, so a list that changes
 //! later does not choose another one.
 
+// The keyboard, the mouse and what they do are not read on Android yet (`android.rs`).
+#![cfg_attr(target_os = "android", allow(dead_code))]
+
+#[cfg(target_os = "android")]
+mod android;
 mod args;
 mod controls;
 mod mouse;
+mod pads;
 mod rumble;
 mod settings;
 mod start;
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(not(target_os = "android"))]
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use forge_disc::Disc;
 use forge_menu::{Menu, Navigator, Outcome, Press};
-use gilrs::{Button as PadButton, EventType, GamepadId, Gilrs};
+use gilrs::{Button as PadButton, Gilrs};
+#[cfg(not(target_os = "android"))]
 use winit::application::ApplicationHandler;
+#[cfg(not(target_os = "android"))]
 use winit::event::{ElementState, MouseButton, WindowEvent};
+#[cfg(not(target_os = "android"))]
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+#[cfg(not(target_os = "android"))]
+use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, ModifiersState};
+#[cfg(not(target_os = "android"))]
 use winit::window::WindowId;
 
 use crate::audio::Audio;
 use crate::basics::{self, Action, Clicks, Line, Rate};
 use crate::files::{self, Battery};
+#[cfg(not(target_os = "android"))]
 use crate::logger;
 use crate::overlay::{Change, Overlay};
 use crate::screen::Screen;
 use crate::slots::Slots;
 use crate::video::Video;
-use args::{Command, Games, Options};
+#[cfg(not(target_os = "android"))]
+use args::Command;
+use args::{Games, Options};
 use controls::{CHOOSE, Controls, Source};
 use mouse::Mouse;
+use pads::{Gamepads, PadEvent, PadId};
 use rumble::Rumble;
 use settings::{FULLSCREEN, OWN, QUIT, RESET, SHAPE, SHOW_FPS, Settings, VOLUME, VSYNC};
 use start::{Asked, Now};
 
 pub use crate::audio::SoundFeed;
+#[cfg(target_os = "android")]
+pub use android::{
+    Activity, AndroidApp, Ended, Opened, main as android_main,
+    main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
+};
 pub use controls::{Axis, Button, DEAD_ZONE};
 pub use forge_menu::Values;
 pub use mouse::Pointer;
@@ -172,13 +196,22 @@ impl Waker {
     }
 
     /// One that sends the app's event loop one event until the app has looked.
+    #[cfg(not(target_os = "android"))]
     fn new(proxy: EventLoopProxy<()>) -> (Self, Arc<AtomicBool>) {
+        let proxy = Mutex::new(proxy);
+        Self::once(move || {
+            let proxy = proxy.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = proxy.send_event(());
+        })
+    }
+
+    /// One that calls `send` once until the app has looked.
+    fn once(send: impl Fn() + Send + Sync + 'static) -> (Self, Arc<AtomicBool>) {
         let pending = Arc::new(AtomicBool::new(false));
-        let (sent, proxy) = (pending.clone(), Mutex::new(proxy));
+        let sent = pending.clone();
         let wake = move || {
             if !sent.swap(true, Ordering::AcqRel) {
-                let proxy = proxy.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = proxy.send_event(());
+                send();
             }
         };
         (Self(Arc::new(wake)), pending)
@@ -490,12 +523,25 @@ const STOPPED: u8 = 3;
 /// How the names of discs can end.
 const DISCS: [&str; 2] = ["cue", "chd"];
 
-/// How an emulator's games are opened, besides as files that are read whole.
+/// How an emulator's games are opened. An emulator's library says which (its `OPENS`), so that
+/// a front end with several cores in it can open a game in each the way its own app does.
 #[derive(Clone, Copy)]
-enum Opens {
+pub enum Opens {
+    /// As files that are read whole, by [`Emulator::load`] ([`main`]).
     Files,
+    /// As files or discs ([`main_with_discs`]).
     Discs(LoadDisc),
+    /// By their paths, by the console itself ([`main_with_paths`]).
     Paths(LoadPath),
+}
+
+/// One core as a front end takes it: what it is, and how its games are opened.
+#[derive(Clone, Copy)]
+pub struct Core {
+    /// What the core is.
+    pub emulator: &'static Emulator,
+    /// How its games are opened.
+    pub opens: Opens,
 }
 
 impl Opens {
@@ -532,7 +578,7 @@ impl Game {
                     let kinds = emulator.files.join(" or .");
                     return Err(format!("{} is not a .{kinds} file", path.display()));
                 }
-                std::fs::File::open(path)
+                forge_disc::opened::open(path)
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
                 Ok(Self::Path(path.into(), load))
             }
@@ -647,9 +693,9 @@ struct App {
     keys: Vec<KeyCode>,
     mouse: Mouse,
     modifiers: ModifiersState,
-    gamepads: Option<Gilrs>,
+    gamepads: Gamepads,
     /// Which gamepad each player has.
-    players: [Option<GamepadId>; PLAYERS],
+    players: [Option<PadId>; PLAYERS],
     /// Which players the console was told are plugged in.
     plugged: [bool; PLAYERS],
     /// Whether the console's controllers rumble.
@@ -693,11 +739,11 @@ impl App {
     fn input(&self) -> [Input; PLAYERS] {
         let mut input = [Input::default(); PLAYERS];
         input[0] = self.controls.keyboard(&self.keys);
-        if let Some(gamepads) = &self.gamepads {
-            for (input, id) in input.iter_mut().zip(self.players) {
-                if let Some(pad) = id.and_then(|id| gamepads.connected_gamepad(id)) {
-                    *input = input.with(self.controls.gamepad(&pad));
-                }
+        for (input, id) in input.iter_mut().zip(self.players) {
+            if let Some(pad) =
+                id.and_then(|id| self.gamepads.with(id, |pad| self.controls.gamepad(pad)))
+            {
+                *input = input.with(pad);
             }
         }
         input
@@ -774,11 +820,7 @@ impl App {
         if self.rate.frame(Instant::now())
             && let Some(video) = &self.video
         {
-            video.window.set_title(&basics::window_title(
-                self.emulator.name,
-                &self.name,
-                self.rate.fps,
-            ));
+            video.set_title(&basics::window_title(self.emulator.name, &self.name, self.rate.fps));
         }
         self.update_overlay();
         if let Some(video) = &self.video {
@@ -798,9 +840,12 @@ impl App {
         if !self.rumbles || !self.settings.is_on(settings::rumble(self.emulator.settings)) {
             return;
         }
-        let Some(gamepads) = &mut self.gamepads else { return };
+        if !self.gamepads.any() {
+            return;
+        }
         for (player, id) in self.players.into_iter().enumerate() {
-            self.rumble.set(gamepads, player, id, self.console.motors(player));
+            let motors = self.console.motors(player);
+            self.rumble.set(self.gamepads.gilrs(), player, id, motors);
         }
     }
 
@@ -948,35 +993,34 @@ impl App {
         let listens = self.menu.listens().filter(|&(_, device)| device == 0);
         let mut pressed = None;
         let before = self.players;
-        if let Some(gamepads) = &mut self.gamepads {
-            while let Some(event) = gamepads.next_event() {
-                match event.event {
-                    EventType::ButtonPressed(PadButton::Mode, _) => toggle = !toggle,
-                    EventType::ButtonPressed(button, _) if listens.is_some() => {
-                        pressed = pressed.or(Some(Source::Button(button)));
-                    }
-                    EventType::AxisChanged(axis, value, _)
-                        if listens.is_some() && axis.is_stick() && value.abs() > CHOOSE =>
-                    {
-                        pressed = pressed.or(Some(Source::Stick(axis, value > 0.0)));
-                    }
-                    EventType::Disconnected => {
-                        for player in self.players.iter_mut().filter(|p| **p == Some(event.id)) {
-                            *player = None;
-                        }
-                    }
-                    _ => {}
+        while let Some((id, event)) = self.gamepads.next_event() {
+            match event {
+                PadEvent::Pressed(PadButton::Mode) => toggle = !toggle,
+                PadEvent::Pressed(button) if listens.is_some() => {
+                    pressed = pressed.or(Some(Source::Button(button)));
                 }
-            }
-            for (id, pad) in gamepads.gamepads() {
-                held |= basics::gamepad_nav(&pad, self.nav);
-                if !self.players.contains(&Some(id))
-                    && let Some(free) = self.players.iter_mut().find(|p| p.is_none())
+                PadEvent::Axis(axis, value)
+                    if listens.is_some() && axis.is_stick() && value.abs() > CHOOSE =>
                 {
-                    *free = Some(id);
+                    pressed = pressed.or(Some(Source::Stick(axis, value > 0.0)));
                 }
+                PadEvent::Gone => {
+                    for player in self.players.iter_mut().filter(|p| **p == Some(id)) {
+                        *player = None;
+                    }
+                }
+                _ => {}
             }
         }
+        let (nav, players) = (self.nav, &mut self.players);
+        self.gamepads.each(|id, pad| {
+            held |= basics::gamepad_nav(pad, nav);
+            if !players.contains(&Some(id))
+                && let Some(free) = players.iter_mut().find(|p| p.is_none())
+            {
+                *free = Some(id);
+            }
+        });
         if self.players != before {
             self.plug(false);
         }
@@ -1407,6 +1451,7 @@ impl App {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl ApplicationHandler for App {
     /// A console that runs by itself has a new picture.
     fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
@@ -1485,6 +1530,20 @@ impl ApplicationHandler for App {
         if self.video.is_none() {
             return;
         }
+        if !self.tick() {
+            return events.exit();
+        }
+        events.set_control_flow(ControlFlow::WaitUntil(self.next));
+    }
+}
+
+impl App {
+    /// Runs what is due now, if there is a window, and says whether the app goes on. The next
+    /// turn is due at `next`.
+    fn tick(&mut self) -> bool {
+        if self.video.is_none() {
+            return true;
+        }
         let now = Instant::now();
         let woken = std::mem::take(&mut self.woken);
         if now >= self.next || woken {
@@ -1511,10 +1570,7 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        if self.quit || self.options.frames.is_some_and(|last| self.frames >= last) {
-            return events.exit();
-        }
-        events.set_control_flow(ControlFlow::WaitUntil(self.next));
+        !(self.quit || self.options.frames.is_some_and(|last| self.frames >= last))
     }
 }
 
@@ -1533,14 +1589,14 @@ fn open_device(console: &dyn Console, settings: &Settings) -> Option<Audio> {
 }
 
 /// Turns the console on, with its files, settings and controls. `devices` is whether the sound
-/// device and the gamepads are opened, and `events` is the event loop of the window, if there
-/// is one.
+/// device and the gamepads are opened, and `waker` wakes the app's loop, if there is one, with
+/// whether it was sent and not yet seen.
 fn open(
     emulator: &'static Emulator,
     opens: Opens,
     options: Options,
     devices: bool,
-    events: Option<EventLoopProxy<()>>,
+    waker: Option<(Waker, Arc<AtomicBool>)>,
 ) -> Result<App, String> {
     let data_dir = options.data_dir.clone().or_else(|| files::default_data_dir(emulator.name));
     let data_dir = data_dir.ok_or("there is no home folder: use --data-dir")?;
@@ -1556,10 +1612,7 @@ fn open(
         let (setting, value) = settings::cpu(emulator.settings, cpu)?;
         settings.0[setting] = value;
     }
-    let (waker, pending) = match events {
-        Some(proxy) => Waker::new(proxy),
-        None => (Waker::none(), Arc::default()),
-    };
+    let (waker, pending) = waker.unwrap_or_else(|| (Waker::none(), Arc::default()));
     let start = Start::new(settings.own(emulator.settings), &data_dir, None, waker.clone());
     let mut console = game.turn_on(emulator, &start)?;
     let pace = console.pace();
@@ -1608,11 +1661,11 @@ fn open(
         }
     }
     let audio = if devices { open_audio(&mut *console, &settings) } else { None };
-    let gamepads = if devices {
-        Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok()
-    } else {
-        None
-    };
+    // gilrs has no Android: the app reads its gamepads itself there (`android.rs`).
+    let gilrs = (devices && !cfg!(target_os = "android"))
+        .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
+        .flatten();
+    let gamepads = Gamepads::new(gilrs);
     let stem = || options.game.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let name = console.title().unwrap_or_else(stem);
     let rows = settings::menu(emulator.settings, rumbles);
@@ -1694,9 +1747,10 @@ fn open(
     Ok(app)
 }
 
+#[cfg(not(target_os = "android"))]
 fn start(emulator: &'static Emulator, opens: Opens, options: Options) -> Result<u8, String> {
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
-    let mut app = open(emulator, opens, options, true, Some(events.create_proxy()))?;
+    let mut app = open(emulator, opens, options, true, Some(Waker::new(events.create_proxy())))?;
     let began = Instant::now();
     let result = events.run_app(&mut app);
     app.keep_saves();
@@ -1726,12 +1780,14 @@ fn start(emulator: &'static Emulator, opens: Opens, options: Options) -> Result<
 }
 
 /// Does all that the program does. Its `main` only calls this.
+#[cfg(not(target_os = "android"))]
 pub fn main(emulator: &'static Emulator) -> ExitCode {
     run(emulator, Opens::Files)
 }
 
 /// [`main`] for a console that has discs too. A game can also be a `.cue` file, with the files
 /// that it names beside it, a `.chd` file, or a `.zip` with one of them. `discs` turns the console on with one.
+#[cfg(not(target_os = "android"))]
 pub fn main_with_discs(emulator: &'static Emulator, discs: LoadDisc) -> ExitCode {
     run(emulator, Opens::Discs(discs))
 }
@@ -1739,10 +1795,12 @@ pub fn main_with_discs(emulator: &'static Emulator, discs: LoadDisc) -> ExitCode
 /// [`main`] for a console whose games it opens itself, by their paths: those whose names end as
 /// [`Emulator::files`] says. `open` turns the console on with one, each time; `Emulator::load` is
 /// never called.
+#[cfg(not(target_os = "android"))]
 pub fn main_with_paths(emulator: &'static Emulator, open: LoadPath) -> ExitCode {
     run(emulator, Opens::Paths(open))
 }
 
+#[cfg(not(target_os = "android"))]
 fn run(emulator: &'static Emulator, opens: Opens) -> ExitCode {
     let usage = || args::usage(emulator, opens.games());
     let result = match args::parse(std::env::args_os().skip(1)) {

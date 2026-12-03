@@ -7,6 +7,31 @@ use forge_menu::{Press, SLOTS, nav, stick_nav};
 use gilrs::{Axis, Button, Gamepad};
 use winit::keyboard::{KeyCode, ModifiersState};
 
+/// **What is read of a gamepad**, in gilrs' names, whatever reads it: gilrs, or the app's own
+/// gamepads on Android, which gilrs does not have.
+pub trait PadRead {
+    /// Whether the button is held.
+    fn is_pressed(&self, button: Button) -> bool;
+    /// Where the axis is, from -1 to 1 (up and right are above 0).
+    fn value(&self, axis: Axis) -> f32;
+    /// How far the button is pressed, from 0 to 1.
+    fn pressure(&self, button: Button) -> f32;
+}
+
+impl PadRead for Gamepad<'_> {
+    fn is_pressed(&self, button: Button) -> bool {
+        Gamepad::is_pressed(self, button)
+    }
+
+    fn value(&self, axis: Axis) -> f32 {
+        Gamepad::value(self, axis)
+    }
+
+    fn pressure(&self, button: Button) -> f32 {
+        self.button_data(button).map_or(0.0, gilrs::ev::state::ButtonData::value)
+    }
+}
+
 /// What one of the app's own keys does. They work while the menu is open too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -102,7 +127,7 @@ pub fn standard_keys(name: &str) -> Vec<KeyCode> {
 
 /// What is held on a gamepad, for the menu. It is by position, and no mapping changes it.
 /// `before` is what was held.
-pub fn gamepad_nav(pad: &Gamepad<'_>, before: u8) -> u8 {
+pub fn gamepad_nav(pad: &(impl PadRead + ?Sized), before: u8) -> u8 {
     [
         (nav::UP, Button::DPadUp),
         (nav::DOWN, Button::DPadDown),

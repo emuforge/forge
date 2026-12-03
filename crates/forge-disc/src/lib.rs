@@ -12,6 +12,7 @@
 
 mod chd;
 mod cue;
+pub mod opened;
 mod zip;
 
 #[cfg(test)]
@@ -141,10 +142,13 @@ impl Disc {
         let says = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
         let disc = if extension == "chd" {
-            let file = File::open(path).map_err(|e| says(&e))?;
+            let file = opened::open(path).map_err(|e| says(&e))?;
             Self::from_chd(Box::new(BufReader::new(file)))
         } else if extension == "cue" {
-            let sheet = std::fs::read(path).map_err(|e| says(&e))?;
+            let mut sheet = Vec::new();
+            opened::open(path)
+                .and_then(|mut file| file.read_to_end(&mut sheet))
+                .map_err(|e| says(&e))?;
             let folder = path.parent().unwrap_or(Path::new(""));
             Self::from_cue(&String::from_utf8_lossy(&sheet), |name| {
                 let file = BufReader::new(File::open(folder.join(name))?);

@@ -5,6 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 
+use super::args::Command;
 use super::*;
 
 /// Counts what each thread allocates, so that a test can say that a frame allocates nothing.

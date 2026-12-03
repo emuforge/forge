@@ -8,7 +8,9 @@
 //! one below zero first. Each can be any of a gamepad's buttons or a stick's directions, and keys.
 
 use forge_menu::Control;
-use gilrs::{Axis as PadAxis, Button as PadButton, Gamepad};
+use gilrs::{Axis as PadAxis, Button as PadButton};
+
+use crate::basics::PadRead;
 use winit::keyboard::KeyCode;
 
 use super::{ANALOG, AXES, Input};
@@ -346,7 +348,7 @@ impl Controls {
     }
 
     /// What a gamepad gives.
-    pub fn gamepad(&self, pad: &Gamepad<'_>) -> Input {
+    pub fn gamepad(&self, pad: &(impl PadRead + ?Sized)) -> Input {
         let mut sticks = [0.0; 4];
         for ((stick, axis), read) in sticks.iter_mut().zip(STICK_AXES).zip(self.read) {
             if read {
@@ -355,7 +357,7 @@ impl Controls {
         }
         let mut input = self.held(|b| pad.is_pressed(b), sticks);
         if !self.analog.is_empty() {
-            let value = |b| pad.button_data(b).map_or(0.0, gilrs::ev::state::ButtonData::value);
+            let value = |b| pad.pressure(b);
             self.press(&mut input, value, sticks);
         }
         input

@@ -15,16 +15,28 @@ use std::num::NonZeroU32;
 
 use forge_menu::canvas_size;
 use glow::HasContext;
-use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext};
+use glutin::config::{Config, ConfigTemplateBuilder};
+use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version};
 use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
+#[cfg(not(target_os = "android"))]
 use glutin_winit::DisplayBuilder;
+#[cfg(not(target_os = "android"))]
 use winit::dpi::LogicalSize;
+use winit::dpi::PhysicalSize;
+#[cfg(not(target_os = "android"))]
 use winit::event_loop::ActiveEventLoop;
-use winit::raw_window_handle::HasWindowHandle;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(not(target_os = "android"))]
 use winit::window::{Fullscreen, Window};
+
+/// The window the picture is in: winit's, or on Android the activity's own, which the app
+/// drives without winit (`standalone/android.rs`).
+#[cfg(not(target_os = "android"))]
+type HostWindow = Window;
+#[cfg(target_os = "android")]
+type HostWindow = ndk::native_window::NativeWindow;
 
 #[cfg(unix)]
 use crate::screen::SharedBuffer;
@@ -159,7 +171,7 @@ pub struct Video {
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     /// The window. It is dropped last, as the others use it.
-    pub window: Window,
+    window: HostWindow,
 }
 
 /// Where something of this shape is in a window: in the middle, and as large as it can be.
@@ -199,8 +211,23 @@ fn bytes((width, height): (u32, u32)) -> usize {
     width as usize * height as usize * 4
 }
 
+/// On Android, the activity's window outlives a video: the next one (a game after the list, or
+/// the list after a game) makes its own surface on it. EGL destroys a surface and a context that
+/// are current only when they are no longer current, and until then the window is taken and a
+/// new surface on it fails (EGL_BAD_ALLOC). So they stop being current here, before the fields
+/// are dropped.
+#[cfg(target_os = "android")]
+impl Drop for Video {
+    fn drop(&mut self) {
+        if let Err(e) = self.context.make_not_current_in_place() {
+            log::warn!(target: "video", "cannot let the window go: {e}");
+        }
+    }
+}
+
 impl Video {
     /// Opens a window for pictures of this size.
+    #[cfg(not(target_os = "android"))]
     pub fn new(
         events: &ActiveEventLoop,
         title: &str,
@@ -218,12 +245,50 @@ impl Video {
             })?;
         let window = window.ok_or("no window")?;
         let handle = window.window_handle()?.as_raw();
+        let inner = window.inner_size();
+        Self::in_window(&config, handle, inner, size, window)
+    }
+
+    /// Draws into the activity's window, through EGL and OpenGL ES.
+    #[cfg(target_os = "android")]
+    pub fn on_android(
+        window: ndk::native_window::NativeWindow,
+        size: (u32, u32),
+    ) -> Result<Self, Box<dyn Error>> {
+        use glutin::display::{Display, DisplayApiPreference};
+        use winit::raw_window_handle::{AndroidDisplayHandle, RawDisplayHandle};
+        let handle = window.window_handle()?.as_raw();
+        // SAFETY: Android has one display, and EGL is the system's.
+        let display = unsafe {
+            Display::new(
+                RawDisplayHandle::Android(AndroidDisplayHandle::new()),
+                DisplayApiPreference::Egl,
+            )?
+        };
+        let template = ConfigTemplateBuilder::new().compatible_with_native_window(handle).build();
+        // SAFETY: the template's window is alive: it is `window`.
+        let config = unsafe { display.find_configs(template)? }
+            .next()
+            .ok_or("EGL has no configuration for the window")?;
+        let inner = PhysicalSize::new(window.width() as u32, window.height() as u32);
+        Self::in_window(&config, handle, inner, size, window)
+    }
+
+    /// Makes the context and the surface in `window`, which `handle` is the handle of.
+    fn in_window(
+        config: &Config,
+        handle: RawWindowHandle,
+        inner: PhysicalSize<u32>,
+        size: (u32, u32),
+        window: HostWindow,
+    ) -> Result<Self, Box<dyn Error>> {
         let display = config.display();
         let desktop = ContextAttributesBuilder::new().build(Some(handle));
-        let embedded = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::Gles(None))
-            .build(Some(handle));
-        let inner = window.inner_size();
+        let embedded = |version| {
+            ContextAttributesBuilder::new()
+                .with_context_api(ContextApi::Gles(version))
+                .build(Some(handle))
+        };
         let attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(
             handle,
             at_least_one(inner.width),
@@ -232,10 +297,12 @@ impl Video {
         // SAFETY: the handle is this window's, which is dropped after the surface and the
         // context: fields are dropped in the order they are declared.
         let (context, surface) = unsafe {
+            // OpenGL, or else OpenGL ES: 3.2 has texture buffers, for shared pictures.
             let context = display
-                .create_context(&config, &desktop)
-                .or_else(|_| display.create_context(&config, &embedded))?;
-            (context, display.create_window_surface(&config, &attributes)?)
+                .create_context(config, &desktop)
+                .or_else(|_| display.create_context(config, &embedded(Some(Version::new(3, 2)))))
+                .or_else(|_| display.create_context(config, &embedded(None)))?;
+            (context, display.create_window_surface(config, &attributes)?)
         };
         let context = context.make_current(&surface)?;
         // SAFETY: the context is current on this thread, and stays so. What is made here is only
@@ -318,12 +385,35 @@ impl Video {
 
     /// Whether the window fills its screen.
     pub fn is_fullscreen(&self) -> bool {
-        self.window.fullscreen().is_some()
+        #[cfg(not(target_os = "android"))]
+        return self.window.fullscreen().is_some();
+        // An activity has all of the screen.
+        #[cfg(target_os = "android")]
+        true
     }
 
     /// Makes the window fill its screen, or not. The pointer stays, for a double click.
     pub fn set_fullscreen(&self, full: bool) {
+        #[cfg(not(target_os = "android"))]
         self.window.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
+        #[cfg(target_os = "android")]
+        let _ = full;
+    }
+
+    /// Sets the window's title. An activity has none.
+    pub fn set_title(&self, title: &str) {
+        #[cfg(not(target_os = "android"))]
+        self.window.set_title(title);
+        #[cfg(target_os = "android")]
+        let _ = title;
+    }
+
+    /// The window's size in pixels.
+    fn window_size(&self) -> PhysicalSize<u32> {
+        #[cfg(not(target_os = "android"))]
+        return self.window.inner_size();
+        #[cfg(target_os = "android")]
+        PhysicalSize::new(self.window.width() as u32, self.window.height() as u32)
     }
 
     /// Sets whether showing a picture waits for the screen. Without it, the game alone keeps the
@@ -349,18 +439,26 @@ impl Video {
     /// Which dot of the picture is at this point of the window, for light guns and others that
     /// point. It can be outside of the picture.
     pub fn dot_at(&self, point: (f64, f64)) -> (i32, i32) {
-        let window = self.window.inner_size();
+        let window = self.window_size();
         dot_at(place(window.width, window.height, self.shape), self.size, point)
     }
 
     /// How large the image over the picture has to be now.
     pub fn overlay_size(&self) -> (u32, u32) {
-        let window = self.window.inner_size();
+        let window = self.window_size();
         if window.width == 0 || window.height == 0 {
             return canvas_size(0, 0);
         }
         let [_, _, w, h] = place_overlay(window.width, window.height, self.shape);
         canvas_size(w.unsigned_abs(), h.unsigned_abs())
+    }
+
+    /// Which dot of the image over the picture ([`Video::overlay_size`]) is at this point of
+    /// the window, for a tap on a menu or a list. It can be outside of the image.
+    pub fn overlay_dot_at(&self, point: (f64, f64)) -> (i32, i32) {
+        let window = self.window_size();
+        let place = place_overlay(window.width, window.height, self.shape);
+        dot_at(place, self.overlay_size(), point)
     }
 
     /// Shows this image over the picture from now on, or none. It has four bytes for each dot.
@@ -584,6 +682,7 @@ impl Video {
         if !self.draw() {
             return;
         }
+        #[cfg(not(target_os = "android"))]
         self.window.pre_present_notify();
         if let Err(e) = self.surface.swap_buffers(&self.context) {
             log::error!(target: "video", "cannot show the picture: {e}");
@@ -596,7 +695,7 @@ impl Video {
         if !self.draw() {
             return None;
         }
-        let window = self.window.inner_size();
+        let window = self.window_size();
         let place = if self.overlay_is_on { place_overlay } else { place };
         let [x, y, w, h] = place(window.width, window.height, self.shape);
         let (width, height) = (w.unsigned_abs(), h.unsigned_abs());
@@ -664,7 +763,7 @@ impl Video {
 
     /// Draws all of the window, unless it has no size now.
     fn draw(&self) -> bool {
-        let window = self.window.inner_size();
+        let window = self.window_size();
         if window.width == 0 || window.height == 0 {
             return false;
         }

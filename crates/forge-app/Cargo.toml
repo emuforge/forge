@@ -21,6 +21,8 @@ forge-state = { path = "../forge-state" }
 jiff = "0.2"
 log = "0.4.29"
 jpeg-encoder = "0.7"
+# MIT OR Apache-2.0: the app's icon (desktop.rs).
+png = "0.18"
 winit = "0.30.13"
 glutin = "0.32.3"
 glow = "0.16"

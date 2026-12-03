@@ -8,6 +8,7 @@
 pub mod audio;
 pub mod basics;
 pub mod clock;
+pub mod desktop;
 pub mod files;
 pub mod logger;
 pub mod overlay;

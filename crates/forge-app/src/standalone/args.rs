@@ -53,6 +53,8 @@ usage: {name} GAME [options]
   --screenshot-dir DIR  where screenshots are (default: in the data folder)
   --env NAME=VALUE    set an environment variable for this run: an emulator's
                       developer switches, also on Android, which has no shell
+  --install-desktop   add the app to the desktop's menu, with its icon, for windows
+                      to show it (in ~/.local/share)
   --version, --help
 
 An option's value can also be written as --name=value.
@@ -119,6 +121,8 @@ pub enum Command {
     Run(Options),
     Help,
     Version,
+    /// Installs the app's desktop entry and icon (`desktop::install`).
+    InstallDesktop,
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
@@ -147,11 +151,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         let mut value =
             || inside.take().or_else(|| args.next()).ok_or(format!("{name} needs a value"));
         match name.as_str() {
-            "--fullscreen" | "--" | "-h" | "--help" | "-V" | "--version" if had_value => {
+            "--fullscreen" | "--" | "-h" | "--help" | "-V" | "--version" | "--install-desktop"
+                if had_value =>
+            {
                 return Err(format!("{name} has no value"));
             }
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
+            "--install-desktop" => return Ok(Command::InstallDesktop),
             "--fullscreen" => o.fullscreen = true,
             "--data-dir" => o.data_dir = Some(value()?.into()),
             "--volume" => {

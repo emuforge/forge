@@ -234,10 +234,24 @@ impl Video {
         size: (u32, u32),
         fullscreen: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(960, 720))
             .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+        // The desktop knows the window by the app's id, and X11 and Windows show its icon.
+        if let Some(app) = crate::desktop::app() {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                use winit::platform::wayland::WindowAttributesExtWayland;
+                use winit::platform::x11::WindowAttributesExtX11;
+                attributes = WindowAttributesExtWayland::with_name(attributes, app.id, app.id);
+                attributes = WindowAttributesExtX11::with_name(attributes, app.id, app.id);
+            }
+            let icon = crate::desktop::icon_rgba()
+                .and_then(|(rgba, (w, h))| winit::window::Icon::from_rgba(rgba, w, h).ok());
+            attributes = attributes.with_window_icon(icon);
+            let _ = app;
+        }
         let (window, config) = DisplayBuilder::new()
             .with_window_attributes(Some(attributes))
             .build(events, ConfigTemplateBuilder::new(), |mut all| {

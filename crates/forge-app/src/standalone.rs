@@ -1825,6 +1825,8 @@ fn run_with(
     opens: Opens,
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> ExitCode {
+    // An app that did not say what it is has its emulator's name, and no icon.
+    crate::desktop::set(crate::desktop::App { id: emulator.name, icon: None, entry: None });
     let usage = || args::usage(emulator, opens.games());
     let result = match args::parse(args) {
         Ok(Command::Help) => {
@@ -1834,6 +1836,20 @@ fn run_with(
         Ok(Command::Version) => {
             println!("{}", args::version(emulator));
             return ExitCode::SUCCESS;
+        }
+        Ok(Command::InstallDesktop) => {
+            return match crate::desktop::install() {
+                Ok(written) => {
+                    for path in written {
+                        println!("{}", path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", emulator.name);
+                    ExitCode::FAILURE
+                }
+            };
         }
         Ok(Command::Run(options)) => {
             logger::init(options.log);

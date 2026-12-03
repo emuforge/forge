@@ -66,6 +66,7 @@ cargo test --workspace --locked
 | [`forge-menu`](crates/forge-menu) | the menu overlay, which is xbemu's dot for dot (`tools/menu-parity.sh`): settings, savestates, button mapping, reset and quit, and a line for messages and the frame rate. Its rows are data, and it has no clock, window or files. No text is drawn outside its place: what does not fit is cut, with `..`, and the chosen row's text scrolls sideways, as the app tells the menu how much time passed. It also has a `List` to pick from, in the same look, for a front end's games. `cargo run -p forge-menu --example pages -- FOLDER` draws its pages |
 | [`forge-jit-memory`](crates/forge-jit-memory) | memory for a recompiler's code: written at one address and run at another (a memfd mapped twice on Linux and Android, `MAP_JIT` on macOS), with the caches synced over new code. xbemu's and n64emu's recompilers use it |
 | [`forge-sweep`](crates/forge-sweep) | the whole lab of a stepped console: `sweep`, `summary` and `pack`, as the harness calls them, `vouch`, which notes what somebody saw, and `identify`, which helps to make the list of games. An emulator gives it that list, what identifies a game, and its core, with its savestates: from one state, it measures whether different buttons change the picture. A file that cannot be read says nothing about its game: it is left out, and has no result. A file or folder whose name has `[BIOS]` or `(Enhancement Chip)` is never opened. nesemu's lab has the same in it, and does not use this yet |
+| [`forge-libretro`](crates/forge-libretro) | libretro both ways, one adapter for every core ([libretro, an adapter](https://github.com/emuforge/harness/blob/main/guides/frontends.md#libretro-an-adapter)). **A core of ours as a libretro core:** an emulator's `apps/<name>-libretro` crate is one line, `forge_libretro::export!(CORE)`, and its library has libretro's functions over the core's `Console`: its picture as `XRGB8888`, turned where it is and lent, "the same as before" as a duplicate, its sound in batches, the RetroPad by position onto the standard pad and the core's default mapping, its settings as core options, its states, and its saves as the app keeps them, in the front end's save folder. `<emulator> --install-libretro DIR` (forge-app's `libretro`) puts the library and its `.info` there. **A libretro core played as one of ours** (`host`): a front end finds `*_libretro` libraries and their `.info`, and each is a `Core` that forge-app plays like ours (`Opens::Loaded`), on the CPU. `forge-libretro-check LIBRARY GAME` plays any libretro core without a window and checks its frames, a state, and loading it again, twice. libretro's types are from `libretro.h` (MIT, The RetroArch team), whose notice is in `src/sys.rs` |
 | [`forge-bench`](crates/forge-bench) | compares a port with its base on a person's own games: memory after each frame, pictures, sound and speed. The harness has the [playbook](https://github.com/emuforge/harness/blob/main/guides/playbooks/compare-with-base.md) |
 | [`forge-docs`](crates/forge-docs) | an emulator's documentation, from the Markdown in its `docs`: the overview on its first page, the pages (`architecture.md` and `hw` have to be there), the contents and what a search looks in. The site makes its pages with it, and `forge-docs check REPOSITORY` checks them in the emulator's own checks. `cargo install --locked --git https://github.com/emuforge/forge forge-docs` installs it |
 | [`release/`](release) | Linux packages (an AppImage and a tarball, for glibc 2.28 and newer): `build-linux.sh` builds them in a container, and `check-linux.sh` starts them on bare systems. `build-android.sh` builds the Android app (arm64), with the SDK's parts at the versions it names, signed with emuforge's key for apps installed by hand. CI runs the same scripts. What they fetch is tried again when it fails ([`retry.sh`](release/retry.sh)), and nothing else is |
@@ -123,7 +124,7 @@ The repositories' own short workflows call them.
   9 KB for an Xbox picture. Results never need pictures, and do not wait for
   them. The packs in releases stay, so the pictures can be made again.
 - No game data, savestates or logs, anywhere.
-- `unsafe` is used only in `forge-bench`'s `retro.rs`, for libretro's C interface,
+- `unsafe` is used only in `forge-bench`'s `retro.rs` and in `forge-libretro`, for libretro's C interface,
   in `forge-app`'s `video.rs`, for OpenGL, and in a test of `forge-app` that counts what a frame
   allocates.
 
@@ -137,7 +138,9 @@ no "Incompatible With Secondary Licenses" notice.
 **No code in forge is known to be ported from another emulator,** and nothing under the GPL or LGPL can be put here.
 Some of it was first written for xbemu, nesemu or mdemu, as their own code and not from the projects that they
 are ported from: the encoding of savestates, the menu, and the app. The menu's font is in the public
-domain (`crates/forge-menu/src/font.rs`). Crates that forge uses keep their own licenses.
+domain (`crates/forge-menu/src/font.rs`). `forge-libretro` has libretro's types and numbers, written from
+`libretro.h`, which is MIT (The RetroArch team): its notice is kept in `crates/forge-libretro/src/sys.rs`.
+Crates that forge uses keep their own licenses.
 
 Before code moves here from an emulator, find out where each part is from. What was ported stays with its
 emulator.

@@ -1,0 +1,28 @@
+[package]
+name = "forge-libretro"
+description = "libretro for emuforge's cores, both ways: a core of ours as a libretro core, and a libretro core played as one of ours."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+forge-app = { path = "../forge-app" }
+forge-disc = { path = "../forge-disc" }
+log = "0.4.29"
+# The standard pad's buttons and axes, as forge-app reads a gamepad (MIT OR Apache-2.0).
+gilrs = "0.11.2"
+# ISC: opens a libretro core's library (the host).
+libloading = "0.8"
+# MIT OR Apache-2.0: the check's picture (forge-libretro-check).
+png = "0.18"

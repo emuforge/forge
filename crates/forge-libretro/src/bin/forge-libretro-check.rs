@@ -1,0 +1,219 @@
+//! **Plays a libretro core without a window, through forge's host, and checks it:** what it
+//! says it is, that its frames come, that a state goes back to where it was, and that it is
+//! the same after it is unloaded and loaded again, twice. Any libretro core can be checked, and
+//! a core of ours through its libretro library is checked in its libretro mode.
+//!
+//! ```text
+//! forge-libretro-check LIBRARY GAME [--frames N] [--press BUTTON@FIRST-LAST]... [--picture FILE.png] [--data-dir DIR]
+//! ```
+//!
+//! `BUTTON` is one of the RetroPad's: b, y, select, start, up, down, left, right, a, x, l, r,
+//! l2, r2, l3, r3. The status is 0 when every check passed, 1 when one failed, and 2 when the
+//! command line is wrong. A game file is only read.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use forge_app::screen::Screen;
+use forge_app::standalone::{Console, Input, Opens, PLAYERS, Start};
+use forge_libretro::host::Found;
+
+const USAGE: &str = "usage: forge-libretro-check LIBRARY GAME [--frames N] [--press BUTTON@FIRST-LAST]... [--picture FILE.png] [--data-dir DIR]";
+
+const BUTTONS: [&str; 16] = [
+    "b", "y", "select", "start", "up", "down", "left", "right", "a", "x", "l", "r", "l2", "r2",
+    "l3", "r3",
+];
+
+struct Press {
+    button: usize,
+    frames: std::ops::RangeInclusive<u64>,
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mut plain, mut frames, mut presses, mut picture, mut data) =
+        (Vec::new(), 600, Vec::new(), None, None);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        let parsed: Result<(), String> = (|| {
+            match arg.as_str() {
+                "--frames" => frames = value()?.parse().map_err(|_| "--frames needs a number")?,
+                "--press" => presses.push(press(&value()?)?),
+                "--picture" => picture = Some(PathBuf::from(value()?)),
+                "--data-dir" => data = Some(PathBuf::from(value()?)),
+                "-h" | "--help" => return Err(String::new()),
+                _ if arg.starts_with('-') => return Err(format!("there is no option {arg}")),
+                _ => plain.push(PathBuf::from(&arg)),
+            }
+            Ok(())
+        })();
+        if let Err(why) = parsed {
+            eprintln!("{why}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    }
+    let [library, game] = <[PathBuf; 2]>::try_from(plain).unwrap_or_default();
+    if library.as_os_str().is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let data = data.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("forge-libretro-check-{}", std::process::id()))
+    });
+    match check(&library, &game, frames, &presses, picture.as_deref(), &data) {
+        Ok(()) => {
+            println!("all checks passed");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            println!("FAILED: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn press(text: &str) -> Result<Press, String> {
+    let wrong = || format!("--press {text}: BUTTON@FIRST-LAST, such as start@100-105");
+    let (name, range) = text.split_once('@').ok_or_else(wrong)?;
+    let button = BUTTONS.iter().position(|b| *b == name).ok_or_else(wrong)?;
+    let (first, last) = range.split_once('-').unwrap_or((range, range));
+    let number = |n: &str| n.parse::<u64>().map_err(|_| wrong());
+    Ok(Press { button, frames: number(first)?..=number(last)? })
+}
+
+/// What a frame showed: its picture's size and a hash of it, and a hash of its sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    size: (u32, u32),
+    picture: u64,
+    sound: u64,
+}
+
+struct Run {
+    console: Box<dyn Console>,
+    memory: Vec<u8>,
+    scratch: Vec<u8>,
+    frame: u64,
+}
+
+impl Run {
+    fn frame(&mut self, presses: &[Press]) -> Result<Shown, String> {
+        let mut input = [Input::default(); PLAYERS];
+        for press in presses.iter().filter(|p| p.frames.contains(&self.frame)) {
+            input[0].buttons |= 1 << press.button;
+        }
+        self.console.step(&input)?;
+        self.frame += 1;
+        let mut screen = Screen::in_memory(&mut self.memory, &mut self.scratch);
+        self.console.present(&mut screen)?;
+        let size = screen.pixels_put().unwrap_or((0, 0));
+        Ok(Shown { size, picture: hash(&self.memory), sound: hash(self.console.sound()) })
+    }
+}
+
+fn hash(data: &(impl Hash + ?Sized)) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn check(
+    library: &Path,
+    game: &Path,
+    frames: u64,
+    presses: &[Press],
+    picture: Option<&Path>,
+    data: &Path,
+) -> Result<(), String> {
+    let found: &'static Found = Box::leak(Box::new(Found::new(library.to_owned())));
+    let core = found.core()?;
+    let emulator = core.emulator;
+    println!(
+        "core: {} {} ({})",
+        emulator.name,
+        emulator.version,
+        found.info.display_name().unwrap_or("no .info")
+    );
+    println!("files: {}", emulator.files.join(" "));
+    for setting in emulator.settings {
+        println!("setting: {} ({})", setting.name, setting.label);
+    }
+    let Opens::Loaded(loader) = core.opens else { return Err("not a loaded core".into()) };
+    let defaults: Vec<i32> = emulator.settings.iter().map(|s| s.default).collect();
+    let open = || -> Result<Run, String> {
+        let start = Start::in_folder(&defaults, data);
+        let console = loader.load(game, &start)?;
+        Ok(Run { console, memory: Vec::new(), scratch: Vec::new(), frame: 0 })
+    };
+
+    // The first run, with a state in the middle.
+    let mut run = open()?;
+    println!(
+        "rates: {} frames and {} samples a second",
+        run.console.frame_rate(),
+        run.console.sound_rate()
+    );
+    let middle = frames / 2;
+    let mut first = Vec::new();
+    let mut state = None;
+    let mut new_pictures = 0;
+    for frame in 0..frames {
+        if frame == middle {
+            state = Some(run.console.save()?);
+        }
+        let shown = run.frame(presses)?;
+        new_pictures += u64::from(shown.size != (0, 0));
+        first.push(shown);
+    }
+    let last = *first.last().ok_or("no frame was run")?;
+    println!(
+        "frames: {frames}, with a new picture in {new_pictures}; the last is {}x{}",
+        last.size.0, last.size.1
+    );
+    if new_pictures == 0 {
+        return Err("the core gave no picture".into());
+    }
+    if let Some(path) = picture {
+        write_png(path, &run.memory, last.size)?;
+        println!("picture: {}", path.display());
+    }
+
+    // The state goes back, and the frames after it are the same.
+    let state = state.ok_or("no state")?;
+    println!("state: {} bytes", state.len());
+    run.console.load_state(&state)?;
+    run.frame = middle;
+    let again: Result<Vec<Shown>, String> = (middle..frames).map(|_| run.frame(presses)).collect();
+    let same_after_state = again? == first[middle as usize..];
+    println!("after the state, the same frames: {same_after_state}");
+    drop(run);
+
+    // Unloaded and loaded again, twice: the same frames from the start.
+    let mut same_again = true;
+    for time in 1..=2 {
+        let mut run = open()?;
+        let shown: Result<Vec<Shown>, String> = (0..frames).map(|_| run.frame(presses)).collect();
+        let same = shown? == first;
+        println!("loaded again ({time}), the same frames: {same}");
+        same_again &= same;
+    }
+    match (same_after_state, same_again) {
+        (true, true) => Ok(()),
+        (false, _) => Err("the frames after loading the state differ".into()),
+        (_, false) => Err("the frames after loading the core again differ".into()),
+    }
+}
+
+fn write_png(path: &Path, rgba: &[u8], (width, height): (u32, u32)) -> Result<(), String> {
+    let wrong = |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", path.display());
+    let file = std::fs::File::create(path).map_err(|e| wrong(&e))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| wrong(&e))?;
+    let bytes = width as usize * height as usize * 4;
+    writer.write_image_data(&rgba[..bytes.min(rgba.len())]).map_err(|e| wrong(&e))
+}

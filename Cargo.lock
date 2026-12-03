@@ -694,6 +694,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-libretro"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "forge-disc",
+ "gilrs",
+ "libloading",
+ "log",
+ "png",
+]
+
+[[package]]
 name = "forge-menu"
 version = "0.1.0"
 

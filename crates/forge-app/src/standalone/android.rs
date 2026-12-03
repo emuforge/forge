@@ -38,11 +38,13 @@ use super::pads::Gamepads;
 use super::settings::{SHAPE, VSYNC};
 use super::{App, Core, Emulator, LoadDisc, LoadPath, Opens, Waker, open};
 use crate::shell::{
-    Ended as ShellEnded, Flow, Held, PAD_TURN, Point, Touch, Touched, View,
+    Ended as ShellEnded, Flow, Held, PAD_TURN, PickedFolder, Point, Touch, Touched, View,
     pad_held as pad_held_bits,
 };
 use crate::video::Video;
 use crate::{basics, logger};
+
+pub mod documents;
 
 /// The bits of an input source that say it is a gamepad, and a joystick (Android's
 /// `SOURCE_GAMEPAD` and `SOURCE_JOYSTICK`).
@@ -160,6 +162,10 @@ impl Activity {
         if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
             let _ = VM.set(vm);
         }
+        // SAFETY: the reference is the activity's own global one, which lives as long as `app`.
+        documents::set_activity(&unsafe {
+            jni::objects::JObject::from_raw(app.activity_as_ptr().cast())
+        });
         let home = app.external_data_path()?;
         let _ = std::fs::create_dir_all(&home);
         if let Ok(log) = File::create(home.join("log.txt")) {
@@ -326,6 +332,68 @@ impl Activity {
         let activity = self.app.clone();
         forge_disc::opened::provide(&path, std::sync::Arc::new(move || reopen(&activity)));
         Some(Opened { path })
+    }
+
+    /// **Asks for a folder with the system's folder picker**, and gives it, or `None` when none
+    /// was picked or the activity is going away. The app keeps the picker's grant, read only, when
+    /// it starts again ([`documents`] reads the folder, and [`documents::release`] gives the
+    /// grant back).
+    pub fn pick_folder(&mut self) -> Option<PickedFolder> {
+        let tree = self.ask_java("pickFolder", "takePickedFolder")?;
+        let name = documents::name(&tree).unwrap_or_else(|| tree.clone());
+        Some(PickedFolder { tree, name })
+    }
+
+    /// Calls `start` of the activity, which opens a picker of the system's, and then `take`
+    /// until it answers: the answer, or `None` for none.
+    fn ask_java(&mut self, start: &str, take: &str) -> Option<String> {
+        use jni::objects::{JObject, JString};
+        let app = self.app.clone();
+        let vm = VM.get()?;
+        let call = |method: &str, signature: &str| -> Option<Option<String>> {
+            let mut env = vm.attach_current_thread().ok()?;
+            // SAFETY: the reference is the activity's own global one, which lives as long as
+            // `app`.
+            let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+            let value = env.call_method(&activity, method, signature, &[]);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return None;
+            }
+            let value = value.ok()?;
+            if signature.ends_with('V') {
+                return Some(None);
+            }
+            let object = value.l().ok()?;
+            if object.is_null() {
+                return Some(None);
+            }
+            let text: String = env.get_string(&JString::from(object)).ok()?.into();
+            Some(Some(text))
+        };
+        if call(start, "()V").is_none() {
+            log::error!(target: "app", "this activity has no {start}");
+            return None;
+        }
+        loop {
+            app.poll_events(Some(PICKER_TURN), |event| {
+                if let PollEvent::Main(MainEvent::Destroy) = event {
+                    self.destroyed = true;
+                }
+            });
+            if self.destroyed {
+                return None;
+            }
+            // Input that comes while the picker is open is not the app's.
+            if let Ok(mut events) = app.input_events_iter() {
+                while events.next(|_| InputStatus::Unhandled) {}
+            }
+            match call(take, "()Ljava/lang/String;")? {
+                Some(answer) if answer.is_empty() => return None,
+                Some(answer) => return Some(answer),
+                None => continue,
+            }
+        }
     }
 
     /// **Shows a list until a row is picked** with a gamepad (the menu's buttons) or a tap, and
@@ -531,6 +599,18 @@ impl Activity {
             }
             if flows.contains(&Flow::Leave) {
                 return true;
+            }
+            // An activity has all of the screen.
+            let _ = view.fullscreen();
+            if view.pick_folder() {
+                let picked = self.pick_folder();
+                if self.destroyed {
+                    return false;
+                }
+                view.picked_folder(picked);
+                // The window was the picker's meanwhile.
+                came(&mut video);
+                drawn = (0, 0);
             }
             if let Some(game) = view.game() {
                 // The window has one drawer at a time: the game's, and then the view's again.

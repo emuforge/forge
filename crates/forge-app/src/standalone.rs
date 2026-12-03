@@ -93,7 +93,7 @@ use start::{Asked, Now};
 pub use crate::audio::SoundFeed;
 #[cfg(target_os = "android")]
 pub use android::{
-    Activity, AndroidApp, Ended, Opened, main as android_main,
+    Activity, AndroidApp, Ended, Opened, documents, main as android_main,
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
 };
 pub use controls::{Axis, Button, DEAD_ZONE};

@@ -139,6 +139,16 @@ pub enum Ended {
     Failed(String),
 }
 
+/// A folder that Android's folder picker gave: the app may read it, and the folders in it,
+/// through the picker's grant (`standalone::documents`), and still can after it starts again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedFolder {
+    /// The tree's address (`content://...`), which the grant is for.
+    pub tree: String,
+    /// Its name, as the system shows it.
+    pub name: String,
+}
+
 /// Whether a view goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -221,6 +231,31 @@ pub trait View {
     /// The game that it chose ended, and the view is shown again.
     fn ended(&mut self, ended: Ended) {
         let _ = ended;
+    }
+
+    /// **Whether the window should be in fullscreen now,** or back in a window: a setting of the
+    /// view's. It is asked after everything that the view is told; `None` leaves it as it is.
+    /// Only the desktop has a window that can be either.
+    fn fullscreen(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// The player put the window in fullscreen, or back (F11, Alt with Enter, or in a game), so
+    /// that the view can keep it.
+    fn fullscreen_changed(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// **Whether it wants the system's folder picker now,** on Android. It is asked after
+    /// everything that the view is told, and [`View::picked_folder`] has the answer. Elsewhere
+    /// the answer is `None` at once: a view there has a browser of its own.
+    fn pick_folder(&mut self) -> bool {
+        false
+    }
+
+    /// What the folder picker gave, or `None` when nothing was picked.
+    fn picked_folder(&mut self, folder: Option<PickedFolder>) {
+        let _ = folder;
     }
 }
 
@@ -431,6 +466,17 @@ mod desktop {
                 events.exit();
                 return;
             }
+            if let Some(on) = self.view.fullscreen()
+                && let Some(video) = &self.video
+                && on != video.is_fullscreen()
+            {
+                self.fullscreen = on;
+                video.set_fullscreen(on);
+            }
+            // There is no picker of the system's here.
+            if self.view.pick_folder() {
+                self.view.picked_folder(None);
+            }
             if let Some(game) = self.view.game() {
                 self.play(game);
             }
@@ -463,6 +509,12 @@ mod desktop {
             if let Some(video) = video {
                 video.set_title(&self.title);
                 video.set_vsync(true);
+                // The game's own setting can have changed it.
+                let on = video.is_fullscreen();
+                if on != self.fullscreen {
+                    self.fullscreen = on;
+                    self.view.fullscreen_changed(on);
+                }
                 self.video = Some(video);
             }
             // What is held when the game ends is no press: A that quit the game plays nothing.
@@ -540,6 +592,7 @@ mod desktop {
             if let Some(video) = &self.video {
                 self.fullscreen = !video.is_fullscreen();
                 video.set_fullscreen(self.fullscreen);
+                self.view.fullscreen_changed(self.fullscreen);
             }
         }
 

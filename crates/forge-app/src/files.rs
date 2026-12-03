@@ -134,6 +134,11 @@ impl Battery {
         oldest.map_or(Ok(()), |(_, path)| replace(&path, now))
     }
 
+    /// Where the save is kept.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Writes the save if it has changed.
     pub fn keep(&mut self, now: &[u8]) {
         if self.written == now {
@@ -179,6 +184,27 @@ pub fn screenshot(
         }
     }
     unreachable!()
+}
+
+/// Writes a picture as a PNG file, with four bytes for each dot, and makes its folder.
+///
+/// # Errors
+/// It cannot be written, in words for whoever asked.
+pub fn write_png(path: &Path, (width, height): (u32, u32), rgba: &[u8]) -> Result<(), String> {
+    if rgba.len() != width as usize * height as usize * 4 {
+        return Err(format!("a picture of {width} by {height} has {} bytes", rgba.len()));
+    }
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+        fs::create_dir_all(folder).map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
+    }
+    replace(path, &data).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// A picture as a BMP file of 32 bits. It has four bytes for each dot.

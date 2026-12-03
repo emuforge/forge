@@ -1,0 +1,821 @@
+//! **A session: one game that is running,** with its saves, savestate slots, settings and
+//! controls. It has no window, sound device or gamepad, and no menu: those are the host's, which
+//! is the standalone app, a front end, the `--core` program or the C API's caller. **The
+//! standalone app and every front end use this one,** so they cannot differ in what a save, a
+//! slot or a setting is.
+//!
+//! What can be done with it from outside is [`crate::control`]'s calls, which a host answers with
+//! a session and what it has of its own.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use forge_disc::Disc;
+use forge_menu::{SLOTS, Values};
+
+use super::controls::Controls;
+use super::settings::{self, OWN, SHAPE, Setting, Settings};
+use super::start::{Asked, Now, Start};
+use super::{
+    Console, Core, DISCS, Emulator, Input, LoadDisc, LoadPath, Opens, PLAYERS, Pace, Waker,
+};
+use crate::files::{self, Battery};
+use crate::slots::Slots;
+
+/// What the console is turned on with.
+pub(crate) enum Game {
+    File(Vec<u8>),
+    /// It is opened each time.
+    Disc(PathBuf, LoadDisc),
+    /// The console opens it, each time.
+    Path(PathBuf, LoadPath),
+}
+
+impl Game {
+    pub(crate) fn read(path: &Path, emulator: &Emulator, opens: Opens) -> Result<Self, String> {
+        let end = path.extension().unwrap_or_default();
+        match opens {
+            Opens::Discs(load)
+                if DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc))
+                    || Disc::is_in_zip(path) =>
+            {
+                Ok(Self::Disc(path.into(), load))
+            }
+            Opens::Paths(load) => {
+                if !emulator.files.iter().any(|kind| end.eq_ignore_ascii_case(kind)) {
+                    let kinds = emulator.files.join(" or .");
+                    return Err(format!("{} is not a .{kinds} file", path.display()));
+                }
+                forge_disc::opened::open(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                Ok(Self::Path(path.into(), load))
+            }
+            _ => files::read_game(path, emulator.files).map(Self::File),
+        }
+    }
+
+    pub(crate) fn turn_on(
+        &self,
+        emulator: &Emulator,
+        start: &Start,
+    ) -> Result<Box<dyn Console>, String> {
+        match self {
+            Self::File(game) => (emulator.load)(game, start),
+            Self::Disc(path, load) => {
+                let disc =
+                    Disc::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                load(disc, start)
+            }
+            Self::Path(path, load) => load(path, start),
+        }
+    }
+}
+
+/// Which of the saves that are kept as files it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Which {
+    /// The game's own.
+    Battery,
+    /// The player's own for a port.
+    Card(usize),
+}
+
+/// A save that is kept as a file.
+pub(crate) struct Kept {
+    pub(crate) which: Which,
+    pub(crate) file: Battery,
+}
+
+/// What a console has now of a save.
+pub(crate) fn kept_now(console: &dyn Console, which: Which) -> Option<&[u8]> {
+    match which {
+        Which::Battery => console.battery(),
+        Which::Card(port) => console.card(port),
+    }
+}
+
+/// The saves that are kept for a console that was just turned on, with those that were kept
+/// before it where it still has them. `save` is where its game's save is.
+pub(crate) fn keep_saves(
+    console: &mut dyn Console,
+    asked: Asked,
+    save: PathBuf,
+    mut before: Vec<Kept>,
+) -> Result<Vec<Kept>, String> {
+    let mut take = |which| {
+        let at = before.iter().position(|kept| kept.which == which)?;
+        Some(before.swap_remove(at).file)
+    };
+    let mut kept = Vec::new();
+    if let Some(now) = console.battery().map(<[u8]>::to_vec) {
+        let file = match (take(Which::Battery), asked.battery) {
+            (Some(file), _) => file,
+            (None, Some((path, given))) => Battery::read_before(path, given.unwrap_or(now)),
+            (None, None) => Battery::open(save, &now, |kept| console.load_battery(kept))?,
+        };
+        kept.push(Kept { which: Which::Battery, file });
+    }
+    for (port, asked) in asked.cards.into_iter().enumerate() {
+        if let (Some((path, given)), Some(now)) = (asked, console.card(port)) {
+            let which = Which::Card(port);
+            let given = given.unwrap_or_else(|| now.to_vec());
+            let file = take(which).unwrap_or_else(|| Battery::read_before(path, given));
+            kept.push(Kept { which, file });
+        }
+    }
+    Ok(kept)
+}
+
+/// Whose a setting is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// The console's own: its region, what is plugged into its ports and so on.
+    Core,
+    /// The host's, which has the window, the sound and the gamepads: fullscreen, the aspect
+    /// ratio, VSync, the frame rate on screen, volume and rumble.
+    App,
+}
+
+/// A setting as data, with its value now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingNow {
+    /// Its place in the session's list, which [`Session::set`] takes.
+    pub index: usize,
+    /// Its id: its name in the settings file, such as `region`.
+    pub id: &'static str,
+    /// Its name for a player.
+    pub name: &'static str,
+    /// Whose it is.
+    pub owner: Owner,
+    /// What it can be.
+    pub values: Values,
+    /// What it is at first.
+    pub default: i32,
+    /// What it is now.
+    pub value: i32,
+    /// Whether a change is used only after a reset.
+    pub at_reset: bool,
+    /// Whether it is shown with the controls, as what is plugged into a port is.
+    pub on_controls: bool,
+}
+
+/// What a change of a setting did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changed {
+    /// The setting, by its place in the list.
+    pub index: usize,
+    /// Its value now.
+    pub value: i32,
+    /// Whether it is used only after a reset.
+    pub waits: bool,
+}
+
+/// A savestate slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotNow {
+    /// Its number, from 0.
+    pub slot: usize,
+    /// When its state was saved, if it has one.
+    pub saved: Option<SystemTime>,
+    /// The file of its state.
+    pub state: PathBuf,
+    /// The file of its picture.
+    pub picture: PathBuf,
+}
+
+/// Where a session's files are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    /// The emulator's data folder.
+    pub data: PathBuf,
+    /// The game's own save, if it has one.
+    pub save: Option<PathBuf>,
+    /// The player's own saves for the ports, where the console keeps them.
+    pub cards: Vec<PathBuf>,
+    /// The folder of the game's savestates.
+    pub states: PathBuf,
+    /// The folder of screenshots.
+    pub screenshots: PathBuf,
+    /// The settings file, when the session keeps one.
+    pub settings: Option<PathBuf>,
+}
+
+/// How a reset was done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetHow {
+    /// The console's reset button.
+    Button,
+    /// It was turned off and on.
+    Power,
+}
+
+/// Why a console could not be turned on again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NotOn {
+    /// The old one goes on.
+    Still(String),
+    /// The old one was turned off first, and there is none now: the game has stopped.
+    Gone(String),
+}
+
+/// **The settings as data,** the app's and the console's own (`own`), with these values. Rumble is
+/// there only when `rumbles`.
+#[must_use]
+pub fn describe(own: &'static [Setting], values: &[i32], rumbles: bool) -> Vec<SettingNow> {
+    let rumble = settings::rumble(own);
+    settings::all(own)
+        .enumerate()
+        .filter(|&(i, _)| i != rumble || rumbles)
+        .map(|(index, s)| SettingNow {
+            index,
+            id: s.name,
+            name: s.label,
+            owner: if (OWN..rumble).contains(&index) { Owner::Core } else { Owner::App },
+            values: s.values,
+            default: s.default,
+            value: values.get(index).copied().unwrap_or(s.default),
+            at_reset: s.at_reset,
+            on_controls: s.on_controls,
+        })
+        .collect()
+}
+
+/// One game that is running.
+pub struct Session {
+    pub(crate) emulator: &'static Emulator,
+    pub(crate) game: Game,
+    /// The game's file.
+    pub(crate) path: PathBuf,
+    pub(crate) console: Box<dyn Console>,
+    /// The game's name.
+    pub(crate) name: String,
+    /// The game's id.
+    pub(crate) id: String,
+    pub(crate) data_dir: PathBuf,
+    /// The game's save, and the player's own for the ports.
+    pub(crate) kept: Vec<Kept>,
+    pub(crate) slots: Slots,
+    /// What is used now, and what the file has: the command line changes only the first.
+    pub(crate) settings: Settings,
+    pub(crate) saved: Settings,
+    /// Whether the settings and controls are kept in the data folder's files.
+    pub(crate) files: bool,
+    /// The console's own settings when it was turned on.
+    pub(crate) turned_on_with: Vec<i32>,
+    pub(crate) controls: Controls,
+    /// How the console keeps time.
+    pub(crate) pace: Pace,
+    /// The console's buttons that say how far they are pressed.
+    pub(crate) analog: &'static [usize],
+    /// Whether the console's controllers rumble.
+    pub(crate) rumbles: bool,
+    /// What a console that runs by itself is turned on with.
+    pub(crate) waker: Waker,
+    /// Which players the console was told are plugged in.
+    pub(crate) plugged: [bool; PLAYERS],
+    /// Why the game stopped, if it did. No frames are run then.
+    pub(crate) stopped: Option<String>,
+}
+
+impl Session {
+    /// **Opens a game in a core,** with its saves in `data_dir`. With `files`, the settings and
+    /// controls are read from that folder's files and kept there, as the standalone app keeps
+    /// them; without, they start at their defaults. `settings` are values for this run, by their
+    /// places in the list ([`Session::settings`]), that are used before the console is turned on.
+    ///
+    /// # Errors
+    /// The game cannot be read or the console cannot be turned on, in words for the player.
+    pub fn open(
+        core: Core,
+        path: &Path,
+        data_dir: &Path,
+        files: bool,
+        settings: &[(usize, i32)],
+        waker: Waker,
+    ) -> Result<Self, String> {
+        let emulator = core.emulator;
+        let game = Game::read(path, emulator, core.opens)?;
+        let text = if files {
+            std::fs::read_to_string(data_dir.join("settings.txt")).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut saved = Settings::read(emulator.settings, &text);
+        // What is given is for this run only.
+        let mut now = saved.clone();
+        for &(setting, value) in settings {
+            if let Some(slot) = now.0.get_mut(setting) {
+                *slot = value;
+            }
+        }
+        let start = Start::new(now.own(emulator.settings), data_dir, None, waker.clone());
+        let mut console = game.turn_on(emulator, &start)?;
+        let pace = console.pace();
+        if pace == Pace::Own {
+            // A console that runs by itself is shown in its own shape, which changes with its
+            // video mode, unless the player chose another. VSync stays off, as for every
+            // console: with it, a window that is hidden on Wayland gets no frames back, and the
+            // app would wait there.
+            let name = settings::all(emulator.settings).nth(SHAPE).map(|s| s.name);
+            let given = settings.iter().any(|&(setting, _)| setting == SHAPE);
+            if !given && !settings::named(&text).any(|named| Some(named) == name) {
+                saved.0[SHAPE] = 1;
+                now.0[SHAPE] = 1;
+            }
+        }
+        let id = files::game_id(&console.data());
+        let save = data_dir.join("saves").join(format!("{id}.sav"));
+        let asked = start.asked();
+        if let Some((at, _)) = &asked.battery
+            && *at != save
+        {
+            log::warn!(target: "app", "the console asked for the save of other data than its own");
+        }
+        let kept = keep_saves(&mut *console, asked, save, Vec::new())?;
+        let analog = console.analog();
+        let defaults = Controls::new(emulator.name, emulator.buttons, console.axes());
+        let controls = if files {
+            let at = data_dir.join("controls.txt");
+            if !at.exists()
+                && let Err(e) = files::replace(&at, defaults.write().as_bytes())
+            {
+                log::warn!(target: "app", "cannot write {}: {e}", at.display());
+            }
+            let text = std::fs::read_to_string(&at).unwrap_or_default();
+            defaults.read(&text).map_err(|e| format!("{}, {e}", at.display()))?
+        } else {
+            defaults
+        };
+        let controls = controls.with_analog(analog);
+        let rumbles = console.rumbles();
+        if rumbles {
+            console.set_rumble(now.is_on(settings::rumble(emulator.settings)));
+        }
+        let stem = || path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let name = console.title().unwrap_or_else(stem);
+        let mut session = Self {
+            emulator,
+            game,
+            path: path.to_owned(),
+            name,
+            slots: Slots::new(data_dir, emulator.name, &id),
+            id,
+            data_dir: data_dir.to_owned(),
+            console,
+            kept,
+            turned_on_with: now.own(emulator.settings).to_vec(),
+            settings: now,
+            saved,
+            files,
+            controls,
+            pace,
+            analog,
+            rumbles,
+            waker,
+            plugged: [false; PLAYERS],
+            stopped: None,
+        };
+        session.plug([true, false, false, false], true);
+        log::info!(target: "core", "running '{}' ({})", session.name, &session.id[..8]);
+        Ok(session)
+    }
+
+    /// What the emulator is.
+    #[must_use]
+    pub fn emulator(&self) -> &'static Emulator {
+        self.emulator
+    }
+
+    /// The game's name.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.name
+    }
+
+    /// The game's id: the SHA-1 of its data, as the lab has it.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The game's file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Why the game stopped with an error, if it did.
+    #[must_use]
+    pub fn stopped(&self) -> Option<&str> {
+        self.stopped.as_deref()
+    }
+
+    /// The console, for what the session does not do itself, such as its picture and sound.
+    pub fn console(&mut self) -> &mut dyn Console {
+        &mut *self.console
+    }
+
+    /// How the console keeps time.
+    #[must_use]
+    pub fn pace(&self) -> Pace {
+        self.pace
+    }
+
+    /// Runs one frame with what each player holds. An error stops the game: no frames run until
+    /// a state is loaded or it is turned on again.
+    ///
+    /// # Errors
+    /// Why the game stopped, in words for the player.
+    pub fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        if let Some(why) = &self.stopped {
+            return Err(why.clone());
+        }
+        self.console.step(input).inspect_err(|why| self.stop(why.clone()))
+    }
+
+    /// The game has stopped with an error.
+    pub(crate) fn stop(&mut self, why: String) {
+        log::error!(target: "core", "the game stopped: {why}");
+        self.stopped = Some(why);
+    }
+
+    /// Tells the console which players are plugged in: all of them, or what changed.
+    pub fn plug(&mut self, now: [bool; PLAYERS], all: bool) {
+        let mut now = now;
+        // The first player is always plugged in, as the keyboard is that one's.
+        now[0] = true;
+        for (player, (&now, before)) in now.iter().zip(self.plugged).enumerate() {
+            if all || now != before {
+                self.console.plug(player, now);
+            }
+        }
+        self.plugged = now;
+    }
+
+    /// Writes the saves that have changed.
+    pub fn keep_saves(&mut self) {
+        for kept in &mut self.kept {
+            if let Some(now) = kept_now(&*self.console, kept.which) {
+                kept.file.keep(now);
+            }
+        }
+    }
+
+    /// **Every setting,** the app's and the console's own, with its value now. Rumble is there
+    /// only for a console that rumbles.
+    #[must_use]
+    pub fn settings(&self) -> Vec<SettingNow> {
+        describe(self.emulator.settings, &self.settings.0, self.rumbles)
+    }
+
+    /// A setting's value now.
+    #[must_use]
+    pub fn value(&self, setting: usize) -> i32 {
+        self.settings.0.get(setting).copied().unwrap_or_default()
+    }
+
+    /// **Changes a setting,** and keeps it in the settings file when the session has one. What
+    /// it excludes goes off first, so that the console never has both. The console is told of
+    /// its own at once, unless they wait for a reset. The app's are the host's to use: it is
+    /// told by what this gives, with each setting that changed, in order.
+    pub fn set(&mut self, setting: usize, value: i32) -> Vec<Changed> {
+        let mut changed = Vec::new();
+        if setting >= self.settings.0.len() {
+            return changed;
+        }
+        if value != 0 {
+            for other in settings::excluded(self.emulator.settings, setting) {
+                if self.settings.0[other] != 0 {
+                    changed.extend(self.set(other, 0));
+                }
+            }
+        }
+        self.settings.0[setting] = value;
+        let own = self.emulator.settings;
+        let rumble = settings::rumble(own);
+        let mut waits = false;
+        if setting == rumble {
+            self.console.set_rumble(value != 0);
+        } else if (OWN..rumble).contains(&setting) {
+            waits = own[setting - OWN].at_reset;
+            if !waits {
+                self.console.set(setting - OWN, value);
+            }
+        }
+        if self.saved.0[setting] != value {
+            self.saved.0[setting] = value;
+            if self.files {
+                let text = self.saved.write(own, self.rumbles);
+                self.keep_file("settings.txt", &text);
+            }
+        }
+        changed.push(Changed { index: setting, value, waits });
+        changed
+    }
+
+    /// Writes one of the session's own files.
+    pub(crate) fn keep_file(&self, name: &str, text: &str) {
+        if let Err(e) = files::replace(&self.data_dir.join(name), text.as_bytes()) {
+            log::warn!(target: "app", "cannot write {name}: {e}");
+        }
+    }
+
+    /// The controls changed: they are kept, when the session keeps its files.
+    pub(crate) fn keep_controls(&self) {
+        if self.files {
+            self.keep_file("controls.txt", &self.controls.write());
+        }
+    }
+
+    /// The controls: each of the console's buttons, and what it is on a gamepad and on the
+    /// keyboard.
+    #[must_use]
+    pub fn controls(&self) -> Vec<forge_menu::Control> {
+        self.controls.shown()
+    }
+
+    /// Puts every control back to its default.
+    pub fn default_controls(&mut self) {
+        let emulator = self.emulator;
+        self.controls = Controls::new(emulator.name, emulator.buttons, self.console.axes())
+            .with_analog(self.analog);
+        self.keep_controls();
+    }
+
+    /// Whether a setting that the console cannot change while it runs has another value now.
+    #[must_use]
+    pub fn waits_for_reset(&self) -> bool {
+        let own = self.settings.own(self.emulator.settings);
+        let changed = own.iter().zip(&self.turned_on_with).map(|(now, then)| now != then);
+        let mut settings = self.emulator.settings.iter().zip(changed);
+        settings.any(|(setting, changed)| setting.at_reset && changed)
+    }
+
+    /// Whether a reset turns the console off and on: after an error, while a setting waits for
+    /// one, or when the console has no reset button. Otherwise the button is pressed now.
+    pub(crate) fn press_reset(&mut self) -> bool {
+        self.stopped.is_none() && !self.waits_for_reset() && self.console.reset()
+    }
+
+    /// **Turns the console off and on.** What it keeps stays, and the settings that waited are
+    /// used. A console that runs by itself is turned off first, as it can be on only once.
+    pub(crate) fn turn_on_again(&mut self) -> Result<(), NotOn> {
+        self.keep_saves();
+        let now = Now {
+            battery: self.console.battery().map(<[u8]>::to_vec),
+            cards: std::array::from_fn(|port| self.console.card(port).map(<[u8]>::to_vec)),
+        };
+        let own = self.settings.own(self.emulator.settings).to_vec();
+        let start = Start::new(&own, &self.data_dir, Some(now.clone()), self.waker.clone());
+        // A console that runs by itself can be on only once.
+        let off = self.pace == Pace::Own;
+        if off {
+            self.console.turn_off();
+        }
+        let mut console = match self.game.turn_on(self.emulator, &start) {
+            Ok(console) => console,
+            Err(e) if off => {
+                let why = format!("it cannot be turned on again: {e}");
+                self.stop(why.clone());
+                return Err(NotOn::Gone(why));
+            }
+            Err(e) => return Err(NotOn::Still(e)),
+        };
+        let asked = start.asked();
+        if asked.battery.is_none()
+            && let Some(kept) = &now.battery
+        {
+            console.load_battery(kept);
+        }
+        let save = self.data_dir.join("saves").join(format!("{}.sav", self.id));
+        let before = std::mem::take(&mut self.kept);
+        self.kept = match keep_saves(&mut *console, asked, save, before) {
+            Ok(kept) => kept,
+            Err(e) => return Err(NotOn::Still(e)),
+        };
+        // The old console stops before the new one has the window and the sound.
+        drop(std::mem::replace(&mut self.console, console));
+        self.turned_on_with = own;
+        self.pace = self.console.pace();
+        self.analog = self.console.analog();
+        self.controls = self.controls.clone().with_analog(self.analog);
+        if let Some(title) = self.console.title() {
+            self.name = title;
+        }
+        self.rumbles = self.console.rumbles();
+        if self.rumbles {
+            let on = self.settings.is_on(settings::rumble(self.emulator.settings));
+            self.console.set_rumble(on);
+        }
+        self.stopped = None;
+        self.plug(self.plugged, true);
+        Ok(())
+    }
+
+    /// **Saves the state in a slot,** with the picture that is shown (its size, and four bytes
+    /// for each dot).
+    ///
+    /// # Errors
+    /// Why it was not saved, in words for the player. The slot is as it was then.
+    pub fn save_slot(&mut self, slot: usize, picture: ((u32, u32), &[u8])) -> Result<(), String> {
+        if slot >= SLOTS {
+            return Err(format!("there is no slot {slot}"));
+        }
+        let state = match (&self.stopped, self.slots.files()) {
+            (Some(_), _) => Err("the game has stopped".to_owned()),
+            (None, Err(e)) => Err(format!("there is no folder for its files: {e}")),
+            (None, Ok(files)) => self.console.save_into(&files),
+        };
+        let (size, rgba) = picture;
+        let saved = state.and_then(|(state, needs)| {
+            self.slots.save_with(slot, &state, size, rgba, &needs).map_err(|e| e.to_string())
+        });
+        match &saved {
+            Ok(()) => log::info!(target: "state", "state saved to slot {slot}"),
+            Err(e) => log::warn!(target: "state", "slot {slot} not saved: {e}"),
+        }
+        saved
+    }
+
+    /// **Saves the state in a file,** whole, with no files beside it.
+    ///
+    /// # Errors
+    /// Why it was not saved.
+    pub fn save_file(&mut self, path: &Path) -> Result<(), String> {
+        if self.stopped.is_some() {
+            return Err("the game has stopped".into());
+        }
+        let state = self.console.save()?;
+        if state.is_empty() {
+            return Err("the console gave no state".into());
+        }
+        let file = forge_state::pack(self.emulator.name, &self.id, &state);
+        files::replace(path, &file).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    /// Goes on from a state, and says whether a save that is kept was another. Those are the
+    /// state's from now on, as the game works with that memory too, and each one from before
+    /// is copied beside itself first. The game is not "stopped" after it, and the console is
+    /// told who is plugged in again.
+    pub(crate) fn go_on_from(
+        &mut self,
+        state: &[u8],
+        files: Option<&Path>,
+    ) -> Result<bool, String> {
+        let before: Vec<Option<Vec<u8>>> = (self.kept.iter())
+            .map(|kept| kept_now(&*self.console, kept.which).map(<[u8]>::to_vec))
+            .collect();
+        let cannot_keep = |e: std::io::Error| format!("the save cannot be kept: {e}");
+        // A console that has stopped may have no state to go back to, so the saves are copied
+        // before. One without saves that are kept needs none.
+        let undo = match self.stopped {
+            None if !self.kept.is_empty() => {
+                self.console.save().ok().filter(|undo| !undo.is_empty())
+            }
+            _ => None,
+        };
+        if undo.is_none() {
+            for (kept, before) in self.kept.iter().zip(&before) {
+                if let Some(before) = before {
+                    kept.file.back_up(before).map_err(cannot_keep)?;
+                }
+            }
+        }
+        self.console.load_from(state, files)?;
+        let mut differs = false;
+        for (kept, before) in self.kept.iter().zip(&before) {
+            let Some(before) = before else { continue };
+            if kept_now(&*self.console, kept.which) == Some(before) {
+                continue;
+            }
+            differs = true;
+            if let Some(undo) = &undo
+                && let Err(e) = kept.file.back_up(before)
+            {
+                self.console.load_state(undo)?;
+                return Err(cannot_keep(e));
+            }
+        }
+        self.plug(self.plugged, true);
+        Ok(differs)
+    }
+
+    /// **Goes on from a slot's state,** and says whether the game's saves differ from those
+    /// from before (they were copied first). The host makes the game go on
+    /// ([`Session::stopped`] is still what it was).
+    ///
+    /// # Errors
+    /// Why it was not loaded, in words for the player. Nothing changed then.
+    pub fn load_slot(&mut self, slot: usize) -> Result<bool, String> {
+        if slot >= SLOTS {
+            return Err(format!("there is no slot {slot}"));
+        }
+        let files = self.slots.files().ok();
+        let state = self.slots.load(slot)?;
+        let loaded = self.go_on_from(&state, files.as_deref());
+        match &loaded {
+            Ok(_) => log::info!(target: "state", "state loaded from slot {slot}"),
+            Err(why) => log::warn!(target: "state", "slot {slot} not loaded: {why}"),
+        }
+        loaded
+    }
+
+    /// **Goes on from a state in a file**, as [`Session::save_file`] writes it, or by a slot's
+    /// number (`--state`).
+    ///
+    /// # Errors
+    /// Why it was not loaded.
+    pub fn load_named(&mut self, name: &str) -> Result<bool, String> {
+        // A slot's state has its files beside it, and a file's has them in it.
+        let files = self.slots.files().ok().filter(|_| name.parse::<usize>().is_ok());
+        let state = self.slots.load_named(name)?;
+        self.go_on_from(&state, files.as_deref())
+    }
+
+    /// **Goes on from a state in a file,** as [`Session::save_file`] writes it.
+    ///
+    /// # Errors
+    /// Why it was not loaded, in words for the player. Nothing changed then.
+    pub fn load_file(&mut self, path: &Path) -> Result<bool, String> {
+        let state = self.slots.load_path(path)?;
+        self.go_on_from(&state, None)
+    }
+
+    /// The picture of a slot's state: its size, and four bytes for each dot.
+    #[must_use]
+    pub fn slot_picture(&self, slot: usize) -> Option<((u32, u32), Vec<u8>)> {
+        self.slots.picture(slot)
+    }
+
+    /// The ten slots, with when each was saved.
+    #[must_use]
+    pub fn slots(&self) -> Vec<SlotNow> {
+        (0..SLOTS)
+            .map(|slot| {
+                let state = self.slots.state_path(slot);
+                let saved = std::fs::metadata(&state).and_then(|m| m.modified()).ok();
+                SlotNow { slot, saved, picture: state.with_extension("bmp"), state }
+            })
+            .collect()
+    }
+
+    /// The slots as the menu shows them.
+    pub(crate) fn shown_slots(&self) -> [Option<forge_menu::Slot>; SLOTS] {
+        self.slots.shown()
+    }
+
+    /// Whether a slot has a state.
+    #[must_use]
+    pub fn is_used(&self, slot: usize) -> bool {
+        self.slots.is_used(slot)
+    }
+
+    /// Where the session's files are.
+    #[must_use]
+    pub fn paths(&self) -> Paths {
+        let file = |which| {
+            let kept = self.kept.iter().find(|kept| kept.which == which)?;
+            Some(kept.file.path().to_owned())
+        };
+        Paths {
+            data: self.data_dir.clone(),
+            save: file(Which::Battery),
+            cards: (0..PLAYERS).filter_map(|port| file(Which::Card(port))).collect(),
+            states: self.slots.folder().to_owned(),
+            screenshots: self.data_dir.join("screenshots"),
+            settings: self.files.then(|| self.data_dir.join("settings.txt")),
+        }
+    }
+
+    /// The console's memory, by name, for tools and scripts.
+    #[must_use]
+    pub fn memory(&self) -> &'static [super::Memory] {
+        self.console.memory()
+    }
+
+    /// Reads a region of the console's memory.
+    ///
+    /// # Errors
+    /// There is no such region, or it does not have so much.
+    pub fn read_memory(&mut self, region: &str, at: u64, into: &mut [u8]) -> Result<(), String> {
+        let index = self.region(region)?;
+        self.console.read_memory(index, at, into)
+    }
+
+    /// Writes into a region of the console's memory.
+    ///
+    /// # Errors
+    /// There is no such region, it does not have so much, or it cannot be written.
+    pub fn write_memory(&mut self, region: &str, at: u64, from: &[u8]) -> Result<(), String> {
+        let index = self.region(region)?;
+        self.console.write_memory(index, at, from)
+    }
+
+    fn region(&self, name: &str) -> Result<usize, String> {
+        let regions = self.console.memory();
+        regions
+            .iter()
+            .position(|r| r.name == name)
+            .ok_or_else(|| format!("the console has no memory called '{name}'"))
+    }
+}

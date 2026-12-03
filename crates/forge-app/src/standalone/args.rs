@@ -53,6 +53,10 @@ usage: {name} GAME [options]
   --screenshot-dir DIR  where screenshots are (default: in the data folder)
   --env NAME=VALUE    set an environment variable for this run: an emulator's
                       developer switches, also on Android, which has no shell
+  --control[=PATH]    let programs control the game through a Unix socket, at
+                      PATH or in $XDG_RUNTIME_DIR/emuforge (the log says where)
+  --core              a core for a front end, which loads games and controls it
+                      with JSON on standard input and output (no game, no menu)
   --install-desktop   add the app to the desktop's menu, with its icon, for windows
                       to show it (in ~/.local/share)
   --version, --help
@@ -75,7 +79,7 @@ line is wrong, or 3 when the game stopped with an error.
     )
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub game: PathBuf,
     pub fullscreen: bool,
@@ -90,6 +94,12 @@ pub struct Options {
     pub cpu: Option<String>,
     /// Environment variables to set for this run (`--env NAME=VALUE`), before the core starts.
     pub env: Vec<(OsString, OsString)>,
+    /// The socket that programs control the game through (`--control[=PATH]`): its path, or
+    /// `None` for the usual place.
+    pub control: Option<Option<PathBuf>>,
+    /// Values of settings for this run, by their places in the list: what a front end gave
+    /// with `--core`.
+    pub settings: Vec<(usize, i32)>,
 }
 
 impl Options {
@@ -123,10 +133,13 @@ pub enum Command {
     Version,
     /// Installs the app's desktop entry and icon (`desktop::install`).
     InstallDesktop,
+    /// A core for a front end, which controls it through standard input and output (`--core`).
+    /// The options have no game.
+    Core(Options),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
-    let (mut game, mut plain) = (None, false);
+    let (mut game, mut plain, mut core) = (None, false, false);
     let mut o = Options {
         game: PathBuf::new(),
         fullscreen: false,
@@ -139,6 +152,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         log: LevelFilter::Info,
         cpu: None,
         env: Vec::new(),
+        control: None,
+        settings: Vec::new(),
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -158,6 +173,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             }
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
+            "--core" if had_value => return Err(format!("{name} has no value")),
+            "--core" => core = true,
+            // Its value is only after `=`, so that a game can come after it.
+            "--control" => o.control = Some(inside.take().map(PathBuf::from)),
             "--install-desktop" => return Ok(Command::InstallDesktop),
             "--fullscreen" => o.fullscreen = true,
             "--data-dir" => o.data_dir = Some(value()?.into()),
@@ -193,6 +212,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             _ if game.is_some() => return Err("only one game can be given".into()),
             _ => game = Some(PathBuf::from(arg)),
         }
+    }
+    if core {
+        return match game {
+            Some(_) => Err("--core takes no game: the front end loads one".into()),
+            None => Ok(Command::Core(o)),
+        };
     }
     o.game = game.ok_or("which game?")?;
     Ok(Command::Run(o))

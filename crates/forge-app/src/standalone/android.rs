@@ -36,10 +36,10 @@ use forge_menu::{List, Navigator, Picked};
 use super::args::{self, Command};
 use super::pads::Gamepads;
 use super::settings::{SHAPE, VSYNC};
-use super::{App, Core, Emulator, LoadDisc, LoadPath, Opens, Waker, open};
+use super::{App, Core, Devices, Emulator, LoadDisc, LoadPath, MenuBy, Opens, Waker, open};
 use crate::shell::{
-    Ended as ShellEnded, Flow, Held, PAD_TURN, PickedFolder, Point, Touch, Touched, View,
-    pad_held as pad_held_bits,
+    Ended as ShellEnded, Flow, GameMenu, Held, MenuHost, PAD_TURN, PickedFolder, Point, Touch,
+    Touched, View, pad_held as pad_held_bits,
 };
 use crate::video::Video;
 use crate::{basics, logger};
@@ -198,6 +198,17 @@ impl Activity {
     /// line has them (the game first). The data folder is [`Activity::home`] unless
     /// `--data-dir` says another. The window is used as it is, and it is free again after.
     pub fn play(&mut self, core: Core, args: impl IntoIterator<Item = OsString>) -> Ended {
+        self.play_with(core, args, None)
+    }
+
+    /// [`Activity::play`], with a front end's own menu over the game in place of the core's,
+    /// if it has one ([`GameMenu`]).
+    pub fn play_with(
+        &mut self,
+        core: Core,
+        args: impl IntoIterator<Item = OsString>,
+        mut menu: Option<&mut dyn GameMenu>,
+    ) -> Ended {
         if self.destroyed {
             return Ended::Destroyed;
         }
@@ -211,7 +222,8 @@ impl Activity {
         let app = self.app.clone();
         let sender = app.create_waker();
         let waker = Waker::once(move || sender.wake());
-        let mut state = match open(core.emulator, core.opens, options, true, Some(waker)) {
+        let menu_by = if menu.is_some() { MenuBy::Host } else { MenuBy::Core };
+        let mut state = match open(core, options, Devices::All, menu_by, Some(waker)) {
             Ok(state) => state,
             Err(e) => return Ended::Failed(e),
         };
@@ -230,6 +242,7 @@ impl Activity {
         }
         let mut destroyed = false;
         let mut going = true;
+        let (mut host, mut touch) = (MenuHost::default(), Touch::default());
         while going && !destroyed {
             // Without a window, nothing is due.
             let wait =
@@ -255,13 +268,16 @@ impl Activity {
                 PollEvent::Main(MainEvent::Destroy) => destroyed = true,
                 _ => {}
             });
-            state.read_input(&app);
+            let gestures = state.read_input(&app, &mut touch);
+            if let Some(menu) = menu.as_deref_mut() {
+                state.game_menu(&mut host, menu, gestures);
+            }
             // Without a window, `tick` goes on; a window that could not be drawn in ends it.
             going = state.tick() && !state.quit;
         }
-        state.keep_saves();
+        state.session.keep_saves();
         state.rumble.stop();
-        let stopped = state.stopped.take();
+        let stopped = state.session.stopped.take();
         log::info!(target: "app", "the game ends");
         // The console stops before the sound device that it pushes to and the window.
         drop(state);
@@ -615,7 +631,7 @@ impl Activity {
             if let Some(game) = view.game() {
                 // The window has one drawer at a time: the game's, and then the view's again.
                 video = None;
-                let ended = match self.play(game.core, game.args) {
+                let ended = match self.play_with(game.core, game.args, view.game_menu()) {
                     Ended::Quit => ShellEnded::Quit,
                     Ended::Failed(why) => ShellEnded::Failed(why),
                     Ended::Destroyed => return false,
@@ -810,13 +826,14 @@ impl App {
             }
             Err(e) => {
                 log::error!(target: "video", "cannot draw in the window: {e}");
-                self.stopped = Some(format!("cannot draw in the window: {e}"));
+                self.session.stopped = Some(format!("cannot draw in the window: {e}"));
                 self.quit = true;
                 return;
             }
         }
-        if !self.menu.is_open() && self.stopped.is_none() {
-            self.console.run(true);
+        if !self.halted() {
+            self.running = true;
+            self.session.console.run(true);
             if let Some(audio) = &self.audio {
                 audio.pause(false);
             }
@@ -833,25 +850,67 @@ impl App {
             self.size = size;
             self.memory = pixels;
         }
-        self.console.run(false);
+        self.running = false;
+        self.session.console.run(false);
         if let Some(audio) = &self.audio {
             audio.pause(true);
         }
         self.awake.set(false);
     }
 
-    /// Reads what the activity was given: the gamepads' buttons and axes, Back, and taps.
-    fn read_input(&mut self, app: &AndroidApp) {
-        let Ok(mut events) = app.input_events_iter() else { return };
+    /// Reads what the activity was given: the gamepads' buttons and axes, Back, and taps. What a
+    /// finger did is given back while a front end's own menu is open, for it.
+    fn read_input(&mut self, app: &AndroidApp, touch: &mut Touch) -> Vec<Touched> {
+        let mut gestures = Vec::new();
+        let Ok(mut events) = app.input_events_iter() else { return gestures };
+        let menu = self.host_menu;
         while events.next(|event| match activity_input(&mut self.gamepads, event) {
             Heard::Back => {
                 self.toggle_menu();
+                InputStatus::Handled
+            }
+            Heard::Touch(true, at) if menu => {
+                touch.down(at);
+                InputStatus::Handled
+            }
+            Heard::Touch(false, at) if menu => {
+                gestures.push(touch.moved(at));
+                InputStatus::Handled
+            }
+            Heard::Tap(at) if menu => {
+                gestures.push(touch.up(at));
                 InputStatus::Handled
             }
             // A tap does nothing in a game, until there are touch controls.
             Heard::Tap(_) | Heard::Touch(..) => InputStatus::Handled,
             Heard::Pad(status) => status,
         }) {}
+        gestures
+    }
+
+    /// A front end's own menu over the game: it follows the app, is told what the gamepads and
+    /// fingers do, and is drawn when it changed.
+    fn game_menu(&mut self, host: &mut MenuHost, menu: &mut dyn GameMenu, gestures: Vec<Touched>) {
+        let mut held = 0;
+        self.gamepads.each(|_, pad| held |= pad_held_bits(pad, 0));
+        let was_open = host.open;
+        if !host.follow(self, menu, held) {
+            return;
+        }
+        if was_open {
+            host.pads(self, menu, held);
+            for gesture in gestures {
+                let flow = match gesture {
+                    Touched::Tap(at) => menu.point(at, Point::Touch, self),
+                    Touched::Scroll(by) => menu.scroll(by, self),
+                    Touched::Nothing => continue,
+                };
+                if host.flow(self, flow) {
+                    return;
+                }
+            }
+        }
+        host.draw(self, menu);
     }
 }
 

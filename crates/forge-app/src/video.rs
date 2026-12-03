@@ -166,6 +166,9 @@ pub struct Video {
     /// Nothing is in it, but OpenGL asks for one.
     vertices: glow::VertexArray,
     overlay_is_on: bool,
+    /// Whether the image over the picture covers the whole window, at its pixels: a front end's
+    /// own menu.
+    overlay_whole: bool,
     /// The picture's width for its height, or the window's shape.
     shape: Option<f64>,
     surface: Surface<WindowSurface>,
@@ -383,6 +386,7 @@ impl Video {
                 holding: None,
                 vertices: gl.create_vertex_array()?,
                 overlay_is_on: false,
+                overlay_whole: false,
                 shape: None,
                 gl,
                 surface,
@@ -469,15 +473,32 @@ impl Video {
         if window.width == 0 || window.height == 0 {
             return canvas_size(0, 0);
         }
+        if self.overlay_whole {
+            return (window.width, window.height);
+        }
         let [_, _, w, h] = place_overlay(window.width, window.height, self.shape);
         canvas_size(w.unsigned_abs(), h.unsigned_abs())
+    }
+
+    /// Where the image over the picture is in the window.
+    fn overlay_place(&self, width: u32, height: u32) -> Place {
+        if self.overlay_whole {
+            return [0, 0, width as i32, height as i32];
+        }
+        place_overlay(width, height, self.shape)
+    }
+
+    /// **Puts the image over the picture over the whole window,** at the window's own pixels
+    /// ([`Video::window_pixels`]), for a front end's own menu, or back over the picture.
+    pub fn set_overlay_whole(&mut self, whole: bool) {
+        self.overlay_whole = whole;
     }
 
     /// Which dot of the image over the picture ([`Video::overlay_size`]) is at this point of
     /// the window, for a tap on a menu or a list. It can be outside of the image.
     pub fn overlay_dot_at(&self, point: (f64, f64)) -> (i32, i32) {
         let window = self.window_size();
-        let place = place_overlay(window.width, window.height, self.shape);
+        let place = self.overlay_place(window.width, window.height);
         dot_at(place, self.overlay_size(), point)
     }
 
@@ -716,8 +737,11 @@ impl Video {
             return None;
         }
         let window = self.window_size();
-        let place = if self.overlay_is_on { place_overlay } else { place };
-        let [x, y, w, h] = place(window.width, window.height, self.shape);
+        let [x, y, w, h] = if self.overlay_is_on {
+            self.overlay_place(window.width, window.height)
+        } else {
+            place(window.width, window.height, self.shape)
+        };
         let (width, height) = (w.unsigned_abs(), h.unsigned_abs());
         let line = width as usize * 3;
         let mut rgb = vec![0; line * height as usize];
@@ -794,7 +818,7 @@ impl Video {
             gl.clear(glow::COLOR_BUFFER_BIT);
             self.draw_picture(place(window.width, window.height, self.shape));
             if self.overlay_is_on {
-                let [x, y, w, h] = place_overlay(window.width, window.height, self.shape);
+                let [x, y, w, h] = self.overlay_place(window.width, window.height);
                 gl.viewport(x, y, w, h);
                 gl.enable(glow::BLEND);
                 gl.use_program(Some(self.overlay_program));

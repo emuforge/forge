@@ -39,6 +39,16 @@ impl Slots {
         self.folder.join(format!("slot{slot}.{end}"))
     }
 
+    /// The folder of the game's states.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The file of a slot's state, whether there is one or not.
+    pub fn state_path(&self, slot: usize) -> PathBuf {
+        self.path(slot, "state")
+    }
+
     /// Whether there is a state in this slot.
     pub fn is_used(&self, slot: usize) -> bool {
         self.path(slot, "state").is_file()
@@ -157,6 +167,17 @@ impl Slots {
         }
     }
 
+    /// Reads a state from a file, whole, as [`Slots::load_named`] does for a path.
+    ///
+    /// # Errors
+    /// What is wrong, in words for the player.
+    pub fn load_path(&self, path: &Path) -> Result<Vec<u8>, String> {
+        self.load_file(path).map_err(|e| match e {
+            LoadError::None => "there is no such file".into(),
+            LoadError::Other(why) => why,
+        })
+    }
+
     fn load_file(&self, path: &Path) -> Result<Vec<u8>, LoadError> {
         let file = fs::read(path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => LoadError::None,
@@ -265,6 +286,6 @@ mod tests {
         fs::write(slots.path(1, "state"), "not a state").unwrap();
         assert_eq!(slots.load(1).unwrap_err(), "this is not a savestate");
         fs::write(slots.path(1, "bmp"), "not a picture").unwrap();
-        assert_eq!(slots.shown()[1].as_ref().unwrap().picture.2, []);
+        assert!(slots.shown()[1].as_ref().unwrap().picture.2.is_empty());
     }
 }

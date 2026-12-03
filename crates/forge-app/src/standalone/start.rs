@@ -29,14 +29,14 @@ pub struct Start {
 
 /// What a console had, when it is turned on again.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Now {
+pub(crate) struct Now {
     pub battery: Option<Vec<u8>>,
     pub cards: [Option<Vec<u8>>; PLAYERS],
 }
 
 /// What the console asked for: where each is kept, and what it was given.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Asked {
+pub(crate) struct Asked {
     pub battery: Option<(PathBuf, Option<Vec<u8>>)>,
     pub cards: [Option<(PathBuf, Option<Vec<u8>>)>; PLAYERS],
 }

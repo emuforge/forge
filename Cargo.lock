@@ -644,6 +644,7 @@ dependencies = [
  "log",
  "ndk",
  "png",
+ "serde_json",
  "sha1",
  "winit",
  "zip",

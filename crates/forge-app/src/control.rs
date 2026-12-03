@@ -1,0 +1,619 @@
+//! **The control messages:** everything that can be done with a running game, by name, the same
+//! on every way in. The harness's `guides/frontends.md` has them as a specification.
+//!
+//! - A host that runs a [`Session`] implements [`Control`], which has the calls as Rust: the
+//!   standalone app, a front end's game, and the C API's.
+//! - [`answer`] turns one call as JSON into the same call of a [`Control`], and its answer into
+//!   JSON. [`respond`] does that for a line.
+//! - The `--core` program reads its calls from standard input, and `--control` from a Unix
+//!   socket ([`Server`]).
+//!
+//! Each message is one JSON object on one line. A call is `{"id": 7, "call": "save_state",
+//! "slot": 3}`, its answer `{"id": 7, "ok": {...}}` or `{"id": 7, "error": {"code": "empty_slot",
+//! "text": "..."}}`, and an event `{"event": "state_saved", "slot": 3}`.
+
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use forge_menu::{SLOTS, Values};
+use serde_json::{Map, Value, json};
+
+use crate::session::{Owner, ResetHow, Session, SettingNow};
+use crate::standalone::Emulator;
+
+#[cfg(unix)]
+mod server;
+#[cfg(unix)]
+pub use server::Server;
+
+/// The version of the messages.
+pub const INTERFACE: &str = "0.1";
+
+/// Every call that a running game answers, in the order that `hello` gives them. `--core` has
+/// `load` and `unload` too.
+pub const CALLS: [&str; 18] = [
+    "hello",
+    "info",
+    "settings",
+    "set",
+    "controls",
+    "default_controls",
+    "slots",
+    "save_state",
+    "load_state",
+    "paths",
+    "pause",
+    "resume",
+    "reset",
+    "screenshot",
+    "memory",
+    "read_memory",
+    "write_memory",
+    "quit",
+];
+
+/// Every event.
+pub const EVENTS: [&str; 10] = [
+    "hello",
+    "game_started",
+    "state_saved",
+    "state_loaded",
+    "setting_changed",
+    "paused",
+    "resumed",
+    "reset",
+    "stopped",
+    "game_ended",
+];
+
+/// The most bytes that one `read_memory` gives.
+pub const MOST_MEMORY: u64 = 1 << 20;
+
+/// What kind of error it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// Not JSON, no such call, or an argument is missing or wrong.
+    BadRequest,
+    /// No game runs.
+    NoGame,
+    /// The game stopped with an error.
+    Stopped,
+    /// The slot has no state.
+    EmptySlot,
+    /// This core or host cannot do it.
+    NotSupported,
+    /// It was tried and did not work.
+    Failed,
+}
+
+impl Code {
+    /// Its name in a message.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::NoGame => "no_game",
+            Self::Stopped => "stopped",
+            Self::EmptySlot => "empty_slot",
+            Self::NotSupported => "not_supported",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// An error, with words for a player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    /// What kind it is.
+    pub code: Code,
+    /// What went wrong.
+    pub text: String,
+}
+
+impl Error {
+    /// An error of this kind.
+    pub fn new(code: Code, text: impl Into<String>) -> Self {
+        Self { code, text: text.into() }
+    }
+
+    fn bad(text: impl Into<String>) -> Self {
+        Self::new(Code::BadRequest, text)
+    }
+
+    fn failed(text: impl Into<String>) -> Self {
+        Self::new(Code::Failed, text)
+    }
+}
+
+/// Where a state is: a slot, or a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A slot, from 0 to 9.
+    Slot(usize),
+    /// A file, whole.
+    Path(PathBuf),
+}
+
+impl Target {
+    fn json(&self) -> (&'static str, Value) {
+        match self {
+            Self::Slot(slot) => ("slot", json!(slot)),
+            Self::Path(path) => ("path", json!(path.to_string_lossy())),
+        }
+    }
+}
+
+/// What happened, which every connection is told.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A game started.
+    GameStarted {
+        /// Its name.
+        title: String,
+        /// Its id.
+        id: String,
+    },
+    /// A state was saved.
+    StateSaved(Target),
+    /// A state was loaded.
+    StateLoaded(Target),
+    /// A setting changed, and whether it waits for a reset.
+    SettingChanged(SettingNow, bool),
+    /// The game is held: by a call, a menu, or an error.
+    Paused,
+    /// It goes on.
+    Resumed,
+    /// It was reset.
+    Reset(ResetHow),
+    /// It stopped with an error.
+    Stopped(String),
+    /// The game ended.
+    GameEnded,
+}
+
+impl Event {
+    /// The event as a message.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        let mut message = Map::new();
+        let name = match self {
+            Self::GameStarted { title, id } => {
+                message.insert("title".into(), json!(title));
+                message.insert("id".into(), json!(id));
+                "game_started"
+            }
+            Self::StateSaved(to) | Self::StateLoaded(to) => {
+                let (key, value) = to.json();
+                message.insert(key.into(), value);
+                if matches!(self, Self::StateSaved(_)) { "state_saved" } else { "state_loaded" }
+            }
+            Self::SettingChanged(setting, waits) => {
+                message.insert("setting".into(), json!(setting.id));
+                message.insert("value".into(), shown(setting.values, setting.value));
+                message.insert("waits".into(), json!(waits));
+                "setting_changed"
+            }
+            Self::Paused => "paused",
+            Self::Resumed => "resumed",
+            Self::Reset(how) => {
+                message.insert("how".into(), json!(reset_name(*how)));
+                "reset"
+            }
+            Self::Stopped(why) => {
+                message.insert("why".into(), json!(why));
+                "stopped"
+            }
+            Self::GameEnded => "game_ended",
+        };
+        let mut all = Map::new();
+        all.insert("event".into(), json!(name));
+        all.extend(message);
+        Value::Object(all)
+    }
+}
+
+fn reset_name(how: ResetHow) -> &'static str {
+    match how {
+        ResetHow::Button => "button",
+        ResetHow::Power => "power",
+    }
+}
+
+/// **What a host does with a session:** every call of the messages, in Rust. The standalone app
+/// and a front end's game implement it with their window, sound and gamepads, and the C API
+/// without them. A front end's own menu over a game uses it too
+/// ([`crate::shell::GameMenu`]), so that the menu can do nothing that a program cannot.
+pub trait Control {
+    /// The game.
+    fn session(&self) -> &Session;
+
+    /// The game, to change.
+    fn session_mut(&mut self) -> &mut Session;
+
+    /// Whether the host has the app's settings (a window, sound and gamepads). Through the C
+    /// API, it has not, and only the core's own are shown.
+    fn has_app_settings(&self) -> bool;
+
+    /// Whether the game is held now: by a call, a menu or an error.
+    fn paused(&self) -> bool;
+
+    /// How many frames were shown.
+    fn frame(&self) -> u64;
+
+    /// The slot that the player chose, for the keys that save and load.
+    fn slot(&self) -> usize;
+
+    /// Holds the game, or lets it go on.
+    fn pause(&mut self, paused: bool);
+
+    /// Changes a setting, by its place in [`Session::settings`], and uses it.
+    fn set(&mut self, setting: usize, value: i32);
+
+    /// Saves the state.
+    ///
+    /// # Errors
+    /// Why it was not saved, in words for the player.
+    fn save_state(&mut self, to: &Target) -> Result<(), String>;
+
+    /// Goes on from a state, and says whether the game's saves differ from those from before.
+    ///
+    /// # Errors
+    /// Why it was not loaded, in words for the player. Nothing changed then.
+    fn load_state(&mut self, from: &Target) -> Result<bool, String>;
+
+    /// Resets the game: with the console's button where it has one, unless `hard`, or else by
+    /// turning it off and on.
+    ///
+    /// # Errors
+    /// It could not be turned on again.
+    fn reset(&mut self, hard: bool) -> Result<ResetHow, String>;
+
+    /// Puts every control back to its default.
+    fn default_controls(&mut self) {
+        self.session_mut().default_controls();
+    }
+
+    /// The game's picture alone, as it is shown: its size, and four bytes for each dot.
+    fn picture(&self) -> ((u32, u32), Vec<u8>);
+
+    /// Where a screenshot goes when no path is given.
+    fn screenshot_file(&self) -> PathBuf {
+        let session = self.session();
+        let name = format!("{}-{}-{:06}.png", session.emulator().name, &session.id()[..8], {
+            self.frame()
+        });
+        session.paths().screenshots.join(name)
+    }
+
+    /// Ends the game.
+    fn quit(&mut self);
+}
+
+/// What `hello` answers: what the core is, and what can be asked of it.
+#[must_use]
+pub fn hello(emulator: &Emulator) -> Value {
+    json!({
+        "interface": INTERFACE,
+        "emulator": {
+            "name": emulator.name,
+            "version": emulator.version,
+            "commit": emulator.commit,
+            "files": emulator.files,
+        },
+        "calls": CALLS,
+        "events": EVENTS,
+    })
+}
+
+/// A value as a player sees it: a toggle is `true` or `false`, a choice its name, and a range a
+/// number.
+#[must_use]
+pub fn shown(values: Values, value: i32) -> Value {
+    match values {
+        Values::Toggle => json!(value != 0),
+        Values::Choice(names) => json!(names.get(value as usize).copied().unwrap_or_default()),
+        Values::Range(..) => json!(value),
+    }
+}
+
+/// A value from a message, as [`shown`] has it, or `None` when it cannot be one.
+#[must_use]
+pub fn value_of(values: Values, given: &Value) -> Option<i32> {
+    match (values, given) {
+        (Values::Toggle, Value::Bool(on)) => Some(i32::from(*on)),
+        (Values::Toggle, Value::Number(n)) => {
+            n.as_i64().filter(|n| (0..=1).contains(n)).map(|n| n as i32)
+        }
+        (Values::Choice(names), Value::String(name)) => {
+            names.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|n| n as i32)
+        }
+        (Values::Choice(names), Value::Number(n)) => {
+            n.as_u64().filter(|&n| (n as usize) < names.len()).map(|n| n as i32)
+        }
+        (Values::Range(first, last, step, _), Value::Number(n)) => {
+            let n = i32::try_from(n.as_i64()?).ok()?;
+            ((first..=last).contains(&n) && (n - first) % step.max(1) == 0).then_some(n)
+        }
+        _ => None,
+    }
+}
+
+/// A setting as a message.
+#[must_use]
+pub fn setting_json(setting: &SettingNow) -> Value {
+    let mut all = json!({
+        "id": setting.id,
+        "name": setting.name,
+        "owner": match setting.owner { Owner::Core => "core", Owner::App => "app" },
+        "default": shown(setting.values, setting.default),
+        "value": shown(setting.values, setting.value),
+        "at_reset": setting.at_reset,
+    });
+    let more = match setting.values {
+        Values::Toggle => json!({"kind": "toggle"}),
+        Values::Choice(names) => json!({"kind": "choice", "choices": names}),
+        Values::Range(min, max, step, unit) => {
+            json!({"kind": "range", "min": min, "max": max, "step": step, "unit": unit})
+        }
+    };
+    if let (Value::Object(all), Value::Object(more)) = (&mut all, more) {
+        all.extend(more);
+    }
+    all
+}
+
+/// The settings that a host shows: the core's own, and the app's when it has them.
+pub fn settings_of(host: &dyn Control) -> Vec<SettingNow> {
+    let app = host.has_app_settings();
+    host.session().settings().into_iter().filter(|s| app || s.owner == Owner::Core).collect()
+}
+
+/// **Answers one call** with a host, or says what is wrong.
+///
+/// # Errors
+/// The call cannot be done, with what kind of error it is and why.
+pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value, Error> {
+    let name = call.get("call").and_then(Value::as_str).ok_or(Error::bad("no \"call\""))?;
+    let number = |key: &str| {
+        call.get(key).and_then(Value::as_u64).ok_or_else(|| Error::bad(format!("no \"{key}\"")))
+    };
+    let text = |key: &str| call.get(key).and_then(Value::as_str);
+    let stopped = |host: &dyn Control| match host.session().stopped() {
+        Some(why) => Err(Error::new(Code::Stopped, why)),
+        None => Ok(()),
+    };
+    Ok(match name {
+        "hello" => hello(host.session().emulator()),
+        "info" => {
+            let session = host.session();
+            json!({
+                "game": {
+                    "title": session.title(),
+                    "id": session.id(),
+                    "path": session.path().to_string_lossy(),
+                },
+                "paused": host.paused(),
+                "stopped": session.stopped(),
+                "frame": host.frame(),
+                "frame_rate": session_rate(host),
+                "slot": host.slot(),
+            })
+        }
+        "settings" => Value::Array(settings_of(host).iter().map(setting_json).collect()),
+        "set" => {
+            let id = text("setting").ok_or(Error::bad("no \"setting\""))?;
+            let given = call.get("value").ok_or(Error::bad("no \"value\""))?;
+            let settings = settings_of(host);
+            let setting = settings
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| Error::bad(format!("there is no setting \"{id}\"")))?;
+            let value = value_of(setting.values, given)
+                .ok_or_else(|| Error::bad(format!("\"{id}\" cannot be {given}")))?;
+            host.set(setting.index, value);
+            let waits = setting.at_reset;
+            json!({ "waits": waits })
+        }
+        "controls" => Value::Array(
+            (host.session().controls().iter())
+                .map(|c| json!({"name": c.name, "gamepad": c.is[0], "keyboard": c.is[1]}))
+                .collect(),
+        ),
+        "default_controls" => {
+            host.default_controls();
+            json!({})
+        }
+        "slots" => Value::Array(
+            (host.session().slots().iter())
+                .map(|slot| {
+                    let saved = slot.saved.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+                    json!({
+                        "slot": slot.slot,
+                        "used": slot.saved.is_some(),
+                        "saved": saved.map(|at| at.as_secs()),
+                        "state": slot.state.to_string_lossy(),
+                        "picture": slot.picture.to_string_lossy(),
+                    })
+                })
+                .collect(),
+        ),
+        "save_state" | "load_state" => {
+            let target = match (call.get("slot"), text("path")) {
+                (Some(_), _) => {
+                    let slot = number("slot")? as usize;
+                    if slot >= SLOTS {
+                        return Err(Error::bad(format!("the slots are 0 to {}", SLOTS - 1)));
+                    }
+                    Target::Slot(slot)
+                }
+                (None, Some(path)) => Target::Path(path.into()),
+                (None, None) => return Err(Error::bad("no \"slot\" or \"path\"")),
+            };
+            if name == "save_state" {
+                stopped(host)?;
+                host.save_state(&target).map_err(Error::failed)?;
+                let (key, value) = target.json();
+                json!({ key: value })
+            } else {
+                if let Target::Slot(slot) = target
+                    && !host.session().is_used(slot)
+                {
+                    return Err(Error::new(Code::EmptySlot, format!("Slot {slot} is empty")));
+                }
+                let differs = host.load_state(&target).map_err(Error::failed)?;
+                json!({ "saves_differ": differs })
+            }
+        }
+        "paths" => {
+            let paths = host.session().paths();
+            let path = |path: &Path| json!(path.to_string_lossy());
+            json!({
+                "data": path(&paths.data),
+                "save": paths.save.as_deref().map(path),
+                "cards": paths.cards.iter().map(|p| path(p)).collect::<Vec<_>>(),
+                "states": path(&paths.states),
+                "screenshots": path(&paths.screenshots),
+                "settings": paths.settings.as_deref().map(path),
+            })
+        }
+        "pause" | "resume" => {
+            host.pause(name == "pause");
+            json!({ "paused": host.paused() })
+        }
+        "reset" => {
+            let hard = call.get("hard").and_then(Value::as_bool).unwrap_or(false);
+            let how = host.reset(hard).map_err(Error::failed)?;
+            json!({ "how": reset_name(how) })
+        }
+        "screenshot" => {
+            let path = text("path").map_or_else(|| host.screenshot_file(), PathBuf::from);
+            let (size, rgba) = host.picture();
+            if size.0 == 0 || size.1 == 0 {
+                return Err(Error::failed("there is no picture yet"));
+            }
+            crate::files::write_png(&path, size, &rgba).map_err(Error::failed)?;
+            json!({ "path": path.to_string_lossy() })
+        }
+        "memory" => Value::Array(
+            (host.session().memory().iter())
+                .map(|m| json!({"name": m.name, "size": m.size, "about": m.about}))
+                .collect(),
+        ),
+        "read_memory" | "write_memory" => {
+            let region = text("region").ok_or(Error::bad("no \"region\""))?;
+            let address = number("address")?;
+            if host.session().memory().is_empty() {
+                return Err(Error::new(Code::NotSupported, "this core has no memory to read"));
+            }
+            if name == "read_memory" {
+                let length = number("length")?;
+                if length > MOST_MEMORY {
+                    return Err(Error::bad(format!("at most {MOST_MEMORY} bytes at a time")));
+                }
+                let mut data = vec![0; length as usize];
+                host.session_mut().read_memory(region, address, &mut data).map_err(Error::bad)?;
+                json!({ "data": hex(&data) })
+            } else {
+                let data =
+                    text("data").and_then(unhex).ok_or(Error::bad("no hexadecimal \"data\""))?;
+                host.session_mut().write_memory(region, address, &data).map_err(Error::bad)?;
+                json!({ "written": data.len() })
+            }
+        }
+        "quit" => {
+            host.quit();
+            json!({})
+        }
+        "load" | "unload" => {
+            return Err(Error::new(Code::NotSupported, format!("\"{name}\" is only for --core")));
+        }
+        other => return Err(Error::bad(format!("there is no call \"{other}\""))),
+    })
+}
+
+fn session_rate(host: &mut dyn Control) -> f64 {
+    host.session_mut().console().frame_rate()
+}
+
+/// **Answers one line:** parses it, gives the call to `answer`, and gives the answer as a line,
+/// without its end.
+pub fn respond(
+    line: &str,
+    answer: impl FnOnce(&Map<String, Value>) -> Result<Value, Error>,
+) -> String {
+    let (id, result) = match serde_json::from_str::<Value>(line) {
+        Ok(Value::Object(call)) => (call.get("id").cloned(), answer(&call)),
+        Ok(_) => (None, Err(Error::bad("a call is a JSON object"))),
+        Err(e) => (None, Err(Error::bad(format!("not JSON: {e}")))),
+    };
+    let mut message = Map::new();
+    if let Some(id) = id {
+        message.insert("id".into(), id);
+    }
+    match result {
+        Ok(ok) => message.insert("ok".into(), ok),
+        Err(e) => message.insert("error".into(), json!({"code": e.code.name(), "text": e.text})),
+    };
+    Value::Object(message).to_string()
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_are_what_a_player_sees_both_ways() {
+        let choice = Values::Choice(&["Auto", "Europe"]);
+        assert_eq!(shown(choice, 1), json!("Europe"));
+        assert_eq!(value_of(choice, &json!("europe")), Some(1));
+        assert_eq!(value_of(choice, &json!("Mars")), None);
+        assert_eq!(shown(Values::Toggle, 1), json!(true));
+        assert_eq!(value_of(Values::Toggle, &json!(false)), Some(0));
+        let range = Values::Range(0, 100, 5, "%");
+        assert_eq!(value_of(range, &json!(35)), Some(35));
+        assert_eq!(value_of(range, &json!(36)), None, "between two steps");
+        assert_eq!(value_of(range, &json!(105)), None);
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_call_is_a_bad_request_and_the_id_comes_back() {
+        let answer = respond("{nope", |_| Ok(json!({})));
+        assert!(answer.contains("\"code\":\"bad_request\""), "{answer}");
+        let answer = respond(r#"{"id": "x", "call": "a"}"#, |_| Ok(json!({"b": 1})));
+        assert_eq!(answer, r#"{"id":"x","ok":{"b":1}}"#);
+    }
+
+    #[test]
+    fn memory_is_hexadecimal() {
+        assert_eq!(hex(&[0, 0xab, 0x10]), "00ab10");
+        assert_eq!(unhex("00AB10"), Some(vec![0, 0xab, 0x10]));
+        assert_eq!(unhex("0"), None);
+        assert_eq!(unhex("zz"), None);
+    }
+
+    #[test]
+    fn events_have_their_names_and_what_they_say() {
+        let saved = Event::StateSaved(Target::Slot(3)).json();
+        assert_eq!(saved, json!({"event": "state_saved", "slot": 3}));
+        let reset = Event::Reset(ResetHow::Power).json();
+        assert_eq!(reset, json!({"event": "reset", "how": "power"}));
+        for event in [Event::Paused, Event::GameEnded, Event::Stopped("x".into())] {
+            let name = event.json()["event"].as_str().unwrap().to_owned();
+            assert!(EVENTS.contains(&name.as_str()), "{name}");
+        }
+    }
+}

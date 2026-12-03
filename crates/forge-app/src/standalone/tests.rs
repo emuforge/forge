@@ -6,6 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 
 use super::args::Command;
+use super::session::Game;
+use super::settings::OWN;
 use super::*;
 
 /// Counts what each thread allocates, so that a test can say that a frame allocates nothing.
@@ -286,7 +288,13 @@ fn app(folder: &Path, game: &str, more: &[&str]) -> Result<App, String> {
         vec![file.into(), "--data-dir".into(), folder.join("data").into()];
     args.extend(more.iter().map(OsString::from));
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    open(&EMULATOR, Opens::Files, options, false, None)
+    open(
+        Core { emulator: &EMULATOR, opens: Opens::Files },
+        options,
+        Devices::None,
+        MenuBy::Core,
+        None,
+    )
 }
 
 fn frames(app: &mut App, count: usize) {
@@ -431,8 +439,16 @@ fn a_console_without_either_form_of_a_method_says_which_to_implement_at_its_firs
     std::fs::write(folder.join("game.bin"), "").unwrap();
     let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    let opened =
-        std::panic::catch_unwind(|| open(&BARE, Opens::Files, options, false, None).map(|_| ()));
+    let opened = std::panic::catch_unwind(|| {
+        open(
+            Core { emulator: &BARE, opens: Opens::Files },
+            options,
+            Devices::None,
+            MenuBy::Core,
+            None,
+        )
+        .map(|_| ())
+    });
     let panic = opened.unwrap_err();
     assert!(panic.downcast_ref::<String>().unwrap().contains("implement draw"));
 }
@@ -552,7 +568,7 @@ fn every_player_is_told_whether_they_are_plugged_in_before_the_first_frame() {
     assert_eq!(plugs, [(0, true), (1, false), (2, false), (3, false)]);
     app.plug(false);
     assert!(seen(|seen| seen.plugs.is_empty()), "nothing changed");
-    app.plugged[2] = true;
+    app.session.plugged[2] = true;
     app.plug(false);
     assert_eq!(seen(|seen| std::mem::take(&mut seen.plugs)), [(2, false)]);
 }
@@ -567,19 +583,19 @@ fn an_error_stops_the_frames_writes_no_state_and_a_state_from_before_goes_on() {
     seen(|seen| seen.steps = 0);
     frames(&mut app, 10);
     assert_eq!(seen(|seen| seen.steps), 1, "it stopped at the fourth frame");
-    assert_eq!(app.stopped.as_deref(), Some("a fault"));
+    assert_eq!(app.session.stopped.as_deref(), Some("a fault"));
     assert!(app.menu.is_open() && !app.quit && app.status() == STOPPED);
     app.slot = 2;
     app.save_state();
-    assert!(!app.slots.is_used(2), "no state is written");
+    assert!(!app.session.slots.is_used(2), "no state is written");
     app.slot = 1;
     app.load_state();
-    assert_eq!((app.stopped.as_ref(), app.status()), (None, 0));
+    assert_eq!((app.session.stopped.as_ref(), app.status()), (None, 0));
     seen(|seen| seen.steps = 0);
     frames(&mut app, 3);
     assert_eq!(seen(|seen| seen.steps), 1, "two frames after the state, it stops again");
-    app.reset();
-    assert!(app.stopped.is_none(), "a reset turns it on again");
+    let _ = app.reset();
+    assert!(app.session.stopped.is_none(), "a reset turns it on again");
 
     // With --frames, nobody can choose what to do
     let mut app = self::app(&folder, "fail", &["--frames", "100"]).unwrap();
@@ -593,7 +609,7 @@ fn an_empty_state_is_never_written_as_a_slot() {
     let mut app = app(&folder, "nosave", &[]).unwrap();
     frames(&mut app, 1);
     app.save_state();
-    assert!(!app.slots.is_used(0));
+    assert!(!app.session.slots.is_used(0));
 }
 
 #[test]
@@ -604,8 +620,8 @@ fn the_player_s_own_saves_are_kept_after_a_change_and_copied_before_a_state() {
     std::fs::create_dir_all(data.join("cards")).unwrap();
     std::fs::write(card(2), [9; 8]).unwrap();
     let mut app = app(&folder, "asks", &[]).unwrap();
-    assert_eq!(app.kept.len(), 3, "the battery and two cards");
-    app.keep_saves();
+    assert_eq!(app.session.kept.len(), 3, "the battery and two cards");
+    app.session.keep_saves();
     assert!(!card(1).exists(), "nothing has changed yet");
     frames(&mut app, 2);
     app.save_state();
@@ -618,12 +634,12 @@ fn the_player_s_own_saves_are_kept_after_a_change_and_copied_before_a_state() {
     assert_eq!(std::fs::read(copy(1)).unwrap()[..2], [5, 0]);
     assert_eq!(std::fs::read(copy(2)).unwrap()[..2], [5, 9]);
     assert!(app.line.text(Instant::now(), None).contains("saved games differ"));
-    app.keep_saves();
+    app.session.keep_saves();
     assert_eq!(std::fs::read(card(1)).unwrap()[..2], [2, 0], "the state's from now on");
     // Turned off and on, it has what it had, and not what the files had
     frames(&mut app, 1);
-    app.turn_on_again();
-    assert_eq!(app.console.card(0).unwrap()[0], 3);
+    let _ = app.turn_on_again();
+    assert_eq!(app.session.console.card(0).unwrap()[0], 3);
     assert_eq!(std::fs::read(card(1)).unwrap()[0], 3, "kept before");
 }
 
@@ -653,9 +669,9 @@ fn a_console_that_does_not_ask_gets_its_save_as_before() {
     std::fs::write(data.join(format!("saves/{id}.sav")), [4; 4]).unwrap();
     seen(|seen| seen.battery_loads = 0);
     let mut app = app(&folder, "battery", &[]).unwrap();
-    assert_eq!(app.console.battery(), Some(&[4; 4][..]));
-    app.turn_on_again();
-    assert_eq!(app.console.battery(), Some(&[4; 4][..]));
+    assert_eq!(app.session.console.battery(), Some(&[4; 4][..]));
+    let _ = app.turn_on_again();
+    assert_eq!(app.session.console.battery(), Some(&[4; 4][..]));
     assert_eq!(seen(|seen| seen.battery_loads), 2);
 }
 
@@ -665,7 +681,7 @@ fn the_reset_button_is_the_console_s_where_it_has_one() {
     for (game, resets, turned_on) in [("reset", 1, 0), ("plain", 1, 1)] {
         let mut app = app(&folder, game, &[]).unwrap();
         seen(|seen| (seen.resets, seen.turned_on) = (0, 0));
-        app.reset();
+        let _ = app.reset();
         assert_eq!(seen(|seen| (seen.resets, seen.turned_on)), (resets, turned_on), "{game}");
         // The key never turns it off and on
         app.press_reset();
@@ -673,18 +689,18 @@ fn the_reset_button_is_the_console_s_where_it_has_one() {
     }
     // A setting that waits for a reset needs the console turned on again
     let mut app = app(&folder, "reset", &[]).unwrap();
-    app.set(OWN, 1);
+    app.change(OWN, 1);
     seen(|seen| (seen.resets, seen.turned_on) = (0, 0));
-    app.reset();
+    let _ = app.reset();
     assert_eq!(seen(|seen| (seen.resets, seen.turned_on)), (0, 1));
-    app.reset();
+    let _ = app.reset();
     assert_eq!(seen(|seen| (seen.resets, seen.turned_on)), (1, 1), "not after that");
 }
 
 #[test]
 fn rumble_is_a_setting_only_for_a_console_that_rumbles() {
     let folder = folder("rumble");
-    let rows = |app: &App| settings::menu(app.emulator.settings, app.rumbles).len();
+    let rows = |app: &App| settings::menu(app.session.emulator.settings, app.session.rumbles).len();
     let plain = app(&folder, "plain", &[]).unwrap();
     let rumble = app(&folder, "rumble", &[]).unwrap();
     assert_eq!(rows(&rumble), rows(&plain) + 1);
@@ -710,7 +726,14 @@ fn a_console_with_many_settings_has_a_menu() {
     std::fs::write(folder.join("game.bin"), "rumble").unwrap();
     let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    let mut app = open(&MANY_EMULATOR, Opens::Files, options, false, None).unwrap();
+    let mut app = open(
+        Core { emulator: &MANY_EMULATOR, opens: Opens::Files },
+        options,
+        Devices::None,
+        MenuBy::Core,
+        None,
+    )
+    .unwrap();
     app.toggle_menu();
     for _ in 0..50 {
         app.press(Press::Down);
@@ -734,7 +757,14 @@ fn the_menu_scrolls_a_long_value_without_allocating() {
     std::fs::write(folder.join("game.bin"), "plain").unwrap();
     let args = [folder.join("game.bin").into(), "--data-dir".into(), folder.into()];
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    let mut app = open(&LONG_EMULATOR, Opens::Files, options, false, None).unwrap();
+    let mut app = open(
+        Core { emulator: &LONG_EMULATOR, opens: Opens::Files },
+        options,
+        Devices::None,
+        MenuBy::Core,
+        None,
+    )
+    .unwrap();
     app.toggle_menu();
     // Resume, the five settings that every app has, and then the GPU
     for _ in 0..6 {
@@ -905,7 +935,7 @@ fn live(folder: &Path, more: &[&str]) -> Result<App, String> {
         vec![file.into(), "--data-dir".into(), folder.join("data").into()];
     args.extend(more.iter().map(OsString::from));
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    open(&LIVE, Opens::Files, options, false, None)
+    open(Core { emulator: &LIVE, opens: Opens::Files }, options, Devices::None, MenuBy::Core, None)
 }
 
 #[test]
@@ -913,8 +943,12 @@ fn a_console_that_runs_by_itself_is_shown_only_what_is_new_and_stopped_by_the_me
     let folder = folder("live");
     seen(|seen| *seen = Seen::default());
     let mut app = live(&folder, &[]).unwrap();
-    assert_eq!(app.name, "Live Title");
-    assert_eq!((app.settings.0[VSYNC], app.settings.0[SHAPE]), (0, 1), "its own shape");
+    assert_eq!(app.session.name, "Live Title");
+    assert_eq!(
+        (app.session.settings.0[VSYNC], app.session.settings.0[SHAPE]),
+        (0, 1),
+        "its own shape"
+    );
     frames(&mut app, 3);
     assert_eq!((app.frames, seen(|seen| seen.steps)), (0, 3), "no picture, no frame");
     seen(|seen| seen.ready = true);
@@ -929,9 +963,9 @@ fn a_console_that_runs_by_itself_is_shown_only_what_is_new_and_stopped_by_the_me
     app.press(Press::Close);
     assert_eq!(seen(|seen| seen.runs.clone()), [false, true]);
     // What the player chose is kept
-    app.set(SHAPE, 0);
+    app.change(SHAPE, 0);
     let again = live(&folder, &[]).unwrap();
-    assert_eq!(again.settings.0[SHAPE], 0);
+    assert_eq!(again.session.settings.0[SHAPE], 0);
 }
 
 #[test]
@@ -939,17 +973,17 @@ fn a_console_that_runs_by_itself_is_turned_off_before_it_is_turned_on_again() {
     let folder = folder("live-again");
     seen(|seen| *seen = Seen::default());
     let mut app = live(&folder, &[]).unwrap();
-    app.turn_on_again();
+    let _ = app.turn_on_again();
     assert_eq!(seen(|seen| (seen.turned_on, seen.turned_off)), (2, 1));
-    assert!(app.stopped.is_none());
+    assert!(app.session.stopped.is_none());
 }
 
 #[test]
 fn cpu_is_for_one_run_and_the_console_has_a_folder_of_its_own() {
     let folder = folder("live-cpu");
     let app = live(&folder, &["--cpu", "KVM"]).unwrap();
-    assert_eq!(app.settings.0[settings::OWN], 1);
-    assert_eq!(app.saved.0[settings::OWN], 0, "it is not saved");
+    assert_eq!(app.session.settings.0[settings::OWN], 1);
+    assert_eq!(app.session.saved.0[settings::OWN], 0, "it is not saved");
     assert_eq!(std::fs::read_to_string(folder.join("data/disk/cpu")).unwrap(), "1");
     drop(app);
     let wrong = live(&folder, &["--cpu", "z80"]).err().unwrap();
@@ -962,9 +996,9 @@ fn a_slot_keeps_a_console_s_large_files_beside_its_state() {
     let mut app = live(&folder, &[]).unwrap();
     app.slot = 4;
     app.save_state();
-    assert!(app.slots.is_used(4));
+    assert!(app.session.slots.is_used(4));
     app.load_state();
-    let files = app.slots.files().unwrap();
+    let files = app.session.slots.files().unwrap();
     assert_eq!(std::fs::read(files.join("disk")).unwrap(), b"a hard disk");
     assert!(app.line.text(Instant::now(), None).starts_with("Loaded slot 4"));
 }
@@ -983,4 +1017,99 @@ fn pressure_comes_from_the_keys_and_is_hidden_with_its_button_after_the_menu() {
     frames(&mut app, 1);
     let input = seen(|seen| seen.input[0]);
     assert_eq!((input.buttons, &input.pressure[..2]), (0, &[0, 0][..]), "held from the menu");
+}
+
+/// A call as JSON, and its answer.
+fn call(app: &mut App, call: serde_json::Value) -> Result<serde_json::Value, control::Error> {
+    let serde_json::Value::Object(call) = call else { panic!("a call is an object") };
+    control::answer(app, &call)
+}
+
+#[test]
+fn the_calls_do_what_the_menu_and_the_keys_do() {
+    use serde_json::json;
+    let folder = folder("calls");
+    let mut app = app(&folder, "asks", &[]).unwrap();
+    frames(&mut app, 2);
+    let hello = call(&mut app, json!({"call": "hello"})).unwrap();
+    assert_eq!(hello["interface"], control::INTERFACE);
+    assert_eq!(hello["emulator"]["name"], "test");
+    let settings = call(&mut app, json!({"call": "settings"})).unwrap();
+    let region = settings.as_array().unwrap().iter().find(|s| s["id"] == "region").unwrap();
+    assert_eq!((&region["owner"], &region["value"]), (&json!("core"), &json!("Auto")));
+    let volume = settings.as_array().unwrap().iter().find(|s| s["id"] == "volume").unwrap();
+    assert_eq!((&volume["owner"], &volume["kind"]), (&json!("app"), &json!("range")));
+    // A setting is changed by what a player sees, and kept as the menu keeps it.
+    let set = call(&mut app, json!({"call": "set", "setting": "region", "value": "pal"})).unwrap();
+    assert_eq!(set["waits"], true);
+    assert_eq!(app.session.settings.0[OWN], 1);
+    let text = std::fs::read_to_string(folder.join("data/settings.txt")).unwrap();
+    assert!(text.contains("region = PAL"), "{text}");
+    let wrong =
+        call(&mut app, json!({"call": "set", "setting": "volume", "value": 7})).unwrap_err();
+    assert_eq!(wrong.code, control::Code::BadRequest);
+    // States, by slot and by file.
+    let empty = call(&mut app, json!({"call": "load_state", "slot": 4})).unwrap_err();
+    assert_eq!(empty.code, control::Code::EmptySlot);
+    call(&mut app, json!({"call": "save_state", "slot": 4})).unwrap();
+    assert!(app.session.is_used(4));
+    let file = folder.join("a.state");
+    call(&mut app, json!({"call": "save_state", "path": file})).unwrap();
+    frames(&mut app, 3);
+    call(&mut app, json!({"call": "load_state", "path": file})).unwrap();
+    let slots = call(&mut app, json!({"call": "slots"})).unwrap();
+    assert_eq!(slots.as_array().unwrap().len(), 10);
+    assert_eq!((&slots[4]["used"], &slots[3]["used"]), (&json!(true), &json!(false)));
+    let paths = call(&mut app, json!({"call": "paths"})).unwrap();
+    assert!(paths["save"].as_str().unwrap().ends_with(".sav"));
+    assert_eq!(paths["cards"].as_array().unwrap().len(), 2);
+    // Pausing holds the game, and the menu's reset is there.
+    assert_eq!(call(&mut app, json!({"call": "pause"})).unwrap()["paused"], true);
+    assert!(app.halted());
+    assert_eq!(call(&mut app, json!({"call": "resume"})).unwrap()["paused"], false);
+    let reset = call(&mut app, json!({"call": "reset"})).unwrap();
+    assert_eq!(reset["how"], "power", "the test console has no reset button");
+    let shot = folder.join("shot.png");
+    call(&mut app, json!({"call": "screenshot", "path": shot})).unwrap();
+    assert!(std::fs::read(&shot).unwrap().starts_with(b"\x89PNG"));
+    let none = call(&mut app, json!({"call": "read_memory", "region": "ram", "address": 0}));
+    assert_eq!(none.unwrap_err().code, control::Code::NotSupported);
+    assert_eq!(call(&mut app, json!({"call": "fly"})).unwrap_err().code, control::Code::BadRequest);
+    call(&mut app, json!({"call": "quit"})).unwrap();
+    assert!(app.quit);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_answers_calls_and_tells_what_happened_and_only_the_user_can_open_it() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    let folder = folder("socket");
+    let socket = folder.join("test.sock");
+    let control = format!("--control={}", socket.display());
+    let mut app = app(&folder, "plain", &[&control]).unwrap();
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    writeln!(stream, r#"{{"id": 1, "call": "save_state", "slot": 1}}"#).unwrap();
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    // The call is answered at the app's next turn, after the socket's thread has it.
+    let began = Instant::now();
+    while !app.session.is_used(1) && began.elapsed() < Duration::from_secs(5) {
+        app.serve();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut next =
+        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    // It may be told that the game started, if its connection came before the app's first turn.
+    let mut first = next();
+    if first["event"] == "game_started" {
+        first = next();
+    }
+    assert_eq!(first, serde_json::json!({"id": 1, "ok": {"slot": 1}}));
+    assert_eq!(next(), serde_json::json!({"event": "state_saved", "slot": 1}));
+    drop(app);
+    assert!(!socket.exists(), "it is removed at the end");
 }

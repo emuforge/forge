@@ -17,6 +17,11 @@
 //! - **A game is played in the same window** ([`View::game`]): its core's app has the window, as
 //!   its own program would, until its menu's Quit, and then the view has it again
 //!   ([`View::ended`]).
+//! - **A view can have its own menu over its games** ([`View::game_menu`], a [`GameMenu`]). The
+//!   menu's keys and buttons (F1, Escape, `guide`, Android's Back) then open it in place of the
+//!   core's, and the game is held while it is open. It draws itself over the whole window, from
+//!   the game's data, and does what it does with the same calls as every program
+//!   ([`crate::control::Control`]).
 //! - On the desktop, [`run`] has the window until the view leaves or the window is closed. On
 //!   Android, `Activity::show` has it until the view leaves.
 
@@ -25,7 +30,8 @@ use std::time::{Duration, Instant};
 use forge_menu::stick_nav;
 use gilrs::{Axis, Button as PadButton};
 
-use crate::standalone::{Core, Waker};
+use crate::control::Control;
+use crate::standalone::{App, Core, Waker};
 
 /// How long a button is held before it repeats, and how often it does then.
 const DELAY: Duration = Duration::from_millis(400);
@@ -158,6 +164,46 @@ pub enum Flow {
     Leave,
 }
 
+/// What a press in a [`GameMenu`] does to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuFlow {
+    /// It stays open.
+    Stay,
+    /// It closes, and the game goes on (or ends, after [`Control::quit`]).
+    Resume,
+}
+
+/// **A front end's own menu over a game,** in its own look, made from the game's data. The game
+/// is held while it is open. All that it does, it does with the calls of [`Control`], so that it
+/// can do nothing that another program cannot.
+pub trait GameMenu {
+    /// It opens over the game, which is held.
+    fn open(&mut self, game: &mut dyn Control);
+
+    /// Whether it has to be drawn again.
+    fn changed(&self) -> bool;
+
+    /// Draws itself over the game: four bytes (red, green, blue and alpha) for each pixel of the
+    /// window, which is `size`. They start transparent, and the game is seen through them as far
+    /// as they are.
+    fn draw(&mut self, rgba: &mut [u8], size: (u32, u32), game: &dyn Control);
+
+    /// A button was pressed, or repeats.
+    fn press(&mut self, button: Button, game: &mut dyn Control) -> MenuFlow;
+
+    /// A point of the window, in its pixels, was chosen.
+    fn point(&mut self, at: (f64, f64), how: Point, game: &mut dyn Control) -> MenuFlow {
+        let _ = (at, how, game);
+        MenuFlow::Stay
+    }
+
+    /// The wheel was turned or a finger dragged, by this many pixels: more is further down.
+    fn scroll(&mut self, by: f64, game: &mut dyn Control) -> MenuFlow {
+        let _ = (by, game);
+        MenuFlow::Stay
+    }
+}
+
 /// A screen of a front end's own.
 pub trait View {
     /// It is shown, and `waker` wakes the app when work of its own, on another thread, has
@@ -257,6 +303,11 @@ pub trait View {
     fn picked_folder(&mut self, folder: Option<PickedFolder>) {
         let _ = folder;
     }
+
+    /// **Its own menu over its games,** if it has one. Then the core's menu is never shown.
+    fn game_menu(&mut self) -> Option<&mut dyn GameMenu> {
+        None
+    }
 }
 
 /// Which buttons are held, and when they repeat.
@@ -294,6 +345,69 @@ impl Held {
             self.since = None;
         }
         pressed
+    }
+}
+
+/// **A view's own menu over a game,** while the game's app has it open: when it opens, what is
+/// pressed in it, and its picture. The same on the desktop and on Android.
+#[derive(Default)]
+pub(crate) struct MenuHost {
+    /// Whether it is open.
+    pub(crate) open: bool,
+    /// The size that it was last drawn at.
+    drawn: (u32, u32),
+    pixels: Vec<u8>,
+    held: Held,
+}
+
+impl MenuHost {
+    /// Follows the game's app, which opens and closes the menu with its keys, and says whether
+    /// it is open. `held` is what the gamepads hold now ([`pad_held`]), which is no press when
+    /// it opens.
+    pub(crate) fn follow(&mut self, app: &mut App, menu: &mut dyn GameMenu, held: u16) -> bool {
+        if !app.host_menu_open() {
+            self.open = false;
+            return false;
+        }
+        if !self.open {
+            self.open = true;
+            self.drawn = (0, 0);
+            menu.open(app);
+            let _ = self.held.update(held, Instant::now());
+        }
+        true
+    }
+
+    /// Tells the menu what the gamepads press now.
+    pub(crate) fn pads(&mut self, app: &mut App, menu: &mut dyn GameMenu, held: u16) {
+        for button in self.held.update(held, Instant::now()) {
+            let flow = menu.press(button, app);
+            if self.flow(app, flow) {
+                return;
+            }
+        }
+    }
+
+    /// Does what the menu said, and says whether it closed.
+    pub(crate) fn flow(&mut self, app: &mut App, flow: MenuFlow) -> bool {
+        if flow == MenuFlow::Resume {
+            app.close_host_menu();
+            self.open = false;
+        }
+        !self.open
+    }
+
+    /// Draws the menu over the game, when it changed or the window did.
+    pub(crate) fn draw(&mut self, app: &mut App, menu: &mut dyn GameMenu) {
+        let size = app.window_pixels();
+        if !self.open || size.0 == 0 || size.1 == 0 || (size == self.drawn && !menu.changed()) {
+            return;
+        }
+        self.drawn = size;
+        self.pixels.clear();
+        self.pixels.resize(size.0 as usize * size.1 as usize * 4, 0);
+        menu.draw(&mut self.pixels, size, app);
+        app.show_host_menu(&self.pixels, size);
     }
 }
 
@@ -388,11 +502,11 @@ mod desktop {
     use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
     use winit::window::WindowId;
 
-    use super::{Button, Ended, Flow, Held, PAD_TURN, Point, View, pad_held};
+    use super::{Button, Ended, Flow, Held, MenuFlow, MenuHost, PAD_TURN, Point, View, pad_held};
     use crate::basics::{self, Action, Clicks};
     use crate::standalone::Waker;
     use crate::standalone::pads::Gamepads;
-    use crate::standalone::{App, Turn, open_for};
+    use crate::standalone::{App, MenuBy, Turn, open_for};
     use crate::video::Video;
 
     /// **Shows a view in a window of its own** until it leaves or the window is closed. It opens
@@ -431,6 +545,7 @@ mod desktop {
             playing: None,
             woken_meanwhile: false,
             failed: None,
+            menu: MenuHost::default(),
         };
         events.run_app(&mut shell).map_err(|e| e.to_string())?;
         shell.failed.map_or(Ok(()), Err)
@@ -458,6 +573,8 @@ mod desktop {
         /// Whether the view's work woke the app while a game was played.
         woken_meanwhile: bool,
         failed: Option<String>,
+        /// The view's own menu over the game.
+        menu: MenuHost,
     }
 
     impl Shell<'_> {
@@ -490,7 +607,8 @@ mod desktop {
                 let _ = proxy.send_event(());
             });
             let Some(video) = self.video.take() else { return };
-            match open_for(game.core, game.args, waker) {
+            let menu_by = if self.view.game_menu().is_some() { MenuBy::Host } else { MenuBy::Core };
+            match open_for(game.core, game.args, waker, menu_by) {
                 Ok(mut app) => {
                     app.take_window(video);
                     self.playing = Some(app);
@@ -502,8 +620,120 @@ mod desktop {
             }
         }
 
+        /// The view's own menu over the game: it opens, is drawn when it changed, and is told
+        /// what the gamepads press, while the game's app has it open.
+        fn game_menu(&mut self) {
+            let (Some(app), Some(menu)) = (&mut self.playing, self.view.game_menu()) else {
+                return;
+            };
+            while self.pads.next_event().is_some() {}
+            let mut held = 0;
+            let before = self.pad_held;
+            self.pads.each(|_, pad| held |= pad_held(pad, before));
+            self.pad_held = held;
+            let was_open = self.menu.open;
+            if !self.menu.follow(app, menu, held) {
+                return;
+            }
+            if was_open {
+                self.menu.pads(app, menu, held);
+            }
+            self.menu.draw(app, menu);
+        }
+
+        /// What the window says while the view's own menu is over the game.
+        fn menu_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) {
+            let (Some(app), Some(menu)) = (&mut self.playing, self.view.game_menu()) else {
+                return;
+            };
+            let flow = match event {
+                WindowEvent::CloseRequested => {
+                    self.game_ended();
+                    events.exit();
+                    return;
+                }
+                WindowEvent::KeyboardInput { event: key, .. } => {
+                    let PhysicalKey::Code(code) = key.physical_key else { return };
+                    let down = key.state == ElementState::Pressed;
+                    match basics::action(code, self.modifiers) {
+                        // F1 and Escape close it, as they open it.
+                        Some(Action::Menu) if down && !key.repeat => {
+                            app.toggle_menu();
+                            MenuFlow::Stay
+                        }
+                        Some(Action::Menu) => MenuFlow::Stay,
+                        // The app's own keys work while it is open, too.
+                        Some(_) => {
+                            app.on_window(WindowEvent::KeyboardInput {
+                                device_id: winit::event::DeviceId::dummy(),
+                                event: key,
+                                is_synthetic: false,
+                            });
+                            MenuFlow::Stay
+                        }
+                        // The app sees what is let go, so that nothing stays held in the game.
+                        None if !down => {
+                            app.on_window(WindowEvent::KeyboardInput {
+                                device_id: winit::event::DeviceId::dummy(),
+                                event: key,
+                                is_synthetic: false,
+                            });
+                            MenuFlow::Stay
+                        }
+                        None => match key_button(code) {
+                            Some(button) if !key.repeat || button.repeats() => {
+                                menu.press(button, app)
+                            }
+                            _ => MenuFlow::Stay,
+                        },
+                    }
+                }
+                WindowEvent::ModifiersChanged(new) => {
+                    self.modifiers = new.state();
+                    app.on_window(WindowEvent::ModifiersChanged(new));
+                    MenuFlow::Stay
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.clicks.moved(position.x, position.y);
+                    self.pointer = Some((position.x, position.y));
+                    MenuFlow::Stay
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    self.pointer = None;
+                    MenuFlow::Stay
+                }
+                WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
+                    match (self.pointer, button) {
+                        (Some(at), MouseButton::Left) => {
+                            let how = if self.clicks.pressed(Instant::now()) {
+                                Point::DoubleClick
+                            } else {
+                                Point::Click
+                            };
+                            menu.point(at, how, app)
+                        }
+                        _ => MenuFlow::Stay,
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let by = match delta {
+                        MouseScrollDelta::LineDelta(_, lines) => -f64::from(lines) * 48.0,
+                        MouseScrollDelta::PixelDelta(at) => -at.y,
+                    };
+                    menu.scroll(by, app)
+                }
+                other => {
+                    app.on_window(other);
+                    MenuFlow::Stay
+                }
+            };
+            self.menu.flow(app, flow);
+            self.game_menu();
+        }
+
         /// The game ended: the window is the view's again.
         fn game_ended(&mut self) {
+            self.menu.open = false;
             let Some(app) = self.playing.take() else { return };
             let (video, stopped) = app.give_back();
             if let Some(video) = video {
@@ -664,6 +894,9 @@ mod desktop {
 
         fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
             if let Some(app) = &mut self.playing {
+                if app.host_menu_open() {
+                    return self.menu_event(events, event);
+                }
                 // The window's close button ends the game, and then the app.
                 if !app.on_window(event) {
                     self.game_ended();
@@ -724,6 +957,11 @@ mod desktop {
                 match app.turn() {
                     Turn::End => self.game_ended(),
                     Turn::Until(next) => {
+                        self.game_menu();
+                        // The view's menu looks at the gamepads as the view does.
+                        let pads =
+                            (self.menu.open && self.pads.any()).then(|| Instant::now() + PAD_TURN);
+                        let next = pads.map_or(next, |pads| pads.min(next));
                         events.set_control_flow(ControlFlow::WaitUntil(next));
                         return;
                     }

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Packages a Linux binary as a tarball and an AppImage. Nothing is compiled. It runs in the
 # release container, in the emulator's checkout:
-#   package-linux.sh ID BINARY OUT LABEL
+#   package-linux.sh ID BINARY OUT LABEL [LIBRARY]
+# LIBRARY is the core's libretro library, which is put beside the program as lib<ID>_libretro.so.
 # The checkout has packaging/linux/ID.desktop and ID.png, COPYING, ATTRIBUTION.md and README.md,
 # and it can have licenses/.
 set -euo pipefail
 id=${1:?an id} bin=$(readlink -f "${2:?a binary}") label=${4:?a label}
+library=${5:+$(readlink -f "$5")}
 out=$(mkdir -p "${3:?a folder}" && readlink -f "$3")
 arch=$(uname -m)
 name=$id-$label-$arch-linux-glibc
@@ -15,24 +17,28 @@ trap 'rm -rf "$work"' EXIT
 
 # A binary that needs a newer glibc was linked on the wrong system, and is not published.
 floor=2.28
-need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
-if [[ $(printf '%s\n%s\n' "$need" "$floor" | sort -V | tail -1) != "$floor" ]]; then
-  echo "package-linux: $bin needs glibc $need, and not only $floor" >&2
-  exit 1
-fi
-echo "package-linux: needs glibc $need (at most $floor)"
+for file in "$bin" ${library:+"$library"}; do
+  need=$(objdump -T "$file" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+  if [[ $(printf '%s\n%s\n' "$need" "$floor" | sort -V | tail -1) != "$floor" ]]; then
+    echo "package-linux: $file needs glibc $need, and not only $floor" >&2
+    exit 1
+  fi
+  echo "package-linux: $(basename "$file") needs glibc $need (at most $floor)"
+done
 
 texts=(COPYING ATTRIBUTION.md)
 [[ ! -d licenses ]] || texts+=(licenses)
 
 mkdir "$work/$name"
 install -m755 "$bin" "$work/$name/$id"
+[[ -z $library ]] || install -m755 "$library" "$work/$name/lib${id}_libretro.so"
 cp -R "${texts[@]}" README.md "$work/$name/"
 tar -C "$work" --owner=0 --group=0 -czf "$out/$name.tar.gz" "$name"
 
 app=$work/AppDir
 mkdir -p "$app/usr/bin" "$app/usr/share/licenses/$id"
 install -m755 "$bin" "$app/usr/bin/$id"
+[[ -z $library ]] || install -m755 "$library" "$app/usr/bin/lib${id}_libretro.so"
 cp -R "${texts[@]}" "$app/usr/share/licenses/$id/"
 install -m644 "packaging/linux/$id.desktop" "packaging/linux/$id.png" "$app/"
 ln -s "$id.png" "$app/.DirIcon"

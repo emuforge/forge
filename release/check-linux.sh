@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts both packages on systems that have nothing but what they need, one of them the oldest
-# that is supported, and looks for the label in --version:
+# that is supported, and looks for the label in --version. A package with the core's libretro
+# library installs it with --install-libretro:
 #   release/check-linux.sh ID DIST LABEL
 set -euo pipefail
 # shellcheck source=release/retry.sh
@@ -25,6 +26,11 @@ for host in almalinux:8 debian:stable-slim; do
     done
     tar -xzf \"/dist/\$NAME.tar.gz\" -C /tmp
     \"/tmp/\$NAME/\$ID\" --version
+    if [ -f \"/tmp/\$NAME/lib\${ID}_libretro.so\" ]; then
+      \"/tmp/\$NAME/\$ID\" --install-libretro /tmp/cores >/dev/null
+      grep -q \"corename = \" \"/tmp/cores/\${ID}_libretro.info\"
+      cmp \"/tmp/\$NAME/lib\${ID}_libretro.so\" \"/tmp/cores/\${ID}_libretro.so\"
+    fi
     cd /tmp
     \"/dist/\$NAME.AppImage\" --appimage-extract-and-run --version
   ")

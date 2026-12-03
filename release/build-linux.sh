@@ -2,9 +2,10 @@
 # Builds an emulator's Linux x86-64 release in the container that CI uses, and packages it:
 #   release/build-linux.sh EMULATOR [LABEL]
 # EMULATOR is its checkout. The app is the package apps/<id>, with the folder's name as its id
-# unless ID is set. LABEL names the files, and --version says it. It is a commit's first 7
-# letters in CI. Without one, it is that and "-local", so that nobody takes the build for one
-# that CI made.
+# unless ID is set. Where there is apps/<id>-libretro, its library is built too, and is beside
+# the program in both packages (`<id> --install-libretro DIR` copies it from there). LABEL names
+# the files, and --version says it. It is a commit's first 7 letters in CI. Without one, it is
+# that and "-local", so that nobody takes the build for one that CI made.
 #
 # The files are in EMULATOR/target/release-linux/dist. Nothing is sent anywhere.
 set -euo pipefail
@@ -45,9 +46,16 @@ find "$out/dist" -maxdepth 1 -type f -name "$id-*" -delete
   -e CARGO_NET_RETRY=10 \
   -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e LABEL="$label" \
   "$image" bash -euo pipefail -c '
-    cargo build --release --locked -p "$ID"
+    # The core as a libretro core is its library, beside the program (apps/<id>-libretro).
+    library=
+    if [[ -f apps/$ID-libretro/Cargo.toml ]]; then
+      cargo build --release --locked -p "$ID" -p "$ID-libretro"
+      library=target/release-linux/release/lib"$ID"_libretro.so
+    else
+      cargo build --release --locked -p "$ID"
+    fi
     /forge/release/package-linux.sh "$ID" target/release-linux/release/"$ID" \
-      target/release-linux/dist "$LABEL"
+      target/release-linux/dist "$LABEL" $library
   '
 (cd "$out/dist" && sha256sum -- "$id-$label"-* >SHA256SUMS)
 echo "build-linux: $out/dist"

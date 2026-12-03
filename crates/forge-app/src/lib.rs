@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod audio;
+pub mod awake;
 pub mod basics;
 pub mod clock;
 pub mod desktop;

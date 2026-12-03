@@ -732,6 +732,8 @@ pub(crate) struct App {
     failed: bool,
     /// Why the game stopped, if it did. No frames are run then.
     stopped: Option<String>,
+    /// Keeps the screen awake while the game runs.
+    pub(crate) awake: crate::awake::Awake,
 }
 
 impl App {
@@ -1657,6 +1659,9 @@ impl App {
                 }
             }
         }
+        // The screen stays awake while the game runs, and not while it waits in the menu.
+        let waits = self.menu.is_open() || self.stopped.is_some() || self.quit;
+        self.awake.set(!waits && self.options.frames.is_none());
         !(self.quit || self.options.frames.is_some_and(|last| self.frames >= last))
     }
 }
@@ -1818,6 +1823,7 @@ fn open(
         quit: false,
         failed: false,
         stopped: None,
+        awake: crate::awake::Awake::new(emulator.name, "Playing a game"),
         options,
     };
     app.plug(true);

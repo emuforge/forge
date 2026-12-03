@@ -152,9 +152,9 @@ pub struct Activity {
 }
 
 impl Activity {
-    /// Takes the activity: its Java VM, its data folder, and its log at this level. The screen
-    /// stays on while it is in front, as games are played with a gamepad, which Android does not
-    /// count as using the phone. `None` when there is no data folder.
+    /// Takes the activity: its Java VM, its data folder, and its log at this level. `None` when
+    /// there is no data folder. The screen stays on while a game runs ([`crate::awake`]), and
+    /// not while it waits in its menu or the front end's view is shown.
     pub fn new(app: AndroidApp, level: log::LevelFilter) -> Option<Self> {
         // SAFETY: the pointer is the activity's VM, which lives as long as the process.
         if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
@@ -165,7 +165,6 @@ impl Activity {
         if let Ok(log) = File::create(home.join("log.txt")) {
             logger::init_file(level, log);
         }
-        app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON, WindowManagerFlags::empty());
         Some(Self { app, home, destroyed: false })
     }
 
@@ -210,6 +209,15 @@ impl Activity {
             Ok(state) => state,
             Err(e) => return Ended::Failed(e),
         };
+        // The screen stays on while the game runs: a game played with a gamepad's sticks is not
+        // always counted as using the phone.
+        let flags = app.clone();
+        state.awake.set_window(Box::new(move |on| {
+            let flag = WindowManagerFlags::KEEP_SCREEN_ON;
+            let none = WindowManagerFlags::empty();
+            let (add, remove) = if on { (flag, none) } else { (none, flag) };
+            flags.set_window_flags(add, remove);
+        }));
         // The window was there before the game: it gets it now.
         if app.native_window().is_some() {
             state.window_came(&app);
@@ -749,6 +757,7 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.pause(true);
         }
+        self.awake.set(false);
     }
 
     /// Reads what the activity was given: the gamepads' buttons and axes, Back, and taps.

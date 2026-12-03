@@ -27,6 +27,9 @@
 # The activity is forge's (tools/android/ForgeActivity.java): NativeActivity, with the system's
 # file picker, which forge-app opens when it is started without a game.
 #
+# **The network:** ANDROID_INTERNET=1 lets the app use it (a front end's lookups of games). An
+# emulator's own app sends nothing, and has no need of it.
+#
 # **For profiling:** ANDROID_PROFILEABLE=1 lets the shell profile the app (simpleperf's
 # `--app`), as a debuggable build would, without its slower code. Builds to publish leave it out.
 #
@@ -48,6 +51,11 @@ ndk=${ANDROID_NDK_HOME:-$(newest "$sdk/ndk" '*')}
 tools=$(newest "$sdk/build-tools" '*')
 platform=$(newest "$sdk/platforms" 'android-*')
 min_api=30
+internet=
+if [ "${ANDROID_INTERNET:-0}" = 1 ]; then
+    internet='
+  <uses-permission android:name="android.permission.INTERNET" />'
+fi
 profileable=
 if [ "${ANDROID_PROFILEABLE:-0}" = 1 ]; then
     profileable='
@@ -107,7 +115,7 @@ cat > "$work/AndroidManifest.xml" <<EOF
   <uses-sdk android:minSdkVersion="$min_api" android:targetSdkVersion="${platform##*-}" />
   <uses-feature android:glEsVersion="0x00030000" android:required="true" />
   <!-- The gamepads' motors. -->
-  <uses-permission android:name="android.permission.VIBRATE" />
+  <uses-permission android:name="android.permission.VIBRATE" />$internet
   <uses-feature android:name="android.hardware.gamepad" android:required="false" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <application android:label="$label" android:hasCode="true" android:isGame="true"$icon_attr

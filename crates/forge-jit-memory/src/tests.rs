@@ -97,6 +97,40 @@ fn code_written_again_in_the_same_place_runs_as_it_is_now() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn patch(memory: &mut CodeMemory, at: *const u8, code: &[u8]) -> bool {
+    // SAFETY: nothing runs the code meanwhile, and it is a whole function for this host.
+    unsafe { memory.patch(at, code) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn patch(memory: &mut CodeMemory, at: *const u8, code: &[u32]) -> bool {
+    // SAFETY: as above.
+    unsafe { memory.patch_words(at, code) }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn code_patched_in_place_runs_as_it_is_now_and_nothing_outside_is_written() {
+    if !HAS {
+        return;
+    }
+    let mut memory = CodeMemory::new(4096).unwrap();
+    let first = push(&mut memory, &code::gives(1)).unwrap();
+    let second = push(&mut memory, &code::gives(2)).unwrap();
+    assert_eq!((call(first), call(second)), (1, 2));
+    for value in [3, 0xBEEF, 4] {
+        assert!(patch(&mut memory, first, &code::gives(value)));
+        assert_eq!((call(first), call(second)), (u32::from(value), 2));
+    }
+    // Past what is used, or before the region: refused.
+    let next = memory.next();
+    assert!(!patch(&mut memory, next, &code::gives(5)));
+    assert!(!patch(&mut memory, second.wrapping_add(1), &code::gives(5)));
+    assert!(!patch(&mut memory, first.wrapping_sub(1), &code::gives(5)));
+    assert_eq!((call(first), call(second)), (4, 2));
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn many_functions_one_after_another_each_run() {

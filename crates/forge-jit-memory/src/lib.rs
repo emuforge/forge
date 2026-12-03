@@ -104,6 +104,42 @@ impl CodeMemory {
         self.push(bytes)
     }
 
+    /// Writes `code` over code that is already in the region, at `at`: an address that
+    /// [`CodeMemory::push`] gave out, or one inside such code. It is made visible to instruction
+    /// fetch as pushed code is: a recompiler links a jump to code it placed later, and undoes the
+    /// link when that code goes. `false`, and nothing written, when the bytes are not all inside
+    /// what is used.
+    ///
+    /// # Safety
+    /// Nothing may run the bytes while they are written, on any thread, and what they are after
+    /// the write must be code that the caller may run where it runs them. On AArch64, another
+    /// thread that runs them needs a context synchronisation event of its own first (the crate's
+    /// docs).
+    pub unsafe fn patch(&mut self, at: *const u8, code: &[u8]) -> bool {
+        let start = self.region.run().cast_const() as usize;
+        let Some(offset) = (at as usize).checked_sub(start) else { return false };
+        if offset.checked_add(code.len()).is_none_or(|end| end > self.used) {
+            return false;
+        }
+        // SAFETY: the bytes are inside of what is used, so of the region; that nothing runs them
+        // meanwhile is the caller's.
+        unsafe { self.region.write(offset, code) };
+        true
+    }
+
+    /// The same, for code made of 32-bit words ([`CodeMemory::push_words`]).
+    ///
+    /// # Safety
+    /// As [`CodeMemory::patch`].
+    pub unsafe fn patch_words(&mut self, at: *const u8, code: &[u32]) -> bool {
+        // SAFETY: as in `push_words`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(code.as_ptr().cast::<u8>(), std::mem::size_of_val(code))
+        };
+        // SAFETY: the caller's.
+        unsafe { self.patch(at, bytes) }
+    }
+
     /// Moves the next free place on to a multiple of `to` bytes (a power of two, up to a page),
     /// or to the end. The region starts at a page.
     ///

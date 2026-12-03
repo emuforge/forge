@@ -2,7 +2,8 @@
 """Times builds of an emulator's Android app against each other on a phone, over adb.
 
     tools/android-ab.py OUT_DIR --package ID --game PATH LABEL=APK [LABEL=APK ...]
-        [--thread NAME] [--arg ARG ...] [--rounds N] [--start S] [--length S] [--cool C]
+        [--thread NAME] [--arg ARG ...] [--label-arg LABEL=ARG ...] [--rounds N] [--start S]
+        [--length S] [--cool C]
 
 Each round installs each APK in turn (`adb install -r`, so the app's data and the game in its folder
 stay), the order alternating from round to round. Before each run it waits until the phone's big
@@ -17,7 +18,9 @@ and measures from S to S+LENGTH seconds after the start:
 
 Each run's results go to OUT_DIR/results.json as they come, and one line per run to stdout. The
 APKs must share the package id, which is the app's own folder with the game in it; give each build
-the same key, or `install -r` refuses. The phone stays awake while it is plugged in with
+the same key, or `install -r` refuses. An APK of `-` is the app installed as it is, with no install
+(each install can bring up the phone's app scan): with --label-arg, one build can be timed against
+itself with a switch, such as an emulator's `--env NAME=VALUE`. The phone stays awake while it is plugged in with
 `adb shell svc power stayon usb` (and `svc power stayon false` after).
 
 Needs Python 3 and adb (ANDROID_HOME, or ~/Android/Sdk).
@@ -74,13 +77,14 @@ def cpu_times(pid):
     return times
 
 
-def run(o, apk):
+def run(o, apk, extra):
     files = f"/sdcard/Android/data/{o.package}/files"
-    subprocess.run([ADB, "install", "-r", apk], check=True, capture_output=True)
+    if apk != "-":
+        subprocess.run([ADB, "install", "-r", apk], check=True, capture_output=True)
     sh(f"am force-stop {o.package}")
     big, skin = wait_cool(o.cool)
     sh(f"rm -f {files}/log.txt")
-    args = ",".join([o.game, "--log", "debug", *o.arg])
+    args = ",".join([o.game, "--log", "debug", *o.arg, *extra])
     sh(f"am start -n {o.package}/org.emuforge.app.ForgeActivity --esa args {args}")
     t0 = time.time()
     pid = ""
@@ -150,6 +154,8 @@ def main():
     p.add_argument("--package", required=True, help="the app's id")
     p.add_argument("--game", required=True, help="the game's path on the phone")
     p.add_argument("--arg", action="append", default=[], help="another argument for the app")
+    p.add_argument("--label-arg", action="append", default=[], metavar="LABEL=ARG",
+                   help="another argument for one label's runs")
     p.add_argument("--thread", help="a thread to count instructions and cycles of")
     p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--start", type=float, default=25.0)
@@ -161,7 +167,8 @@ def main():
     results = []
     for r in range(o.rounds):
         for label, apk in builds if r % 2 == 0 else builds[::-1]:
-            res = run(o, apk)
+            extra = [a.split("=", 1)[1] for a in o.label_arg if a.split("=", 1)[0] == label]
+            res = run(o, apk, extra)
             res.update(label=label, round=r)
             results.append(res)
             line = (f"{label} round {r}: {res['fps']:.1f} fps, app {res['app_cores']:.2f} cores")

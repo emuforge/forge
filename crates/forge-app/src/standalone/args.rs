@@ -59,6 +59,8 @@ usage: {name} GAME [options]
                       with JSON on standard input and output (no game, no menu)
   --install-desktop   add the app to the desktop's menu, with its icon, for windows
                       to show it (in ~/.local/share)
+  --install-libretro DIR  put the core's libretro library, which is beside the
+                      program, and its .info in a libretro front end's folder of cores
   --version, --help
 
 An option's value can also be written as --name=value.
@@ -136,6 +138,8 @@ pub enum Command {
     /// A core for a front end, which controls it through standard input and output (`--core`).
     /// The options have no game.
     Core(Options),
+    /// Puts the core's libretro library and its `.info` in this folder (`libretro::install`).
+    InstallLibretro(PathBuf),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
@@ -178,6 +182,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             // Its value is only after `=`, so that a game can come after it.
             "--control" => o.control = Some(inside.take().map(PathBuf::from)),
             "--install-desktop" => return Ok(Command::InstallDesktop),
+            "--install-libretro" => return Ok(Command::InstallLibretro(value()?.into())),
             "--fullscreen" => o.fullscreen = true,
             "--data-dir" => o.data_dir = Some(value()?.into()),
             "--volume" => {
@@ -264,6 +269,11 @@ mod tests {
         assert_eq!((o.state.as_deref(), o.log), (Some("3"), LevelFilter::Debug));
         assert_eq!(o.cpu.as_deref(), Some("kvm"));
         assert!(run(&["a", "--log", "loud"]).is_err());
+        assert_eq!(
+            run(&["--install-libretro=cores"]),
+            Ok(Command::InstallLibretro("cores".into()))
+        );
+        assert!(run(&["--install-libretro"]).is_err());
     }
 
     #[test]

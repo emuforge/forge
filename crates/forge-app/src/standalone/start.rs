@@ -63,6 +63,23 @@ impl Start {
         Self::new(settings, nowhere, Some(Now::default()), Waker::none())
     }
 
+    /// **For whatever runs a console without the app,** such as the libretro adapter: with these
+    /// values of its settings, and its saves in `data_dir` as the app keeps them (`saves/` and
+    /// `cards/`). [`Start::asked_for`] says which the console asked for.
+    #[must_use]
+    pub fn in_folder(settings: &[i32], data_dir: &Path) -> Self {
+        Self::new(settings, data_dir, None, Waker::none())
+    }
+
+    /// Which saves the console asked for, after it was made: its game's (its battery), and the
+    /// player's own for each port. Whatever runs it keeps those, and gives a game's save that it
+    /// did not ask for with [`super::Console::load_battery`].
+    #[must_use]
+    pub fn asked_for(&self) -> (bool, [bool; PLAYERS]) {
+        let asked = self.asked.borrow();
+        (asked.battery.is_some(), asked.cards.each_ref().map(Option::is_some))
+    }
+
     /// **What wakes the app** when a console that runs by itself ([`super::Pace::Own`]) has a
     /// new picture. It can be called from any thread.
     #[must_use]

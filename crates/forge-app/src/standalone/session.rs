@@ -17,7 +17,8 @@ use super::controls::Controls;
 use super::settings::{self, OWN, SHAPE, Setting, Settings};
 use super::start::{Asked, Now, Start};
 use super::{
-    Console, Core, DISCS, Emulator, Input, LoadDisc, LoadPath, Opens, PLAYERS, Pace, Waker,
+    Console, Core, DISCS, Emulator, Input, LoadDisc, LoadPath, LoadPaths, Opens, PLAYERS, Pace,
+    Waker,
 };
 use crate::files::{self, Battery};
 use crate::slots::Slots;
@@ -29,6 +30,8 @@ pub(crate) enum Game {
     Disc(PathBuf, LoadDisc),
     /// The console opens it, each time.
     Path(PathBuf, LoadPath),
+    /// A core that was found when the program ran opens it, each time.
+    Loaded(PathBuf, &'static dyn LoadPaths),
 }
 
 impl Game {
@@ -41,14 +44,18 @@ impl Game {
             {
                 Ok(Self::Disc(path.into(), load))
             }
-            Opens::Paths(load) => {
+            Opens::Paths(_) | Opens::Loaded(_) => {
                 if !emulator.files.iter().any(|kind| end.eq_ignore_ascii_case(kind)) {
                     let kinds = emulator.files.join(" or .");
                     return Err(format!("{} is not a .{kinds} file", path.display()));
                 }
                 forge_disc::opened::open(path)
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                Ok(Self::Path(path.into(), load))
+                Ok(match opens {
+                    Opens::Loaded(core) => Self::Loaded(path.into(), core),
+                    Opens::Paths(load) => Self::Path(path.into(), load),
+                    _ => unreachable!("only these two open games by their paths"),
+                })
             }
             _ => files::read_game(path, emulator.files).map(Self::File),
         }
@@ -67,6 +74,7 @@ impl Game {
                 load(disc, start)
             }
             Self::Path(path, load) => load(path, start),
+            Self::Loaded(path, core) => core.load(path, start),
         }
     }
 }

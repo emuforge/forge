@@ -12,6 +12,7 @@ pub mod clock;
 pub mod control;
 pub mod desktop;
 pub mod files;
+pub mod libretro;
 pub mod logger;
 pub mod overlay;
 pub mod screen;

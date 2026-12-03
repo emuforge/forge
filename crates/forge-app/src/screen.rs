@@ -170,6 +170,15 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
+    /// **The size of the pixels that the console put here,** if it put pixels: none is "the same
+    /// as before", or a picture that is shared. For whatever runs a console without a window.
+    pub fn pixels_put(&self) -> Option<(u32, u32)> {
+        match self.shown {
+            Some(Shown::Pixels(size)) => Some(size),
+            _ => None,
+        }
+    }
+
     /// What was put there, after the console is done.
     pub(crate) fn finish(self) -> Option<Shown> {
         if let (Some(video), Some(Shown::Pixels(_))) = (self.video, self.shown) {

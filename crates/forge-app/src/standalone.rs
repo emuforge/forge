@@ -101,7 +101,7 @@ pub use android::{
     Activity, AndroidApp, Ended, Opened, documents, main as android_main,
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
 };
-pub use controls::{Axis, Button, DEAD_ZONE};
+pub use controls::{Axis, Button, Controls, DEAD_ZONE, without_dead_zone};
 pub use forge_menu::Values;
 pub use mouse::Pointer;
 pub use settings::Setting;
@@ -573,6 +573,20 @@ pub enum Opens {
     Discs(LoadDisc),
     /// By their paths, by the console itself ([`main_with_paths`]).
     Paths(LoadPath),
+    /// By their paths, by a core that the program found when it ran, such as one that a front
+    /// end loaded from a file: the same as [`Opens::Paths`], with what it found.
+    Loaded(&'static dyn LoadPaths),
+}
+
+/// **A core that opens its games by their paths, and was found when the program ran**
+/// ([`Opens::Loaded`]): a front end makes one for each core that it loads from a file, and keeps
+/// it for as long as it runs (`Box::leak`).
+pub trait LoadPaths: Sync {
+    /// Turns the console on with a game, as a [`LoadPath`] does.
+    ///
+    /// # Errors
+    /// Why it cannot, in words for the player.
+    fn load(&self, path: &Path, start: &Start) -> Result<Box<dyn Console>, String>;
 }
 
 /// One core as a front end takes it: what it is, and how its games are opened.
@@ -589,7 +603,7 @@ impl Opens {
         match self {
             Self::Files => Games::Files,
             Self::Discs(_) => Games::Discs,
-            Self::Paths(_) => Games::Paths,
+            Self::Paths(_) | Self::Loaded(_) => Games::Paths,
         }
     }
 }
@@ -1921,6 +1935,20 @@ fn run_with(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> E
         }
         Ok(Command::InstallDesktop) => {
             return match crate::desktop::install() {
+                Ok(written) => {
+                    for path in written {
+                        println!("{}", path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", emulator.name);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(Command::InstallLibretro(folder)) => {
+            return match crate::libretro::install(Core { emulator, opens }, &folder, None) {
                 Ok(written) => {
                     for path in written {
                         println!("{}", path.display());

@@ -727,6 +727,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-sn76489"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-state"
 version = "0.1.0"
 
@@ -746,6 +753,22 @@ version = "0.1.0"
 dependencies = [
  "forge-app",
  "forge-c",
+ "serde_json",
+]
+
+[[package]]
+name = "forge-tms9918"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-z80"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+ "serde",
  "serde_json",
 ]
 

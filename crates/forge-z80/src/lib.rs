@@ -1,0 +1,428 @@
+//! The Zilog Z80, our own implementation from public documentation and tests, exact to each bus
+//! cycle.
+//!
+//! **What it rests on** is listed in the crate's `README.md`; each rule's comment names its source.
+//! Comments call Zilog's *Z80 CPU User Manual* (UM0080) "the manual", Sean Young's *The Undocumented
+//! Z80 Documented* (v0.91, 2005) "Young", and the pages of David Banks's Z80Decoder wiki "Banks".
+//!
+//! # The contract with a machine
+//!
+//! - **Time** is counted in the CPU's own clock cycles (T-states) since power on: [`Cpu::cycles`].
+//!   The machine converts it to its own clock. The CPU only ever moves it forward.
+//! - **Every access names its cycle** (`at`): the T-state in which the Z80 samples `/WAIT` for that
+//!   access (documented per kind in [`Bus`]). A machine catches its other chips up to that cycle
+//!   before it answers, so lazy catch-up is exact. Within one instruction, `at` never goes back.
+//! - **Waits:** a device that holds `/WAIT` low in an I/O write says for how many T-states with
+//!   the value that [`Bus::output`] returns. They are added inside that cycle, after its automatic
+//!   wait, so every later access and [`Cpu::cycles`] move with them.
+//! - **Interrupts:** `/INT` is a level, asked of [`Bus::int`] at the cycle where the Z80 samples it,
+//!   the last T-state of each instruction. `/NMI` is an edge: [`Cpu::nmi`].
+//! - **Doing nothing:** while halted, the CPU asks [`Bus::next_interrupt`] and passes the time up to
+//!   it (or to `until`) in one step, with the same cycles and R register as running NOPs.
+//! - It allocates nothing, has no threads and no `unsafe`, and its state is plain data
+//!   ([`forge_state::Stateful`]).
+//!
+//! ```
+//! use forge_z80::{Bus, Cpu};
+//!
+//! struct Machine {
+//!     memory: Vec<u8>,
+//! }
+//!
+//! impl Bus for Machine {
+//!     fn read(&mut self, address: u16, _at: u64) -> u8 {
+//!         self.memory[usize::from(address)]
+//!     }
+//!     fn write(&mut self, address: u16, value: u8, _at: u64) {
+//!         self.memory[usize::from(address)] = value;
+//!     }
+//!     fn input(&mut self, _port: u16, _at: u64) -> u8 {
+//!         0xFF
+//!     }
+//!     fn output(&mut self, _port: u16, _value: u8, _at: u64) -> u32 {
+//!         0
+//!     }
+//!     fn int(&mut self, _at: u64) -> bool {
+//!         false
+//!     }
+//! }
+//!
+//! let mut machine = Machine { memory: vec![0; 0x10000] };
+//! machine.memory[..3].copy_from_slice(&[0x3E, 0x42, 0x76]); // LD A,$42 and HALT
+//! let mut cpu = Cpu::new();
+//! cpu.run(&mut machine, 1000);
+//! assert_eq!((cpu.a, cpu.pc, cpu.halted), (0x42, 3, true));
+//! assert_eq!(cpu.cycles(), 1003); // 7 + 4, then NOPs while halted.
+//! ```
+#![forbid(unsafe_code)]
+
+mod alu;
+mod execute;
+mod state;
+
+/// What the CPU is connected to. Every method gets the T-state of the access.
+///
+/// `at` is the T-state in which the Z80 samples `/WAIT` for the access: the second T-state (T2)
+/// of an opcode fetch, a memory read and a memory write, the third (the automatic wait, TW) of an
+/// I/O read or write, and the fourth (the second automatic wait) of an interrupt acknowledge. A
+/// machine cycle that starts at T-state `t` thus names `t + 1`, `t + 2` or `t + 3`. The cycles
+/// and their automatic waits are the manual's (chapter "Timing", figures "Instruction Op Code
+/// Fetch", "Memory Read or Write Cycle", "Input or Output Cycles" and "Interrupt Request/Acknowledge
+/// Cycle"); where in them each access falls agrees with every case of SingleStepTests' z80 set.
+pub trait Bus {
+    /// An opcode fetch (an M1 cycle). By default the same as [`Bus::read`].
+    fn fetch(&mut self, address: u16, at: u64) -> u8 {
+        self.read(address, at)
+    }
+    /// A memory read.
+    fn read(&mut self, address: u16, at: u64) -> u8;
+    /// A memory write.
+    fn write(&mut self, address: u16, value: u8, at: u64);
+    /// An I/O read (`IN`): all 16 address lines, as the Z80 drives them.
+    fn input(&mut self, port: u16, at: u64) -> u8;
+    /// An I/O write (`OUT`). Returns the number of further wait states for which the device holds
+    /// `/WAIT` low (0 when it stays high). They are added after the cycle's automatic wait, so they
+    /// lengthen this cycle and move every later access.
+    fn output(&mut self, port: u16, value: u8, at: u64) -> u32;
+    /// The `/INT` line at cycle `at`: true while it is held low.
+    fn int(&mut self, at: u64) -> bool;
+    /// The first cycle at or after `at` where `/INT` could go low, without any further access.
+    /// `u64::MAX` for never. A halted CPU skips to it. The default skips nothing.
+    fn next_interrupt(&mut self, at: u64) -> u64 {
+        at
+    }
+    /// What the bus holds in an interrupt acknowledge cycle (the IM 2 vector, or the IM 0 opcode).
+    /// It is asked in IM 1 too, where the CPU ignores it.
+    fn acknowledge(&mut self, _at: u64) -> u8 {
+        0xFF
+    }
+}
+
+/// The bits of [`Cpu::f`], the flags (Young, 2.3).
+pub mod flag {
+    /// Carry.
+    pub const C: u8 = 0x01;
+    /// The last operation was a subtraction.
+    pub const N: u8 = 0x02;
+    /// Parity, or signed overflow.
+    pub const PV: u8 = 0x04;
+    /// Bit 3 of a result, undocumented (XF, or "flag 3").
+    pub const X: u8 = 0x08;
+    /// The carry out of bit 3, the half carry.
+    pub const H: u8 = 0x10;
+    /// Bit 5 of a result, undocumented (YF, or "flag 5").
+    pub const Y: u8 = 0x20;
+    /// The result is zero.
+    pub const Z: u8 = 0x40;
+    /// The sign, bit 7 of a result.
+    pub const S: u8 = 0x80;
+}
+
+/// A Z80: all of its registers and inner state as plain data.
+///
+/// The registers are public for tests, debuggers and machines that start a program without a
+/// boot ROM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cpu {
+    /// The accumulator.
+    pub a: u8,
+    /// The flags ([`flag`]).
+    pub f: u8,
+    /// BC.
+    pub bc: u16,
+    /// DE.
+    pub de: u16,
+    /// HL.
+    pub hl: u16,
+    /// IX. Its halves are the undocumented IXH and IXL (Young, 3.2).
+    pub ix: u16,
+    /// IY, with IYH and IYL.
+    pub iy: u16,
+    /// The stack pointer.
+    pub sp: u16,
+    /// The program counter. While halted, it is the address after the `HALT`.
+    pub pc: u16,
+    /// MEMPTR, the inner address register whose high byte `BIT n,(HL)` shows in flags 3 and 5
+    /// (Young, 4.1).
+    pub wz: u16,
+    /// AF', the other AF, with A in the high byte.
+    pub af_alt: u16,
+    /// BC'.
+    pub bc_alt: u16,
+    /// DE'.
+    pub de_alt: u16,
+    /// HL'.
+    pub hl_alt: u16,
+    /// The interrupt vector register.
+    pub i: u8,
+    /// The refresh register. Its low 7 bits count M1 cycles, and bit 7 changes only with
+    /// `LD R,A` (Young, 6.1).
+    pub r: u8,
+    /// Maskable interrupts are taken.
+    pub iff1: bool,
+    /// The copy of `iff1` that an NMI keeps, and `LD A,I` shows (Young, 5.3).
+    pub iff2: bool,
+    /// The interrupt mode: 0, 1 or 2.
+    pub im: u8,
+    /// Q: the flags that the last instruction wrote, or 0 if it wrote none. `SCF` and `CCF`
+    /// read it (Banks, "SCF/CCF").
+    pub q: u8,
+    /// The last instruction was `LD A,I` or `LD A,R`: a maskable interrupt taken now clears
+    /// the parity flag that it set (the manual, `LD A,I` and `LD A,R`).
+    pub p: bool,
+    /// The last instruction was `EI`, so no maskable interrupt is taken before the next one ends
+    /// (Young, 5.5).
+    pub ei: bool,
+    /// The CPU executed `HALT`, and runs NOPs until an interrupt (the manual, "HALT Exit").
+    pub halted: bool,
+    /// An edge on `/NMI` that was not taken yet.
+    pub nmi_pending: bool,
+    /// A `DD` (1) or `FD` (2) prefix was fetched, and the opcode that it applies to was not. It is
+    /// only set after a run of several prefixes, which Young (3.7) says act one after the other.
+    pub(crate) prefix: u8,
+    cycles: u64,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Cpu {
+    /// A CPU as at power on (reset held long enough). Young (2.4): AF and SP are $FFFF after
+    /// power on, and the others undefined, which he advises to emulate as $FFFF; PC, IFF1, IFF2,
+    /// IM, I and R are 0. MEMPTR is 0 (guess: no source says).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            a: 0xFF,
+            f: 0xFF,
+            bc: 0xFFFF,
+            de: 0xFFFF,
+            hl: 0xFFFF,
+            ix: 0xFFFF,
+            iy: 0xFFFF,
+            sp: 0xFFFF,
+            pc: 0,
+            wz: 0,
+            af_alt: 0xFFFF,
+            bc_alt: 0xFFFF,
+            de_alt: 0xFFFF,
+            hl_alt: 0xFFFF,
+            i: 0,
+            r: 0,
+            iff1: false,
+            iff2: false,
+            im: 0,
+            q: 0,
+            p: false,
+            ei: false,
+            halted: false,
+            nmi_pending: false,
+            prefix: 0,
+            cycles: 0,
+        }
+    }
+
+    /// T-states since power on.
+    #[must_use]
+    pub fn cycles(&self) -> u64 {
+        self.cycles
+    }
+
+    /// The `/RESET` input. Young (2.5, `RESET`): it clears PC, I and R and both interrupt
+    /// flip-flops and sets IM 0, and AF and SP become $FFFF. The other registers keep their
+    /// values (the manual lists only these). It ends a `HALT`, and a pending NMI edge and a pending
+    /// prefix are dropped (guess). It takes no time here: the machine holds the pin.
+    pub fn reset(&mut self) {
+        self.pc = 0;
+        self.i = 0;
+        self.r = 0;
+        self.iff1 = false;
+        self.iff2 = false;
+        self.im = 0;
+        self.a = 0xFF;
+        self.f = 0xFF;
+        self.sp = 0xFFFF;
+        self.q = 0;
+        self.p = false;
+        self.ei = false;
+        self.halted = false;
+        self.nmi_pending = false;
+        self.prefix = 0;
+    }
+
+    /// An edge on `/NMI`: taken after the current instruction, even right after `EI` (EI only
+    /// holds off maskable interrupts: Young, 5.5; Banks, "NMI during EI Anomaly").
+    pub fn nmi(&mut self) {
+        self.nmi_pending = true;
+    }
+
+    /// Runs whole instructions (and interrupts) until [`Cpu::cycles`] is at least `until`.
+    pub fn run(&mut self, bus: &mut impl Bus, until: u64) {
+        while self.cycles < until {
+            if self.halted {
+                self.skip_halted(bus, until);
+                if self.cycles >= until {
+                    break;
+                }
+            }
+            self.step(bus);
+        }
+    }
+
+    /// Runs one instruction, one interrupt's entry, or one NOP while halted. After a run of
+    /// several `DD` and `FD` prefixes, it runs the opcode that the last one applies to.
+    pub fn step(&mut self, bus: &mut impl Bus) {
+        if self.prefix != 0 {
+            // No interrupt is taken after a prefix (Young, 5.5).
+            let index = self.prefix;
+            self.prefix = 0;
+            self.start_instruction();
+            self.index_prefixed(bus, index);
+            return;
+        }
+        // The inputs are sampled in the last T-state of the instruction before (the manual,
+        // "Interrupt Request/Acknowledge Cycle"); NMI comes first (Young, 5).
+        if self.nmi_pending {
+            self.take_nmi(bus);
+            return;
+        }
+        if self.iff1 && !self.ei && bus.int(self.cycles.saturating_sub(1)) {
+            self.take_int(bus);
+            return;
+        }
+        let q = self.start_instruction();
+        if self.halted {
+            // A NOP: an M1 cycle whose data is ignored (the manual, "HALT Exit"). The bus is not
+            // told of it, so that skipping it gives the same calls.
+            self.cycles += 4;
+            self.count_refresh(1);
+            return;
+        }
+        let op = self.fetch_opcode(bus);
+        match op {
+            0xCB => self.cb_prefixed(bus),
+            0xDD => self.index_prefixed(bus, 1),
+            0xED => self.ed_prefixed(bus),
+            0xFD => self.index_prefixed(bus, 2),
+            _ => self.execute::<0>(bus, op, q),
+        }
+    }
+
+    /// What every instruction does first: the flags written so far are the previous Q, which it
+    /// returns, and `EI`'s and `LD A,I`'s marks end.
+    #[inline(always)]
+    fn start_instruction(&mut self) -> u8 {
+        let q = self.q;
+        self.q = 0;
+        self.ei = false;
+        self.p = false;
+        q
+    }
+
+    /// Adds `count` M1 cycles to the 7 low bits of R (Young, 6.1).
+    #[inline(always)]
+    pub(crate) fn count_refresh(&mut self, count: u64) {
+        let low = (u64::from(self.r) + count) & 0x7F;
+        self.r = (self.r & 0x80) | low as u8;
+    }
+
+    /// Passes the NOPs of a halted CPU that cannot end in an interrupt in one step: those that
+    /// start before `until` and sample `/INT` before [`Bus::next_interrupt`].
+    fn skip_halted(&mut self, bus: &mut impl Bus, until: u64) {
+        if self.nmi_pending || self.prefix != 0 {
+            return;
+        }
+        let start = self.cycles;
+        // The NOP that starts at `start + 4k` is preceded by a sample at `start + 4k - 1`.
+        let first_sample = start.saturating_sub(1);
+        let mut count = (until - start).div_ceil(4);
+        if self.iff1 && !self.ei {
+            let next = bus.next_interrupt(first_sample);
+            count = count.min(next.saturating_sub(first_sample).div_ceil(4));
+        }
+        self.cycles += count * 4;
+        self.count_refresh(count);
+        if count > 0 {
+            self.q = 0;
+            self.ei = false;
+            self.p = false;
+        }
+    }
+
+    /// An NMI (the manual, "Non-Maskable Interrupt Response"): an opcode fetch whose data is
+    /// ignored and which takes 5 T-states, then PC is pushed and the CPU goes on at $0066, 11
+    /// T-states in all (Young, 5.1). IFF1 is cleared and IFF2 kept (Young, 5.3).
+    /// MEMPTR becomes $0066 (guess: as after a `CALL`; neither SingleStepTests nor z80test
+    /// enter interrupts).
+    fn take_nmi(&mut self, bus: &mut impl Bus) {
+        self.nmi_pending = false;
+        self.halted = false;
+        self.q = 0;
+        self.ei = false;
+        self.p = false;
+        let _ = bus.fetch(self.pc, self.cycles + 1);
+        self.cycles += 5;
+        self.count_refresh(1);
+        self.iff1 = false;
+        self.push(bus, self.pc);
+        self.pc = 0x0066;
+        self.wz = self.pc;
+    }
+
+    /// A maskable interrupt (the manual, "Interrupt Request/Acknowledge Cycle" and "Interrupt
+    /// Response"): an M1 cycle with two automatic waits that reads the bus (6 T-states), and
+    /// counts in R (Young, 6.1). Both flip-flops are cleared (Young, 5.3).
+    ///
+    /// - IM 0 runs the byte on the bus as an opcode, with its usual timing after that cycle: an
+    ///   `RST` takes 13 T-states in all (Young, 5.2). Its further bytes, if it has any, are read
+    ///   from memory at PC like those of any instruction (guess: a device would have to answer
+    ///   them, and the sources used do not say how the Z80 reads them).
+    /// - IM 1 is `RST $38`, 13 T-states (Young, 5.2).
+    /// - IM 2 reads the handler's address at I × 256 + the byte on the bus, all 8 bits of it
+    ///   (Young, 5.2 and 7.1), 19 T-states.
+    ///
+    /// MEMPTR becomes the handler's address in IM 1 and IM 2 (guess, as for an NMI).
+    fn take_int(&mut self, bus: &mut impl Bus) {
+        self.halted = false;
+        if self.p {
+            // The manual, LD A,I: "If an interrupt occurs during execution of this instruction,
+            // the parity flag contains a 0".
+            self.f &= !flag::PV;
+        }
+        self.q = 0;
+        self.ei = false;
+        self.p = false;
+        self.iff1 = false;
+        self.iff2 = false;
+        let byte = bus.acknowledge(self.cycles + 3);
+        self.cycles += 6;
+        self.count_refresh(1);
+        match self.im {
+            0 => match byte {
+                0xCB => self.cb_prefixed(bus),
+                0xDD => self.index_prefixed(bus, 1),
+                0xED => self.ed_prefixed(bus),
+                0xFD => self.index_prefixed(bus, 2),
+                _ => self.execute::<0>(bus, byte, 0),
+            },
+            1 => {
+                self.cycles += 1;
+                self.push(bus, self.pc);
+                self.pc = 0x0038;
+                self.wz = self.pc;
+            }
+            _ => {
+                self.cycles += 1;
+                self.push(bus, self.pc);
+                let address = u16::from(self.i) << 8 | u16::from(byte);
+                let low = self.read(bus, address);
+                let high = self.read(bus, address.wrapping_add(1));
+                self.pc = u16::from_le_bytes([low, high]);
+                self.wz = self.pc;
+            }
+        }
+    }
+}

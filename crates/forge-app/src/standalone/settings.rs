@@ -26,11 +26,12 @@ pub struct Setting {
 
 pub const FULLSCREEN: usize = 0;
 pub const SHAPE: usize = 1;
-pub const VSYNC: usize = 2;
-pub const SHOW_FPS: usize = 3;
-pub const VOLUME: usize = 4;
+pub const INTEGER: usize = 2;
+pub const VSYNC: usize = 3;
+pub const SHOW_FPS: usize = 4;
+pub const VOLUME: usize = 5;
 /// The console's own come after these.
-pub const OWN: usize = 5;
+pub const OWN: usize = 6;
 
 pub const RESET: usize = 0;
 pub const QUIT: usize = 1;
@@ -44,6 +45,9 @@ const ALL: [Setting; OWN] = [
     setting("fullscreen", "Fullscreen", Values::Toggle, 0),
     // "Console" is the console's own shape (Console::square), which was called "Square" before.
     setting("aspect", "Aspect", Values::Choice(&["4:3", "Console", "Stretch", "16:9"]), 0),
+    // The picture's height a whole multiple of the console's lines, so that each is as high as
+    // the others; its width follows the aspect (`video::place_integer`).
+    setting("integer_scale", "Integer scaling", Values::Toggle, 0),
     // A console's rate is not quite a screen's, so the game keeps the time by itself.
     setting("vsync", "VSync", Values::Toggle, 0),
     setting("show_fps", "Show FPS", Values::Toggle, 0),
@@ -233,13 +237,13 @@ mod tests {
 
     #[test]
     fn settings_are_the_same_after_they_are_written_and_read() {
-        let settings = Settings(vec![1, 2, 1, 1, 35, 1, 0]);
+        let settings = Settings(vec![1, 2, 1, 1, 1, 35, 1, 0]);
         assert_eq!(Settings::read(&OWN_SETTINGS, &settings.write(&OWN_SETTINGS, true)), settings);
         assert_eq!(settings.own(&OWN_SETTINGS), [1]);
         // Without rumble, it is not written, and its default is read
         let text = settings.write(&OWN_SETTINGS, false);
         assert!(!text.contains("rumble"));
-        assert_eq!(Settings::read(&OWN_SETTINGS, &text).0[6], 1);
+        assert_eq!(Settings::read(&OWN_SETTINGS, &text).0[7], 1);
     }
 
     #[test]
@@ -248,7 +252,7 @@ mod tests {
         let read = Settings::read(&OWN_SETTINGS, text);
         assert_eq!(
             read,
-            Settings(vec![0, 1, 0, 0, 100, 0, 1]),
+            Settings(vec![0, 1, 0, 0, 0, 100, 0, 1]),
             "a choice's number is not its name"
         );
     }
@@ -270,8 +274,11 @@ mod tests {
         // What forge wrote at 226274a
         let text = "fullscreen = 1\naspect = Square\nvsync = 0\nshow_fps = 1\nvolume = 40\nregion = Europe\n";
         let read = Settings::read(&OWN_SETTINGS, text);
-        assert_eq!(read, Settings(vec![1, 1, 0, 1, 40, 1, 1]));
-        assert_eq!(read.write(&OWN_SETTINGS, false), text.replace("Square", "Console"));
+        assert_eq!(read, Settings(vec![1, 1, 0, 0, 1, 40, 1, 1]));
+        // Integer scaling came later: it is written with its default.
+        let written =
+            text.replace("Square", "Console").replace("vsync", "integer_scale = 0\nvsync");
+        assert_eq!(read.write(&OWN_SETTINGS, false), written);
         assert_eq!(named(text).collect::<Vec<_>>()[..2], ["fullscreen", "aspect"]);
     }
 

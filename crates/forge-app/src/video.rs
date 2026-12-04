@@ -171,6 +171,8 @@ pub struct Video {
     overlay_whole: bool,
     /// The picture's width for its height, or the window's shape.
     shape: Option<f64>,
+    /// Integer scaling ([`place_integer`]).
+    integer: bool,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     /// The window. It is dropped last, as the others use it.
@@ -187,6 +189,28 @@ fn place(width: u32, height: u32, shape: Option<f64>) -> Place {
         None => (w, h),
     };
     [(w - pw) / 2.0, (h - ph) / 2.0, pw, ph].map(|v| v.round() as i32)
+}
+
+/// Where the picture is with integer scaling: as `place`, with its height the largest whole
+/// multiple of the picture's lines that fits, so that every line is as many pixels high as the
+/// others. Its width follows the shape, or is a whole multiple of the picture's width too when the
+/// shape is the window's. A window that is smaller than the picture itself gets `place`.
+fn place_integer(width: u32, height: u32, shape: Option<f64>, size: (u32, u32)) -> Place {
+    let fitted = place(width, height, shape);
+    let [_, _, fit_w, fit_h] = fitted.map(|v| v.max(0).unsigned_abs());
+    let (dots, lines) = size;
+    if dots == 0 || lines == 0 || fit_h < lines {
+        return fitted;
+    }
+    let ph = fit_h / lines * lines;
+    let pw = match shape {
+        Some(shape) => (f64::from(ph) * shape).round() as u32,
+        None if fit_w >= dots => fit_w / dots * dots,
+        None => fit_w,
+    };
+    let (w, h) = (i64::from(width), i64::from(height));
+    let (pw, ph) = (i64::from(pw), i64::from(ph));
+    [(w - pw) / 2, (h - ph) / 2, pw, ph].map(|v| v as i32)
 }
 
 /// Where the menu is: over the picture, so that it keeps its place and size, or in its own shape
@@ -388,6 +412,7 @@ impl Video {
                 overlay_is_on: false,
                 overlay_whole: false,
                 shape: None,
+                integer: false,
                 gl,
                 surface,
                 context,
@@ -455,6 +480,20 @@ impl Video {
         self.shape = shape;
     }
 
+    /// Sets whether the picture's height is a whole multiple of its lines ([`place_integer`]).
+    pub fn set_integer(&mut self, on: bool) {
+        self.integer = on;
+    }
+
+    /// Where the picture is in a window of this size.
+    fn picture_place(&self, width: u32, height: u32) -> Place {
+        if self.integer {
+            place_integer(width, height, self.shape, self.size)
+        } else {
+            place(width, height, self.shape)
+        }
+    }
+
     /// The size of the picture that is shown.
     pub fn size(&self) -> (u32, u32) {
         self.size
@@ -464,7 +503,7 @@ impl Video {
     /// point. It can be outside of the picture.
     pub fn dot_at(&self, point: (f64, f64)) -> (i32, i32) {
         let window = self.window_size();
-        dot_at(place(window.width, window.height, self.shape), self.size, point)
+        dot_at(self.picture_place(window.width, window.height), self.size, point)
     }
 
     /// How large the image over the picture has to be now.
@@ -740,7 +779,7 @@ impl Video {
         let [x, y, w, h] = if self.overlay_is_on {
             self.overlay_place(window.width, window.height)
         } else {
-            place(window.width, window.height, self.shape)
+            self.picture_place(window.width, window.height)
         };
         let (width, height) = (w.unsigned_abs(), h.unsigned_abs());
         let line = width as usize * 3;
@@ -816,7 +855,7 @@ impl Video {
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.clear(glow::COLOR_BUFFER_BIT);
-            self.draw_picture(place(window.width, window.height, self.shape));
+            self.draw_picture(self.picture_place(window.width, window.height));
             if self.overlay_is_on {
                 let [x, y, w, h] = self.overlay_place(window.width, window.height);
                 gl.viewport(x, y, w, h);
@@ -1260,5 +1299,27 @@ mod tests {
         }
         assert_eq!(place_overlay(1920, 1080, Some(1.0)), [240, 0, 1440, 1080]);
         assert_eq!(place_overlay(600, 900, None), [0, 225, 600, 450]);
+    }
+
+    #[test]
+    fn integer_scaling_makes_the_height_a_whole_multiple_of_the_lines() {
+        // 240 lines in a window 1000 high: 4 times, 960. The width follows the shape.
+        let [x, y, w, h] = place_integer(1920, 1000, Some(4.0 / 3.0), (256, 240));
+        assert_eq!((w, h), (1280, 960));
+        assert_eq!((x, y), ((1920 - 1280) / 2, 20));
+    }
+
+    #[test]
+    fn integer_scaling_with_the_window_s_shape_makes_the_width_a_whole_multiple_too() {
+        let [_, _, w, h] = place_integer(1000, 1000, None, (256, 240));
+        assert_eq!((w, h), (768, 960));
+    }
+
+    #[test]
+    fn integer_scaling_in_a_window_smaller_than_the_picture_fits_it_as_before() {
+        assert_eq!(
+            place_integer(200, 150, Some(4.0 / 3.0), (256, 240)),
+            place(200, 150, Some(4.0 / 3.0))
+        );
     }
 }

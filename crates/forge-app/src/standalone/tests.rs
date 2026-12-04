@@ -766,8 +766,8 @@ fn the_menu_scrolls_a_long_value_without_allocating() {
     )
     .unwrap();
     app.toggle_menu();
-    // Resume, the five settings that every app has, and then the GPU
-    for _ in 0..6 {
+    // Resume, the six settings that every app has, and then the GPU
+    for _ in 0..7 {
         app.press(Press::Down);
     }
     app.menu.tick(Duration::ZERO);
@@ -802,7 +802,7 @@ fn the_render_scale_is_first_after_resume_as_in_xbemu() {
     ];
     let labels: Vec<&str> = settings::menu(&own, false).iter().map(|(label, _)| *label).collect();
     assert_eq!(labels[..4], ["Resume", "Render scale", "Fullscreen", "Aspect"]);
-    assert_eq!(labels[6..8], ["Volume", "GPU"]);
+    assert_eq!(labels[7..9], ["Volume", "GPU"]);
     // It keeps its place in the list of values
     let at = settings::menu(&own, false)[1].1;
     assert!(matches!(at, forge_menu::Row::Setting(i, _) if i == settings::OWN + 1));

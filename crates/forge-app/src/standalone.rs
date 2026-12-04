@@ -93,7 +93,7 @@ use mouse::Mouse;
 use pads::{Gamepads, PadEvent, PadId};
 use rumble::Rumble;
 use session::{NotOn, ResetHow, Session};
-use settings::{FULLSCREEN, QUIT, RESET, SHAPE, SHOW_FPS, Settings, VOLUME, VSYNC};
+use settings::{FULLSCREEN, INTEGER, QUIT, RESET, SHAPE, SHOW_FPS, Settings, VOLUME, VSYNC};
 
 pub use crate::audio::SoundFeed;
 #[cfg(target_os = "android")]
@@ -1159,6 +1159,10 @@ impl App {
                 video.set_shape(self.session.settings.shape(self.session.console.square()));
                 self.redraw();
             }
+            (INTEGER, Some(video), _) => {
+                video.set_integer(value != 0);
+                self.redraw();
+            }
             (VSYNC, Some(video), _) => video.set_vsync(value != 0),
             (VOLUME, _, Some(audio)) => audio.set_volume(value as u8),
             (s, ..) if s == rumble && value == 0 => self.rumble.stop(),
@@ -1640,6 +1644,7 @@ impl ApplicationHandler for App {
                 video.set_pixels(self.size, &self.memory);
                 self.video = Some(video);
                 self.apply(SHAPE);
+                self.apply(INTEGER);
                 self.apply(VSYNC);
             }
             Err(e) => {

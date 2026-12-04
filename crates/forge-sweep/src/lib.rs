@@ -16,11 +16,21 @@
 //! - **What is not a result:** a file that cannot be read. It says nothing about the game, so it is
 //!   left out, and has no record.
 //! - **What is kept:** a record and a few pictures. Neither has anything of the game's file.
+//!   Beside them, the core's notes (see [`Notes`]): what it found of the game, and a hash of its
+//!   state every second. They are for whoever works on the emulator, `notes` lists them, and they
+//!   are never published.
+//!
+//! What differs from one console to another is said by its [`Machine`], with a default for each
+//! that most consoles keep: what its core notes ([`Machine::notes`]), and whether its Start is a
+//! pause button that a run never presses ([`Machine::start_button`]). `steady` checks that a core
+//! does what a [`Machine`] has to: the same each time, and the same from its own state.
 #![forbid(unsafe_code)]
 
 pub mod games;
+mod notes;
 mod play;
 mod record;
+mod steady;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,8 +48,12 @@ use forge_lab::report::{Outcome, Stage, Who, signature};
 use serde::Deserialize;
 
 use games::Game;
-pub use play::{Buttons, Machine, Picture};
+pub use notes::Notes;
+pub use play::{Buttons, Machine, Picture, StartButton};
 use record::Record;
+/// For [`Notes`]: the same `serde_json` as forge-sweep's.
+pub use serde_json;
+pub use steady::{Steady, steady};
 
 /// Why a game was not started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +116,15 @@ impl Lab {
       results/, its pictures for a release, and titles.json; look at them first
   {0}-lab identify GAME|FOLDER...
       what identifies each game, as games.tsv has it, and its file's name
+  {0}-lab notes [--all] [--out DIR]
+      what the core noted of the runs (notes.json, beside each record, which
+      is never published): what identifies the game, the run, its outcome,
+      what the core found, and the game's name; without --all, only the runs
+      that the core asked to look at
+  {0}-lab steady GAME|FOLDER... [--seconds N] [--jobs N]
+      whether each game does the same twice from power on, and from a state
+      saved halfway that is loaded into a console just turned on, comparing
+      the state every second (20 s unless given); fails if one does not
 
 OUTCOME: running relaunched exited fatal boot-error crashed hung
 DIR is local/lab unless given. Games are only read, and their files are not
@@ -110,14 +133,53 @@ named in it. Only what pack writes is to be shared.",
         )
     }
 
-    /// A game's record, if the lab runs it. Every way to run one comes through here.
-    fn known(&self, path: &Path, list: &BTreeMap<&str, Game>) -> Result<Record, &'static str> {
+    /// A game's record, if the lab runs it, and what identifies the game. Every way to run one
+    /// comes through here.
+    fn known(
+        &self,
+        path: &Path,
+        list: &BTreeMap<&'static str, Game>,
+    ) -> Result<(&'static str, Record), &'static str> {
         let id = (self.identify)(path).map_err(|_| "cannot be read")?;
-        let game = list.get(&*id).ok_or("not in games.tsv")?;
+        let (&id, game) = list.get_key_value(&*id).ok_or("not in games.tsv")?;
         if data::is_blocked(self.system, game.id) {
             return Err("not run by any lab (forge's data::BLOCKED)");
         }
-        Ok(Record::new(self.commit, game))
+        Ok((id, Record::new(self.commit, game)))
+    }
+
+    /// The games in `paths` that the lab runs, once for each release, by their folders under `out`.
+    /// It says why the others are left out.
+    fn runs(
+        &self,
+        paths: &[String],
+        jobs: usize,
+        out: &Path,
+    ) -> Result<BTreeMap<PathBuf, (PathBuf, Record)>, String> {
+        let paths = self.find(paths)?;
+        println!("{} files to look at", paths.len());
+        let list = games::all(self.games);
+        let mut found = side_by_side(paths, jobs, |path| {
+            (path.clone(), self.known(path, &list).map(|(_, record)| record))
+        });
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let (mut work, mut left_out) = (BTreeMap::new(), BTreeMap::<&str, usize>::new());
+        for (path, record) in found {
+            match record {
+                Err(why) => *left_out.entry(why).or_default() += 1,
+                Ok(record) => {
+                    if let Entry::Vacant(entry) = work.entry(record.folder(out)) {
+                        entry.insert((path, record));
+                    } else {
+                        *left_out.entry("the same release again").or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (why, files) in left_out {
+            println!("left out: {files:5}  {why}");
+        }
+        Ok(work)
     }
 
     fn find(&self, paths: &[String]) -> Result<Vec<PathBuf>, String> {
@@ -142,27 +204,7 @@ named in it. Only what pack writes is to be shared.",
         });
         let again = again.transpose()?;
         let out = args.out();
-        let paths = self.find(&args.plain)?;
-        println!("{} files to look at", paths.len());
-        let list = games::all(self.games);
-        let mut found = side_by_side(paths, jobs, |path| (path.clone(), self.known(path, &list)));
-        found.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let (mut work, mut left_out) = (BTreeMap::new(), BTreeMap::<&str, usize>::new());
-        for (path, record) in found {
-            match record {
-                Err(why) => *left_out.entry(why).or_default() += 1,
-                Ok(record) => {
-                    if let Entry::Vacant(entry) = work.entry(record.folder(&out)) {
-                        entry.insert((path, record));
-                    } else {
-                        *left_out.entry("the same release again").or_default() += 1;
-                    }
-                }
-            }
-        }
-        for (why, files) in left_out {
-            println!("left out: {files:5}  {why}");
-        }
+        let mut work = self.runs(&args.plain, jobs, &out)?;
         let releases = work.len();
         work.retain(|folder, (_, record)| {
             let before = Record::read(folder).ok();
@@ -209,7 +251,7 @@ named in it. Only what pack writes is to be shared.",
 
     fn run_one(&self, game: &Path, seconds: u64, folder: &Path) -> Result<(), String> {
         // It can have changed, or be on a drive that is not there any more, since it was found
-        let Ok(mut record) = self.known(game, &games::all(self.games)) else {
+        let Ok((id, mut record)) = self.known(game, &games::all(self.games)) else {
             return Record::remove(folder);
         };
         let started = match (self.start)(game) {
@@ -217,8 +259,43 @@ named in it. Only what pack writes is to be shared.",
             Err(NotStarted::Game(why)) => Err(why),
             Err(NotStarted::File) => return Record::remove(folder),
         };
-        play::play(started, seconds, folder, &mut record)?;
+        play::play(started, id, seconds, folder, &mut record)?;
         record.write(folder)
+    }
+
+    /// Checks the games that a sweep would run with [`steady`], side by side, and fails if one is
+    /// not the same each time.
+    fn steady(&self, args: &Args) -> Result<(), String> {
+        let seconds = args.number("seconds", 20, LONGEST)?;
+        if seconds < 2 {
+            return Err("--seconds is a number from 2 to 3600".into());
+        }
+        let jobs = args.jobs()?;
+        // Nothing is written there: it only says which releases are the same
+        let work = self.runs(&args.plain, jobs, Path::new(""))?;
+        println!("{} releases to check, {jobs} at a time, {seconds} s each", work.len());
+        let mut found = side_by_side(work.into_values().collect(), jobs, |(path, record)| {
+            let start = || match (self.start)(path) {
+                Ok(machine) => Ok(machine),
+                Err(NotStarted::File) => Err("its file cannot be read".to_owned()),
+                Err(NotStarted::Game(why)) => Err(why),
+            };
+            (record.name.clone(), record.release.clone(), steady(&start, seconds))
+        });
+        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let total = found.len();
+        let mut not_steady = 0;
+        for (name, release, found) in found {
+            not_steady += usize::from(!found.as_ref().is_ok_and(Steady::is_steady));
+            match found {
+                Ok(found) => println!("{name} ({release}): {found}"),
+                Err(why) => println!("{name} ({release}): not checked, as {why}"),
+            }
+        }
+        match not_steady {
+            0 => Ok(()),
+            _ => Err(format!("{not_steady} of {total} releases were not the same each time")),
+        }
     }
 
     fn identify(&self, args: &Args) -> Result<(), String> {
@@ -338,6 +415,14 @@ pub fn main(lab: &Lab) -> ExitCode {
         "vouch" => read(&["by", "out"]).and_then(|a| lab.vouch(&a)),
         "pack" => read(&["database", "out"]).and_then(|a| lab.pack(&a)),
         "identify" => read(&["jobs"]).and_then(|a| lab.identify(&a)),
+        "notes" => Args::read_with(rest, &["out"], &["all"]).and_then(|a| {
+            if !a.plain.is_empty() {
+                return Err("notes takes no games, only --all and --out DIR".into());
+            }
+            notes::list(&a.out(), a.flags.contains("all"));
+            Ok(())
+        }),
+        "steady" => read(&["seconds", "jobs"]).and_then(|a| lab.steady(&a)),
         "help" | "--help" | "-h" => {
             println!("{}", lab.usage());
             Ok(())
@@ -358,12 +443,18 @@ pub fn main(lab: &Lab) -> ExitCode {
 struct Args {
     plain: Vec<String>,
     options: BTreeMap<String, String>,
+    flags: BTreeSet<String>,
 }
 
 impl Args {
     /// Reads `args`, whose options are among `known` and take a value each.
     fn read(args: &[String], known: &[&str]) -> Result<Self, String> {
-        let (mut plain, mut options) = (Vec::new(), BTreeMap::new());
+        Self::read_with(args, known, &[])
+    }
+
+    /// The same, with options in `flags` that take no value.
+    fn read_with(args: &[String], known: &[&str], flags: &[&str]) -> Result<Self, String> {
+        let (mut plain, mut options, mut set) = (Vec::new(), BTreeMap::new(), BTreeSet::new());
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.strip_prefix("--") {
@@ -372,10 +463,13 @@ impl Args {
                     let value = args.next().ok_or_else(|| format!("--{name} needs a value"))?;
                     options.insert(name.to_owned(), value.clone());
                 }
+                Some(name) if flags.contains(&name) => {
+                    set.insert(name.to_owned());
+                }
                 Some(name) => return Err(format!("unknown option --{name}")),
             }
         }
-        Ok(Self { plain, options })
+        Ok(Self { plain, options, flags: set })
     }
 
     fn number(&self, name: &str, default: u64, most: u64) -> Result<u64, String> {
@@ -400,15 +494,15 @@ impl Args {
     }
 }
 
-/// What `work` gives for each path, in no order.
-fn side_by_side<T: Send>(
-    paths: Vec<PathBuf>,
+/// What `work` gives for each item, in no order.
+fn side_by_side<I: Send, T: Send>(
+    items: Vec<I>,
     jobs: usize,
-    work: impl Fn(&PathBuf) -> T + Sync,
+    work: impl Fn(&I) -> T + Sync,
 ) -> Vec<T> {
     let done = Mutex::new(Vec::new());
-    queue::each(paths, jobs, |path| {
-        let result = work(&path);
+    queue::each(items, jobs, |item| {
+        let result = work(&item);
         done.lock().unwrap_or_else(PoisonError::into_inner).push(result);
     });
     done.into_inner().unwrap_or_else(PoisonError::into_inner)
@@ -431,6 +525,7 @@ fn sweep_game(
     if play::measured(folder).is_file() {
         std::fs::remove_file(play::measured(folder)).map_err(|e| e.to_string())?;
     }
+    notes::remove(folder)?;
     record.write(folder)?;
     let mut command = Command::new(program);
     command
@@ -486,6 +581,8 @@ mod tests {
     use super::*;
     use forge_lab::picture::Control;
 
+    const LIST_ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+
     const LAB: Lab = Lab {
         emulator: "testemu",
         system: "test",
@@ -506,7 +603,7 @@ mod tests {
         let game = Path::new("da39a3ee5e6b4b0d3255bfef95601890afd80709.rom");
         let list = games::all(LAB.games);
         // As the sweep does before the game's process starts
-        let before = || LAB.known(game, &list).unwrap().write(&folder).unwrap();
+        let before = || LAB.known(game, &list).unwrap().1.write(&folder).unwrap();
 
         before();
         LAB.run_one(game, 1, &folder).unwrap();
@@ -573,11 +670,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(out);
     }
 
+    /// Counts its frames, and its frames with a button held, in its state, and is unsteady after
+    /// it loaded a state when `UNSTEADY` is set.
+    struct Counts(u32, u32, bool);
+
+    static UNSTEADY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    impl Machine for Counts {
+        fn rate(&self) -> f64 {
+            60.0
+        }
+        fn run_frame(&mut self, held: Buttons) -> Result<(), String> {
+            self.0 += 1;
+            self.1 += u32::from(held != Buttons::default() || self.2);
+            Ok(())
+        }
+        fn picture(&self) -> Picture {
+            Picture::default()
+        }
+        fn save_state(&mut self) -> Vec<u8> {
+            [self.0, self.1].map(u32::to_le_bytes).concat()
+        }
+        fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+            let word = |n: usize| state.get(n * 4..n * 4 + 4).and_then(|b| b.try_into().ok());
+            let (Some(frames), Some(held)) = (word(0), word(1)) else { return Err("short".into()) };
+            *self = Self(
+                u32::from_le_bytes(frames),
+                u32::from_le_bytes(held),
+                UNSTEADY.load(Ordering::Relaxed),
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn steady_checks_the_games_in_the_list_and_fails_when_one_is_not_the_same_each_time() {
+        let folder =
+            std::env::temp_dir().join(format!("forge-sweep-steady-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{LIST_ID}.rom")), []).unwrap();
+        std::fs::write(folder.join("other.rom"), []).unwrap();
+        let lab = Lab { start: |_| Ok(Box::new(Counts(0, 0, false))), ..LAB };
+        let list = [folder.display().to_string(), "--seconds".into(), "4".into()];
+        let args = Args::read(&list, &["seconds", "jobs"]).unwrap();
+        lab.steady(&args).unwrap();
+        UNSTEADY.store(true, Ordering::Relaxed);
+        assert_eq!(lab.steady(&args).unwrap_err(), "1 of 1 releases were not the same each time");
+        UNSTEADY.store(false, Ordering::Relaxed);
+        assert!(LAB.steady(&args).is_err(), "it does not start");
+        let short = Args::read(&[list[0].clone(), "--seconds".into(), "1".into()], &["seconds"]);
+        assert!(lab.steady(&short.unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     #[test]
     fn only_a_game_in_the_list_is_run() {
         let list = games::all(LAB.games);
         let known = LAB.known(Path::new("da39a3ee5e6b4b0d3255bfef95601890afd80709.rom"), &list);
-        assert_eq!(known.unwrap().release, "world-da39a3ee");
+        let (id, record) = known.unwrap();
+        assert_eq!((id, &*record.release), (LIST_ID, "world-da39a3ee"));
         assert_eq!(LAB.known(Path::new("other.rom"), &list).unwrap_err(), "not in games.tsv");
     }
 
@@ -589,5 +740,11 @@ mod tests {
         assert!(args(&["--job", "1"]).is_err() && args(&["--jobs"]).is_err());
         assert_eq!(args(&["x", "--jobs", "3"]).unwrap().jobs(), Ok(3));
         assert!(args(&["--jobs", "0"]).unwrap().jobs().is_err());
+        let flags = |list: &[&str]| {
+            let list: Vec<String> = list.iter().map(|s| (*s).to_owned()).collect();
+            Args::read_with(&list, &["out"], &["all"])
+        };
+        assert!(flags(&["--all", "--out", "x"]).unwrap().flags.contains("all"));
+        assert!(flags(&["--every"]).is_err() && args(&["--all"]).is_err());
     }
 }

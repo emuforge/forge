@@ -6,6 +6,7 @@ use forge_lab::picture::{Control, Print};
 use forge_lab::report::Outcome;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
+use crate::notes::{self, Notes};
 use crate::record::Record;
 
 /// How often it looks at the picture, in frames.
@@ -32,6 +33,9 @@ const CHANGED: usize = 32;
 /// second half of the run it is [`right`](Self::right), with [`yes`](Self::yes) and
 /// [`no`](Self::no), as Start pauses many games. The other directions are only held to measure
 /// what the controls do. What else can be plugged in should do different things for each, too.
+///
+/// A console whose Start is a pause button and nothing else says so ([`StartButton::Pause`]), and
+/// its Start is never pressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Buttons {
     /// Start.
@@ -68,6 +72,44 @@ const PAIRS: [[Buttons; 2]; 3] = [
     [Buttons { up: true, ..Buttons::NONE }, Buttons { down: true, ..Buttons::NONE }],
     [Buttons { yes: true, ..Buttons::NONE }, Buttons { start: true, ..Buttons::NONE }],
 ];
+/// The same, where Start is a pause button: a game that stops proves nothing of its controls.
+const PAIRS_WITHOUT_PAUSE: [[Buttons; 2]; 3] = [
+    PAIRS[0],
+    PAIRS[1],
+    [Buttons { yes: true, ..Buttons::NONE }, Buttons { no: true, ..Buttons::NONE }],
+];
+
+/// What the button that the lab calls Start is on the console, which says when it is pressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartButton {
+    /// A Start button, which goes on through menus and pauses many games: it is pressed in turn
+    /// with [`Buttons::yes`] in the first half of a run, and measured with it.
+    #[default]
+    Start,
+    /// The console's pause button, which does nothing else, as the Master System's: a game that
+    /// has it can be left paused by a press at any time, so it is never pressed. In a run,
+    /// [`Buttons::yes`] is pressed in its turns, and [`Buttons::no`] is measured in its place.
+    /// `steady` presses `yes` in its place too.
+    Pause,
+}
+
+impl StartButton {
+    /// What is held instead of `held`.
+    pub(crate) fn instead(self, held: Buttons) -> Buttons {
+        match self {
+            Self::Start => held,
+            Self::Pause => Buttons { start: false, yes: held.yes || held.start, ..held },
+        }
+    }
+
+    /// The pairs that are measured.
+    fn pairs(self) -> &'static [[Buttons; 2]; 3] {
+        match self {
+            Self::Start => &PAIRS,
+            Self::Pause => &PAIRS_WITHOUT_PAUSE,
+        }
+    }
+}
 /// How many of them are directions.
 const DIRECTIONS: usize = 2;
 
@@ -106,6 +148,21 @@ pub trait Machine {
     /// # Errors
     /// Why it cannot be used.
     fn load_state(&mut self, state: &[u8]) -> Result<(), String>;
+
+    /// What the core found of the game, for whoever works on the emulator, such as the board or
+    /// mapper that it chose and what the game did with it. It is asked for when the game was
+    /// loaded, every five seconds of the run's own and at its end, and kept beside the run's
+    /// record (see [`Notes`]). Nothing that the core counts outside its state is taken back when
+    /// the controls are measured. None, unless the core says otherwise.
+    fn notes(&self) -> Option<Notes> {
+        None
+    }
+
+    /// What the console's Start is. It is asked for once, when the game was loaded. A Start
+    /// button, unless the core says otherwise.
+    fn start_button(&self) -> StartButton {
+        StartButton::Start
+    }
 }
 
 /// The picture after this is held from a state on.
@@ -232,9 +289,10 @@ fn write_picture(path: &Path, picture: &Picture) -> Result<(), String> {
 }
 
 /// Runs a game that was started for this many of the console's seconds, and notes what it did.
-/// Its pictures go into `folder`.
+/// Its pictures and the core's notes go into `folder`. `game` is what identifies it.
 pub(crate) fn play(
     started: Result<Box<dyn Machine>, String>,
+    game: &str,
     seconds: u64,
     folder: &Path,
     record: &mut Record,
@@ -247,19 +305,27 @@ pub(crate) fn play(
         }
     };
     let (mut seen, mut first) = (Vec::<Print>::new(), None);
+    let start_button = machine.start_button();
+    let pairs = start_button.pairs();
     // The best pair that was proven. Of the same pair the last counts, as it is the most likely
     // to be in the game.
-    let mut best = PAIRS.len() - 1;
+    let mut best = pairs.len() - 1;
     let rate = machine.rate();
     let frames = (seconds as f64 * rate) as u32;
+    let mut notebook = notes::Notebook::new(game, &*machine);
     record.outcome = Outcome::Running;
     for frame in 1..=frames {
         let since = first.map_or(0, |first| frame - first);
-        let ran = machine.run_frame(held(since, frame > frames / 2));
+        let ran = machine.run_frame(start_button.instead(held(since, frame > frames / 2)));
         record.seconds = f64::from(frame) / rate;
         if let Err(why) = ran {
             (record.outcome, record.why) = (Outcome::Fatal, why);
             break;
+        }
+        // Of the run's own frames, before the controls are measured from them
+        notebook.frame(&mut *machine, u64::from(frame));
+        if frame.is_multiple_of(MEASURE_EVERY) {
+            notebook.write(folder, &*machine, record.seconds, false)?;
         }
         if !frame.is_multiple_of(LOOK_EVERY) {
             continue;
@@ -281,7 +347,7 @@ pub(crate) fn play(
         if since >= FIRST_PRESS
             && frame.is_multiple_of(MEASURE_EVERY)
             && frame + HOLD <= frames
-            && let Some((pair, control)) = measure(&mut *machine, &PAIRS[..=best])?
+            && let Some((pair, control)) = measure(&mut *machine, &pairs[..=best])?
         {
             best = pair;
             (record.control, record.directions) = (Some(control), pair < DIRECTIONS);
@@ -294,16 +360,18 @@ pub(crate) fn play(
         write_picture(&scene(folder, 0), &picture)?;
     }
     record.scenes = u32::try_from(seen.len()).unwrap_or(u32::MAX);
-    Ok(())
+    notebook.write(folder, &*machine, record.seconds, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::games;
+    use crate::notes::Notes;
     use forge_lab::report::{Stage, signature};
 
     const LIST: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709\ta\tworld-da39a3ee\tA\t\t\t\n";
+    const LIST_ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 
     type Show = fn(u32, Buttons) -> ((usize, usize), u8);
 
@@ -371,7 +439,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let mut record =
             Record::new("0123456789ab", &games::all(LIST).into_values().next().unwrap());
-        play(started, seconds, &folder, &mut record).unwrap();
+        play(started, LIST_ID, seconds, &folder, &mut record).unwrap();
         let (kept, measured) = (scenes(&folder).len(), measured(&folder).is_file());
         let _ = std::fs::remove_dir_all(folder);
         (record, kept, measured)
@@ -484,6 +552,134 @@ mod tests {
         assert_eq!(measure(&mut made, &PAIRS).unwrap(), None);
         made.run_frame(Buttons::NONE).unwrap();
         assert_eq!((made.frame, made.picture().rgb[0]), (11, 11));
+    }
+
+    /// Notes the frame that it is at, and asks for a look after two seconds. Its Start is a pause
+    /// button when it says so. Its picture answers the two buttons and Start, which does what the
+    /// second does.
+    struct Noted {
+        made: Made,
+        pause: bool,
+    }
+
+    impl Noted {
+        fn new(pause: bool) -> Self {
+            let show: Show = |_, held| {
+                ((320, 224), 100 + 50 * u8::from(held.yes) + 100 * u8::from(held.no || held.start))
+            };
+            Self { made: Made::new(show), pause }
+        }
+    }
+
+    impl Machine for Noted {
+        fn rate(&self) -> f64 {
+            self.made.rate()
+        }
+        fn run_frame(&mut self, held: Buttons) -> Result<(), String> {
+            self.made.run_frame(held)
+        }
+        fn picture(&self) -> Picture {
+            self.made.picture()
+        }
+        fn save_state(&mut self) -> Vec<u8> {
+            self.made.save_state()
+        }
+        fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+            self.made.load_state(state)
+        }
+        fn notes(&self) -> Option<Notes> {
+            let frame = self.made.frame;
+            Some(Notes { look: frame > 120, what: serde_json::json!({ "frame": frame }) })
+        }
+        fn start_button(&self) -> StartButton {
+            if self.pause { StartButton::Pause } else { StartButton::Start }
+        }
+    }
+
+    /// The record and the notes of a run of `machine`, and how often it was given Start.
+    fn noted(seconds: u64, test: &str, machine: Noted) -> (Record, notes::Page, u32) {
+        let folder =
+            std::env::temp_dir().join(format!("forge-sweep-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut record =
+            Record::new("0123456789ab", &games::all(LIST).into_values().next().unwrap());
+        // It is given back to count its presses
+        let machine: Box<dyn Machine> = Box::new(machine);
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        struct Counted(Box<dyn Machine>, std::rc::Rc<std::cell::Cell<u32>>);
+        impl Machine for Counted {
+            fn rate(&self) -> f64 {
+                self.0.rate()
+            }
+            fn run_frame(&mut self, held: Buttons) -> Result<(), String> {
+                self.1.set(self.1.get() + u32::from(held.start));
+                self.0.run_frame(held)
+            }
+            fn picture(&self) -> Picture {
+                self.0.picture()
+            }
+            fn save_state(&mut self) -> Vec<u8> {
+                self.0.save_state()
+            }
+            fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+                self.0.load_state(state)
+            }
+            fn notes(&self) -> Option<Notes> {
+                self.0.notes()
+            }
+            fn start_button(&self) -> StartButton {
+                self.0.start_button()
+            }
+        }
+        let counted = Counted(machine, starts.clone());
+        play(Ok(Box::new(counted)), LIST_ID, seconds, &folder, &mut record).unwrap();
+        let page = notes::read(&folder).unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(folder);
+        (record, page, starts.get())
+    }
+
+    #[test]
+    fn what_the_core_noted_is_kept_with_the_state_of_every_second_of_the_run_itself() {
+        let (record, page, starts) = noted(12, "notes", Noted::new(false));
+        assert_eq!(
+            (page.game.as_str(), page.ended, page.look, page.every),
+            (LIST_ID, true, true, 60)
+        );
+        assert_eq!(
+            (&page.loaded, &page.found),
+            (&serde_json::json!({"frame": 0}), &serde_json::json!({"frame": 720}))
+        );
+        // Its state is the frame's number, and the controls were measured from other frames
+        let second = |n: u32| format!("{:016x}", notes::hash(&(n * 60).to_le_bytes()));
+        assert_eq!(page.states, (1..=12).map(second).collect::<Vec<_>>());
+        assert!(starts > 0 && record.control.is_some());
+
+        // A core that notes nothing still has the states
+        let folder = std::env::temp_dir().join(format!("forge-sweep-{}-none", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut record =
+            Record::new("0123456789ab", &games::all(LIST).into_values().next().unwrap());
+        let made = Made { stops_at: 90, ..Made::new(|_, _| ((320, 224), 0)) };
+        play(Ok(Box::new(made)), LIST_ID, 2, &folder, &mut record).unwrap();
+        let page = notes::read(&folder).unwrap().unwrap();
+        assert_eq!(
+            (page.ended, page.states.len(), &page.found),
+            (true, 1, &serde_json::Value::Null)
+        );
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_pause_button_is_never_pressed_and_the_other_buttons_are_measured_in_its_place() {
+        let (record, _, starts) = noted(12, "pause", Noted::new(true));
+        assert_eq!(starts, 0);
+        assert!(record.control.is_some_and(|c| c.proven()) && !record.directions);
+        assert_eq!(
+            StartButton::Pause.instead(Buttons { start: true, ..Buttons::NONE }),
+            Buttons { yes: true, ..Buttons::NONE }
+        );
+        let held = Buttons { start: true, right: true, ..Buttons::NONE };
+        assert_eq!(StartButton::Start.instead(held), held);
     }
 
     #[test]

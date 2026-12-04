@@ -24,8 +24,10 @@ Give the app a data folder of its own and turn its sound off. It reads no gamepa
 (FORGE_NO_SOUND), and does not keep their screen awake while a game runs (FORGE_NO_AWAKE, as
 their desktop is not the hidden screen; give it empty to test that). Its runtime folder
 (XDG_RUNTIME_DIR) is an empty one of its own, so that it cannot reach the person's Wayland
-desktop or sound server even when it looks for them itself. Look at the pictures: that a step ran
-does not say that it did what it should.
+desktop or sound server even when it looks for them itself. Its data home (XDG_DATA_HOME) is
+OUT/xdg, so that an app that keeps data where another program does, as a front end keeps each
+core's in the core's own folder, writes nothing in the person's. Look at the pictures: that a
+step ran does not say that it did what it should.
 """
 import ctypes
 import os
@@ -131,6 +133,9 @@ def main():
         env = {k: v for k, v in os.environ.items() if k not in hidden}
         env.update(DISPLAY=display, XDG_SESSION_TYPE="x11", LIBGL_ALWAYS_SOFTWARE="1")
         env["XDG_RUNTIME_DIR"] = runtime.name
+        # The person's saves and settings are theirs: a front end keeps each core's data where the
+        # core's own app does, whatever folder it is given itself.
+        env["XDG_DATA_HOME"] = os.path.abspath(os.path.join(out, "xdg"))
         # The person's own gamepad is theirs: a test takes no presses from it.
         env["FORGE_NO_GAMEPADS"] = "1"
         # Nor does it play on their speakers.

@@ -47,7 +47,7 @@ mod mouse;
 pub(crate) mod pads;
 mod rumble;
 pub mod session;
-mod settings;
+pub(crate) mod settings;
 mod start;
 
 use std::path::{Path, PathBuf};

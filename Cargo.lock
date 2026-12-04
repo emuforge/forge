@@ -661,6 +661,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-c"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-disc"
 version = "0.1.0"
 dependencies = [
@@ -728,6 +737,15 @@ dependencies = [
  "forge-lab",
  "jpeg-encoder",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "forge-testcore"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "forge-c",
  "serde_json",
 ]
 

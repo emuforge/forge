@@ -1,0 +1,30 @@
+[package]
+name = "forge-testcore"
+description = "The test core: a console that needs no game, with known pictures, sound, input, states and memory, for front ends and the interface's tests."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+# Its library has emuforge's C API (forge-c), and its program is the standalone app.
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "forge-testcore"
+path = "src/main.rs"
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+forge-app = { path = "../forge-app" }
+forge-c = { path = "../forge-c" }
+
+[dev-dependencies]
+serde_json = "1"

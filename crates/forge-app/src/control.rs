@@ -289,9 +289,13 @@ pub trait Control {
     fn quit(&mut self);
 }
 
-/// What `hello` answers: what the core is, and what can be asked of it.
+/// What `hello` answers: what the core is, its controller's buttons, its settings with their
+/// defaults, and what can be asked of it. It needs no game.
 #[must_use]
 pub fn hello(emulator: &Emulator) -> Value {
+    let own = emulator.settings;
+    let defaults = crate::standalone::settings::Settings::read(own, "");
+    let settings = crate::session::describe(own, &defaults.0, true);
     json!({
         "interface": INTERFACE,
         "emulator": {
@@ -300,6 +304,8 @@ pub fn hello(emulator: &Emulator) -> Value {
             "commit": emulator.commit,
             "files": emulator.files,
         },
+        "buttons": emulator.buttons.iter().map(|b| json!({"name": b.name, "pad": b.pad})).collect::<Vec<_>>(),
+        "settings": settings.iter().map(setting_json).collect::<Vec<_>>(),
         "calls": CALLS,
         "events": EVENTS,
     })

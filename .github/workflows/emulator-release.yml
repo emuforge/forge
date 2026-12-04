@@ -67,6 +67,13 @@ jobs:
           path: emulator/target/release-linux/dist/*
           if-no-files-found: error
           retention-days: 7
+      # The libretro core's .info, for its Android zip: only an emulator with apps/<id>-libretro.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libretro-info
+          path: emulator/target/release-linux/libretro-info/*
+          if-no-files-found: ignore
+          retention-days: 7
   android:
     name: Android / arm64
     needs: label
@@ -93,6 +100,12 @@ jobs:
           name: dist-android
           path: emulator/target/release-android/dist/*
           if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libretro-android
+          path: emulator/target/release-android/libretro/*
+          if-no-files-found: ignore
           retention-days: 7
   publish:
     name: Publish the pre-release
@@ -121,13 +134,32 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      # The libretro core for Android, and the .info that the Linux build wrote, when there are.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: libretro-*
+          path: libretro
+          merge-multiple: true
       - name: Look at what is published
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
         run: |
           cd dist
           ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz *-arm64-android.apk SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           # The Linux packages' sums, and the app's.
           sha256sum -- *-arm64-android.apk >> SHA256SUMS
+          core="../libretro/${ID}_libretro_android.so"
+          info="../libretro/${ID}_libretro.info"
+          if [ -f "$core" ] || [ -f "$info" ]; then
+            # Both are there, or a core would be published without its .info.
+            ls -- "$core" "$info" "$ID-$LABEL-x86_64-linux-libretro.zip"
+            (cd ../libretro && python3 -m zipfile -c "../dist/$ID-$LABEL-arm64-android-libretro.zip" \
+              "${ID}_libretro_android.so" "${ID}_libretro.info")
+            sha256sum -- "$ID-$LABEL-arm64-android-libretro.zip" >> SHA256SUMS
+          fi
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*

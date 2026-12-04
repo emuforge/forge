@@ -3,7 +3,10 @@
 #   release/build-linux.sh EMULATOR [LABEL]
 # EMULATOR is its checkout. The app is the package apps/<id>, with the folder's name as its id
 # unless ID is set. Where there is apps/<id>-libretro, its library is built too, and is beside
-# the program in both packages (`<id> --install-libretro DIR` copies it from there). LABEL names
+# the program in both packages (`<id> --install-libretro DIR` copies it from there). It is also
+# published by itself, for libretro front ends: <id>-<label>-x86_64-linux-libretro.zip has
+# <id>_libretro.so and its .info, as --install-libretro writes them, and the .info is kept in
+# target/release-linux/libretro-info for the Android core's zip (emulator-release.yml). LABEL names
 # the files, and --version says it. It is a commit's first 7 letters in CI. Without one, it is
 # that and "-local", so that nobody takes the build for one that CI made.
 #
@@ -57,5 +60,16 @@ find "$out/dist" -maxdepth 1 -type f -name "$id-*" -delete
     /forge/release/package-linux.sh "$ID" target/release-linux/release/"$ID" \
       target/release-linux/dist "$LABEL" $library
   '
+# The libretro core by itself: what --install-libretro puts in a front end's folder of cores.
+rm -rf "$out/libretro-info"
+if [[ -f $out/release/lib${id}_libretro.so ]]; then
+  cores=$(mktemp -d)
+  "$out/release/$id" --install-libretro "$cores" >/dev/null
+  (cd "$cores" && python3 -m zipfile -c "$out/dist/$id-$label-x86_64-linux-libretro.zip" \
+    "${id}_libretro.so" "${id}_libretro.info")
+  mkdir -p "$out/libretro-info"
+  cp "$cores/${id}_libretro.info" "$out/libretro-info/"
+  rm -rf "$cores"
+fi
 (cd "$out/dist" && sha256sum -- "$id-$label"-* >SHA256SUMS)
 echo "build-linux: $out/dist"

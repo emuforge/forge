@@ -56,6 +56,15 @@ macro_rules! export {
             $core
         }
 
+        /// On Android, forge-app's activity code calls `android_main`, which an app defines. A
+        /// library that another program loads has no activity, so this one is never called; but
+        /// Android loads a library only when every name in it is found. (A library with both
+        /// this and forge-c's API would have two: forge-app should then leave its activity out
+        /// of libraries, behind a feature.)
+        #[cfg(target_os = "android")]
+        #[unsafe(no_mangle)]
+        fn android_main(_app: $crate::forge_app::standalone::AndroidApp) {}
+
         /// libretro's `retro_api_version`.
         #[unsafe(no_mangle)]
         pub extern "C" fn retro_api_version() -> ::std::ffi::c_uint {

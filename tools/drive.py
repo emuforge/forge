@@ -22,7 +22,8 @@ Steps run in order:
 Give the app a data folder of its own and turn its sound off. It reads no gamepad
 (FORGE_NO_GAMEPADS), so the person's own cannot press anything in it, plays no sound
 (FORGE_NO_SOUND), and does not keep their screen awake while a game runs (FORGE_NO_AWAKE, as
-their desktop is not the hidden screen; give it empty to test that). Its runtime folder
+their desktop is not the hidden screen; give it empty to test that). It has no address of their
+desktop session's bus (DBUS_SESSION_BUS_ADDRESS), but in that test. Its runtime folder
 (XDG_RUNTIME_DIR) is an empty one of its own, so that it cannot reach the person's Wayland
 desktop or sound server even when it looks for them itself. Its data home (XDG_DATA_HOME) is
 OUT/xdg, so that an app that keeps data where another program does, as a front end keeps each
@@ -129,7 +130,10 @@ def main():
         # Nothing that the app starts can reach the person's desktop or sound server: Wayland's
         # library connects to wayland-0 in the runtime folder when it is not told a display, and
         # RetroArch did so, so the app has a runtime folder of its own with nothing in it.
-        hidden = {"WAYLAND_DISPLAY", "WAYLAND_SOCKET", "PULSE_SERVER", "PIPEWIRE_REMOTE"}
+        # Nor the person's desktop session's bus: an app there can keep their screen awake
+        # (RetroArch did, through the screen saver's interface).
+        hidden = {"WAYLAND_DISPLAY", "WAYLAND_SOCKET", "PULSE_SERVER", "PIPEWIRE_REMOTE",
+                  "DBUS_SESSION_BUS_ADDRESS"}
         env = {k: v for k, v in os.environ.items() if k not in hidden}
         env.update(DISPLAY=display, XDG_SESSION_TYPE="x11", LIBGL_ALWAYS_SOFTWARE="1")
         env["XDG_RUNTIME_DIR"] = runtime.name
@@ -144,6 +148,9 @@ def main():
         env.setdefault("FORGE_NO_AWAKE", "1")
         if env["FORGE_NO_AWAKE"] == "":
             del env["FORGE_NO_AWAKE"]
+            # A test of that needs the session's bus, where the screen saver is.
+            if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+                env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
         env["__GLX_VENDOR_LIBRARY_NAME"] = "mesa"
         app = subprocess.Popen(command, env=env, stderr=log)
         time.sleep(4)

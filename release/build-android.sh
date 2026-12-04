@@ -5,7 +5,10 @@
 #
 # The package, the app id and its name are the emulator's own (`nesemu`, `org.emuforge.nesemu`,
 # `nesemu`) unless they are given. The APK is <dir>/target/release-android/dist/
-# <id>-<label>-arm64-android.apk, with the id from the folder's name ($ID if set).
+# <id>-<label>-arm64-android.apk, with the id from the folder's name ($ID if set). Where there is
+# apps/<id>-libretro, its library is built for Android too, as libretro front ends there name a
+# core (<id>_libretro_android.so), into <dir>/target/release-android/libretro: the release puts
+# it in a zip with the .info that the Linux build wrote (emulator-release.yml).
 #
 # What it needs, it installs, at the versions named here: the Android SDK's NDK, platform and
 # build-tools (the SDK is ANDROID_HOME's, as GitHub's runners have it), the Rust target and
@@ -55,6 +58,18 @@ if [ -n "${EMUFORGE_KEYSTORE_BASE64:-}" ]; then
 fi
 
 out=target/release-android/dist/$id-$label-arm64-android.apk
-rm -rf target/release-android/dist
+rm -rf target/release-android/dist target/release-android/libretro
 EMUFORGE_BUILD_COMMIT=$label "$forge/tools/android-apk.sh" "$package" "$app_id" "$name" "$out"
 ls -l "$out"
+
+# The libretro core, for libretro front ends on Android: the same API level as the app.
+if [ -f "apps/$id-libretro/Cargo.toml" ]; then
+    min_api=$(sed -n 's/^min_api=//p' "$forge/tools/android-apk.sh")
+    EMUFORGE_BUILD_COMMIT=$label cargo ndk -t arm64-v8a -P "$min_api" build --release -p "$id-libretro"
+    llvm=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 2 -name bin -type d | head -1)
+    mkdir -p target/release-android/libretro
+    "$llvm/llvm-strip" --strip-unneeded \
+        -o "target/release-android/libretro/${id}_libretro_android.so" \
+        "target/aarch64-linux-android/release/lib${id}_libretro.so"
+    ls -l target/release-android/libretro
+fi

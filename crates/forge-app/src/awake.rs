@@ -5,7 +5,7 @@
 //!
 //! | System | How |
 //! |---|---|
-//! | Linux and the BSDs | the desktop's `org.freedesktop.ScreenSaver.Inhibit` on the session's D-Bus (KDE, GNOME, Xfce and others have it), spoken here over the bus's socket: no D-Bus library. The desktop lets go when the app's connection closes, so a crash leaves nothing behind |
+//! | Linux | the desktop's `org.freedesktop.ScreenSaver.Inhibit` on the session's D-Bus (KDE Plasma has it; other desktops were not checked), spoken here over the bus's socket: no D-Bus library. The desktop lets go when the app's connection closes, so a crash leaves nothing behind |
 //! | Android | the window's `FLAG_KEEP_SCREEN_ON` (`standalone::android`) |
 //! | Windows | `SetThreadExecutionState` |
 //! | macOS | an IOKit power assertion that keeps the display on |

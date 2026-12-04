@@ -35,7 +35,8 @@ for host in almalinux:8 debian:stable-slim; do
     \"/dist/\$NAME.AppImage\" --appimage-extract-and-run --version
   ")
   echo "check-linux: $host: ${said//$'\n'/, }"
-  if [[ $(grep -cF "($label)" <<<"$said") != 2 ]]; then
+  # Each package says it at least once (a front end says it for each core too).
+  if (($(grep -cF "($label)" <<<"$said") < 2)); then
     echo "check-linux: on $host, both do not say ($label)" >&2
     exit 1
   fi

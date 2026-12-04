@@ -11,6 +11,11 @@
 # that and "-local", so that nobody takes the build for one that CI made.
 #
 # The files are in EMULATOR/target/release-linux/dist. Nothing is sent anywhere.
+#
+# A program that is not an emulator's app, such as the front end, gives PACKAGE, its Cargo package
+# (its program is still ID). SIBLINGS=1 builds it with the folder that has its checkout as /work,
+# for one that is built against the checkouts beside it (the front end and its cores). CC and CXX,
+# when they are set, are the container's compilers for C and C++ parts (xbemu's want clang).
 set -euo pipefail
 # shellcheck source=release/retry.sh
 . "$(dirname "$0")/retry.sh"
@@ -18,7 +23,8 @@ forge=$(cd "$(dirname "$0")/.." && pwd)
 emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
 id=${ID:-$(basename "$emulator")}
 [[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-linux: '$id' is not an emulator's id" >&2; exit 1; }
-[[ -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-linux: there is no apps/$id" >&2; exit 1; }
+package=${PACKAGE:-$id}
+[[ -n ${PACKAGE:-} || -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-linux: there is no apps/$id" >&2; exit 1; }
 label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
 [[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-linux: '$label' cannot name files" >&2; exit 1; }
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$emulator/rust-toolchain.toml")
@@ -40,22 +46,33 @@ out=$emulator/target/release-linux
 mkdir -p "$out/dist" "$out/cargo-home"
 # Files of other builds are not this build's.
 find "$out/dist" -maxdepth 1 -type f -name "$id-*" -delete
-# An emulator that uses forge by its path has it at ../forge, which is /forge in there.
+# An emulator that uses forge by its path has it at ../forge, which is /forge in there. With
+# SIBLINGS, the checkout's folder is /work, and the checkout is /work/<its name>.
+if [[ -n ${SIBLINGS:-} ]]; then
+  mounts=(-v "$(dirname "$emulator"):/work" -v "$forge:/forge:ro")
+  src=/work/$(basename "$emulator")
+else
+  mounts=(-v "$emulator:/src" -v "$forge:/forge:ro")
+  src=/src
+fi
+compilers=()
+[[ -z ${CC:-} ]] || compilers+=(-e "CC=$CC")
+[[ -z ${CXX:-} ]] || compilers+=(-e "CXX=$CXX")
 # shellcheck disable=SC2016 # the container's shell expands these
 "$engine" run --rm -u "$(id -u):$(id -g)" \
-  -v "$emulator:/src" -v "$forge:/forge:ro" \
-  -e HOME=/tmp -e CARGO_HOME=/src/target/release-linux/cargo-home \
-  -e CARGO_TARGET_DIR=/src/target/release-linux \
+  "${mounts[@]}" -w "$src" "${compilers[@]}" \
+  -e HOME=/tmp -e CARGO_HOME="$src/target/release-linux/cargo-home" \
+  -e CARGO_TARGET_DIR="$src/target/release-linux" \
   -e CARGO_NET_RETRY=10 \
-  -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e LABEL="$label" \
+  -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e PACKAGE="$package" -e LABEL="$label" \
   "$image" bash -euo pipefail -c '
     # The core as a libretro core is its library, beside the program (apps/<id>-libretro).
     library=
     if [[ -f apps/$ID-libretro/Cargo.toml ]]; then
-      cargo build --release --locked -p "$ID" -p "$ID-libretro"
+      cargo build --release --locked -p "$PACKAGE" -p "$ID-libretro"
       library=target/release-linux/release/lib"$ID"_libretro.so
     else
-      cargo build --release --locked -p "$ID"
+      cargo build --release --locked -p "$PACKAGE"
     fi
     /forge/release/package-linux.sh "$ID" target/release-linux/release/"$ID" \
       target/release-linux/dist "$LABEL" $library

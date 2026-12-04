@@ -8,9 +8,10 @@
 # fails, and goes on from the steps that worked.
 FROM quay.io/pypa/manylinux_2_28_x86_64:latest
 
-# The libraries that forge-app links, and what makes the AppImage.
+# The libraries that forge-app links, what makes the AppImage, and what builds a core's C and C++
+# parts (xbemu's, which the front end builds too: cmake, ninja and python3).
 RUN dnf install -y --setopt=install_weak_deps=False \
-        clang lld git alsa-lib-devel systemd-devel squashfs-tools file \
+        clang lld git alsa-lib-devel systemd-devel squashfs-tools file cmake ninja-build python3 \
     && dnf clean all
 
 ARG RUST_TOOLCHAIN

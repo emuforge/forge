@@ -104,7 +104,9 @@ pub fn install(core: Core, folder: &Path, library: Option<&Path>) -> Result<Vec<
     };
     if !library.is_file() {
         return Err(format!(
-            "there is no {} beside the program, to install ({}): build it with `cargo build -p {}-libretro`",
+            "there is no {} beside the program ({}). A core that runs by itself, as xbemu's \
+             does, is no libretro core yet. Another one's release packages have it beside the \
+             program, and it is built from source with `cargo build -p {}-libretro`",
             built_name(emulator),
             library.display(),
             emulator.name

@@ -1,6 +1,7 @@
 //! **Plays a libretro core without a window, through forge's host, and checks it:** what it
 //! says it is, that its frames come, that a state goes back to where it was, and that it is
-//! the same after it is unloaded and loaded again, twice. Any libretro core can be checked, and
+//! the same after it is unloaded and loaded again, twice. Each load has a data folder of its own
+//! in `--data-dir`, and the saves that the first one kept are named. Any libretro core can be checked, and
 //! a core of ours through its libretro library is checked in its libretro mode.
 //!
 //! ```text
@@ -143,14 +144,16 @@ fn check(
     }
     let Opens::Loaded(loader) = core.opens else { return Err("not a loaded core".into()) };
     let defaults: Vec<i32> = emulator.settings.iter().map(|s| s.default).collect();
-    let open = || -> Result<Run, String> {
-        let start = Start::in_folder(&defaults, data);
+    // Each run has a data folder of its own, so that a save that a run kept does not change
+    // the next one.
+    let open = |name: &str| -> Result<Run, String> {
+        let start = Start::in_folder(&defaults, &data.join(name));
         let console = loader.load(game, &start)?;
         Ok(Run { console, memory: Vec::new(), scratch: Vec::new(), frame: 0 })
     };
 
     // The first run, with a state in the middle.
-    let mut run = open()?;
+    let mut run = open("first")?;
     println!(
         "rates: {} frames and {} samples a second",
         run.console.frame_rate(),
@@ -187,14 +190,32 @@ fn check(
     run.console.load_state(&state)?;
     run.frame = middle;
     let again: Result<Vec<Shown>, String> = (middle..frames).map(|_| run.frame(presses)).collect();
-    let same_after_state = again? == first[middle as usize..];
+    let again = again?;
+    let after = &first[middle as usize..];
+    let same_after_state = again == after;
     println!("after the state, the same frames: {same_after_state}");
+    if !same_after_state {
+        let pictures =
+            again.iter().zip(after).all(|(a, b)| (a.size, a.picture) == (b.size, b.picture));
+        let first_other = again.iter().zip(after).position(|(a, b)| a != b).unwrap_or(0);
+        println!(
+            "  the same pictures: {pictures}; the first frame that differs is {}",
+            middle + first_other as u64
+        );
+    }
     drop(run);
+    for save in files_in(&data.join("first/saves")) {
+        println!(
+            "save kept: {} ({} bytes)",
+            save.display(),
+            std::fs::metadata(&save).map_or(0, |m| m.len())
+        );
+    }
 
     // Unloaded and loaded again, twice: the same frames from the start.
     let mut same_again = true;
     for time in 1..=2 {
-        let mut run = open()?;
+        let mut run = open(&format!("again-{time}"))?;
         let shown: Result<Vec<Shown>, String> = (0..frames).map(|_| run.frame(presses)).collect();
         let same = shown? == first;
         println!("loaded again ({time}), the same frames: {same}");
@@ -216,4 +237,19 @@ fn write_png(path: &Path, rgba: &[u8], (width, height): (u32, u32)) -> Result<()
     let mut writer = encoder.write_header().map_err(|e| wrong(&e))?;
     let bytes = width as usize * height as usize * 4;
     writer.write_image_data(&rgba[..bytes.min(rgba.len())]).map_err(|e| wrong(&e))
+}
+
+/// The files in a folder and in the folders in it.
+fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            all.extend(files_in(&path));
+        } else {
+            all.push(path);
+        }
+    }
+    all.sort();
+    all
 }

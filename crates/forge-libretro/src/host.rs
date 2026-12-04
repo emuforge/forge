@@ -274,15 +274,20 @@ impl Found {
         end(generation);
         drop(library);
         let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-        let files: Vec<&'static str> = extensions
+        let mut files: Vec<&'static str> = extensions
             .split('|')
             .map(|kind| kind.trim().trim_start_matches('.').to_lowercase())
             .filter(|kind| !kind.is_empty())
             .map(leak)
             .collect();
+        // The host takes a game out of a ZIP for a core that reads it from memory.
+        if !need_path && !files.contains(&"zip") {
+            files.push("zip");
+        }
         let settings: Vec<Setting> = options.iter().map(|option| setting(option, leak)).collect();
         let emulator = Emulator {
-            name: leak(self.name()),
+            // Its files are in a folder of this name, apart from an emulator of ours of the same name.
+            name: leak(format!("{}_libretro", self.name())),
             version: leak(version),
             commit: None,
             files: Box::leak(files.into_boxed_slice()),
@@ -938,7 +943,15 @@ impl Session {
         new.save = folder("saves")?;
         let game_path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| format!("{} cannot be given to a libretro core", path.display()))?;
-        // A core that reads the game from memory gets it out of a ZIP first.
+        // A core that reads the game from memory gets it out of a ZIP first. One that opens the
+        // file itself gets it as it is: a ZIP only when it says that it reads them, as nothing is
+        // unpacked to disk for it.
+        let zip = path.extension().is_some_and(|end| end.eq_ignore_ascii_case("zip"));
+        if made.need_path && zip && !made.emulator.files.contains(&"zip") {
+            return Err(format!(
+                "{name} opens a game's file itself, and does not read ZIPs: give it the game unpacked"
+            ));
+        }
         let game = if made.need_path {
             Vec::new()
         } else {

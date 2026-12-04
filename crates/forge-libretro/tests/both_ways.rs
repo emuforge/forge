@@ -196,8 +196,8 @@ fn a_core_of_ours_through_libretro_is_the_core_itself() {
         Box::leak(Box::new(Found::linked(forge_libretro::table!(), "testemu", Info::default())));
     let core = found.core().unwrap();
     let emulator = core.emulator;
-    assert_eq!(emulator.name, "testemu");
-    assert_eq!(emulator.files, ["tst"]);
+    assert_eq!(emulator.name, "testemu_libretro");
+    assert_eq!(emulator.files, ["tst", "zip"], "it takes a game out of a ZIP");
     assert_eq!(emulator.buttons.len(), 16, "the RetroPad's");
     let names: Vec<&str> = emulator.settings.iter().map(|s| s.name).collect();
     assert_eq!(names, ["testemu_invert", "testemu_level"]);

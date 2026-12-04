@@ -954,6 +954,10 @@ impl Playing {
         if !environment(sys::ENVIRONMENT_SET_PIXEL_FORMAT, &mut format) {
             return Err("the front end does not take pictures in XRGB8888".into());
         }
+        // A console's state need not keep one size (mdemu's changes as a Mega CD game runs):
+        // the front end is told, as run-ahead and netplay would take a fixed size otherwise.
+        let mut quirks = sys::SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE;
+        environment(sys::ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &mut quirks);
         let analog = console.analog();
         let controls =
             Controls::new(emulator.name, emulator.buttons, console.axes()).with_analog(analog);

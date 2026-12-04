@@ -94,6 +94,9 @@ pub const ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY: c_uint = 30;
 pub const ENVIRONMENT_GET_SAVE_DIRECTORY: c_uint = 31;
 pub const ENVIRONMENT_SET_SYSTEM_AV_INFO: c_uint = 32;
 pub const ENVIRONMENT_SET_CONTROLLER_INFO: c_uint = 35;
+pub const ENVIRONMENT_SET_SERIALIZATION_QUIRKS: c_uint = 44;
+/// A state's size can change from one frame to the next.
+pub const SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE: u64 = 1 << 2;
 pub const ENVIRONMENT_SET_GEOMETRY: c_uint = 37;
 pub const ENVIRONMENT_GET_USERNAME: c_uint = 38;
 pub const ENVIRONMENT_GET_LANGUAGE: c_uint = 39;

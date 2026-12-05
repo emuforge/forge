@@ -18,8 +18,8 @@
 # missing): a build to try, which a pre-release's cannot update.
 #
 # The library in the APK has no debug information, and is stored as it is, so that Android runs
-# it from the APK without unpacking it. target/aarch64-linux-android/release keeps it whole, for
-# reading a crash's addresses.
+# it from the APK without unpacking it. target/aarch64-linux-android/release (in CARGO_TARGET_DIR,
+# when that is set) keeps it whole, for reading a crash's addresses.
 #
 # Its icon is packaging/android/icon.png on packaging/android/background's colour, which
 # tools/android-icon.sh makes from the logo; without them, Android's default.
@@ -66,7 +66,7 @@ export ANDROID_NDK_HOME=$ndk ANDROID_NDK_ROOT=$ndk CMAKE_GENERATOR=${CMAKE_GENER
 # The app as a shared library: the package's lib, made a cdylib for this build only.
 cargo ndk -t arm64-v8a -P "$min_api" rustc --release -p "$package" --lib --crate-type cdylib
 lib_name=${package//-/_}
-lib=target/aarch64-linux-android/release/lib$lib_name.so
+lib=${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/lib$lib_name.so
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

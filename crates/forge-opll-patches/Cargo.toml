@@ -1,0 +1,17 @@
+[package]
+name = "forge-opll-patches"
+description = "The YM2413's 15 built-in melodic instruments, ported from emu2413 by Mitsutaka Okazaki (MIT), and its 3 rhythm instruments (zero: no source yet)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0 AND MIT"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+

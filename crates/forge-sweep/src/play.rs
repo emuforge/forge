@@ -423,6 +423,14 @@ mod tests {
         }
     }
 
+    /// A folder of this run's own: tests are threads of one process, so the process's number
+    /// alone is shared, and two tests that give the same name would empty each other's folder.
+    fn scratch(test: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("forge-sweep-{}-{n}-{test}", std::process::id()))
+    }
+
     fn played(test: &str, started: Result<Box<dyn Machine>, String>) -> (Record, usize) {
         let (record, kept, _) = played_for(2, test, started);
         (record, kept)
@@ -434,8 +442,7 @@ mod tests {
         test: &str,
         started: Result<Box<dyn Machine>, String>,
     ) -> (Record, usize, bool) {
-        let folder =
-            std::env::temp_dir().join(format!("forge-sweep-{}-{test}", std::process::id()));
+        let folder = scratch(test);
         std::fs::create_dir_all(&folder).unwrap();
         let mut record =
             Record::new("0123456789ab", &games::all(LIST).into_values().next().unwrap());
@@ -478,7 +485,8 @@ mod tests {
 
     #[test]
     fn why_a_game_cannot_be_started_is_a_cause() {
-        let (record, kept) = played("start", Err("this is not emulated yet: mapper254".into()));
+        let (record, kept) =
+            played("cannot-start", Err("this is not emulated yet: mapper254".into()));
         let run = record.run();
         assert_eq!((run.outcome, kept), (Outcome::BootError, 0));
         assert!(run.reason.ends_with("mapper254"), "{}", run.reason);
@@ -598,8 +606,7 @@ mod tests {
 
     /// The record and the notes of a run of `machine`, and how often it was given Start.
     fn noted(seconds: u64, test: &str, machine: Noted) -> (Record, notes::Page, u32) {
-        let folder =
-            std::env::temp_dir().join(format!("forge-sweep-{}-{test}", std::process::id()));
+        let folder = scratch(test);
         std::fs::create_dir_all(&folder).unwrap();
         let mut record =
             Record::new("0123456789ab", &games::all(LIST).into_values().next().unwrap());
@@ -655,7 +662,7 @@ mod tests {
         assert!(starts > 0 && record.control.is_some());
 
         // A core that notes nothing still has the states
-        let folder = std::env::temp_dir().join(format!("forge-sweep-{}-none", std::process::id()));
+        let folder = scratch("none");
         std::fs::create_dir_all(&folder).unwrap();
         let mut record =
             Record::new("0123456789ab", &games::all(LIST).into_values().next().unwrap());

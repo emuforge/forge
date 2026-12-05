@@ -3,7 +3,7 @@
 Yamaha's YM2413 (OPLL), the FM sound chip of the Japanese Master System, the Mark III's FM Sound
 Unit and MSX-MUSIC, and the core of Konami's VRC7: nine FM channels of two operators, or six and
 five rhythm sounds. It is our own implementation, written from public documentation and
-measurements under MPL-2.0, and knows no console. msemu and nesemu use it.
+measurements under MPL-2.0, and knows no console. msemu uses it.
 [msemu's `docs/hw/fm.md`](https://github.com/emuforge/msemu/blob/main/docs/hw/fm.md) explains the
 chip.
 

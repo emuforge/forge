@@ -1,8 +1,8 @@
 # forge-ym2149
 
 Yamaha's YM2149F SSG, a relative of General Instrument's AY-3-8910 PSG: three square channels, a
-noise generator and an envelope generator, mixed into one level. It knows no console: nesemu uses it
-for the Sunsoft 5B, a Famicom cartridge chip that has one inside. It is our own implementation,
+noise generator and an envelope generator, mixed into one level. It knows no console. No published
+emulator uses it yet: a rewrite of nesemu from scratch, which is not published, was made with it, for the Sunsoft 5B, a Famicom cartridge chip that has one inside. It is our own implementation,
 written from public documents under MPL-2.0.
 
 **It has what the 5B has:** the YM2149's 32-step envelope and 5-bit levels on a logarithmic DAC of

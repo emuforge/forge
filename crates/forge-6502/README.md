@@ -1,10 +1,9 @@
 # forge-6502
 
 The MOS 6502, exact to each bus cycle, for any machine that has one: the NMOS 6502 with its decimal
-mode, and the Ricoh 2A03's version without it (the NES's). It knows no console: nesemu uses it. It is
-our own implementation, written from public documents and checked with public tests, under MPL-2.0.
-How the chip works, as this crate needs it, is in
-[nesemu's `docs/hw/cpu.md`](https://github.com/emuforge/nesemu/blob/main/docs/hw/cpu.md).
+mode, and the Ricoh 2A03's version without it (the NES's). It knows no console. No published emulator
+uses it yet: a rewrite of nesemu from scratch, which is not published, was made with it. It is our own implementation, written from public documents and checked with
+public tests, under MPL-2.0. Its `src/lib.rs` says how it works and what each rule rests on.
 
 **Every call to `Bus::read` or `Bus::write` is one cycle,** dummy reads and writes included, and the
 processor samples `Bus::nmi` and `Bus::irq` after each. DMA that holds the processor up (RDY) is done

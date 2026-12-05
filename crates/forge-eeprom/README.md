@@ -2,7 +2,7 @@
 
 Serial EEPROMs, the chips that many cartridges keep their saves in. They know no console: a board
 gives each the levels of the lines it drives after each change, and reads back the one the chip
-drives. nesemu uses them. They are our own implementations, written from the makers' data sheets
+drives. No published emulator uses them yet: a rewrite of nesemu from scratch, which is not published, was made with them. They are our own implementations, written from the makers' data sheets
 under MPL-2.0.
 
 | Module | Chips | Bus |

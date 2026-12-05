@@ -1,5 +1,5 @@
-// The first 15 rows of the table `YM2413` below (the melodic instruments 1 to
-// 15) are ported from emu2413, and come under this notice:
+// The 18 rows of the table `YM2413` below (the melodic instruments 1 to 15 and
+// the 3 rhythm instruments) are ported from emu2413, and come under this notice:
 //
 // The MIT License (MIT)
 //
@@ -23,8 +23,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 //
-// The rest of this file (its last 3 rows, which are zero, this crate's
-// documentation and its test) is forge's own, under the MPL-2.0.
+// The rest of this file (this crate's documentation and its test) is forge's
+// own, under the MPL-2.0.
 
 //! The instruments built into Yamaha's YM2413 (OPLL): its 15 melodic
 //! instruments and the 3 that its rhythm mode plays.
@@ -39,10 +39,14 @@
 //! from recordings of a real YM2413B. They are Mitsutaka Okazaki's work, as
 //! he published it.
 //!
-//! The 3 rhythm instruments are all zero, so the YM2413's rhythm sounds are
-//! silent. emu2413's rows for them are marked "(from VRC7)": they come from a
-//! readout of the VRC7's ROM, which the from-scratch rules it was made under do not use.
-//! They stay zero until a source that fits the rules is found.
+//! **The 3 rhythm instruments are a guess.** No readout or measurement of the
+//! YM2413's own was found. emu2413's rows for them, ported here unchanged, are
+//! marked "(from VRC7)": they are the three drum instruments in the ROM of
+//! Konami's VRC7, a derivative of the YM2413, which the VRC7 cannot play. The
+//! NESdev Wiki ("VRC7 audio") calls them "believed" to be "an artifact from the
+//! YM2413", and gives the snare drum's byte $07 as $48 on the YM2413 against
+//! the VRC7's $68, without a source; the VRC7's $68 is kept, as emu2413 has it.
+//! The owner of forge chose to use them, so that the rhythm sounds are heard.
 
 #![forbid(unsafe_code)]
 
@@ -61,7 +65,7 @@
 /// emu2413 keeps the same 8 bytes per instrument, in the same order, in 19
 /// rows: row 0 is the user instrument (all zero), rows 1 to 15 the melodic
 /// instruments and rows 16 to 18 the rhythm instruments. Row 0 is left out
-/// here, rows 1 to 15 are copied unchanged, and rows 16 to 18 are not used.
+/// here, and rows 1 to 18 are copied unchanged.
 pub const YM2413: [[u8; 8]; 18] = [
     [0x71, 0x61, 0x1e, 0x17, 0xd0, 0x78, 0x00, 0x17], // 1: violin
     [0x13, 0x41, 0x1a, 0x0d, 0xd8, 0xf7, 0x23, 0x13], // 2: guitar
@@ -78,12 +82,11 @@ pub const YM2413: [[u8; 8]; 18] = [
     [0x61, 0x50, 0x0c, 0x05, 0xd2, 0xf5, 0x40, 0x42], // 13: synthesizer bass
     [0x01, 0x01, 0x55, 0x03, 0xe9, 0x90, 0x03, 0x02], // 14: acoustic bass
     [0x41, 0x41, 0x89, 0x03, 0xf1, 0xe4, 0xc0, 0x13], // 15: electric guitar
-    // The rhythm instruments: zero, and so silent. emu2413's rows for them come
-    // from a readout of the VRC7's ROM, which our from-scratch rules do not
-    // use; they stay zero until a source that fits the rules is found.
-    [0; 8], // bass drum
-    [0; 8], // high hat / snare drum
-    [0; 8], // tom-tom / top cymbal
+    // The rhythm instruments, "(from VRC7)" in emu2413: a guess (see the crate's
+    // documentation).
+    [0x01, 0x01, 0x18, 0x0f, 0xdf, 0xf8, 0x6a, 0x6d], // bass drum
+    [0x01, 0x01, 0x00, 0x00, 0xc8, 0xd8, 0xa7, 0x68], // high hat / snare drum
+    [0x05, 0x01, 0x00, 0x00, 0xf8, 0xaa, 0x59, 0x55], // tom-tom / top cymbal
 ];
 
 #[cfg(test)]
@@ -91,15 +94,13 @@ mod tests {
     use super::YM2413;
 
     #[test]
-    fn the_fifteen_melodic_instruments_sound_and_the_three_rhythm_ones_are_zero() {
+    fn every_instrument_sounds() {
         assert_eq!(YM2413.len(), 18);
-        let (melodic, rhythm) = YM2413.split_at(15);
-        for (index, patch) in melodic.iter().enumerate() {
+        for (index, patch) in YM2413.iter().enumerate() {
             assert_ne!(*patch, [0; 8], "instrument at index {index} is all zero");
             // An operator whose attack rate is 0 never sounds; every built-in
-            // melodic instrument's carrier ($05, upper four bits) sounds.
+            // instrument's carrier ($05, upper four bits) sounds.
             assert_ne!(patch[5] >> 4, 0, "carrier of instrument at index {index} never attacks");
         }
-        assert_eq!(rhythm, [[0; 8]; 3], "the rhythm instruments have no source yet");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "forge-opll-patches"
-description = "The YM2413's 15 built-in melodic instruments, ported from emu2413 by Mitsutaka Okazaki (MIT), and its 3 rhythm instruments (zero: no source yet)."
+description = "The YM2413's 15 built-in melodic instruments and 3 rhythm instruments (a guess, from the VRC7), ported from emu2413 by Mitsutaka Okazaki (MIT)."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"

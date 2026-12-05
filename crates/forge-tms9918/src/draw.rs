@@ -16,8 +16,25 @@ pub const BOTH: u8 = 0x20;
 /// hex)").
 const END_OF_SPRITES: u8 = 208;
 
+/// Each bit of a byte in a byte of its own, bit 7 (the first dot) in the lowest.
+const SPREAD: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut dot = 0;
+        while dot < 8 {
+            table[byte] |= ((byte as u64 >> (7 - dot)) & 1) << (8 * dot);
+            dot += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
 impl Vdp {
-    /// Draws one dot.
+    /// Draws one dot: the rule that [`Vdp::run_span`] and [`Vdp::whole_line`] follow, kept for the
+    /// tests that compare them with it.
+    #[cfg(test)]
     pub(crate) fn step_dot(&mut self) {
         let dot = self.dot;
         let line = self.line;
@@ -34,6 +51,64 @@ impl Vdp {
         } else {
             timing::TILES[usize::from(dot)]
         };
+        self.act(act, dot, line, mode, shown);
+        if line < ACTIVE_LINES && (PICTURE_START..PICTURE_START + WIDTH as u16).contains(&dot) {
+            self.draw_pixel(dot, mode, shown);
+        }
+        self.dot += 1;
+        self.time += 2;
+        if self.dot == DOTS {
+            self.line_end();
+        }
+    }
+
+    /// Draws the dots of this line from the current one up to `end` (at most [`DOTS`]), as
+    /// [`Vdp::step_dot`] does one at a time: the act of each dot that has one, in turn, and the
+    /// dots between two acts in one loop. Nothing else can change the memory or the registers
+    /// within it, so the mode and the blanking are the same for all of it.
+    pub(crate) fn run_span(&mut self, end: u16) {
+        let line = self.line;
+        if self.dot == 0 {
+            self.line_start();
+        }
+        let mode = self.mode();
+        let shown = self.shown();
+        let (acts, next) = if mode.is_text() {
+            (&timing::TEXT, &timing::TEXT_NEXT)
+        } else {
+            (&timing::TILES, &timing::TILES_NEXT)
+        };
+        let picture = PICTURE_START..PICTURE_START + WIDTH as u16;
+        let drawn = line < ACTIVE_LINES;
+        // The dots from here on are drawn when the shift register is about to change, or at the
+        // end: only a load changes what they show (fetches, searches and sprite reads do not).
+        let mut undrawn = self.dot;
+        while self.dot < end {
+            let dot = self.dot;
+            if dot == EVAL_START {
+                self.search = Search::default();
+            }
+            let act = acts[usize::from(dot)];
+            if act == Act::Load && drawn {
+                self.draw_pixels(undrawn.max(picture.start), dot.min(picture.end), mode, shown);
+                undrawn = dot;
+            }
+            self.act(act, dot, line, mode, shown);
+            let to = next[usize::from(dot)].min(end);
+            self.time += 2 * u64::from(to - dot);
+            self.dot = to;
+        }
+        if drawn {
+            self.draw_pixels(undrawn.max(picture.start), self.dot.min(picture.end), mode, shown);
+        }
+        if self.dot == DOTS {
+            self.line_end();
+        }
+    }
+
+    /// What the VDP does at `dot` of `line` besides drawing it.
+    #[inline(always)]
+    fn act(&mut self, act: Act, dot: u16, line: u16, mode: Mode, shown: bool) {
         match act {
             Act::Idle => {}
             Act::Name | Act::Colour | Act::Pattern => {
@@ -65,14 +140,6 @@ impl Vdp {
                 }
             }
         }
-        if line < ACTIVE_LINES && (PICTURE_START..PICTURE_START + WIDTH as u16).contains(&dot) {
-            self.draw_pixel(dot, mode, shown);
-        }
-        self.dot += 1;
-        self.time += 2;
-        if self.dot == DOTS {
-            self.line_end();
-        }
     }
 
     /// Draws a whole line from its first dot.
@@ -103,14 +170,11 @@ impl Vdp {
                     self.fetch(Act::Colour, mode, c);
                     self.fetch(Act::Pattern, mode, c);
                     self.load(mode);
-                    for d in PICTURE_START + 8 * c..PICTURE_START + 8 * c + 8 {
-                        self.draw_pixel(d, mode, shown);
-                    }
+                    let d = PICTURE_START + 8 * c;
+                    self.draw_pixels(d, d + 8, mode, shown);
                 }
             } else {
-                for d in PICTURE_START..PICTURE_START + WIDTH as u16 {
-                    self.draw_pixel(d, mode, shown);
-                }
+                self.draw_pixels(PICTURE_START, PICTURE_START + WIDTH as u16, mode, shown);
             }
         }
         let sprites = shown && !mode.is_text();
@@ -240,6 +304,55 @@ impl Vdp {
             Mode::Text | Mode::Text3 => Shift { pattern: f.pattern, colours: 0, text: true },
             Mode::Bars => Shift { pattern: 0xF0, colours: 0, text: true },
         };
+    }
+
+    /// Draws the dots from `from` up to `to` of the picture's line, as [`Vdp::draw_pixel`] does each:
+    /// all with the same shift register, as no load falls between them. In the graphics modes the
+    /// pattern's two colours and the backdrop are worked out once, and the sprites are looked at
+    /// only where the line has any dots of theirs.
+    fn draw_pixels(&mut self, from: u16, to: u16, mode: Mode, shown: bool) {
+        if from >= to {
+            return;
+        }
+        let row = usize::from(self.line) * WIDTH;
+        let (x0, x1) = (usize::from(from - PICTURE_START), usize::from(to - PICTURE_START));
+        let backdrop = self.regs[7] & 0x0F;
+        if !shown {
+            self.drawing[row + x0..row + x1].fill(backdrop);
+            return;
+        }
+        if mode.is_text() {
+            for d in from..to {
+                self.draw_pixel(d, mode, shown);
+            }
+            return;
+        }
+        let or_backdrop = |c: u8| if c == 0 { backdrop } else { c };
+        // A shift register loaded in a text mode keeps register 7's colours (`shift_colour`).
+        let both = if self.shift.text { self.regs[7] } else { self.shift.colours };
+        let colours = [or_backdrop(both & 0x0F), or_backdrop(both >> 4)];
+        let pattern = self.shift.pattern;
+        let out = &mut self.drawing[row + x0..row + x1];
+        let sprites = &self.sprite_line[x0..x1];
+        if sprites.iter().all(|&s| s == 0) {
+            // The 8 dots of the column at once: colour 0's in every byte, and colour 1's where the
+            // pattern has a 1 (`c0 ^ (c0 ^ c1)`), the first dot in the lowest byte.
+            let [c0, c1] = colours.map(u64::from);
+            let eight = (c0 * 0x0101_0101_0101_0101) ^ (SPREAD[usize::from(pattern)] * (c0 ^ c1));
+            let first = x0 & 7;
+            out.copy_from_slice(&eight.to_le_bytes()[first..first + out.len()]);
+        } else {
+            let mut collision = false;
+            for ((x, dot), &sprite) in (x0..x1).zip(out).zip(sprites) {
+                collision |= sprite & BOTH != 0;
+                *dot = if sprite & 0x0F != 0 {
+                    sprite & 0x0F
+                } else {
+                    colours[usize::from(pattern >> (7 - (x & 7)) & 1)]
+                };
+            }
+            self.collision |= collision;
+        }
     }
 
     /// Draws the dot `dot` (13 to 268) of the picture's line.
@@ -447,6 +560,84 @@ impl Vdp {
                 if *dot & 0x0F == 0 {
                     *dot |= colour;
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use crate::timing::DOTS;
+    use crate::{Vdp, Video};
+    use forge_state::{StateIo, Stateful};
+
+    fn state(vdp: &mut Vdp) -> Vec<u8> {
+        let mut io = StateIo::save();
+        vdp.state(&mut io);
+        io.into_bytes()
+    }
+
+    /// A VDP with random memory and the registers of a mode, sprites included.
+    fn random_vdp(seed: u64, regs: [u8; 8]) -> Vdp {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut vdp = Vdp::new(Video::Ntsc);
+        for byte in vdp.vram.iter_mut() {
+            *byte = next() as u8;
+        }
+        // Sprite positions spread over the picture, and an end mark now and then.
+        for k in 0..32 {
+            vdp.vram[0x1B00 + 4 * k] = (next() % 200) as u8;
+        }
+        if seed.is_multiple_of(3) {
+            vdp.vram[0x1B00 + 4 * (seed as usize % 32)] = 208;
+        }
+        vdp.regs = regs;
+        vdp
+    }
+
+    #[test]
+    fn spans_of_any_length_draw_as_one_dot_at_a_time() {
+        let modes = [
+            [0x00, 0xE0, 0x06, 0x80, 0x00, 0x36, 0x07, 0xF4], // Graphics I
+            [0x02, 0xE2, 0x06, 0xFF, 0x03, 0x36, 0x07, 0x14], // Graphics II, 16 x 16 sprites
+            [0x02, 0xE3, 0x0E, 0x9F, 0x00, 0x36, 0x07, 0x14], // Graphics II, magnified, masks
+            [0x00, 0xE8, 0x06, 0x80, 0x00, 0x36, 0x07, 0x14], // Multicolour
+            [0x00, 0xF0, 0x02, 0x80, 0x00, 0x36, 0x07, 0xF4], // Text
+            [0x02, 0xF0, 0x02, 0x80, 0x03, 0x36, 0x07, 0xF4], // Text with three tables
+            [0x00, 0xF8, 0x02, 0x80, 0x00, 0x36, 0x07, 0xF4], // Bars
+            [0x00, 0xA0, 0x06, 0x80, 0x00, 0x36, 0x07, 0xF4], // blanked
+        ];
+        for (m, regs) in modes.into_iter().enumerate() {
+            for seed in 1..4u64 {
+                let mut dots = random_vdp(seed + 10 * m as u64, regs);
+                let mut spans = dots.clone();
+                let mut cut = seed;
+                // Two frames and a bit, the spans cut at places that move about.
+                for _ in 0..(2 * 262 + 30) {
+                    for _ in 0..DOTS {
+                        dots.step_dot();
+                    }
+                    while spans.dot != 0 || spans.time < dots.time {
+                        cut = cut * 6_364_136_223_846_793_005 + 1;
+                        let room = DOTS - spans.dot;
+                        let end = spans.dot + 1 + (cut >> 33) as u16 % room;
+                        spans.run_span(end);
+                        if spans.time >= dots.time {
+                            break;
+                        }
+                    }
+                    assert_eq!(spans.time, dots.time);
+                }
+                let case = format!("mode {m}, seed {seed}");
+                assert!(spans.drawing == dots.drawing, "{case}: the picture differs");
+                assert!(spans.finished == dots.finished, "{case}: the last picture differs");
+                assert_eq!(state(&mut spans), state(&mut dots), "{case}");
             }
         }
     }

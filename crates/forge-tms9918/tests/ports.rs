@@ -83,6 +83,8 @@ fn with_the_4k_bit_clear_addresses_reach_memory_in_another_order() {
     rig.reg(1, 0x00);
     rig.write(0x1040, &[0xAB]);
     assert_eq!(rig.read(0x1040, 1), vec![0xAB]);
+    // The write goes into memory when the drawing reaches it.
+    rig.vdp.run_to(rig.t);
     // Address bit 12 is sent in the place of bit 6, and bits 6 to 11 one place up.
     assert_eq!(rig.vdp.vram()[0x00C0], 0xAB);
     rig.reg(1, 0x80);

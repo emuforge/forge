@@ -246,6 +246,11 @@ fn drawing_late_gives_the_same_pictures_reads_and_state_as_drawing_dot_by_dot() 
         for (i, (a, b)) in lazy_pictures.iter().zip(&step_pictures).enumerate() {
             assert!(a == b, "seed {seed}: picture {i} differs");
         }
+        // The same moment: a save does not catch up, and the lazy one may not have drawn up to the
+        // last access (a write to memory waits for the drawing).
+        let end = ops.last().unwrap().0;
+        lazy.run_to(end);
+        step.run_to(end);
         assert_eq!(state(&mut lazy), state(&mut step), "seed {seed}");
         // The pictures are not all the same: something was drawn.
         let last = lazy_pictures.last().unwrap();

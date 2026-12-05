@@ -117,6 +117,30 @@ const fn tiles() -> [Act; DOTS as usize] {
     acts
 }
 
+/// For each dot of [`TILES`], the next dot after it that has an act, or is [`EVAL_START`] (where
+/// the sprite search starts again), or [`DOTS`]: the dots in between only draw.
+pub const TILES_NEXT: [u16; DOTS as usize] = next_acts(&TILES);
+
+/// The same for [`TEXT`].
+pub const TEXT_NEXT: [u16; DOTS as usize] = next_acts(&TEXT);
+
+const fn next_acts(acts: &[Act; DOTS as usize]) -> [u16; DOTS as usize] {
+    let mut next = [DOTS; DOTS as usize];
+    let mut dot = DOTS as usize - 1;
+    let mut after = DOTS;
+    loop {
+        next[dot] = after;
+        if !matches!(acts[dot], Act::Idle) || dot == EVAL_START as usize {
+            after = dot as u16;
+        }
+        if dot == 0 {
+            break;
+        }
+        dot -= 1;
+    }
+    next
+}
+
 /// The slots of text mode. Maggi's diagram has a name, a CPU slot and a pattern in each 6 dots;
 /// where they sit against TI's 19-dot left border is not drawn. Here character `c`'s name is read
 /// at dot `12 + 6c`, the CPU's slot is at `14 + 6c` and the pattern at `16 + 6c`, so that it is

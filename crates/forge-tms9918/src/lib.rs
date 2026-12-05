@@ -128,6 +128,69 @@ pub(crate) struct Sprite {
     pub mag: bool,
 }
 
+/// A CPU write that is done, and the time from which the picture sees it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Write {
+    pub time: u64,
+    pub address: u16,
+    pub value: u8,
+}
+
+/// The writes that the drawing has not reached, oldest first. A full queue makes the VDP catch up.
+#[derive(Clone, Debug)]
+pub(crate) struct Writes {
+    items: [Write; 64],
+    head: usize,
+    len: usize,
+}
+
+impl Default for Writes {
+    fn default() -> Self {
+        Self { items: [Write::default(); 64], head: 0, len: 0 }
+    }
+}
+
+impl Writes {
+    fn is_full(&self) -> bool {
+        self.len == self.items.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head == self.len
+    }
+
+    fn push(&mut self, write: Write) {
+        self.items[self.len] = write;
+        self.len += 1;
+    }
+
+    fn first(&self) -> Option<Write> {
+        (!self.is_empty()).then(|| self.items[self.head])
+    }
+
+    fn pop(&mut self) {
+        self.head += 1;
+        if self.head == self.len {
+            self.head = 0;
+            self.len = 0;
+        }
+    }
+
+    /// The time of the last write, if there is one.
+    pub(crate) fn last_time(&self) -> Option<u64> {
+        (!self.is_empty()).then(|| self.items[self.len - 1].time)
+    }
+
+    /// The value of the last write to `cell`, where `cell_of` gives a write's cell.
+    fn last_to(&self, cell: usize, cell_of: impl Fn(u16) -> usize) -> Option<u8> {
+        self.items[self.head..self.len]
+            .iter()
+            .rev()
+            .find(|w| cell_of(w.address) == cell)
+            .map(|w| w.value)
+    }
+}
+
 /// A CPU access that waits for its slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pending {
@@ -193,6 +256,9 @@ pub struct Vdp {
     pub(crate) address: u16,
     pub(crate) buffer: u8,
     pub(crate) pending: Pending,
+    /// The CPU's writes that are done but that the drawing has not reached: they go into video
+    /// memory when it does. Empty after [`Vdp::run_to`] to the CPU's time, so not saved.
+    pub(crate) queue: Writes,
     /// The start of the next dot to draw.
     pub(crate) time: u64,
     /// That dot's line in the frame, 0 the first of the picture (from `time`).
@@ -240,6 +306,7 @@ impl Vdp {
             address: 0,
             buffer: 0,
             pending: Pending::default(),
+            queue: Writes::default(),
             time: 0,
             line: 0,
             dot: 0,
@@ -285,9 +352,8 @@ impl Vdp {
     /// (MacDonald, SC-3000H notes, section 6). A data port access ends a half-written control pair
     /// (Young, section 2.3).
     pub fn write_data(&mut self, value: u8, at: u64) {
-        self.catch_up(at);
         self.second = false;
-        self.finish_access();
+        self.settle(at);
         self.buffer = value;
         self.access(WRITE, value, at);
     }
@@ -301,7 +367,6 @@ impl Vdp {
     /// says that a register write "destroys" the address (section 2.1.2), and what it holds then
     /// is not documented (guess: the pair, as for an address).
     pub fn write_control(&mut self, value: u8, at: u64) {
-        self.catch_up(at);
         if !self.second {
             self.first = value;
             self.second = true;
@@ -310,6 +375,8 @@ impl Vdp {
         self.second = false;
         self.address = (u16::from(value & 0x3F) << 8) | u16::from(self.first);
         if value & 0x80 != 0 {
+            // A register changes what is drawn from here on.
+            self.catch_up(at);
             self.write_register(value & 7, self.first);
         } else if value & 0x40 == 0 {
             self.access(READ, 0, at);
@@ -319,9 +386,9 @@ impl Vdp {
     /// A read of the data port: the read-ahead byte, after which the VDP reads the next one
     /// (TI data manual, section 2.1.5; Young, section 2.1).
     pub fn read_data(&mut self, at: u64) -> u8 {
-        self.catch_up(at);
         self.second = false;
-        let value = self.finish_access();
+        self.settle(at);
+        let value = self.buffer;
         self.access(READ, 0, at);
         value
     }
@@ -405,7 +472,7 @@ impl Vdp {
     }
 
     /// The video memory, at the addresses that the 16K setting of register 1 forms (for
-    /// debuggers and tests).
+    /// debuggers and tests). The CPU's latest writes are in it after [`Vdp::run_to`] to its time.
     #[must_use]
     pub fn vram(&self) -> &[u8; VRAM_SIZE] {
         &self.vram
@@ -480,10 +547,35 @@ impl Vdp {
     /// that has not reached its slot is done first, now (the CPU was faster than TI allows,
     /// section 5.4's 8 microseconds, and what the chip does then is not documented: guess).
     fn access(&mut self, kind: u8, value: u8, at: u64) {
-        self.finish_access();
+        self.settle(at);
         let time = self.cpu_slot(at + ACCESS_DELAY);
         self.pending = Pending { kind, address: self.address, value, time };
         self.address = (self.address + 1) & 0x3FFF;
+    }
+
+    /// Ends the waiting access, if there is one, for a CPU access at `at`: done at its slot, or at
+    /// `at` if that comes first, as [`Vdp::finish_access`] would after catching up to `at`. That
+    /// needs no drawing: a write waits in `queue` with that time, and a read takes the byte that
+    /// memory holds after the writes before it.
+    fn settle(&mut self, at: u64) {
+        let Pending { kind, address, value, time } = self.pending;
+        match kind {
+            READ => {
+                let cell = self.cell(address);
+                self.buffer = self.queue.last_to(cell, |a| self.cell(a)).unwrap_or(self.vram[cell]);
+            }
+            WRITE => {
+                if self.queue.is_full() {
+                    self.catch_up(at);
+                    if self.pending.kind == NO_ACCESS {
+                        return;
+                    }
+                }
+                self.queue.push(Write { time: time.min(at), address, value });
+            }
+            _ => {}
+        }
+        self.pending.kind = NO_ACCESS;
     }
 
     /// Does the waiting access now, if there is one; the read-ahead byte after it.
@@ -538,20 +630,45 @@ impl Vdp {
     }
 
     /// Draws every dot that starts before `at`, doing the CPU's waiting access at its slot.
-    fn catch_up(&mut self, at: u64) {
+    ///
+    /// The queued writes go into memory at their times, before the waiting access: they came
+    /// before it.
+    pub(crate) fn catch_up(&mut self, at: u64) {
         while self.time < at {
+            if let Some(write) = self.queue.first()
+                && write.time <= self.time
+            {
+                self.queue.pop();
+                let cell = self.cell(write.address);
+                self.vram[cell] = write.value;
+                continue;
+            }
             let pending = self.pending.kind != NO_ACCESS;
             if pending && self.pending.time <= self.time {
                 self.finish_access();
                 continue;
             }
-            let limit = if pending && self.pending.time < at { self.pending.time } else { at };
+            let mut limit = at;
+            if let Some(write) = self.queue.first() {
+                limit = limit.min(write.time);
+            }
+            if pending {
+                limit = limit.min(self.pending.time);
+            }
             self.advance(limit);
+        }
+        // Writes done at the time that it reached: they were in memory before its next dot.
+        while let Some(write) = self.queue.first()
+            && write.time <= self.time
+        {
+            self.queue.pop();
+            let cell = self.cell(write.address);
+            self.vram[cell] = write.value;
         }
     }
 
     /// Draws some of the dots that start before `limit`: a whole line where it can, the quiet part
-    /// of a line in one step, or else one dot.
+    /// of a line in one step, or else the rest of the line up to `limit` as a span.
     fn advance(&mut self, limit: u64) {
         let dots = (limit - self.time).div_ceil(2);
         if self.dot == 0 && dots >= u64::from(DOTS) {
@@ -564,7 +681,8 @@ impl Vdp {
                 self.next_line();
             }
         } else {
-            self.step_dot();
+            let end = (u64::from(self.dot) + dots).min(u64::from(DOTS)) as u16;
+            self.run_span(end);
         }
     }
 

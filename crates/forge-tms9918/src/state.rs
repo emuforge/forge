@@ -21,6 +21,13 @@ impl Stateful for Vdp {
     /// Saving does not catch up: the same moment gives the same state only after
     /// [`Vdp::run_to`].
     fn state(&mut self, io: &mut StateIo) {
+        // Writes that wait for the drawing are not saved: a save puts them in memory first, by
+        // drawing up to the last of them, and a load drops them.
+        if io.loading() {
+            self.queue = crate::Writes::default();
+        } else if let Some(last) = self.queue.last_time() {
+            self.catch_up(last);
+        }
         io.section(*b"VDP ", VERSION, |io, _| {
             let mut pal = u8::from(self.video == crate::Video::Pal);
             pal.state(io);
@@ -41,6 +48,8 @@ impl Stateful for Vdp {
                 address,
                 buffer,
                 pending,
+                // Empty here: see above.
+                queue: _,
                 time,
                 line: _,
                 dot: _,

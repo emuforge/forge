@@ -28,6 +28,9 @@ struct Machine {
     waits: u32,
     /// What [`Bus::next_interrupt`] answers: the true time, or `at` (no skipping).
     exact_next: bool,
+    /// An I/O write of `value` moves `/INT` to `value` × 3 T-states after it, as a device that
+    /// is told when to interrupt.
+    output_sets_int: bool,
 }
 
 impl Machine {
@@ -43,6 +46,7 @@ impl Machine {
             vector: 0xFF,
             waits: 0,
             exact_next: true,
+            output_sets_int: false,
         }
     }
 
@@ -75,6 +79,9 @@ impl Bus for Machine {
 
     fn output(&mut self, port: u16, value: u8, at: u64) -> u32 {
         self.accesses.push(Access::Output(port, value, at));
+        if self.output_sets_int {
+            self.int_from = at + 3 * u64::from(value);
+        }
         self.waits
     }
 
@@ -213,6 +220,9 @@ fn wait_states_of_an_output_lengthen_its_cycle_and_move_what_comes_after() {
 fn int_is_sampled_in_the_last_t_state_of_each_instruction() {
     // NOP (4), LD A,n (7), INC HL (6)
     let mut machine = Machine::new(&[0x00, 0x3E, 0x00, 0x23, 0x00]);
+    // A bus that cannot say when `/INT` can next go low, so that `run` samples at every
+    // instruction, as `step` does.
+    machine.exact_next = false;
     let mut cpu = Cpu::new();
     cpu.iff1 = true;
     cpu.run(&mut machine, 17);
@@ -423,6 +433,65 @@ fn a_halted_cpu_that_skips_to_the_next_interrupt_ends_as_one_that_runs_every_nop
         }
     }
     assert!(skipped_any);
+}
+
+/// A program that keeps moving its interrupt with `OUT`, and an IM 1 handler that does too, run
+/// by [`Cpu::run`] in chunks of `chunk`, or by [`Cpu::step`] at every instruction.
+fn moving_interrupts(chunk: Option<u64>, until: u64, exact_next: bool) -> (Cpu, Machine) {
+    // IM 1; EI; then: INC A; OUT ($10),A; NOP; NOP; NOP; JR back to INC A.
+    let mut machine =
+        Machine::new(&[0xED, 0x56, 0xFB, 0x3C, 0xD3, 0x10, 0x00, 0x00, 0x00, 0x18, 0xF8]);
+    // At $0038: INC B; LD A,B; OUT ($11),A; EI; RET
+    machine.load(0x0038, &[0x04, 0x78, 0xD3, 0x11, 0xFB, 0xC9]);
+    machine.output_sets_int = true;
+    machine.exact_next = exact_next;
+    let mut cpu = Cpu::new();
+    cpu.sp = 0x8000;
+    cpu.bc = 0;
+    match chunk {
+        Some(chunk) => {
+            let mut time = 0;
+            while time < until {
+                time = (time + chunk).min(until);
+                cpu.run(&mut machine, time);
+            }
+        }
+        None => {
+            while cpu.cycles() < until {
+                cpu.step(&mut machine);
+            }
+        }
+    }
+    (cpu, machine)
+}
+
+#[test]
+fn a_running_cpu_that_samples_int_only_when_it_can_be_low_ends_as_one_that_samples_it_always() {
+    for until in [1, 50, 333, 5000, 40_000] {
+        let (stepped, stepped_machine) = moving_interrupts(None, until, true);
+        for chunk in [1, 7, 64, 1000, 1 << 20] {
+            for exact_next in [true, false] {
+                let (run, run_machine) = moving_interrupts(Some(chunk), until, exact_next);
+                let case = format!("until {until} by {chunk}, exact {exact_next}");
+                assert_eq!(run, stepped, "{case}");
+                assert_eq!(run_machine.accesses, stepped_machine.accesses, "{case}");
+                assert_eq!(run_machine.memory, stepped_machine.memory, "{case}");
+                // Without an exact answer it asks as often as before.
+                if !exact_next {
+                    assert_eq!(run_machine.samples, stepped_machine.samples, "{case}");
+                }
+            }
+        }
+    }
+    let (_, stepped) = moving_interrupts(None, 40_000, true);
+    let (cpu, run) = moving_interrupts(Some(1 << 20), 40_000, true);
+    assert!(cpu.bc >> 8 >= 10, "{} interrupts were taken", cpu.bc >> 8);
+    assert!(
+        run.samples.len() * 2 < stepped.samples.len(),
+        "{} of {}",
+        run.samples.len(),
+        stepped.samples.len()
+    );
 }
 
 #[test]

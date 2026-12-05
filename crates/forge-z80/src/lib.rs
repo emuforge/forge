@@ -19,6 +19,8 @@
 //!   the last T-state of each instruction. `/NMI` is an edge: [`Cpu::nmi`].
 //! - **Doing nothing:** while halted, the CPU asks [`Bus::next_interrupt`] and passes the time up to
 //!   it (or to `until`) in one step, with the same cycles and R register as running NOPs.
+//! - **Asking less:** while running, [`Cpu::run`] samples `/INT` only from the cycle that
+//!   [`Bus::next_interrupt`] gave on, or after a write, an I/O access or an acknowledge.
 //! - It allocates nothing, has no threads and no `unsafe`, and its state is plain data
 //!   ([`forge_state::Stateful`]).
 //!
@@ -86,8 +88,14 @@ pub trait Bus {
     fn output(&mut self, port: u16, value: u8, at: u64) -> u32;
     /// The `/INT` line at cycle `at`: true while it is held low.
     fn int(&mut self, at: u64) -> bool;
-    /// The first cycle at or after `at` where `/INT` could go low, without any further access.
-    /// `u64::MAX` for never. A halted CPU skips to it. The default skips nothing.
+    /// The first cycle at or after `at` where `/INT` could go low, without any further write, I/O
+    /// access or acknowledge (memory reads and fetches must not change it). `u64::MAX` for never.
+    /// The time may be too early, which costs only another question, and never too late.
+    ///
+    /// [`Cpu::run`] asks it after a sample of `/INT` found it high, and does not sample `/INT`
+    /// again before that cycle unless a write, an I/O access or an acknowledge came in between;
+    /// a halted CPU skips to it. So a machine whose `/INT` needs work to find out (a video chip
+    /// that has to catch up) does that work only near the interrupt. The default skips nothing.
     fn next_interrupt(&mut self, at: u64) -> u64 {
         at
     }
@@ -95,6 +103,52 @@ pub trait Bus {
     /// It is asked in IM 1 too, where the CPU ignores it.
     fn acknowledge(&mut self, _at: u64) -> u8 {
         0xFF
+    }
+}
+
+/// A bus that notes each access that can change when `/INT` goes low: a write, an I/O access or
+/// an acknowledge.
+struct Watched<'a, B: Bus> {
+    bus: &'a mut B,
+    touched: bool,
+}
+
+impl<B: Bus> Bus for Watched<'_, B> {
+    #[inline(always)]
+    fn fetch(&mut self, address: u16, at: u64) -> u8 {
+        self.bus.fetch(address, at)
+    }
+    #[inline(always)]
+    fn read(&mut self, address: u16, at: u64) -> u8 {
+        self.bus.read(address, at)
+    }
+    #[inline(always)]
+    fn write(&mut self, address: u16, value: u8, at: u64) {
+        self.touched = true;
+        self.bus.write(address, value, at);
+    }
+    #[inline(always)]
+    fn input(&mut self, port: u16, at: u64) -> u8 {
+        self.touched = true;
+        self.bus.input(port, at)
+    }
+    #[inline(always)]
+    fn output(&mut self, port: u16, value: u8, at: u64) -> u32 {
+        self.touched = true;
+        self.bus.output(port, value, at)
+    }
+    #[inline(always)]
+    fn int(&mut self, at: u64) -> bool {
+        self.bus.int(at)
+    }
+    #[inline(always)]
+    fn next_interrupt(&mut self, at: u64) -> u64 {
+        self.bus.next_interrupt(at)
+    }
+    #[inline(always)]
+    fn acknowledge(&mut self, at: u64) -> u8 {
+        self.touched = true;
+        self.bus.acknowledge(at)
     }
 }
 
@@ -260,21 +314,39 @@ impl Cpu {
     }
 
     /// Runs whole instructions (and interrupts) until [`Cpu::cycles`] is at least `until`.
+    ///
+    /// It samples `/INT` only from the cycle that [`Bus::next_interrupt`] gave on, or after a
+    /// write, an I/O access or an acknowledge: before that the line is high, so the result is the
+    /// same as sampling at every instruction ([`Cpu::step`]). A test runs both ways and compares.
     pub fn run(&mut self, bus: &mut impl Bus, until: u64) {
+        let mut bus = Watched { bus, touched: false };
+        // `/INT` stays high before this cycle, unless the bus has been touched since.
+        let mut high_until = 0;
         while self.cycles < until {
             if self.halted {
-                self.skip_halted(bus, until);
+                self.skip_halted(bus.bus, until);
                 if self.cycles >= until {
                     break;
                 }
             }
-            self.step(bus);
+            if bus.touched {
+                bus.touched = false;
+                high_until = 0;
+            }
+            self.step_ahead(&mut bus, Some(&mut high_until));
         }
     }
 
     /// Runs one instruction, one interrupt's entry, or one NOP while halted. After a run of
     /// several `DD` and `FD` prefixes, it runs the opcode that the last one applies to.
     pub fn step(&mut self, bus: &mut impl Bus) {
+        self.step_ahead(bus, None);
+    }
+
+    /// [`Cpu::step`], which samples `/INT` only from `high_until` on, when it is given, and then
+    /// moves it to what [`Bus::next_interrupt`] says when the line is high.
+    #[inline(always)]
+    fn step_ahead(&mut self, bus: &mut impl Bus, high_until: Option<&mut u64>) {
         if self.prefix != 0 {
             // No interrupt is taken after a prefix (Young, 5.5).
             let index = self.prefix;
@@ -289,9 +361,21 @@ impl Cpu {
             self.take_nmi(bus);
             return;
         }
-        if self.iff1 && !self.ei && bus.int(self.cycles.saturating_sub(1)) {
-            self.take_int(bus);
-            return;
+        if self.iff1 && !self.ei {
+            let at = self.cycles.saturating_sub(1);
+            let low = match high_until {
+                None => bus.int(at),
+                Some(high_until) if at >= *high_until => {
+                    let low = bus.int(at);
+                    *high_until = if low { 0 } else { bus.next_interrupt(at) };
+                    low
+                }
+                Some(_) => false,
+            };
+            if low {
+                self.take_int(bus);
+                return;
+            }
         }
         let q = self.start_instruction();
         if self.halted {

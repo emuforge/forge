@@ -225,6 +225,7 @@ impl Vdp {
     /// the tables are shortened "by values loaded into the table base register", which "happens
     /// unless hardware is added to stop it"). The undocumented Text3 and Multicolour3 form pattern
     /// addresses as Graphics II does (Young, sections 3.5 and 3.6).
+    #[inline(always)]
     pub(crate) fn fetch(&mut self, act: Act, mode: Mode, c: u16) {
         let y = self.line;
         let name_table = u16::from(self.regs[2]) << 10;
@@ -277,6 +278,7 @@ impl Vdp {
     /// other way round, and TI's figure 2-14 agrees with TI's text). Text: register 7's two
     /// colours (section 2.4.4), and only the high six bits show. Bars: four dots of the text colour
     /// and two of the backdrop (Young, section 3.7).
+    #[inline(always)]
     fn load(&mut self, mode: Mode) {
         let f = self.fetched;
         self.shift = match mode {
@@ -295,6 +297,7 @@ impl Vdp {
     /// all with the same shift register, as no load falls between them. In the graphics modes the
     /// pattern's two colours and the backdrop are worked out once, and the sprites are looked at
     /// only where the line has any dots of theirs.
+    #[inline(always)]
     fn draw_pixels(&mut self, from: u16, to: u16, mode: Mode, shown: bool) {
         if from >= to {
             return;

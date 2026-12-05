@@ -529,6 +529,7 @@ impl Vdp {
     }
 
     /// Reads video memory at the address that the VDP forms.
+    #[inline(always)]
     pub(crate) fn peek(&self, address: u16) -> u8 {
         self.vram[self.cell(address)]
     }

@@ -16,11 +16,15 @@
 //!   the value that [`Bus::output`] returns. They are added inside that cycle, after its automatic
 //!   wait, so every later access and [`Cpu::cycles`] move with them.
 //! - **Interrupts:** `/INT` is a level, asked of [`Bus::int`] at the cycle where the Z80 samples it,
-//!   the last T-state of each instruction. `/NMI` is an edge: [`Cpu::nmi`].
-//! - **Doing nothing:** while halted, the CPU asks [`Bus::next_interrupt`] and passes the time up to
-//!   it (or to `until`) in one step, with the same cycles and R register as running NOPs.
+//!   the last T-state of each instruction. `/NMI` is an edge: a machine whose chip drives the pin
+//!   reports each fall through [`Bus::nmi`], asked at the same cycle; a button that makes one edge
+//!   can call [`Cpu::nmi`] instead.
+//! - **Doing nothing:** while halted, the CPU asks [`Bus::next_interrupt`] and [`Bus::next_nmi`]
+//!   and passes the time up to the earlier (or to `until`) in one step, with the same cycles and R
+//!   register as running NOPs.
 //! - **Asking less:** while running, [`Cpu::run`] samples `/INT` only from the cycle that
-//!   [`Bus::next_interrupt`] gave on, or after a write, an I/O access or an acknowledge.
+//!   [`Bus::next_interrupt`] gave on, and `/NMI` from the one that [`Bus::next_nmi`] gave, or
+//!   after a write, an I/O access or an acknowledge.
 //! - It allocates nothing, has no threads and no `unsafe`, and its state is plain data
 //!   ([`forge_state::Stateful`]).
 //!
@@ -104,6 +108,21 @@ pub trait Bus {
     fn acknowledge(&mut self, _at: u64) -> u8 {
         0xFF
     }
+    /// Whether `/NMI` fell at or before cycle `at`, since the last time this said so. Each fall is
+    /// reported once. The Z80 latches the falling edge and takes it after the instruction in which
+    /// it is sampled, at the same cycle as `/INT` (the manual, "Non-Maskable Interrupt Response";
+    /// Young, 5), so a fall that the line undoes before then is still taken. The default has no
+    /// `/NMI` pin.
+    fn nmi(&mut self, _at: u64) -> bool {
+        false
+    }
+    /// The first cycle at or after `at` at which [`Bus::nmi`] could say true, without any further
+    /// write, I/O access or acknowledge (memory reads and fetches must not change it). `u64::MAX`
+    /// for never, the default. As for [`Bus::next_interrupt`], too early costs only another
+    /// question, and it must never be too late.
+    fn next_nmi(&mut self, _at: u64) -> u64 {
+        u64::MAX
+    }
 }
 
 /// A bus that notes each access that can change when `/INT` goes low: a write, an I/O access or
@@ -150,6 +169,22 @@ impl<B: Bus> Bus for Watched<'_, B> {
         self.touched = true;
         self.bus.acknowledge(at)
     }
+    #[inline(always)]
+    fn nmi(&mut self, at: u64) -> bool {
+        self.bus.nmi(at)
+    }
+    #[inline(always)]
+    fn next_nmi(&mut self, at: u64) -> u64 {
+        self.bus.next_nmi(at)
+    }
+}
+
+/// The cycles before which [`Cpu::run`] knows the interrupt pins without asking: `/INT` stays
+/// high before `int`, and `/NMI` cannot fall before `nmi`.
+#[derive(Clone, Copy, Default)]
+struct Quiet {
+    int: u64,
+    nmi: u64,
 }
 
 /// The bits of [`Cpu::f`], the flags (Young, 2.3).
@@ -308,20 +343,21 @@ impl Cpu {
     }
 
     /// An edge on `/NMI`: taken after the current instruction, even right after `EI` (EI only
-    /// holds off maskable interrupts: Young, 5.5; Banks, "NMI during EI Anomaly").
+    /// holds off maskable interrupts: Young, 5.5; Banks, "NMI during EI Anomaly"). For a button;
+    /// a chip that drives the pin is [`Bus::nmi`].
     pub fn nmi(&mut self) {
         self.nmi_pending = true;
     }
 
     /// Runs whole instructions (and interrupts) until [`Cpu::cycles`] is at least `until`.
     ///
-    /// It samples `/INT` only from the cycle that [`Bus::next_interrupt`] gave on, or after a
-    /// write, an I/O access or an acknowledge: before that the line is high, so the result is the
-    /// same as sampling at every instruction ([`Cpu::step`]). A test runs both ways and compares.
+    /// It samples `/INT` only from the cycle that [`Bus::next_interrupt`] gave on, and `/NMI`
+    /// from the one that [`Bus::next_nmi`] gave, or after a write, an I/O access or an
+    /// acknowledge: before then the answers are known, so the result is the same as sampling at
+    /// every instruction ([`Cpu::step`]). A test runs both ways and compares.
     pub fn run(&mut self, bus: &mut impl Bus, until: u64) {
         let mut bus = Watched { bus, touched: false };
-        // `/INT` stays high before this cycle, unless the bus has been touched since.
-        let mut high_until = 0;
+        let mut quiet = Quiet::default();
         while self.cycles < until {
             if self.halted {
                 self.skip_halted(bus.bus, until);
@@ -331,9 +367,9 @@ impl Cpu {
             }
             if bus.touched {
                 bus.touched = false;
-                high_until = 0;
+                quiet = Quiet::default();
             }
-            self.step_ahead(&mut bus, Some(&mut high_until));
+            self.step_ahead(&mut bus, Some(&mut quiet));
         }
     }
 
@@ -343,12 +379,13 @@ impl Cpu {
         self.step_ahead(bus, None);
     }
 
-    /// [`Cpu::step`], which samples `/INT` only from `high_until` on, when it is given, and then
-    /// moves it to what [`Bus::next_interrupt`] says when the line is high.
+    /// [`Cpu::step`], which asks for the pins only where `quiet` does not know them, when it is
+    /// given, and then moves it to what [`Bus::next_interrupt`] and [`Bus::next_nmi`] say.
     #[inline(always)]
-    fn step_ahead(&mut self, bus: &mut impl Bus, high_until: Option<&mut u64>) {
+    fn step_ahead(&mut self, bus: &mut impl Bus, mut quiet: Option<&mut Quiet>) {
         if self.prefix != 0 {
-            // No interrupt is taken after a prefix (Young, 5.5).
+            // No interrupt is taken after a prefix (Young, 5.5). A fall of `/NMI` stays latched
+            // in the bus until it is asked.
             let index = self.prefix;
             self.prefix = 0;
             self.start_instruction();
@@ -357,17 +394,25 @@ impl Cpu {
         }
         // The inputs are sampled in the last T-state of the instruction before (the manual,
         // "Interrupt Request/Acknowledge Cycle"); NMI comes first (Young, 5).
+        let at = self.cycles.saturating_sub(1);
+        match quiet.as_deref_mut() {
+            None => self.nmi_pending |= bus.nmi(at),
+            Some(quiet) if at >= quiet.nmi => {
+                self.nmi_pending |= bus.nmi(at);
+                quiet.nmi = bus.next_nmi(at);
+            }
+            Some(_) => {}
+        }
         if self.nmi_pending {
             self.take_nmi(bus);
             return;
         }
         if self.iff1 && !self.ei {
-            let at = self.cycles.saturating_sub(1);
-            let low = match high_until {
+            let low = match quiet {
                 None => bus.int(at),
-                Some(high_until) if at >= *high_until => {
+                Some(quiet) if at >= quiet.int => {
                     let low = bus.int(at);
-                    *high_until = if low { 0 } else { bus.next_interrupt(at) };
+                    quiet.int = if low { 0 } else { bus.next_interrupt(at) };
                     low
                 }
                 Some(_) => false,
@@ -414,7 +459,8 @@ impl Cpu {
     }
 
     /// Passes the NOPs of a halted CPU that cannot end in an interrupt in one step: those that
-    /// start before `until` and sample `/INT` before [`Bus::next_interrupt`].
+    /// start before `until`, sample `/INT` before [`Bus::next_interrupt`] and `/NMI` before
+    /// [`Bus::next_nmi`].
     fn skip_halted(&mut self, bus: &mut impl Bus, until: u64) {
         if self.nmi_pending || self.prefix != 0 {
             return;
@@ -427,6 +473,8 @@ impl Cpu {
             let next = bus.next_interrupt(first_sample);
             count = count.min(next.saturating_sub(first_sample).div_ceil(4));
         }
+        let next = bus.next_nmi(first_sample);
+        count = count.min(next.saturating_sub(first_sample).div_ceil(4));
         self.cycles += count * 4;
         self.count_refresh(count);
         if count > 0 {

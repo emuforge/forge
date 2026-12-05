@@ -45,7 +45,7 @@ cargo test --release -p forge-z80 --test z80test -- --nocapture   # what z80test
   `CHIP_TESTS` it says so and passes.
 - `tests/z80test.rs`: the six z80test programs, each with 156 tests passed and the 4 for NEC's
   and ST's `SCF`/`CCF` skipped, as on a Zilog Z80.
-- `tests/cpu.rs`: reset, interrupts in each mode, NMI, `EI`'s delay, `HALT`, a halted CPU's skip
+- `tests/cpu.rs`: reset, interrupts in each mode, NMI (from a button, and falls of the pin that the bus reports), `EI`'s delay, `HALT`, a halted CPU's skip
   against running every NOP, prefixes, wait states and the T-state of each access.
 - `tests/state.rs`: savestates, and the layout of their section.
 

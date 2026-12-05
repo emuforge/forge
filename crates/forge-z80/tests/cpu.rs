@@ -31,6 +31,15 @@ struct Machine {
     /// An I/O write of `value` moves `/INT` to `value` × 3 T-states after it, as a device that
     /// is told when to interrupt.
     output_sets_int: bool,
+    /// The cycles where `/NMI` falls, in order; an I/O write to port $20 adds one `value` × 5
+    /// T-states after it.
+    nmi_falls: Vec<u64>,
+    /// How many of them were reported.
+    nmi_reported: usize,
+    /// When a fall of `/NMI` is asked for.
+    nmi_samples: Vec<u64>,
+    /// What [`Bus::next_nmi`] answers: the true time, or `at` (no skipping).
+    exact_next_nmi: bool,
 }
 
 impl Machine {
@@ -47,6 +56,10 @@ impl Machine {
             waits: 0,
             exact_next: true,
             output_sets_int: false,
+            nmi_falls: Vec::new(),
+            nmi_reported: 0,
+            nmi_samples: Vec::new(),
+            exact_next_nmi: true,
         }
     }
 
@@ -79,6 +92,11 @@ impl Bus for Machine {
 
     fn output(&mut self, port: u16, value: u8, at: u64) -> u32 {
         self.accesses.push(Access::Output(port, value, at));
+        if port & 0xFF == 0x20 {
+            let fall = at + 5 * u64::from(value);
+            let place = self.nmi_falls.partition_point(|&f| f <= fall);
+            self.nmi_falls.insert(place.max(self.nmi_reported), fall);
+        }
         if self.output_sets_int {
             self.int_from = at + 3 * u64::from(value);
         }
@@ -100,6 +118,25 @@ impl Bus for Machine {
             self.int_from = u64::MAX;
         }
         self.vector
+    }
+
+    fn nmi(&mut self, at: u64) -> bool {
+        self.nmi_samples.push(at);
+        let fell = self.nmi_falls.get(self.nmi_reported).is_some_and(|&fall| fall <= at);
+        // All falls up to `at` are one latched edge.
+        while self.nmi_falls.get(self.nmi_reported).is_some_and(|&fall| fall <= at) {
+            self.nmi_reported += 1;
+        }
+        fell
+    }
+
+    fn next_nmi(&mut self, at: u64) -> u64 {
+        match self.nmi_falls.get(self.nmi_reported) {
+            Some(&fall) if self.exact_next_nmi => at.max(fall),
+            Some(_) => at,
+            None if self.exact_next_nmi => u64::MAX,
+            None => at,
+        }
     }
 }
 
@@ -541,4 +578,94 @@ fn r_counts_7_bits_of_m1_cycles_and_keeps_bit_7() {
         cpu.step(&mut machine);
     }
     assert_eq!(cpu.a, 0x80 | ((0x7E + 2 + 2 + 2 + 2) & 0x7F));
+}
+
+#[test]
+fn a_fall_of_nmi_from_the_bus_is_taken_after_the_instruction_in_which_it_is_sampled() {
+    // LD A,1 (7 T-states); LD A,2; then at $0066: HALT.
+    let mut machine = Machine::new(&[0x3E, 0x01, 0x3E, 0x02]);
+    machine.load(0x0066, &[0x76]);
+    machine.nmi_falls = vec![5];
+    let mut cpu = Cpu::new();
+    cpu.sp = 0x8000;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+    cpu.run(&mut machine, 30);
+    // Sampled at 6, the last T-state of LD A,1: so LD A,2 never runs.
+    assert_eq!(cpu.a, 0x01);
+    assert!(cpu.halted);
+    assert_eq!(machine.memory[0x7FFE..0x8000], [0x02, 0x00], "the return address");
+    assert!(!cpu.iff1 && cpu.iff2, "IFF1 cleared, IFF2 kept");
+}
+
+#[test]
+fn a_fall_that_the_bus_reports_is_taken_once() {
+    // At $0066: INC B; RETN. The program loops: JR $0000.
+    let mut machine = Machine::new(&[0x18, 0xFE]);
+    machine.load(0x0066, &[0x04, 0xED, 0x45]);
+    machine.nmi_falls = vec![20, 21, 400];
+    let mut cpu = Cpu::new();
+    cpu.sp = 0x8000;
+    cpu.bc = 0;
+    cpu.run(&mut machine, 1000);
+    assert_eq!(cpu.bc >> 8, 2, "two falls close together are one latched edge");
+}
+
+/// A loop that keeps asking for a fall of `/NMI` with `OUT ($20)`, and an NMI handler that asks
+/// for the next one, with `/INT` moving too; run by [`Cpu::run`] in chunks, or stepped.
+fn moving_nmis(chunk: Option<u64>, until: u64, exact: bool) -> (Cpu, Machine) {
+    // IM 1; EI; then: INC A; OUT ($20),A; OUT ($10),A; HALT; JR back to INC A.
+    let mut machine =
+        Machine::new(&[0xED, 0x56, 0xFB, 0x3C, 0xD3, 0x20, 0xD3, 0x10, 0x76, 0x18, 0xF8]);
+    // At $0038: INC C; EI; RET. At $0066: INC B; LD A,B; OUT ($20),A; RETN.
+    machine.load(0x0038, &[0x0C, 0xFB, 0xC9]);
+    machine.load(0x0066, &[0x04, 0x78, 0xD3, 0x20, 0xED, 0x45]);
+    machine.output_sets_int = true;
+    machine.exact_next = exact;
+    machine.exact_next_nmi = exact;
+    let mut cpu = Cpu::new();
+    cpu.sp = 0x8000;
+    cpu.bc = 0;
+    match chunk {
+        Some(chunk) => {
+            let mut time = 0;
+            while time < until {
+                time = (time + chunk).min(until);
+                cpu.run(&mut machine, time);
+            }
+        }
+        None => {
+            while cpu.cycles() < until {
+                cpu.step(&mut machine);
+            }
+        }
+    }
+    (cpu, machine)
+}
+
+#[test]
+fn a_cpu_that_asks_for_nmi_only_when_it_can_fall_ends_as_one_that_asks_always() {
+    for until in [1, 50, 333, 5000, 40_000] {
+        let (stepped, stepped_machine) = moving_nmis(None, until, true);
+        for chunk in [1, 7, 64, 1000, 1 << 20] {
+            for exact in [true, false] {
+                let (run, run_machine) = moving_nmis(Some(chunk), until, exact);
+                let case = format!("until {until} by {chunk}, exact {exact}");
+                assert_eq!(run, stepped, "{case}");
+                assert_eq!(run_machine.accesses, stepped_machine.accesses, "{case}");
+                assert_eq!(run_machine.memory, stepped_machine.memory, "{case}");
+            }
+        }
+    }
+    let (_, stepped) = moving_nmis(None, 40_000, true);
+    let (cpu, run) = moving_nmis(Some(1 << 20), 40_000, true);
+    assert!(cpu.bc >> 8 >= 10, "{} NMIs were taken", cpu.bc >> 8);
+    assert!(cpu.bc & 0xFF >= 5, "{} interrupts were taken", cpu.bc & 0xFF);
+    // The program writes to a port every few instructions, so it asks often either way.
+    assert!(
+        run.nmi_samples.len() < stepped.nmi_samples.len(),
+        "{} of {}",
+        run.nmi_samples.len(),
+        stepped.nmi_samples.len()
+    );
 }

@@ -301,7 +301,9 @@ impl Session {
         settings: &[(usize, i32)],
         waker: Waker,
     ) -> Result<Self, String> {
-        let emulator = core.emulator;
+        // The player's files in the folders of settings of files
+        let emulator = settings::find_files(core.emulator, data_dir);
+        let core = Core { emulator, ..core };
         let game = Game::read(path, emulator, core.opens)?;
         let text = if files {
             std::fs::read_to_string(data_dir.join("settings.txt")).unwrap_or_default()
@@ -316,7 +318,8 @@ impl Session {
                 *slot = value;
             }
         }
-        let start = Start::new(now.own(emulator.settings), data_dir, None, waker.clone());
+        let start = Start::new(now.own(emulator.settings), data_dir, None, waker.clone())
+            .with_settings(emulator.settings);
         let mut console = game.turn_on(emulator, &start)?;
         let pace = console.pace();
         if pace == Pace::Own {
@@ -574,7 +577,8 @@ impl Session {
             cards: std::array::from_fn(|port| self.console.card(port).map(<[u8]>::to_vec)),
         };
         let own = self.settings.own(self.emulator.settings).to_vec();
-        let start = Start::new(&own, &self.data_dir, Some(now.clone()), self.waker.clone());
+        let start = Start::new(&own, &self.data_dir, Some(now.clone()), self.waker.clone())
+            .with_settings(self.emulator.settings);
         // A console that runs by itself can be on only once.
         let off = self.pace == Pace::Own;
         if off {

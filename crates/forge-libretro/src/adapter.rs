@@ -109,6 +109,14 @@ fn core(made: fn() -> Core) -> Core {
     *CORE.get_or_init(made)
 }
 
+/// The emulator with the player's files in the folders of its settings of files, found once, in
+/// the folder that [`data_dir`] says when the options are first offered, and kept: a front end's
+/// options are made once.
+fn found(emulator: &'static Emulator) -> &'static Emulator {
+    static FOUND: OnceLock<&'static Emulator> = OnceLock::new();
+    FOUND.get_or_init(|| forge_app::standalone::find_files(emulator, &data_dir(emulator)))
+}
+
 /// Asks the front end for something, or tells it something.
 fn environment<T>(command: c_uint, data: &mut T) -> bool {
     let Some(environment) = front().environment else { return false };
@@ -207,7 +215,7 @@ pub fn set_environment(made: fn() -> Core, callback: Option<Environment>) {
         }
         let mut no_game = false;
         environment(sys::ENVIRONMENT_SET_SUPPORT_NO_GAME, &mut no_game);
-        options(core(made).emulator).offer();
+        options(found(core(made).emulator)).offer();
         let mut ports = controller_info();
         environment(sys::ENVIRONMENT_SET_CONTROLLER_INFO, &mut ports[0]);
     });
@@ -606,8 +614,9 @@ const MOST_VALUES: usize = sys::NUM_CORE_OPTION_VALUES_MAX - 1;
 pub fn values(setting: &Setting) -> Vec<(String, Option<String>, i32)> {
     match setting.values {
         Values::Toggle => vec![("disabled".into(), None, 0), ("enabled".into(), None, 1)],
-        Values::Choice(names) => {
-            names.iter().zip(0..).map(|(name, at)| ((*name).to_owned(), None, at)).collect()
+        Values::Choice(_) | Values::Files(_) => {
+            let names = setting.values.names().unwrap_or_default().into_iter().take(MOST_VALUES);
+            names.zip(0..).map(|(name, at)| (name.to_owned(), None, at)).collect()
         }
         Values::Range(first, last, step, unit) => {
             let step = step.max(1);
@@ -934,13 +943,13 @@ struct Playing {
 
 impl Playing {
     fn load(core: Core, path: Option<PathBuf>, data: Option<Vec<u8>>) -> Result<Self, String> {
-        let emulator = core.emulator;
+        let emulator = found(core.emulator);
         let (kinds, _) = kinds(core);
         let source = Source::new(core.opens, &kinds, path, data)?;
         let data_dir = data_dir(emulator);
         let options = options(emulator);
         let values = options.read();
-        let start = Start::in_folder(&values, &data_dir);
+        let start = Start::in_folder(&values, &data_dir).with_settings(emulator.settings);
         let mut console = source.turn_on(emulator, &start)?;
         if console.pace() == Pace::Own {
             return Err(format!(
@@ -1265,7 +1274,8 @@ impl Playing {
     /// Turns the console off and on, with the settings that waited. What it keeps stays.
     fn turn_on_again(&mut self) {
         self.keep_saves();
-        let start = Start::in_folder(&self.values, &self.data_dir);
+        let start =
+            Start::in_folder(&self.values, &self.data_dir).with_settings(self.emulator.settings);
         let mut console = match self.source.turn_on(self.emulator, &start) {
             Ok(console) => console,
             Err(why) => return say(&why),
@@ -1338,6 +1348,11 @@ mod tests {
         assert_eq!(names(Values::Toggle), ["disabled", "enabled"]);
         assert_eq!(names(Values::Choice(&["Auto", "NTSC"])), ["Auto", "NTSC"]);
         assert_eq!(names(Values::Range(0, 10, 5, "%")), ["0", "5", "10"]);
+        let files = forge_app::standalone::Files {
+            found: &["mine.pal"],
+            ..forge_app::standalone::Files::new(&["Own"], "p")
+        };
+        assert_eq!(names(Values::Files(files)), ["Own", "mine.pal"]);
         let long = values(&setting(Values::Range(0, 1000, 1, "")));
         assert!(long.len() <= MOST_VALUES && long.len() > 100, "{}", long.len());
         assert_eq!(values(&setting(Values::Range(0, 10, 5, "%")))[1].1.as_deref(), Some("5%"));

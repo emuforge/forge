@@ -1113,3 +1113,65 @@ fn a_socket_answers_calls_and_tells_what_happened_and_only_the_user_can_open_it(
     drop(app);
     assert!(!socket.exists(), "it is removed at the end");
 }
+
+#[test]
+fn a_setting_of_files_offers_the_files_in_its_folder_after_its_own_choices_and_keeps_them_by_name()
+{
+    use super::settings::Settings;
+    use forge_menu::Files;
+    static OWN_FILES: [Setting; 1] = [Setting {
+        name: "palette",
+        label: "Palette",
+        values: Values::Files(Files::new(&["Own", "Other"], "palettes")),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+    }];
+    static WITH_FILES: Emulator = Emulator { settings: &OWN_FILES, ..EMULATOR };
+    let files_of = |emulator: &Emulator| match emulator.settings[0].values {
+        Values::Files(files) => files,
+        _ => panic!("files"),
+    };
+    let data = folder("files");
+    // The folder is made, and has none yet
+    let found = find_files(&WITH_FILES, &data);
+    let palettes = data.join("palettes");
+    assert!(palettes.is_dir() && files_of(found).found.is_empty());
+
+    // Files by name in any case, and not what is hidden or a folder; a link to a file is one
+    for name in ["b.pal", "A.pal", ".hidden"] {
+        std::fs::write(palettes.join(name), name).unwrap();
+    }
+    std::fs::create_dir(palettes.join("folder")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(palettes.join("b.pal"), palettes.join("c.pal")).unwrap();
+    let found = find_files(&WITH_FILES, &data);
+    let files = files_of(found);
+    let names: &[&str] =
+        if cfg!(unix) { &["A.pal", "b.pal", "c.pal"] } else { &["A.pal", "b.pal"] };
+    assert_eq!(files.found, names);
+    assert_eq!((files.path(1), files.path(3)), (None, Some(palettes.join("b.pal"))));
+    // Once found, they stay; an emulator without files is as it was
+    assert!(std::ptr::eq(find_files(found, &data), found));
+    assert!(std::ptr::eq(find_files(&EMULATOR, &data), &EMULATOR));
+
+    // The console gets them with its settings
+    let start = Start::for_tests(&[3]).with_settings(found.settings);
+    assert_eq!((start.files(0), start.files(1)), (Some(files), None));
+    assert_eq!(Start::for_tests(&[3]).files(0), None);
+
+    // A file is kept by its name, and is the same file when another comes before it
+    let mut settings = Settings::read(found.settings, "");
+    settings.0[OWN] = 3;
+    let text = settings.write(found.settings, false);
+    assert!(text.contains("palette = b.pal\n"), "{text}");
+    std::fs::write(palettes.join("0.pal"), "").unwrap();
+    let again = find_files(&WITH_FILES, &data);
+    assert_eq!(files_of(again).name(Settings::read(again.settings, &text).0[OWN]), Some("b.pal"));
+    // and the default when it is gone
+    std::fs::remove_file(palettes.join("b.pal")).unwrap();
+    let gone = find_files(&WITH_FILES, &data);
+    assert_eq!(Settings::read(gone.settings, &text).0[OWN], 0);
+    let _ = std::fs::remove_dir_all(data);
+}

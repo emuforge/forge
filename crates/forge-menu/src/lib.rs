@@ -33,6 +33,59 @@ pub enum Values {
     Choice(&'static [&'static str]),
     /// A number from the first to the second in steps of the third, with this after it.
     Range(i32, i32, i32, &'static str),
+    /// Choices of the console's own, and then the files that the player put in a folder: one
+    /// of them, by its place in both lists ([`Files`]).
+    Files(Files),
+}
+
+/// **Choices of the console's own, and then the player's files in a folder,** such as palettes.
+/// The console names the choices and the folder ([`Files::new`]). The app finds the files when it
+/// opens a game, and puts them after the choices, by name. Until then there are only the choices.
+/// They are data, such as palettes, and never code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Files {
+    /// The console's own choices, which come first.
+    pub choices: &'static [&'static str],
+    /// The folder: a plain name, in the app's data folder, until the app finds the files. Then
+    /// the whole path of it.
+    pub folder: &'static str,
+    /// The names of the files that were found in it, after the choices.
+    pub found: &'static [&'static str],
+}
+
+impl Files {
+    /// These choices, and then the files in this folder of the app's data folder.
+    #[must_use]
+    pub const fn new(choices: &'static [&'static str], folder: &'static str) -> Self {
+        Self { choices, folder, found: &[] }
+    }
+
+    /// How many there are, the choices and the files.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.choices.len() + self.found.len()
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// The name of a value: a choice's, or a file's.
+    #[must_use]
+    pub fn name(self, value: i32) -> Option<&'static str> {
+        let at = usize::try_from(value).ok()?;
+        self.choices.get(at).or_else(|| self.found.get(at - self.choices.len())).copied()
+    }
+
+    /// **The file that a value is,** with its whole path, or None for one of the console's own
+    /// choices.
+    #[must_use]
+    pub fn path(self, value: i32) -> Option<std::path::PathBuf> {
+        let at = usize::try_from(value).ok()?.checked_sub(self.choices.len())?;
+        self.found.get(at).map(|name| std::path::Path::new(self.folder).join(name))
+    }
 }
 
 impl Values {
@@ -41,6 +94,17 @@ impl Values {
             Self::Toggle => (0, 1, 1),
             Self::Choice(names) => (0, names.len() as i32 - 1, 1),
             Self::Range(first, last, step, _) => (first, last, step),
+            Self::Files(files) => (0, files.len() as i32 - 1, 1),
+        }
+    }
+
+    /// The names of all of its values, for a choice or files; None for the others.
+    #[must_use]
+    pub fn names(self) -> Option<Vec<&'static str>> {
+        match self {
+            Self::Choice(names) => Some(names.to_vec()),
+            Self::Files(files) => Some(files.choices.iter().chain(files.found).copied().collect()),
+            Self::Toggle | Self::Range(..) => None,
         }
     }
 
@@ -70,6 +134,7 @@ impl Values {
                 }
             }
             Self::Choice(names) => names[value as usize].chars().count(),
+            Self::Files(files) => files.name(value).unwrap_or_default().chars().count(),
             Self::Range(_, _, _, unit) => {
                 let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
                 digits + usize::from(value < 0) + unit.chars().count()
@@ -84,6 +149,7 @@ impl Values {
         match self {
             Self::Toggle => if value != 0 { "On" } else { "Off" }.to_owned(),
             Self::Choice(names) => names[value as usize].to_owned(),
+            Self::Files(files) => files.name(value).unwrap_or_default().to_owned(),
             Self::Range(_, _, _, unit) => format!("{value}{unit}"),
         }
     }
@@ -468,6 +534,27 @@ fn next(at: usize, count: usize, down: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_come_after_the_choices_and_only_they_have_a_path() {
+        let files = Files {
+            found: &["a.pal", "b.pal"],
+            folder: "/data/palettes",
+            ..Files::new(&["One", "Two"], "palettes")
+        };
+        let values = Values::Files(files);
+        assert_eq!(values.names().unwrap(), ["One", "Two", "a.pal", "b.pal"]);
+        assert_eq!(
+            (values.show(1), values.show(3), values.shown_len(2)),
+            ("Two".into(), "b.pal".into(), 5)
+        );
+        assert_eq!(values.step(3, true, true), 0);
+        assert_eq!(files.path(1), None);
+        assert_eq!(files.path(2), Some(std::path::PathBuf::from("/data/palettes/a.pal")));
+        assert_eq!((files.path(4), files.name(-1)), (None, None));
+        // Before the files are found, there are only the choices
+        assert_eq!(Values::Files(Files::new(&["One", "Two"], "palettes")).step(1, true, false), 1);
+    }
 
     const ITEMS: [Item; 6] = [
         ("Resume", Row::Resume),

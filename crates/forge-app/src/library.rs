@@ -409,7 +409,9 @@ pub fn check(core: Core, game: &Path, data_dir: &Path) -> Result<Vec<String>, St
     for setting in control::settings_of(&library) {
         let values: Vec<Value> = match setting.values {
             forge_menu::Values::Toggle => vec![true.into(), false.into()],
-            forge_menu::Values::Choice(names) => names.iter().map(|&n| n.into()).collect(),
+            forge_menu::Values::Choice(_) | forge_menu::Values::Files(_) => {
+                setting.values.names().unwrap_or_default().into_iter().map(Value::from).collect()
+            }
             forge_menu::Values::Range(first, last, step, _) => {
                 (first..=last).step_by(step.max(1) as usize).map(Value::from).collect()
             }

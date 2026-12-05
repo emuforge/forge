@@ -1,7 +1,11 @@
 //! The app's settings, with the console's own: one list of data, which the menu and the settings
 //! file are made from.
 
-use forge_menu::{Item, Row, Values};
+use std::path::Path;
+
+use forge_menu::{Files, Item, Row, Values};
+
+use super::Emulator;
 
 /// A setting of the console's own.
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +26,55 @@ pub struct Setting {
     /// **The name of a setting that this one excludes** (its own console's, or the app's, such as `rumble`), or "". Only one of
     /// the two is on at a time: turning either on turns the other off.
     pub excludes: &'static str,
+}
+
+/// **The most files that a setting of files offers,** after its own choices: libretro shows at
+/// most 127 values of a setting.
+pub const MOST_FILES: usize = 100;
+
+/// **The emulator with the files of each setting of files found,** in its folder of `data_dir`,
+/// which is made if it is not there: the files that are not hidden, by name, at most
+/// [`MOST_FILES`]. A setting whose files were found already stays as it is, and an emulator
+/// without such a setting is given back as it is. The app finds them each time it opens a game,
+/// and the list stays as it is while the game runs. What is made is kept for the whole run.
+#[must_use]
+pub fn find_files(emulator: &'static Emulator, data_dir: &Path) -> &'static Emulator {
+    let wanted = |values: Values| matches!(values, Values::Files(files) if !Path::new(files.folder).is_absolute());
+    if !emulator.settings.iter().any(|setting| wanted(setting.values)) {
+        return emulator;
+    }
+    let settings = emulator.settings.iter().map(|setting| match setting.values {
+        Values::Files(files) if wanted(setting.values) => {
+            Setting { values: Values::Files(found(files, data_dir)), ..*setting }
+        }
+        _ => *setting,
+    });
+    let settings: &'static [Setting] = settings.collect::<Vec<_>>().leak();
+    Box::leak(Box::new(Emulator { settings, ..*emulator }))
+}
+
+/// The files in a setting's folder of `data_dir`.
+fn found(files: Files, data_dir: &Path) -> Files {
+    let folder = data_dir.join(files.folder);
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        log::warn!(target: "app", "cannot make {}: {e}", folder.display());
+    }
+    let entries = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+    // A link to a file is a file
+    let files_only =
+        entries.filter(|entry| std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()));
+    let mut names: Vec<String> = files_only
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort_by_key(|name| (name.to_lowercase(), name.clone()));
+    if names.len() > MOST_FILES {
+        log::warn!(target: "app", "{} has {} files: the first {MOST_FILES} are offered", folder.display(), names.len());
+        names.truncate(MOST_FILES);
+    }
+    let found: Vec<&'static str> = names.into_iter().map(|name| &*name.leak()).collect();
+    let folder = folder.to_string_lossy().into_owned().leak();
+    Files { folder, found: found.leak(), ..files }
 }
 
 pub const FULLSCREEN: usize = 0;
@@ -153,8 +206,9 @@ impl Settings {
             for (i, setting) in all(own).enumerate().filter(|(_, s)| s.name == name) {
                 let read = match setting.values {
                     Values::Toggle => number().filter(|n| (0..=1).contains(n)),
-                    Values::Choice(names) => {
+                    Values::Choice(_) | Values::Files(_) => {
                         let value = if i == SHAPE && value == "Square" { "Console" } else { value };
+                        let names = setting.values.names().unwrap_or_default();
                         names.iter().position(|n| *n == value).map(|n| n as i32)
                     }
                     Values::Range(first, last, ..) => {
@@ -175,7 +229,7 @@ impl Settings {
             .filter(|&(i, _)| is_there(own, i, rumbles))
             .map(|(_, (setting, &value))| match setting.values {
                 // By its name, so that new choices can be put anywhere.
-                Values::Choice(_) => {
+                Values::Choice(_) | Values::Files(_) => {
                     format!("{} = {}\n", setting.name, setting.values.show(value))
                 }
                 _ => format!("{} = {value}\n", setting.name),

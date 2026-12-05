@@ -29,6 +29,13 @@ pub(super) fn run(core: Core, options: Options) -> Result<u8, String> {
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
     let (waker, pending) = Waker::new(events.create_proxy());
     let server = Server::stdio(waker.clone());
+    // The player's files in the folders of settings of files, for the front end to choose from
+    let data_dir =
+        options.data_dir.clone().or_else(|| crate::files::default_data_dir(core.emulator.name));
+    let core = match data_dir {
+        Some(dir) => Core { emulator: super::find_files(core.emulator, &dir), ..core },
+        None => core,
+    };
     server.send(&with_event("hello", &hello(core)));
     let emulator = core.emulator;
     let mut host = Host {

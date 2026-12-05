@@ -102,9 +102,9 @@ pub use android::{
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
 };
 pub use controls::{Axis, Button, Controls, DEAD_ZONE, without_dead_zone};
-pub use forge_menu::Values;
+pub use forge_menu::{Files, Values};
 pub use mouse::Pointer;
-pub use settings::Setting;
+pub use settings::{MOST_FILES, Setting, find_files};
 pub use start::Start;
 
 /// The most players that can have a gamepad.
@@ -1776,6 +1776,8 @@ pub(crate) fn open(
         .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
         .flatten();
     let gamepads = Gamepads::new(gilrs);
+    // With the player's files that it found
+    let emulator = session.emulator;
     let rows = settings::menu(emulator.settings, session.rumbles);
     let mut menu = Menu::new(emulator.name, &rows, &session.settings.0);
     menu.set_status([("Title", session.name.clone()), session.console.about()]);

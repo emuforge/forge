@@ -6,7 +6,9 @@ use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use super::{PLAYERS, Waker};
+use forge_menu::{Files, Values};
+
+use super::{PLAYERS, Setting, Waker};
 use crate::files::game_id;
 
 /// What a console is turned on with: the values of its own settings, and its saves, which it asks
@@ -20,6 +22,8 @@ use crate::files::game_id;
 #[derive(Debug)]
 pub struct Start {
     settings: Vec<i32>,
+    /// The console's own settings, with the files that were found ([`super::find_files`]).
+    own: &'static [Setting],
     data_dir: PathBuf,
     /// What the console that is turned on again had: its battery and the player's own saves.
     now: Option<Now>,
@@ -53,7 +57,26 @@ impl Start {
     /// The console's settings, with its files in this folder.
     pub(super) fn new(settings: &[i32], data_dir: &Path, now: Option<Now>, waker: Waker) -> Self {
         let settings = settings.to_vec();
-        Self { settings, data_dir: data_dir.into(), now, asked: RefCell::default(), waker }
+        let asked = RefCell::default();
+        Self { settings, own: &[], data_dir: data_dir.into(), now, asked, waker }
+    }
+
+    /// With the console's own settings, as whatever runs it found their files
+    /// ([`super::find_files`]), for [`Start::files`].
+    #[must_use]
+    pub fn with_settings(self, own: &'static [Setting]) -> Self {
+        Self { own, ..self }
+    }
+
+    /// **The choices and the player's files of a setting of files** ([`Values::Files`]), by its
+    /// place in the console's list: [`Files::path`] says which file a value is. A console keeps
+    /// it, to know the file when the setting changes. None for any other setting.
+    #[must_use]
+    pub fn files(&self, setting: usize) -> Option<Files> {
+        match self.own.get(setting)?.values {
+            Values::Files(files) => Some(files),
+            _ => None,
+        }
     }
 
     /// For a console that is made only to test it: with these settings, and no saves.

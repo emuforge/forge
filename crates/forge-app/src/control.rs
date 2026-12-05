@@ -318,6 +318,7 @@ pub fn shown(values: Values, value: i32) -> Value {
     match values {
         Values::Toggle => json!(value != 0),
         Values::Choice(names) => json!(names.get(value as usize).copied().unwrap_or_default()),
+        Values::Files(files) => json!(files.name(value).unwrap_or_default()),
         Values::Range(..) => json!(value),
     }
 }
@@ -330,10 +331,12 @@ pub fn value_of(values: Values, given: &Value) -> Option<i32> {
         (Values::Toggle, Value::Number(n)) => {
             n.as_i64().filter(|n| (0..=1).contains(n)).map(|n| n as i32)
         }
-        (Values::Choice(names), Value::String(name)) => {
+        (Values::Choice(_) | Values::Files(_), Value::String(name)) => {
+            let names = values.names()?;
             names.iter().position(|n| n.eq_ignore_ascii_case(name)).map(|n| n as i32)
         }
-        (Values::Choice(names), Value::Number(n)) => {
+        (Values::Choice(_) | Values::Files(_), Value::Number(n)) => {
+            let names = values.names()?;
             n.as_u64().filter(|&n| (n as usize) < names.len()).map(|n| n as i32)
         }
         (Values::Range(first, last, step, _), Value::Number(n)) => {
@@ -357,7 +360,10 @@ pub fn setting_json(setting: &SettingNow) -> Value {
     });
     let more = match setting.values {
         Values::Toggle => json!({"kind": "toggle"}),
-        Values::Choice(names) => json!({"kind": "choice", "choices": names}),
+        // A front end sees the player's files as more choices
+        Values::Choice(_) | Values::Files(_) => {
+            json!({"kind": "choice", "choices": setting.values.names()})
+        }
         Values::Range(min, max, step, unit) => {
             json!({"kind": "range", "min": min, "max": max, "step": step, "unit": unit})
         }

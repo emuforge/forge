@@ -16,5 +16,6 @@ unsafe_op_in_unsafe_fn = "deny"
 all = { level = "deny", priority = -1 }
 
 [dependencies]
+forge-planar = { path = "../forge-planar" }
 forge-state = { path = "../forge-state" }
 

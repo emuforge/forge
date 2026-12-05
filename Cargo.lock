@@ -738,6 +738,10 @@ name = "forge-opll-patches"
 version = "0.1.0"
 
 [[package]]
+name = "forge-planar"
+version = "0.1.0"
+
+[[package]]
 name = "forge-pulse"
 version = "0.1.0"
 dependencies = [
@@ -779,6 +783,7 @@ dependencies = [
 name = "forge-tms9918"
 version = "0.1.0"
 dependencies = [
+ "forge-planar",
  "forge-state",
 ]
 

@@ -16,21 +16,6 @@ pub const BOTH: u8 = 0x20;
 /// hex)").
 const END_OF_SPRITES: u8 = 208;
 
-/// Each bit of a byte in a byte of its own, bit 7 (the first dot) in the lowest.
-const SPREAD: [u64; 256] = {
-    let mut table = [0; 256];
-    let mut byte = 0;
-    while byte < 256 {
-        let mut dot = 0;
-        while dot < 8 {
-            table[byte] |= ((byte as u64 >> (7 - dot)) & 1) << (8 * dot);
-            dot += 1;
-        }
-        byte += 1;
-    }
-    table
-};
-
 impl Vdp {
     /// Draws one dot: the rule that [`Vdp::run_span`] and [`Vdp::whole_line`] follow, kept for the
     /// tests that compare them with it.
@@ -335,10 +320,8 @@ impl Vdp {
         let out = &mut self.drawing[row + x0..row + x1];
         let sprites = &self.sprite_line[x0..x1];
         if sprites.iter().all(|&s| s == 0) {
-            // The 8 dots of the column at once: colour 0's in every byte, and colour 1's where the
-            // pattern has a 1 (`c0 ^ (c0 ^ c1)`), the first dot in the lowest byte.
-            let [c0, c1] = colours.map(u64::from);
-            let eight = (c0 * 0x0101_0101_0101_0101) ^ (SPREAD[usize::from(pattern)] * (c0 ^ c1));
+            // The 8 dots of the column at once, the first in the lowest byte.
+            let eight = forge_planar::two_colours(pattern, colours[0], colours[1]);
             let first = x0 & 7;
             out.copy_from_slice(&eight.to_le_bytes()[first..first + out.len()]);
         } else {

@@ -32,6 +32,7 @@ impl Stateful for Opll {
                 sample,
                 muted: _,
                 out: _,
+                derived: _,
             } = self;
             address.state(io);
             user.state(io);

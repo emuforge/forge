@@ -119,6 +119,60 @@ fn dac(output: i32) -> i32 {
     if level < 0 { level + 1 } else { level }
 }
 
+/// What one operator's registers give it, the same for every sample of a batch.
+#[derive(Clone, Copy)]
+struct SlotSettings {
+    voice: Voice,
+    /// The key scale of its rates.
+    rks: u8,
+    /// Its key scale level, in envelope steps.
+    ksl: u8,
+    /// Its phase step without vibrato.
+    step: u32,
+}
+
+/// What a channel's registers give it.
+#[derive(Clone, Copy, Default)]
+struct ChannelSettings {
+    fnum: u32,
+    block: u8,
+    /// FB, of its instrument.
+    fb: u8,
+}
+
+/// What the registers give each channel and operator, worked out once at the start of each batch
+/// ([`Opll::catch_up`]): registers change only between batches. It is not state, and two chips
+/// are the same whatever it holds, as it is always worked out again before it is used.
+#[derive(Clone)]
+pub(crate) struct Derived {
+    channels: [ChannelSettings; 9],
+    slots: [SlotSettings; 18],
+}
+
+impl Default for Derived {
+    fn default() -> Self {
+        let voice = Voice::of(&[0; 8], false);
+        Self {
+            channels: [ChannelSettings::default(); 9],
+            slots: [SlotSettings { voice, rks: 0, ksl: 0, step: 0 }; 18],
+        }
+    }
+}
+
+impl std::fmt::Debug for Derived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Derived")
+    }
+}
+
+impl PartialEq for Derived {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Derived {}
+
 /// What the first half of a sample leaves for the outputs: each operator's phase, attenuation and
 /// envelope level.
 struct Prepared {
@@ -132,6 +186,9 @@ impl Opll {
     /// Makes every sample that starts before `at`.
     pub(crate) fn catch_up(&mut self, at: u64) {
         let target = at.div_ceil(DIVIDER);
+        if self.sample < target {
+            self.derive();
+        }
         while self.sample < target {
             let sample = self.make_sample();
             self.out.push((sample * LEVEL) as i16);
@@ -159,6 +216,26 @@ impl Opll {
         if level >= 124 { 0 } else { self.tables.operator(phase & 0x3FF, half, attenuation) }
     }
 
+    /// Works out [`Derived`] from the registers as they are now.
+    fn derive(&mut self) {
+        let rhythm = self.rhythm & 0x20 != 0;
+        for channel in 0..9 {
+            let patch = self.patch(channel, rhythm);
+            let fnum = u32::from(self.fnum[channel]) | (u32::from(self.key[channel] & 1) << 8);
+            let block = (self.key[channel] >> 1) & 7;
+            self.derived.channels[channel] = ChannelSettings { fnum, block, fb: patch[3] & 7 };
+            for carrier in [false, true] {
+                let voice = Voice::of(&patch, carrier);
+                self.derived.slots[2 * channel + usize::from(carrier)] = SlotSettings {
+                    voice,
+                    rks: key_scale_rate(voice.ksr, block, fnum),
+                    ksl: self.tables.key_scale(voice.ksl, block, fnum),
+                    step: phase_step(fnum, block, voice.multi, 0),
+                };
+            }
+        }
+    }
+
     /// The first half of a sample: keys, envelopes and phases of all 18 operators.
     fn prepare(&mut self, rhythm: bool) -> Prepared {
         let counter = self.counter;
@@ -166,15 +243,13 @@ impl Opll {
         let mut prepared =
             Prepared { phase: [0; 18], attenuation: [0; 18], level: [0; 18], half: [false; 18] };
         for channel in 0..9 {
-            let patch = self.patch(channel, rhythm);
-            let fnum = u32::from(self.fnum[channel]) | (u32::from(self.key[channel] & 1) << 8);
-            let block = (self.key[channel] >> 1) & 7;
+            let ChannelSettings { fnum, block, .. } = self.derived.channels[channel];
             let channel_key = self.key[channel] & 0x10 != 0;
             let sus = self.key[channel] & 0x20 != 0;
             let volume = self.instrument[channel];
             for carrier in [false, true] {
                 let slot = 2 * channel + usize::from(carrier);
-                let voice = Voice::of(&patch, carrier);
+                let SlotSettings { voice, rks, ksl, step } = self.derived.slots[slot];
                 // In rhythm mode both register $0E and the channel's key bit key an operator:
                 // andete (`rhythm/rhythm.md`, "Introduction") found them OR'ed.
                 let key = channel_key || (rhythm && self.rhythm & RHYTHM_KEY[slot] != 0);
@@ -184,7 +259,6 @@ impl Opll {
                 // carrier" (`rhythm/rhythm.md`): that they release too is our reading of it.
                 let alone = rhythm && channel >= 7;
                 let releases = carrier || alone;
-                let rks = key_scale_rate(voice.ksr, block, fnum);
                 let op = &mut self.ops[slot];
 
                 // The envelope's state (andete, `20151231/envelope.txt`, "The underlying model").
@@ -233,8 +307,11 @@ impl Opll {
                 if restart {
                     op.phase = 0;
                 }
-                let vib = if voice.vib { vibrato(fnum, counter >> 10) } else { 0 };
-                let step = phase_step(fnum, block, voice.multi, vib);
+                let step = if voice.vib {
+                    phase_step(fnum, block, voice.multi, vibrato(fnum, counter >> 10))
+                } else {
+                    step
+                };
                 if carrier {
                     op.phase = (op.phase + step) & PHASE_BITS;
                     prepared.phase[slot] = op.phase >> 9;
@@ -255,7 +332,6 @@ impl Opll {
                 } else {
                     2 * voice.tl
                 };
-                let ksl = self.tables.key_scale(voice.ksl, block, fnum);
                 let am = if voice.am { tremolo } else { 0 };
                 let op = &mut self.ops[slot];
                 let total = u16::from(base) + u16::from(ksl) + u16::from(op.env) + u16::from(am);
@@ -339,7 +415,7 @@ impl Opll {
         let prepared = self.prepare(rhythm);
         let mut sum = 0;
         for channel in 0..if rhythm { 6 } else { 9 } {
-            let fb = self.patch(channel, rhythm)[3] & 7;
+            let fb = self.derived.channels[channel].fb;
             let out = dac(self.two_operators(channel, &prepared, fb));
             if self.muted & (1 << channel) == 0 {
                 sum += out;
@@ -380,7 +456,7 @@ impl Opll {
     /// Each takes its phase bits from the phases that the operators use in the same sample (a
     /// guess: inside a sample, the slots come at different times).
     fn rhythm_sounds(&mut self, prepared: &Prepared, hh_noise: bool, sd_noise: bool) -> i32 {
-        let fb = self.patch(6, true)[3] & 7;
+        let fb = self.derived.channels[6].fb;
         let bass_drum = dac(self.two_operators(6, prepared, fb));
         let (hh, sd, tom, tc) = (14, 15, 16, 17);
         let bit = |phase: u32, n: u32| phase >> n & 1;

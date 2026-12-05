@@ -217,6 +217,9 @@ pub struct Opll {
     /// Channels and sounds left out of the output ([`mute`]); not state.
     muted: u16,
     out: Output,
+    /// What the registers give each operator, worked out at the start of each batch of samples
+    /// (not state).
+    pub(crate) derived: run::Derived,
 }
 
 impl Opll {
@@ -247,6 +250,7 @@ impl Opll {
             sample: 0,
             muted: 0,
             out: Output::new(),
+            derived: run::Derived::default(),
         }
     }
 

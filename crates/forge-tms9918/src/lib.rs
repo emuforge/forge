@@ -9,9 +9,12 @@
 //! - **Time** is counted in the VDP's input clock (10.738635 MHz: two per dot, 684 per line of 342
 //!   dots) since power on, which is the first dot of the first line of the picture. A Z80 at the
 //!   CPUCLK output runs one cycle per three of them.
-//! - **It runs late:** nothing happens until a port access, [`Vdp::run_to`] or a status read names
-//!   a time. Then it catches up to that exact dot first, drawing whole lines in one go where
-//!   nothing comes between. The result is the same as running it dot by dot (a test compares both).
+//! - **It runs late:** nothing is drawn until a register write, a status read or [`Vdp::run_to`]
+//!   names a time. Then it catches up to that exact dot first, drawing whole lines in one go where
+//!   nothing comes between, the rest of a line as one span, and a column's 8 dots at once. The
+//!   CPU's other accesses draw nothing: a write to memory waits in a queue and goes in when the
+//!   drawing reaches its time, and a read takes the byte that memory holds after the writes before
+//!   it. The result is the same as running it dot by dot (tests compare both).
 //!   [`Vdp::int`] and [`Vdp::next_int`] answer without drawing.
 //! - The picture is the 256 x 192 active area, as colour numbers 0 to 15 ([`palette`] makes them
 //!   RGB from TI's published voltages). Colour 0 is where every plane is transparent: black.

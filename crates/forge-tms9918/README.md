@@ -37,7 +37,9 @@ cargo test -p forge-tms9918
   address order.
 - `tests/timing.rs`: frame lengths, the frame flag and `/INT` to the dot, writes in the middle of a
   line, and drawing late against drawing dot by dot over random accesses (pictures, reads and the
-  saved state).
+  saved state at the same moment).
+- `src/draw.rs` (`span_tests`): spans of every length against one dot at a time, in each mode, with
+  random memory and sprites, over two frames (pictures and saved state).
 - `tests/state.rs`: savestates in the middle of a line and at a frame's end, their layout, and the
   palette.
 

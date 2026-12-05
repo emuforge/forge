@@ -16,7 +16,9 @@
 //! - **It runs late:** a write or [`Opll::run_to`] first makes the sound up to that time, in one
 //!   batch, with the same result as running step by step (a test compares both). The chip makes
 //!   one sample every [`DIVIDER`] input clocks, at the times 0, 72, 144 and so on; a write at time
-//!   `t` is seen by every sample that starts at `t` or later.
+//!   `t` is seen by every sample that starts at `t` or later. What the registers give each
+//!   operator (its instrument's settings, key scales and phase step) is worked out once at the
+//!   start of a batch, as registers change only between batches.
 //! - **Sound** is 16-bit mono at one sample per [`DIVIDER`] input clocks (49,716 a second on NTSC),
 //!   as the chip makes it: the sum of everything its DAC puts out in those 72 clocks, times
 //!   [`LEVEL`]. The machine mixes it with the other sound.

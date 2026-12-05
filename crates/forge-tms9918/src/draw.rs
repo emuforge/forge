@@ -624,7 +624,7 @@ mod span_tests {
                         dots.step_dot();
                     }
                     while spans.dot != 0 || spans.time < dots.time {
-                        cut = cut * 6_364_136_223_846_793_005 + 1;
+                        cut = cut.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                         let room = DOTS - spans.dot;
                         let end = spans.dot + 1 + (cut >> 33) as u16 % room;
                         spans.run_span(end);

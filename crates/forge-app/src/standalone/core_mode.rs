@@ -19,7 +19,7 @@ use winit::window::WindowId;
 
 use super::args::Options;
 use super::session::describe;
-use super::settings::{FULLSCREEN, Settings};
+use super::settings::{self, FULLSCREEN};
 use super::{App, Core, Devices, MenuBy, Turn, Waker, open};
 use crate::control::{self, Code, Error, Event, Server};
 use crate::video::Video;
@@ -44,7 +44,7 @@ pub(super) fn run(core: Core, options: Options) -> Result<u8, String> {
         server,
         waker: waker.clone(),
         pending,
-        values: Settings::read(emulator.settings, "").0,
+        values: settings::defaults(emulator),
         playing: None,
         ending: false,
     };
@@ -128,12 +128,12 @@ impl Host {
             }
             (_, Some(app)) => control::answer(app, call),
             ("settings", None) => {
-                let all = describe(self.core.emulator.settings, &self.values, true);
+                let all = describe(self.core.emulator, &self.values, true);
                 Ok(Value::Array(all.iter().map(control::setting_json).collect()))
             }
             ("set", None) => {
                 let id = call.get("setting").and_then(Value::as_str).unwrap_or_default();
-                let all = describe(self.core.emulator.settings, &self.values, true);
+                let all = describe(self.core.emulator, &self.values, true);
                 let setting = all.iter().find(|s| s.id == id).ok_or_else(|| {
                     Error::new(Code::BadRequest, format!("there is no setting \"{id}\""))
                 })?;
@@ -153,7 +153,7 @@ impl Host {
         let failed = |why: String| Error::new(Code::Failed, why);
         let mut options = self.options.clone();
         options.game = path;
-        let defaults = Settings::read(self.core.emulator.settings, "").0;
+        let defaults = settings::defaults(self.core.emulator);
         options.settings = (self.values.iter().enumerate())
             .filter(|&(i, value)| defaults.get(i) != Some(value))
             .map(|(i, &value)| (i, value))
@@ -231,13 +231,27 @@ impl ApplicationHandler for Host {
 
 #[cfg(test)]
 mod tests {
-    use super::super::settings;
+    use super::super::tests::{EMULATOR, HANDHELD};
+    use super::super::{Emulator, Opens};
     use super::*;
 
     #[test]
     fn rumble_is_described_before_a_game_as_it_may_be_there() {
-        let all = describe(&[], &Settings::read(&[], "").0, true);
+        let all = describe(&EMULATOR, &settings::defaults(&EMULATOR), true);
         assert!(all.iter().any(|s| s.id == "rumble"));
-        assert_eq!(all.len(), settings::all(&[]).count());
+        assert_eq!(all.len(), settings::all(EMULATOR.settings).count());
+    }
+
+    #[test]
+    fn hello_says_that_the_aspect_is_console_at_first_only_for_a_console_with_a_screen_of_its_own()
+    {
+        let aspect = |emulator: &'static Emulator| {
+            let hello = hello(Core { emulator, opens: Opens::Files });
+            let settings = hello["settings"].as_array().unwrap().clone();
+            let aspect = settings.into_iter().find(|s| s["id"] == "aspect").unwrap();
+            (aspect["default"].clone(), aspect["value"].clone())
+        };
+        assert_eq!(aspect(&HANDHELD), (json!("Console"), json!("Console")));
+        assert_eq!(aspect(&EMULATOR), (json!("4:3"), json!("4:3")));
     }
 }

@@ -53,7 +53,8 @@ const KEEP_EVERY: u64 = 120;
 const MAGIC: &[u8; 4] = b"FGLR";
 /// How long a message is shown, in frames.
 const MESSAGE_FRAMES: c_uint = 180;
-/// The shape of the picture: the app's at first.
+/// The shape of the picture before a game: the app's at first for a console on a television.
+/// A game's is the emulator's ([`Emulator::first_shape`]).
 const ASPECT: f32 = 4.0 / 3.0;
 
 /// The front end's functions.
@@ -1003,6 +1004,7 @@ impl Playing {
         let size = playing.present().unwrap_or((0, 0));
         let fps = playing.console.frame_rate();
         let sample_rate = playing.console.sound_rate();
+        let aspect = emulator.first_shape(playing.console.square()) as f32;
         *lock(&AV) = SystemAvInfo {
             geometry: GameGeometry {
                 base_width: size.0,
@@ -1010,7 +1012,7 @@ impl Playing {
                 // Room for a picture twice as large, such as a high resolution of the console.
                 max_width: size.0 * 2,
                 max_height: size.1 * 2,
-                aspect_ratio: ASPECT,
+                aspect_ratio: aspect,
             },
             timing: SystemTiming { fps, sample_rate },
         };

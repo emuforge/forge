@@ -94,6 +94,7 @@ pub static EMULATOR: Emulator = Emulator {
     commit: option_env!("EMUFORGE_BUILD_COMMIT"),
     files: &["test"],
     buttons: &BUTTONS,
+    own_screen: false,
     settings: &SETTINGS,
     help: "The test core: any .test file is a game. The arrows move the square.\n",
     load: TestCore::load,

@@ -242,6 +242,11 @@ pub struct Emulator {
     pub files: &'static [&'static str],
     /// The controller's buttons. At most 32.
     pub buttons: &'static [Button],
+    /// **Whether the console has a screen of its own,** as a handheld such as the Game Boy or the
+    /// Game Gear does, and is not shown on a television. The aspect is then "Console" (the shape
+    /// of [`Console::square`]) until the player chooses another, and 4:3 otherwise: in the app,
+    /// `--core` and the control messages alike, and libretro is given that shape.
+    pub own_screen: bool,
     /// The console's own settings, which come after those that every app has. There can be any
     /// number of them: the menu scrolls.
     pub settings: &'static [Setting],
@@ -249,6 +254,18 @@ pub struct Emulator {
     pub help: &'static str,
     /// Turns a console on with a game, and these values of its settings.
     pub load: Load,
+}
+
+impl Emulator {
+    /// **The picture's width for its height before a player chooses an aspect,** when dots that
+    /// are as wide as they are high make it `square`: the default of the setting "aspect", which
+    /// is the console's own shape for a console with a screen of its own
+    /// ([`Emulator::own_screen`]) and 4:3 for others. A host without the app's settings, such as
+    /// libretro's front end, shows the picture in this shape.
+    #[must_use]
+    pub fn first_shape(&self, square: f64) -> f64 {
+        Settings(settings::defaults(self)).shape(square).unwrap_or(square)
+    }
 }
 
 /// **A region of a console's memory** ([`Console::memory`]), for tools and scripts.

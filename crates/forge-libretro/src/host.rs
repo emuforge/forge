@@ -292,6 +292,8 @@ impl Found {
             commit: None,
             files: Box::leak(files.into_boxed_slice()),
             buttons: &BUTTONS,
+            // libretro says nothing of a screen of its own: 4:3 at first, as on a television.
+            own_screen: false,
             settings: Box::leak(settings.into_boxed_slice()),
             help: leak(format!("A libretro core: {}", self.library.display())),
             load: |_, _| Err("a libretro core opens its games by their paths".into()),

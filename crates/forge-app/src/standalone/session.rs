@@ -14,7 +14,7 @@ use forge_disc::Disc;
 use forge_menu::{SLOTS, Values};
 
 use super::controls::Controls;
-use super::settings::{self, OWN, SHAPE, Setting, Settings};
+use super::settings::{self, OWN, SHAPE, Settings};
 use super::start::{Asked, Now, Start};
 use super::{
     Console, Core, DISCS, Emulator, Input, LoadDisc, LoadPath, LoadPaths, Opens, PLAYERS, Pace,
@@ -226,22 +226,26 @@ pub(crate) enum NotOn {
     Gone(String),
 }
 
-/// **The settings as data,** the app's and the console's own (`own`), with these values. Rumble is
-/// there only when `rumbles`.
+/// **The settings as data,** the app's and the emulator's own, with these values and the
+/// emulator's defaults ([`Emulator::own_screen`] changes the aspect's). Rumble is there only when
+/// `rumbles`.
 #[must_use]
-pub fn describe(own: &'static [Setting], values: &[i32], rumbles: bool) -> Vec<SettingNow> {
+pub fn describe(emulator: &Emulator, values: &[i32], rumbles: bool) -> Vec<SettingNow> {
+    let own = emulator.settings;
     let rumble = settings::rumble(own);
+    let defaults = settings::defaults(emulator);
     settings::all(own)
+        .zip(defaults)
         .enumerate()
         .filter(|&(i, _)| i != rumble || rumbles)
-        .map(|(index, s)| SettingNow {
+        .map(|(index, (s, default))| SettingNow {
             index,
             id: s.name,
             name: s.label,
             owner: if (OWN..rumble).contains(&index) { Owner::Core } else { Owner::App },
             values: s.values,
-            default: s.default,
-            value: values.get(index).copied().unwrap_or(s.default),
+            default,
+            value: values.get(index).copied().unwrap_or(default),
             at_reset: s.at_reset,
             on_controls: s.on_controls,
         })
@@ -310,7 +314,7 @@ impl Session {
         } else {
             String::new()
         };
-        let mut saved = Settings::read(emulator.settings, &text);
+        let mut saved = Settings::read(emulator, &text);
         // What is given is for this run only.
         let mut now = saved.clone();
         for &(setting, value) in settings {
@@ -330,8 +334,8 @@ impl Session {
             let name = settings::all(emulator.settings).nth(SHAPE).map(|s| s.name);
             let given = settings.iter().any(|&(setting, _)| setting == SHAPE);
             if !given && !settings::named(&text).any(|named| Some(named) == name) {
-                saved.0[SHAPE] = 1;
-                now.0[SHAPE] = 1;
+                saved.0[SHAPE] = settings::CONSOLE_SHAPE;
+                now.0[SHAPE] = settings::CONSOLE_SHAPE;
             }
         }
         let id = files::game_id(&console.data());
@@ -476,7 +480,7 @@ impl Session {
     /// only for a console that rumbles.
     #[must_use]
     pub fn settings(&self) -> Vec<SettingNow> {
-        describe(self.emulator.settings, &self.settings.0, self.rumbles)
+        describe(self.emulator, &self.settings.0, self.rumbles)
     }
 
     /// A setting's value now.

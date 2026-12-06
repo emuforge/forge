@@ -72,6 +72,8 @@ static EMULATOR: Emulator = Emulator {
     commit: None,
     files: &["tst"],
     buttons: &BUTTONS,
+    // So that its own shape, and not 4:3, goes through libretro.
+    own_screen: true,
     settings: &SETTINGS,
     help: "",
     load,
@@ -213,6 +215,7 @@ fn a_core_of_ours_through_libretro_is_the_core_itself() {
     let Opens::Loaded(loader) = core.opens else { panic!("opened by path") };
     let mut through = loader.load(&game, &start).unwrap();
     assert_eq!(through.frame_rate(), 60.0);
+    assert_eq!(through.square(), 1.5, "a console with a screen of its own is in its own shape");
     assert_eq!(through.sound_rate(), 44_100.0);
     let mut direct = load(&[100], &Start::for_tests(&[0, 50])).unwrap();
     for _ in 0..5 {

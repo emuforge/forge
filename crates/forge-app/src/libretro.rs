@@ -137,6 +137,7 @@ mod tests {
         commit: Some("0123456789abcdef"),
         files: &["tst"],
         buttons: &[],
+        own_screen: false,
         settings: &[],
         help: "",
         load,

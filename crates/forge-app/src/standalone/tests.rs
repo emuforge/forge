@@ -261,16 +261,20 @@ static SETTINGS: [Setting; 1] = [Setting {
     excludes: "",
 }];
 
-const EMULATOR: Emulator = Emulator {
+pub(super) const EMULATOR: Emulator = Emulator {
     name: "test",
     version: "1",
     commit: None,
     files: &["bin"],
     buttons: &BUTTONS,
+    own_screen: false,
     settings: &SETTINGS,
     help: "",
     load: Test::load,
 };
+
+/// The test console with a screen of its own.
+pub(super) const HANDHELD: Emulator = Emulator { own_screen: true, ..EMULATOR };
 
 /// A folder of its own for each test.
 fn folder(name: &str) -> PathBuf {
@@ -282,19 +286,23 @@ fn folder(name: &str) -> PathBuf {
 
 /// The app with a game whose data is this, in this folder.
 fn app(folder: &Path, game: &str, more: &[&str]) -> Result<App, String> {
+    app_of(&EMULATOR, folder, game, more)
+}
+
+/// The same with this emulator.
+fn app_of(
+    emulator: &'static Emulator,
+    folder: &Path,
+    game: &str,
+    more: &[&str],
+) -> Result<App, String> {
     let file = folder.join("game.bin");
     std::fs::write(&file, game).unwrap();
     let mut args: Vec<OsString> =
         vec![file.into(), "--data-dir".into(), folder.join("data").into()];
     args.extend(more.iter().map(OsString::from));
     let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
-    open(
-        Core { emulator: &EMULATOR, opens: Opens::Files },
-        options,
-        Devices::None,
-        MenuBy::Core,
-        None,
-    )
+    open(Core { emulator, opens: Opens::Files }, options, Devices::None, MenuBy::Core, None)
 }
 
 fn frames(app: &mut App, count: usize) {
@@ -311,6 +319,7 @@ fn a_disc_is_opened_each_time_and_only_when_the_console_has_them() {
         commit: None,
         files: &["bin"],
         buttons: &[],
+        own_screen: false,
         settings: &[],
         help: "",
         load: |_, _| Err("a file".into()),
@@ -364,6 +373,7 @@ fn a_game_by_its_path_is_opened_by_the_console_each_time() {
         commit: None,
         files: &["iso"],
         buttons: &[],
+        own_screen: false,
         settings: &[],
         help: "",
         load: |_, _| Err("read whole".into()),
@@ -837,6 +847,7 @@ static LIVE: Emulator = Emulator {
     commit: None,
     files: &["bin"],
     buttons: &LIVE_BUTTONS,
+    own_screen: false,
     settings: &LIVE_SETTINGS,
     help: "",
     load: |game, start| {
@@ -1162,16 +1173,41 @@ fn a_setting_of_files_offers_the_files_in_its_folder_after_its_own_choices_and_k
     assert_eq!(Start::for_tests(&[3]).files(0), None);
 
     // A file is kept by its name, and is the same file when another comes before it
-    let mut settings = Settings::read(found.settings, "");
+    let mut settings = Settings::read(found, "");
     settings.0[OWN] = 3;
     let text = settings.write(found.settings, false);
     assert!(text.contains("palette = b.pal\n"), "{text}");
     std::fs::write(palettes.join("0.pal"), "").unwrap();
     let again = find_files(&WITH_FILES, &data);
-    assert_eq!(files_of(again).name(Settings::read(again.settings, &text).0[OWN]), Some("b.pal"));
+    assert_eq!(files_of(again).name(Settings::read(again, &text).0[OWN]), Some("b.pal"));
     // and the default when it is gone
     std::fs::remove_file(palettes.join("b.pal")).unwrap();
     let gone = find_files(&WITH_FILES, &data);
-    assert_eq!(Settings::read(gone.settings, &text).0[OWN], 0);
+    assert_eq!(Settings::read(gone, &text).0[OWN], 0);
     let _ = std::fs::remove_dir_all(data);
+}
+
+#[test]
+fn a_console_with_a_screen_of_its_own_starts_in_its_own_shape_and_others_at_four_by_three() {
+    use serde_json::json;
+    for (emulator, shape, name) in [(&HANDHELD, 1, "Console"), (&EMULATOR, 0, "4:3")] {
+        let folder = folder(&format!("own-screen-{name}").replace(':', "x"));
+        let mut app = app_of(emulator, &folder, "game", &[]).unwrap();
+        assert_eq!(app.session.settings.0[SHAPE], shape, "{name}");
+        let settings = call(&mut app, json!({"call": "settings"})).unwrap();
+        let aspect = settings.as_array().unwrap().iter().find(|s| s["id"] == "aspect").unwrap();
+        assert_eq!((&aspect["default"], &aspect["value"]), (&json!(name), &json!(name)));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[test]
+fn an_aspect_that_the_player_saved_stays_as_it_is_for_a_console_with_a_screen_of_its_own() {
+    let folder = folder("own-screen-saved");
+    std::fs::create_dir_all(folder.join("data")).unwrap();
+    std::fs::write(folder.join("data/settings.txt"), "aspect = 4:3\n").unwrap();
+    let app = app_of(&HANDHELD, &folder, "game", &[]).unwrap();
+    assert_eq!(app.session.settings.0[SHAPE], 0);
+    drop(app);
+    let _ = std::fs::remove_dir_all(folder);
 }

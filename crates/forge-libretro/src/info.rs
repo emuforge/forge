@@ -143,6 +143,7 @@ not a line
             commit: None,
             files: &["tst", "zz"],
             buttons: &[],
+            own_screen: false,
             settings: &[],
             help: "",
             load,

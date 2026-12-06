@@ -86,6 +86,9 @@ pub const VOLUME: usize = 5;
 /// The console's own come after these.
 pub const OWN: usize = 6;
 
+/// The aspect's choice "Console": the console's own shape.
+pub const CONSOLE_SHAPE: i32 = 1;
+
 pub const RESET: usize = 0;
 pub const QUIT: usize = 1;
 
@@ -97,6 +100,7 @@ const fn setting(name: &'static str, label: &'static str, values: Values, defaul
 const ALL: [Setting; OWN] = [
     setting("fullscreen", "Fullscreen", Values::Toggle, 0),
     // "Console" is the console's own shape (Console::square), which was called "Square" before.
+    // A console with a screen of its own has it at first (`defaults`).
     setting("aspect", "Aspect", Values::Choice(&["4:3", "Console", "Stretch", "16:9"]), 0),
     // The picture's height a whole multiple of the console's lines, so that each is as high as
     // the others; its width follows the aspect (`video::place_integer`).
@@ -148,6 +152,16 @@ pub fn all(own: &[Setting]) -> impl Iterator<Item = &Setting> {
     ALL.iter().chain(own).chain(&LATE)
 }
 
+/// **What each setting is at first** for an emulator: its default, but the aspect of a console
+/// with a screen of its own ([`Emulator::own_screen`]) is "Console". Every host starts from these.
+pub fn defaults(emulator: &Emulator) -> Vec<i32> {
+    let mut values: Vec<i32> = all(emulator.settings).map(|setting| setting.default).collect();
+    if emulator.own_screen {
+        values[SHAPE] = CONSOLE_SHAPE;
+    }
+    values
+}
+
 /// Whether a setting is there for a console, which rumbles or not.
 fn is_there(own: &[Setting], setting: usize, rumbles: bool) -> bool {
     setting != rumble(own) || rumbles
@@ -197,9 +211,11 @@ pub fn excluded(own: &[Setting], setting: usize) -> Vec<usize> {
 }
 
 impl Settings {
-    /// Reads a settings file. What it does not have, or what cannot be, has its default.
-    pub fn read(own: &[Setting], text: &str) -> Self {
-        let mut values: Vec<i32> = all(own).map(|setting| setting.default).collect();
+    /// Reads an emulator's settings file. What it does not have, or what cannot be, has its
+    /// default ([`defaults`]).
+    pub fn read(emulator: &Emulator, text: &str) -> Self {
+        let own = emulator.settings;
+        let mut values = defaults(emulator);
         for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let (name, value) = (name.trim(), value.trim());
             let number = || value.parse::<i32>().ok();
@@ -272,6 +288,22 @@ mod tests {
         excludes: "",
     }];
 
+    /// An emulator of a console that is shown on a television, with [`OWN_SETTINGS`].
+    const EMULATOR: Emulator = Emulator {
+        name: "test",
+        version: "1",
+        commit: None,
+        files: &["bin"],
+        buttons: &[],
+        own_screen: false,
+        settings: &OWN_SETTINGS,
+        help: "",
+        load: |_, _| Err("never".into()),
+    };
+
+    /// The same console with a screen of its own.
+    const HANDHELD: Emulator = Emulator { own_screen: true, ..EMULATOR };
+
     #[test]
     fn a_setting_that_excludes_rumble_and_rumble_turn_each_other_off() {
         let own = [Setting { name: "pak", excludes: "rumble", ..OWN_SETTINGS[0] }, OWN_SETTINGS[0]];
@@ -292,18 +324,18 @@ mod tests {
     #[test]
     fn settings_are_the_same_after_they_are_written_and_read() {
         let settings = Settings(vec![1, 2, 1, 1, 1, 35, 1, 0]);
-        assert_eq!(Settings::read(&OWN_SETTINGS, &settings.write(&OWN_SETTINGS, true)), settings);
+        assert_eq!(Settings::read(&EMULATOR, &settings.write(&OWN_SETTINGS, true)), settings);
         assert_eq!(settings.own(&OWN_SETTINGS), [1]);
         // Without rumble, it is not written, and its default is read
         let text = settings.write(&OWN_SETTINGS, false);
         assert!(!text.contains("rumble"));
-        assert_eq!(Settings::read(&OWN_SETTINGS, &text).0[7], 1);
+        assert_eq!(Settings::read(&EMULATOR, &text).0[7], 1);
     }
 
     #[test]
     fn what_cannot_be_is_the_default() {
         let text = "volume = 900\naspect=Square\nodd\nfullscreen = yes\nnew = 4\nregion = 1";
-        let read = Settings::read(&OWN_SETTINGS, text);
+        let read = Settings::read(&EMULATOR, text);
         assert_eq!(
             read,
             Settings(vec![0, 1, 0, 0, 0, 100, 0, 1]),
@@ -327,13 +359,40 @@ mod tests {
     fn a_file_from_before_rumble_is_read_as_it_was() {
         // What forge wrote at 226274a
         let text = "fullscreen = 1\naspect = Square\nvsync = 0\nshow_fps = 1\nvolume = 40\nregion = Europe\n";
-        let read = Settings::read(&OWN_SETTINGS, text);
+        let read = Settings::read(&EMULATOR, text);
         assert_eq!(read, Settings(vec![1, 1, 0, 0, 1, 40, 1, 1]));
         // Integer scaling came later: it is written with its default.
         let written =
             text.replace("Square", "Console").replace("vsync", "integer_scale = 0\nvsync");
         assert_eq!(read.write(&OWN_SETTINGS, false), written);
         assert_eq!(named(text).collect::<Vec<_>>()[..2], ["fullscreen", "aspect"]);
+    }
+
+    #[test]
+    fn a_console_with_a_screen_of_its_own_is_shown_in_its_own_shape_at_first() {
+        assert_eq!(defaults(&HANDHELD)[SHAPE], CONSOLE_SHAPE);
+        assert_eq!(Settings::read(&HANDHELD, "").0[SHAPE], CONSOLE_SHAPE);
+        assert_eq!(HANDHELD.first_shape(1.25), 1.25);
+        // Only the aspect differs.
+        let (mut handheld, tv) = (defaults(&HANDHELD), defaults(&EMULATOR));
+        handheld[SHAPE] = tv[SHAPE];
+        assert_eq!(handheld, tv);
+    }
+
+    #[test]
+    fn a_console_on_a_television_is_shown_at_four_by_three_at_first() {
+        assert_eq!(defaults(&EMULATOR)[SHAPE], 0);
+        assert_eq!(Settings::read(&EMULATOR, "").0[SHAPE], 0);
+        assert_eq!(EMULATOR.first_shape(1.25), 4.0 / 3.0);
+    }
+
+    #[test]
+    fn an_aspect_that_the_player_saved_stays_as_it_is_on_any_screen() {
+        for emulator in [&EMULATOR, &HANDHELD] {
+            assert_eq!(Settings::read(emulator, "aspect = 4:3\n").0[SHAPE], 0);
+            assert_eq!(Settings::read(emulator, "aspect = Stretch\n").0[SHAPE], 2);
+            assert_eq!(Settings::read(emulator, "aspect = Console\n").0[SHAPE], CONSOLE_SHAPE);
+        }
     }
 
     #[test]

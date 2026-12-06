@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use crate::control::{self, Code, Control, Error, Event, Target};
 use crate::screen::Screen;
 use crate::session::{NotOn, ResetHow, Session, describe};
-use crate::standalone::settings::Settings;
+use crate::standalone::settings;
 use crate::standalone::{Core, Input, PLAYERS, Pace, Waker};
 
 /// The most events that are kept for a caller that does not read them.
@@ -43,8 +43,7 @@ pub fn settings_by_name(
     core: Core,
     given: &Map<String, Value>,
 ) -> Result<Vec<(usize, i32)>, Error> {
-    let own = core.emulator.settings;
-    let all = describe(own, &Settings::read(own, "").0, true);
+    let all = describe(core.emulator, &settings::defaults(core.emulator), true);
     given
         .iter()
         .map(|(id, value)| {

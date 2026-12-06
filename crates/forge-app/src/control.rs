@@ -293,9 +293,8 @@ pub trait Control {
 /// defaults, and what can be asked of it. It needs no game.
 #[must_use]
 pub fn hello(emulator: &Emulator) -> Value {
-    let own = emulator.settings;
-    let defaults = crate::standalone::settings::Settings::read(own, "");
-    let settings = crate::session::describe(own, &defaults.0, true);
+    let defaults = crate::standalone::settings::defaults(emulator);
+    let settings = crate::session::describe(emulator, &defaults, true);
     json!({
         "interface": INTERFACE,
         "emulator": {

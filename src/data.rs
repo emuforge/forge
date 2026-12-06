@@ -109,6 +109,26 @@ pub struct Title {
     pub known: Vec<Known>,
 }
 
+impl Title {
+    /// Whether the database takes it: an id that is a word, a name and aliases of at most 120
+    /// letters (at most 12 aliases), a publisher of at most 80, and at most a few known problems,
+    /// in order.
+    ///
+    /// # Errors
+    /// What is wrong, in a few words.
+    pub fn validate(&self) -> Result<(), String> {
+        let fine = word(&self.id)
+            && name(&self.name)
+            && text(&self.publisher, 80)
+            && self.aliases.len() <= 12
+            && self.aliases.iter().all(|a| name(a))
+            && self.known.len() <= KNOWN
+            && self.known.iter().all(|k| k.release.is_empty() || word(&k.release))
+            && self.known.windows(2).all(|two| two[0] < two[1]);
+        if fine { Ok(()) } else { Err("a bad field".into()) }
+    }
+}
+
 /// Something that is known to be wrong with a title. There is no room for text, as anyone can send
 /// a change to it: what it says is one of a few things.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -514,16 +534,8 @@ pub fn load(dir: &Path) -> Result<Database, Vec<String>> {
     let mut titles = BTreeMap::new();
     let mut last = String::new();
     for title in list {
-        let fine = word(&title.id)
-            && name(&title.name)
-            && text(&title.publisher, 80)
-            && title.aliases.len() <= 12
-            && title.aliases.iter().all(|a| name(a))
-            && title.known.len() <= KNOWN
-            && title.known.iter().all(|k| k.release.is_empty() || word(&k.release))
-            && title.known.windows(2).all(|two| two[0] < two[1]);
-        if !fine {
-            wrong.push(format!("titles.json: {}: a bad field", title.id.escape_debug()));
+        if let Err(why) = title.validate() {
+            wrong.push(format!("titles.json: {}: {why}", title.id.escape_debug()));
         }
         if title.id <= last {
             wrong.push(format!("titles.json: {}: out of order or twice", title.id.escape_debug()));

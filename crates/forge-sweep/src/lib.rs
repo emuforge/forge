@@ -373,6 +373,18 @@ named in it. Only what pack writes is to be shared.",
             let pictures = pictures[data::chosen(pictures.len())].to_vec();
             found.push(Found { run: record.run(), pictures });
         }
+        // A title that the database would refuse stops the pack, before anything is written: its
+        // line in the emulator's list of games is changed first.
+        let refused: Vec<String> = titles
+            .values()
+            .filter_map(|t| t.validate().err().map(|why| format!("{}: {why} ({:?})", t.id, t.name)))
+            .collect();
+        if !refused.is_empty() {
+            return Err(format!(
+                "the database would refuse these titles; change their lines in the list of games:\n{}",
+                refused.join("\n")
+            ));
+        }
         let repository = format!("emuforge/{}-compatibility", self.emulator);
         // Nothing is drawn by a graphics processor.
         let host = batch::host("not used");
@@ -721,6 +733,45 @@ mod tests {
         let short = Args::read(&[list[0].clone(), "--seconds".into(), "1".into()], &["seconds"]);
         assert!(lab.steady(&short.unwrap()).is_err());
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_title_that_the_database_would_refuse_stops_the_pack_before_anything_is_written() {
+        let base = std::env::temp_dir().join(format!("forge-sweep-pack-{}", std::process::id()));
+        let (database, out) = (base.join("database"), base.join("out"));
+        std::fs::create_dir_all(database.join("results")).unwrap();
+        let emulator = r#"{"schema": 1, "id": "testemu", "system": "test", "system_name": "Test",
+            "about": "A test.", "source": "emuforge/testemu", "docs": "/testemu/",
+            "media": "/testemu-compatibility/"}"#;
+        std::fs::write(database.join("emulator.json"), emulator).unwrap();
+        std::fs::write(database.join("titles.json"), "[]\n").unwrap();
+        let pack = |name: &str, to: &str| {
+            let games = format!("{LIST_ID}\ta\tworld-da39a3ee\t{name}\t\t\t\n");
+            let lab = Lab { games: Box::leak(games.into_boxed_str()), ..LAB };
+            let game = games::all(lab.games).into_values().next().unwrap();
+            let mut record = Record::new(lab.commit, &game);
+            (record.outcome, record.first_picture) = (Outcome::Running, Some(1.0));
+            let folder = record.folder(&out);
+            std::fs::create_dir_all(&folder).unwrap();
+            record.write(&folder).unwrap();
+            let to = base.join(to);
+            let list = [
+                &*to.display().to_string(),
+                "--database",
+                &database.display().to_string(),
+                "--out",
+                &out.display().to_string(),
+            ]
+            .map(str::to_owned);
+            (lab.pack(&Args::read(&list, &["database", "out"]).unwrap()), to)
+        };
+        let (packed, to) = pack(&"A".repeat(121), "long");
+        assert!(packed.unwrap_err().contains("would refuse"));
+        assert!(!to.join("titles.json").exists(), "nothing was written");
+        let (packed, to) = pack(&"A".repeat(120), "fits");
+        packed.unwrap();
+        assert!(to.join("titles.json").exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

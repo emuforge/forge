@@ -50,6 +50,12 @@ mod state;
 pub trait Bus {
     /// A byte of program memory: an opcode, an operand, or a byte that `MOVP` or `MOVP3` reads.
     fn program(&mut self, address: u16, at: u64) -> u8;
+    /// A byte of program memory read as data: by `MOVP`, `MOVP3` and `JMPP`'s table. By default the
+    /// same as [`Bus::program`]; a machine that watches what a program reads of another's (a
+    /// console's own ROM) tells them apart here.
+    fn program_data(&mut self, address: u16, at: u64) -> u8 {
+        self.program(address, at)
+    }
     /// `MOVX A,@Rr`: a read of external data memory, with `/RD` low.
     fn read_external(&mut self, _address: u8, _at: u64) -> u8 {
         0xFF
@@ -738,7 +744,7 @@ impl Cpu {
             0xA3 => {
                 // MOVP A,@A: in the page of the next instruction.
                 let address = (self.pc & 0xF00) | u16::from(self.a);
-                self.a = bus.program(address, t + 1);
+                self.a = bus.program_data(address, t + 1);
                 2
             }
             0xA5 => {
@@ -761,7 +767,7 @@ impl Cpu {
             0xB3 => {
                 // JMPP @A
                 let address = (self.pc & 0xF00) | u16::from(self.a);
-                let low = bus.program(address, t + 1);
+                let low = bus.program_data(address, t + 1);
                 self.pc = (self.pc & 0xF00) | u16::from(low);
                 2
             }
@@ -820,7 +826,7 @@ impl Cpu {
             0xE3 => {
                 // MOVP3 A,@A: page 3 of the current 2 KB bank.
                 let address = (self.pc & 0x800) | 0x300 | u16::from(self.a);
-                self.a = bus.program(address, t + 1);
+                self.a = bus.program_data(address, t + 1);
                 2
             }
             0xE5 => {

@@ -745,6 +745,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-mcs48"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-menu"
 version = "0.1.0"
 

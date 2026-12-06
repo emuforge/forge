@@ -1,0 +1,20 @@
+[package]
+name = "forge-firmware"
+description = "Watches a console's own program where it meets the game, call by call against ours, without ever showing its bytes."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+serde_json = "1"
+sha1 = "0.10"

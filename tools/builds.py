@@ -144,7 +144,12 @@ def time_once(build, case, cpu, quiet):
 
 def make_cases(options):
     """Writes a case for each game of a folder."""
-    games = sorted(path for path in options.games.rglob("*") if path.name.endswith(options.end))
+    # A file or folder whose name has "[BIOS]" is never opened (the harness's rules).
+    games = sorted(
+        path
+        for path in options.games.rglob("*")
+        if path.name.endswith(options.end) and "[BIOS]" not in str(path.relative_to(options.games))
+    )
     cases = [
         {"name": game.name[: -len(options.end)], "args": [str(game), *options.args]}
         for game in games[:: options.every]

@@ -702,6 +702,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-firmware"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha1",
+]
+
+[[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
 dependencies = [

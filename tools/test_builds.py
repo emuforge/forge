@@ -37,6 +37,8 @@ class Builds(unittest.TestCase):
         (self.folder / "games").mkdir()
         for name in ("a", "b", "refused"):
             (self.folder / "games" / f"{name}.nes").touch()
+        # Never opened: it is no game.
+        (self.folder / "games" / "[BIOS] Console (World).nes").touch()
 
     def build(self, name, changed=False, refuses=True, broken=0):
         path = self.folder / name

@@ -390,12 +390,16 @@ fn differences<W: Watched>(
 
 /// Puts what our call left into the original's state after its call, the time and the rest being
 /// the same: our registers, and with `memories` our followed memories too. Then follows both, and
-/// says how many bytes of each memory differ. Only counts: no value is shown.
+/// says how many bytes of each memory differ. Only counts: no value is shown. In a memory with the
+/// stack, the bytes from `dead.0` up to `dead.1` (below the game's stack pointer, where each side's
+/// routine left its own return addresses and saved registers) are not counted: a game that reads
+/// them changes other bytes too.
 fn follow<W: Watched>(
     real: &W,
     ours: &W,
     memories: bool,
     cycles: u64,
+    dead: (u32, u32),
 ) -> Vec<(&'static str, usize)> {
     let (mut a, mut b) = (real.clone(), real.clone());
     b.take_registers(ours);
@@ -416,7 +420,20 @@ fn follow<W: Watched>(
     a.memories()
         .iter()
         .zip(b.memories())
-        .map(|(x, y)| (x.name, x.bytes.iter().zip(y.bytes.iter()).filter(|(p, q)| p != q).count()))
+        .map(|(x, y)| {
+            let counted = |at: usize| {
+                let address = u64::from(x.base) + at as u64;
+                !(x.stack && address >= u64::from(dead.0) && address < u64::from(dead.1))
+            };
+            let differ = x
+                .bytes
+                .iter()
+                .zip(y.bytes.iter())
+                .enumerate()
+                .filter(|(at, (p, q))| p != q && counted(*at))
+                .count();
+            (x.name, differ)
+        })
         .collect()
 }
 
@@ -606,8 +623,9 @@ pub fn compare<W: Watched>(
         let followable = found.iter().all(|(kind, _)| followed_kinds(kind));
         if followable && entry.harmless + entry.diverged < options.followed {
             let length = options.follow * frame_cycles;
-            let regs = follow(machine, &other, false, length);
-            let all = follow(machine, &other, true, length);
+            let dead = (real_ran.lowest_sp.min(our_ran.lowest_sp), call.back);
+            let regs = follow(machine, &other, false, length, dead);
+            let all = follow(machine, &other, true, length, dead);
             let say = |counts: &[(&str, usize)]| {
                 let differ: Vec<String> = counts
                     .iter()
@@ -659,6 +677,8 @@ mod tests {
         ours: bool,
         cycles: u64,
         reads: Option<Vec<u32>>,
+        /// The stack is in RAM, from $7004 down, and ours leaves a byte of its own there.
+        stack: bool,
     }
 
     const ROM_BYTE: u8 = 0x42;
@@ -674,7 +694,12 @@ mod tests {
                 ours: false,
                 cycles: 0,
                 reads: None,
+                stack: false,
             }
+        }
+
+        fn with_stack() -> Self {
+            Self { sp: 0x7004, stack: true, ..Self::new() }
         }
     }
 
@@ -691,6 +716,9 @@ mod tests {
             } else {
                 self.ram[0] = self.ram[0].wrapping_add(if self.ours { 1 } else { 2 });
                 self.a = self.ram[0];
+                if self.stack && self.ours {
+                    self.ram[2] = 0xEE;
+                }
                 if !self.ours {
                     self.x = self.x.wrapping_add(1);
                     if let Some(reads) = &mut self.reads {
@@ -740,7 +768,7 @@ mod tests {
                 name: "ram",
                 base: 0x7000,
                 bytes: Cow::Borrowed(&self.ram),
-                stack: false,
+                stack: self.stack,
                 followed: true,
             }]
         }
@@ -796,6 +824,16 @@ mod tests {
         assert!(first.contains("with our memories too: 1 bytes of ram differ"), "{first}");
         // Three calls are followed (`Options::followed`).
         assert_eq!(report.entries[&0x10].diverged, 3);
+    }
+
+    #[test]
+    fn what_ours_leaves_below_the_games_stack_is_not_counted_when_following() {
+        let report =
+            compare(&mut Toy::with_stack(), &|_| 0, &Options { frames: 2, ..Options::default() });
+        let first = report.entries[&0x10].first.clone().unwrap_or_default();
+        // RAM[0] differs; RAM[2], below the game's stack, is not counted.
+        assert!(first.contains("with our memories too: 1 bytes of ram differ"), "{first}");
+        assert!(!first.contains("7002"), "{first}");
     }
 
     #[test]

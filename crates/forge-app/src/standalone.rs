@@ -1147,6 +1147,7 @@ impl App {
     }
 
     fn show_slots(&mut self) {
+        self.menu.set_slots_shape(self.session.settings.shape(self.session.console.square()));
         self.menu.set_slots(self.session.shown_slots(), "");
     }
 

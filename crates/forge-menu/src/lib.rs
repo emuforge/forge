@@ -244,6 +244,8 @@ pub struct Menu {
     slots: [Option<Slot>; SLOTS],
     /// What is said under the savestates.
     slots_note: &'static str,
+    /// The display width-for-height of the slot pictures, or `None` to use each picture's own dot size.
+    slots_shape: Option<f64>,
     selected: usize,
     page: Option<Page>,
     dirty: bool,
@@ -281,6 +283,7 @@ impl Menu {
             controls: Vec::new(),
             slots: Default::default(),
             slots_note: "",
+            slots_shape: None,
             selected: 0,
             page: None,
             dirty: true,
@@ -366,6 +369,16 @@ impl Menu {
         self.slots = slots;
         self.slots_note = note;
         self.dirty = true;
+    }
+
+    /// Sets the display width-for-height used to draw slot previews, for consoles whose dots are not square (such as 640 by 240 on a
+    /// 4:3 television). `None` uses each picture's own dot ratio.
+    pub fn set_slots_shape(&mut self, shape: Option<f64>) {
+        let shape = shape.filter(|s| s.is_finite() && *s > 0.0);
+        if self.slots_shape != shape {
+            self.slots_shape = shape;
+            self.dirty = true;
+        }
     }
 
     /// Lets time pass, and says whether the menu has to be drawn again: the chosen row's text

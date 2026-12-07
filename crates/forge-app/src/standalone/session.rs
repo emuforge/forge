@@ -649,9 +649,13 @@ impl Session {
             (None, Err(e)) => Err(format!("there is no folder for its files: {e}")),
             (None, Ok(files)) => self.console.save_into(&files),
         };
-        let (size, rgba) = picture;
+        let (size, rgba) = shape_picture(
+            picture.0,
+            picture.1,
+            self.settings.shape(self.console.square()).unwrap_or_else(|| self.console.square()),
+        );
         let saved = state.and_then(|(state, needs)| {
-            self.slots.save_with(slot, &state, size, rgba, &needs).map_err(|e| e.to_string())
+            self.slots.save_with(slot, &state, size, &rgba, &needs).map_err(|e| e.to_string())
         });
         match &saved {
             Ok(()) => log::info!(target: "state", "state saved to slot {slot}"),
@@ -840,5 +844,100 @@ impl Session {
             .iter()
             .position(|r| r.name == name)
             .ok_or_else(|| format!("the console has no memory called '{name}'"))
+    }
+}
+
+/// Resamples a picture whose dots are not square (such as 640 by 240 on a 4:3 television) into square dots at `shape`
+/// (width / height) so saved slot thumbnails keep their displayed proportions. Already-square pictures are borrowed without copying.
+fn shape_picture<'a>(size: (u32, u32), rgba: &'a [u8], shape: f64) -> ((u32, u32), std::borrow::Cow<'a, [u8]>) {
+    use std::borrow::Cow;
+    let (w, h) = size;
+    let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w == 0 || h == 0 || !shape.is_finite() || shape <= 0.0 || rgba.len() != expected {
+        return (size, Cow::Borrowed(rgba));
+    }
+    let current = f64::from(w) / f64::from(h);
+    if (current / shape - 1.0).abs() < 0.01 {
+        return (size, Cow::Borrowed(rgba));
+    }
+    // Expand the shorter axis when the result fits in 640x480; otherwise shrink the longer axis so high-scale pictures stay compact.
+    const EXPAND_LIMIT: u64 = 640 * 480;
+    let (new_w, new_h) = if current > shape {
+        let expanded_h = (f64::from(w) / shape).round().clamp(1.0, 2160.0) as u32;
+        if u64::from(w) * u64::from(expanded_h) <= EXPAND_LIMIT {
+            (w, expanded_h)
+        } else {
+            ((f64::from(h) * shape).round().clamp(1.0, 3840.0) as u32, h)
+        }
+    } else {
+        let expanded_w = (f64::from(h) * shape).round().clamp(1.0, 3840.0) as u32;
+        if u64::from(expanded_w) * u64::from(h) <= EXPAND_LIMIT {
+            (expanded_w, h)
+        } else {
+            (w, (f64::from(w) / shape).round().clamp(1.0, 2160.0) as u32)
+        }
+    };
+    if (new_w, new_h) == (w, h) {
+        return (size, Cow::Borrowed(rgba));
+    }
+    let mut out = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
+    let src_row_bytes = (w as usize) * 4;
+    if new_w == w {
+        for y in 0..new_h as usize {
+            let sy = (y as u64 * u64::from(h) / u64::from(new_h)) as usize;
+            let dst = y * src_row_bytes;
+            let src = sy * src_row_bytes;
+            out[dst..dst + src_row_bytes].copy_from_slice(&rgba[src..src + src_row_bytes]);
+        }
+    } else {
+        let dst_row_bytes = (new_w as usize) * 4;
+        for y in 0..new_h as usize {
+            let sy = (y as u64 * u64::from(h) / u64::from(new_h)) as usize;
+            let src_row = &rgba[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+            let dst_row = &mut out[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+            for x in 0..new_w as usize {
+                let sx = (x as u64 * u64::from(w) / u64::from(new_w)) as usize;
+                dst_row[x * 4..x * 4 + 4].copy_from_slice(&src_row[sx * 4..sx * 4 + 4]);
+            }
+        }
+    }
+    ((new_w, new_h), Cow::Owned(out))
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::shape_picture;
+
+    #[test]
+    fn a_640_by_240_picture_becomes_640_by_480_at_four_by_three() {
+        let mut rgba = vec![0u8; 640 * 240 * 4];
+        for y in 0..240usize {
+            for x in 0..640usize {
+                rgba[(y * 640 + x) * 4] = y as u8;
+            }
+        }
+        let ((w, h), out) = shape_picture((640, 240), &rgba, 4.0 / 3.0);
+        assert_eq!((w, h), (640, 480));
+        assert_eq!(out.len(), 640 * 480 * 4);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[640 * 4], 0);
+        assert_eq!(out[2 * 640 * 4], 1);
+        assert_eq!(out[479 * 640 * 4], 239);
+    }
+
+    #[test]
+    fn an_already_square_picture_is_kept_as_it_is() {
+        let rgba = vec![7u8; 240 * 160 * 4];
+        let (size, out) = shape_picture((240, 160), &rgba, 1.5);
+        assert_eq!(size, (240, 160));
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_high_scale_non_square_picture_shrinks_the_long_axis_instead_of_growing_huge() {
+        let rgba = vec![5u8; 2560 * 960 * 4];
+        let ((w, h), out) = shape_picture((2560, 960), &rgba, 4.0 / 3.0);
+        assert_eq!((w, h), (1280, 960));
+        assert_eq!(out.len(), 1280 * 960 * 4);
     }
 }

@@ -299,14 +299,26 @@ impl Menu {
         p.frame(PIC_X - 1, PIC_Y - 1, PIC_W + 2, PIC_H + 2, BOX, RULE);
         match &self.slots[selected] {
             Some(slot) if slot.picture.0 != 0 && slot.picture.1 != 0 => {
-                // In its own shape, in the middle of the box.
+                // In the display shape (or its own dot shape when none is set), in the middle of the box.
                 let (pw, ph, rgba) = &slot.picture;
                 let (bw, bh) = (i64::from(PIC_W * p.scale), i64::from(PIC_H * p.scale));
-                let (sw, sh) = (i64::from(*pw), i64::from(*ph));
-                let (w, h) = if sw * bh >= sh * bw {
-                    (bw, (sh * bw / sw).max(1))
-                } else {
-                    ((sw * bh / sh).max(1), bh)
+                let (w, h) = match self.slots_shape {
+                    Some(shape) => {
+                        let (bw_f, bh_f) = (bw as f64, bh as f64);
+                        if shape * bh_f >= bw_f {
+                            (bw, ((bw_f / shape).round() as i64).clamp(1, bh))
+                        } else {
+                            (((bh_f * shape).round() as i64).clamp(1, bw), bh)
+                        }
+                    }
+                    None => {
+                        let (sw, sh) = (i64::from(*pw), i64::from(*ph));
+                        if sw * bh >= sh * bw {
+                            (bw, (sh * bw / sw).max(1))
+                        } else {
+                            ((sw * bh / sh).max(1), bh)
+                        }
+                    }
                 };
                 let x = p.x0 + PIC_X * p.scale + ((bw - w) / 2) as i32;
                 let y = p.y0 + PIC_Y * p.scale + ((bh - h) / 2) as i32;
@@ -595,6 +607,32 @@ mod tests {
             .map(|line| u64::from_str_radix(line, 16).unwrap())
             .collect();
         assert_eq!(hashes, expected);
+    }
+
+    #[test]
+    fn a_non_square_slot_picture_fills_the_box_in_the_display_shape() {
+        let mut shaped = xbemu();
+        let mut square = xbemu();
+        let rgba = vec![0xAA; 640 * 240 * 4];
+        for menu in [&mut shaped, &mut square] {
+            menu.set_slots(
+                std::array::from_fn(|i| {
+                    (i == 0).then(|| Slot {
+                        when: "just now".into(),
+                        picture: (640, 240, rgba.clone()),
+                    })
+                }),
+                "",
+            );
+            menu.page = Some(Page::Slots(0));
+        }
+        shaped.set_slots_shape(Some(4.0 / 3.0));
+        let count_lit =
+            |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().filter(|p| p[0] == 0xAA).count();
+        let lit_shaped = count_lit(&draw(&shaped, 640, 480));
+        let lit_raw = count_lit(&draw(&square, 640, 480));
+        // At 4:3 instead of 640:240 (8:3), the preview is roughly twice as tall.
+        assert!(lit_shaped > lit_raw * 18 / 10, "shaped={lit_shaped} raw={lit_raw}");
     }
 
     #[test]

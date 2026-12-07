@@ -21,7 +21,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       # The API's OpenAPI document, which only the hub builds
-      - run: cargo test -p forge-lab --features schema --locked api::
+      - run: cargo test -p forge-lab --features schema --locked api::tests
       # The core interface from a program, in Rust and in C, with the test core.
       - run: cargo run -p forge-testcore --example step --locked -- "$RUNNER_TEMP/rust-example"
       - run: tools/c-example.sh

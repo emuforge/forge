@@ -68,7 +68,7 @@ pub fn is_blocked(system: &str, id: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Emulator {
-    /// [`SCHEMA`].
+    /// The version of the format of `emulator.json` ([`SCHEMA`]).
     pub schema: u32,
     /// Its name, and its part of every address.
     pub id: String,

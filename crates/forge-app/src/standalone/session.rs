@@ -476,11 +476,18 @@ impl Session {
         }
     }
 
-    /// **Every setting,** the app's and the console's own, with its value now. Rumble is there
-    /// only for a console that rumbles.
+    /// **Every setting that applies to this game,** the app's and the console's own, with its value
+    /// now. Rumble is there only for a console that rumbles, and a console's own settings only when
+    /// [`Console::shows_setting`] says so.
     #[must_use]
     pub fn settings(&self) -> Vec<SettingNow> {
+        let rumble = settings::rumble(self.emulator.settings);
         describe(self.emulator, &self.settings.0, self.rumbles)
+            .into_iter()
+            .filter(|s| {
+                !(OWN..rumble).contains(&s.index) || self.console.shows_setting(s.index - OWN)
+            })
+            .collect()
     }
 
     /// A setting's value now.

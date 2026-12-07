@@ -476,6 +476,12 @@ pub trait Console {
     /// for those that wait for a reset.
     fn set(&mut self, setting: usize, value: i32);
 
+    /// Whether one of the console's own settings, by its place in their list, applies to this game
+    /// and is shown in the menu. Settings that are hidden here are still kept in the settings file.
+    fn shows_setting(&self, _setting: usize) -> bool {
+        true
+    }
+
     /// Its whole state.
     ///
     /// # Errors
@@ -1836,7 +1842,8 @@ pub(crate) fn open(
     let gamepads = Gamepads::new(gilrs);
     // With the player's files that it found
     let emulator = session.emulator;
-    let rows = settings::menu(emulator.settings, session.rumbles);
+    let rows =
+        settings::menu(emulator.settings, session.rumbles, |i| session.console.shows_setting(i));
     let mut menu = Menu::new(emulator.name, &rows, &session.settings.0);
     menu.set_status([("Title", session.name.clone()), session.console.about()]);
     let (mut memory, mut scratch) = (Vec::new(), Vec::new());
@@ -1844,7 +1851,9 @@ pub(crate) fn open(
     session.console.present(&mut screen).map_err(|why| format!("there is no picture: {why}"))?;
     let size = screen.finish().map_or((0, 0), |shown| shown.size());
     menu.set_controls(session.controls.shown());
-    menu.set_control_settings(settings::controls_rows(emulator.settings));
+    menu.set_control_settings(settings::controls_rows(emulator.settings, |i| {
+        session.console.shows_setting(i)
+    }));
     #[cfg(unix)]
     let server = match &options.control {
         Some(path) => Some(Server::open(path.as_deref(), emulator.name, waker.clone())?),

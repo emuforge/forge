@@ -710,7 +710,12 @@ fn the_reset_button_is_the_console_s_where_it_has_one() {
 #[test]
 fn rumble_is_a_setting_only_for_a_console_that_rumbles() {
     let folder = folder("rumble");
-    let rows = |app: &App| settings::menu(app.session.emulator.settings, app.session.rumbles).len();
+    let rows = |app: &App| {
+        settings::menu(app.session.emulator.settings, app.session.rumbles, |i| {
+            app.session.console.shows_setting(i)
+        })
+        .len()
+    };
     let plain = app(&folder, "plain", &[]).unwrap();
     let rumble = app(&folder, "rumble", &[]).unwrap();
     assert_eq!(rows(&rumble), rows(&plain) + 1);
@@ -810,11 +815,12 @@ fn the_render_scale_is_first_after_resume_as_in_xbemu() {
             excludes: "",
         },
     ];
-    let labels: Vec<&str> = settings::menu(&own, false).iter().map(|(label, _)| *label).collect();
+    let labels: Vec<&str> =
+        settings::menu(&own, false, |_| true).iter().map(|(label, _)| *label).collect();
     assert_eq!(labels[..4], ["Resume", "Render scale", "Fullscreen", "Aspect"]);
     assert_eq!(labels[7..9], ["Volume", "GPU"]);
     // It keeps its place in the list of values
-    let at = settings::menu(&own, false)[1].1;
+    let at = settings::menu(&own, false, |_| true)[1].1;
     assert!(matches!(at, forge_menu::Row::Setting(i, _) if i == settings::OWN + 1));
 }
 

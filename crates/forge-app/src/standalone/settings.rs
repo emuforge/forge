@@ -171,12 +171,19 @@ fn is_there(own: &[Setting], setting: usize, rumbles: bool) -> bool {
 /// Resume, as xbemu does: the render scale of a console that draws in 3D.
 pub const FIRST: [&str; 1] = ["render_scale"];
 
-/// The menu's rows. Rumble is there only for a console that rumbles. A console's settings that
-/// are in [`FIRST`] come first, and the others after the app's.
-pub fn menu(own: &[Setting], rumbles: bool) -> Vec<Item> {
+/// Whether a console setting is shown for the current game. App settings are always shown.
+fn is_shown(own: &[Setting], setting: usize, shows: &impl Fn(usize) -> bool) -> bool {
+    !(OWN..rumble(own)).contains(&setting) || shows(setting - OWN)
+}
+
+/// The menu's rows. Rumble is there only for a console that rumbles, and a console's own settings
+/// only when `shows` says they apply to this game. A console's settings that are in [`FIRST`] come
+/// first, and the others after the app's.
+pub fn menu(own: &[Setting], rumbles: bool, shows: impl Fn(usize) -> bool) -> Vec<Item> {
     let mut rows = vec![("Resume", Row::Resume)];
-    let settings =
-        all(own).enumerate().filter(|&(i, s)| is_there(own, i, rumbles) && !s.on_controls);
+    let settings = all(own)
+        .enumerate()
+        .filter(|&(i, s)| is_there(own, i, rumbles) && is_shown(own, i, &shows) && !s.on_controls);
     let (first, rest): (Vec<_>, Vec<_>) = settings.partition(|(_, s)| FIRST.contains(&s.name));
     let settings = first.into_iter().chain(rest);
     rows.extend(settings.map(|(i, s)| (s.label, Row::Setting(i, s.values))));
@@ -189,11 +196,12 @@ pub fn menu(own: &[Setting], rumbles: bool) -> Vec<Item> {
     rows
 }
 
-/// The rows at the top of the controls: the console's settings that are shown there ([`Setting::on_controls`]).
-pub fn controls_rows(own: &[Setting]) -> Vec<Item> {
+/// The rows at the top of the controls: the console's settings that are shown there
+/// ([`Setting::on_controls`]) and apply to this game.
+pub fn controls_rows(own: &[Setting], shows: impl Fn(usize) -> bool) -> Vec<Item> {
     all(own)
         .enumerate()
-        .filter(|(_, s)| s.on_controls)
+        .filter(|&(i, s)| s.on_controls && is_shown(own, i, &shows))
         .map(|(i, s)| (s.label, Row::Setting(i, s.values)))
         .collect()
 }
@@ -316,9 +324,24 @@ mod tests {
     #[test]
     fn a_setting_on_the_controls_page_is_not_on_the_main_page() {
         let own = [Setting { on_controls: true, ..OWN_SETTINGS[0] }];
-        let main = menu(&own, false);
+        let main = menu(&own, false, |_| true);
         assert!(main.iter().all(|(label, _)| *label != "Region"));
-        assert_eq!(controls_rows(&own), [("Region", Row::Setting(OWN, own[0].values))]);
+        assert_eq!(controls_rows(&own, |_| true), [("Region", Row::Setting(OWN, own[0].values))]);
+        assert!(controls_rows(&own, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_hidden_setting_is_not_in_the_menu_but_stays_in_the_settings_file() {
+        let own = [
+            OWN_SETTINGS[0],
+            Setting { name: "ram-cartridge", label: "RAM cartridge", ..OWN_SETTINGS[0] },
+        ];
+        let shown = menu(&own, false, |i| i == 0);
+        assert!(shown.iter().any(|(label, _)| *label == "Region"));
+        assert!(shown.iter().all(|(label, _)| *label != "RAM cartridge"));
+        let settings = Settings(vec![0, 0, 0, 0, 0, 100, 0, 1, 0]);
+        let text = settings.write(&own, false);
+        assert!(text.contains("ram-cartridge = "));
     }
 
     #[test]
@@ -345,12 +368,12 @@ mod tests {
 
     #[test]
     fn every_setting_is_in_the_menu_and_rumble_only_where_there_is_some() {
-        let menu = menu(&OWN_SETTINGS, true);
+        let menu = menu(&OWN_SETTINGS, true, |_| true);
         for (i, setting) in all(&OWN_SETTINGS).enumerate() {
             assert!(menu.contains(&(setting.label, Row::Setting(i, setting.values))));
         }
         assert_eq!(menu[menu.len() - 5].0, "Rumble", "before the controls");
-        let without = super::menu(&OWN_SETTINGS, false);
+        let without = super::menu(&OWN_SETTINGS, false, |_| true);
         assert_eq!(without.len() + 1, menu.len());
         assert!(!without.iter().any(|(label, _)| *label == "Rumble"));
     }

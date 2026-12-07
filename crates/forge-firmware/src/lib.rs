@@ -81,6 +81,17 @@ pub struct Memory<'a> {
     pub followed: bool,
 }
 
+/// A write of the CPU to a chip's port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Write {
+    /// Where.
+    pub address: u32,
+    /// What.
+    pub value: u32,
+    /// How many bytes.
+    pub bytes: u8,
+}
+
 /// A call from the game into the console's program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -138,6 +149,14 @@ pub trait Watched: Clone {
     fn take_other_reads(&mut self) -> Vec<u32> {
         Vec::new()
     }
+    /// From now on, notes what the CPU writes to the chips' ports, in order. None, unless an
+    /// emulator notes them.
+    fn note_writes(&mut self) {}
+    /// What was noted since [`Watched::note_writes`]: each write's address, value and size in
+    /// bytes, the first ones in order, and how many there were in all.
+    fn take_writes(&mut self) -> (Vec<Write>, usize) {
+        (Vec::new(), 0)
+    }
     /// A byte of the console's program, to hide values equal to it. Never shown.
     fn firmware_byte(&self, address: u32) -> u8;
     /// Puts our program in place of the original.
@@ -189,23 +208,58 @@ struct Ran {
     cycles: u64,
     interrupts: u32,
     lowest_sp: u32,
+    /// What it wrote to ports, the first ones, and how many there were.
+    writes: (Vec<Write>, usize),
 }
 
 /// Runs the call that has just entered the console's program until the game has its place again.
 fn run_call<W: Watched>(machine: &mut W, back: u32, budget: u64) -> Ran {
     let start = machine.cycles();
     let (mut interrupts, mut lowest_sp) = (0, machine.sp());
+    machine.note_writes();
     loop {
         interrupts += u32::from(machine.step());
         lowest_sp = lowest_sp.min(machine.sp());
         let cycles = machine.cycles() - start;
-        if !machine.in_firmware(machine.pc()) && machine.sp() >= back {
-            return Ran { returned: true, cycles, interrupts, lowest_sp };
-        }
-        if cycles > budget {
-            return Ran { returned: false, cycles, interrupts, lowest_sp };
+        let returned = !machine.in_firmware(machine.pc()) && machine.sp() >= back;
+        if returned || cycles > budget {
+            let writes = machine.take_writes();
+            return Ran { returned, cycles, interrupts, lowest_sp, writes };
         }
     }
+}
+
+/// Where the writes to ports of both sides first differ, and a few from there on.
+fn writes_differ(real: &Ran, ours: &Ran, mask: &Mask, digits: usize) -> Option<String> {
+    let (a, b) = (&real.writes, &ours.writes);
+    if a == b {
+        return None;
+    }
+    let first = a.0.iter().zip(&b.0).position(|(x, y)| x != y).unwrap_or(a.0.len().min(b.0.len()));
+    let show = |list: &[Write], hide: bool| -> String {
+        let shown: Vec<String> = list
+            .iter()
+            .skip(first)
+            .take(6)
+            .map(|w| {
+                let value = (0..w.bytes).map(|i| (w.value >> (8 * i)) as u8);
+                let value = if hide && value.into_iter().any(|v| mask.hides(v)) {
+                    "rom".to_string()
+                } else {
+                    hex(w.value.into(), usize::from(w.bytes) * 2)
+                };
+                format!("{}={value}", hex(w.address.into(), digits))
+            })
+            .collect();
+        if shown.is_empty() { "nothing".into() } else { shown.join(" ") }
+    };
+    Some(format!(
+        "{} and ours {} writes; from write {first}: {}, ours {}",
+        a.1,
+        b.1,
+        show(&a.0, true),
+        show(&b.0, false)
+    ))
 }
 
 /// Whether a value could be one of the original's own bytes, so that it is not shown.
@@ -309,6 +363,9 @@ fn differences<W: Watched>(
         let at =
             |m: &W| format!("{} SP {}", hex(m.pc().into(), digits), hex(m.sp().into(), digits));
         out.push(("place", format!("back at {}, ours {}", at(real.machine), at(ours.machine))));
+    }
+    if let Some(text) = writes_differ(real.ran, ours.ran, mask, digits) {
+        out.push(("ports", text));
     }
     if real.ran.interrupts != ours.ran.interrupts {
         out.push((
@@ -627,7 +684,9 @@ pub fn compare<W: Watched>(
             entry.visible += 1;
         }
         let followed_kinds = |kind: &str| {
-            matches!(kind, "regs" | "interrupt")
+            // What was written to ports cannot be taken over: following then tells whether the
+            // rest of the difference changes the game, and the ports are told as they are
+            matches!(kind, "regs" | "interrupt" | "ports")
                 || machine.memories().iter().any(|m| m.followed && m.name == kind)
         };
         let followable = found.iter().all(|(kind, _)| followed_kinds(kind));
@@ -692,6 +751,9 @@ mod tests {
         /// The original's byte is read by another part of the machine, and not by the call.
         elsewhere: bool,
         other_reads: Option<Vec<u32>>,
+        /// The original writes A to a port $40, and ours does not.
+        ports: bool,
+        writes: Option<Vec<Write>>,
     }
 
     const ROM_BYTE: u8 = 0x42;
@@ -710,6 +772,8 @@ mod tests {
                 stack: false,
                 elsewhere: false,
                 other_reads: None,
+                ports: false,
+                writes: None,
             }
         }
 
@@ -742,6 +806,9 @@ mod tests {
                         reads.push(0x20);
                     }
                     self.ram[1] = ROM_BYTE;
+                    if let Some(writes) = &mut self.writes {
+                        writes.push(Write { address: 0x40, value: self.a.into(), bytes: 1 });
+                    }
                 }
                 self.sp += 2;
                 self.pc = 0x100;
@@ -804,6 +871,16 @@ mod tests {
         }
         fn firmware_byte(&self, _address: u32) -> u8 {
             ROM_BYTE
+        }
+        fn note_writes(&mut self) {
+            if self.ports {
+                self.writes = Some(Vec::new());
+            }
+        }
+        fn take_writes(&mut self) -> (Vec<Write>, usize) {
+            let writes = self.writes.take().unwrap_or_default();
+            let count = writes.len();
+            (writes, count)
         }
         fn use_ours(&mut self) {
             self.ours = true;
@@ -877,6 +954,17 @@ mod tests {
             "{first}"
         );
         assert!(!first.contains("42"), "the original's byte was shown: {first}");
+    }
+
+    #[test]
+    fn writes_to_ports_are_compared_in_order() {
+        let mut toy = Toy { ports: true, ..Toy::new() };
+        let report = compare(&mut toy, &|_| 0, &Options { frames: 1, ..Options::default() });
+        let first = report.entries[&0x10].first.clone().unwrap_or_default();
+        assert!(
+            first.contains("ports: 1 and ours 0 writes; from write 0: 0040=02, ours nothing"),
+            "{first}"
+        );
     }
 
     #[test]

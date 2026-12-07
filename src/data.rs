@@ -64,6 +64,7 @@ pub fn is_blocked(system: &str, id: &str) -> bool {
 }
 
 /// An emulator (`emulator.json`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Emulator {
@@ -131,6 +132,7 @@ impl Title {
 
 /// Something that is known to be wrong with a title. There is no room for text, as anyone can send
 /// a change to it: what it says is one of a few things.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Known {
@@ -142,6 +144,7 @@ pub struct Known {
 }
 
 /// What can be wrong with a title.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Problem {
@@ -184,6 +187,7 @@ pub(crate) const fn is_yes(value: &bool) -> bool {
 }
 
 /// The host of a batch, with no more than says what kind of machine it is.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
@@ -210,6 +214,7 @@ pub struct Media {
 }
 
 /// The license of a movie. Each needs its authors to be named, with a link to where it is from.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum License {
     /// Creative Commons Attribution 2.0.
@@ -242,6 +247,7 @@ impl License {
 
 /// A movie that ran a title to its end, and the credit for it. The movie itself is never in a
 /// database.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Movie {
@@ -268,6 +274,7 @@ impl Movie {
 }
 
 /// What one title did.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Run {

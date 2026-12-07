@@ -127,6 +127,7 @@ impl Screen {
 ///
 /// It says whether input changes what the title shows. A menu answers input
 /// too, so it does not say that the title is in its game.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Control {

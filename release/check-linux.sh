@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Starts both packages on systems that have nothing but what they need, one of them the oldest
 # that is supported, and looks for the label in --version. A package with the core's libretro
-# library installs it with --install-libretro:
+# library installs it with --install-libretro, and the lab, when there is one, says its help:
 #   release/check-linux.sh ID DIST LABEL
 set -euo pipefail
 # shellcheck source=release/retry.sh
@@ -17,7 +17,7 @@ for host in almalinux:8 debian:stable-slim; do
   esac
   # Only what is fetched is tried again: the system, and what the packages need. They are started once.
   "$engine" image inspect "$host" >/dev/null 2>&1 || retry "$engine" pull -q "$host" >/dev/null
-  said=$("$engine" run --rm -v "$dist:/dist:ro" -e ID="$id" -e NAME="$name" "$host" sh -euc "
+  said=$("$engine" run --rm -v "$dist:/dist:ro" -e ID="$id" -e NAME="$name" -e LABS="$id-$label-x86_64-linux-lab" "$host" sh -euc "
     n=1
     until { $deps; } >/tmp/deps.log 2>&1; do
       if [ \$n = 5 ]; then tail -n 20 /tmp/deps.log >&2; exit 1; fi
@@ -30,6 +30,10 @@ for host in almalinux:8 debian:stable-slim; do
       \"/tmp/\$NAME/\$ID\" --install-libretro /tmp/cores >/dev/null
       grep -q \"corename = \" \"/tmp/cores/\${ID}_libretro.info\"
       cmp \"/tmp/\$NAME/lib\${ID}_libretro.so\" \"/tmp/cores/\${ID}_libretro.so\"
+    fi
+    if [ -f \"/dist/\$LABS.tar.gz\" ]; then
+      tar -xzf \"/dist/\$LABS.tar.gz\" -C /tmp
+      \"/tmp/\$LABS/\$ID-lab\" help >/dev/null
     fi
     cd /tmp
     \"/dist/\$NAME.AppImage\" --appimage-extract-and-run --version

@@ -14,10 +14,12 @@ pub enum Stage {
     Nothing,
     /// It shows a picture. An unattended run says more only when it measured that.
     Picture,
-    /// Input changes the picture, as measured ([`Control::proven`]). Nobody has to look.
+    /// Input changes the picture, as measured ([`Control::proven`]). Nobody has to look. Or a
+    /// person who played it says so.
     Responds,
     /// Its game was reached: the measurement, and an agent's or a person's
-    /// word that what it was made on is the game and not a menu.
+    /// word that what it was made on is the game and not a menu. Or a person
+    /// who played it says so.
     InGame,
     /// It was run to its end: by a movie whose ending an agent or a person saw, or by a person
     /// who played it. It can still have faults.

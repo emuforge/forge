@@ -6,7 +6,9 @@
 # the program in both packages (`<id> --install-libretro DIR` copies it from there). It is also
 # published by itself, for libretro front ends: <id>-<label>-x86_64-linux-libretro.zip has
 # <id>_libretro.so and its .info, as --install-libretro writes them, and the .info is kept in
-# target/release-linux/libretro-info for the Android core's zip (emulator-release.yml). LABEL names
+# target/release-linux/libretro-info for the Android core's zip (emulator-release.yml). Where there
+# is apps/<id>-lab, the lab is built too, and is packaged by itself as <id>-<label>-x86_64-linux-lab.tar.gz:
+# what the harness takes with the app to play a game for a report (`<id>-lab play`). LABEL names
 # the files, and --version says it. It is a commit's first 7 letters in CI. Without one, it is
 # that and "-local", so that nobody takes the build for one that CI made.
 #
@@ -67,13 +69,17 @@ compilers=()
   -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e PACKAGE="$package" -e LABEL="$label" \
   "$image" bash -euo pipefail -c '
     # The core as a libretro core is its library, beside the program (apps/<id>-libretro).
-    library=
+    library= packages=(-p "$PACKAGE")
     if [[ -f apps/$ID-libretro/Cargo.toml ]]; then
-      cargo build --release --locked -p "$PACKAGE" -p "$ID-libretro"
+      packages+=(-p "$ID-libretro")
       library=target/release-linux/release/lib"$ID"_libretro.so
-    else
-      cargo build --release --locked -p "$PACKAGE"
     fi
+    # The lab, which a person plays a game with for a report, from the same commit as the app.
+    if [[ $PACKAGE == "$ID" && -f apps/$ID-lab/Cargo.toml ]]; then
+      packages+=(-p "$ID-lab")
+      export LAB=target/release-linux/release/$ID-lab
+    fi
+    cargo build --release --locked "${packages[@]}"
     /forge/release/package-linux.sh "$ID" target/release-linux/release/"$ID" \
       target/release-linux/dist "$LABEL" $library
   '

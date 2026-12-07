@@ -348,10 +348,12 @@ impl Run {
             self.stage == Stage::Nothing || self.first_picture.is_some(),
             "stage: needs a first picture",
         )?;
+        // A person who played it is the proof that its controls work.
         check(
             !matches!(self.stage, Stage::Responds | Stage::InGame)
-                || self.control.is_some_and(|c| c.proven()),
-            "stage: needs a control measurement that is a proof",
+                || self.control.is_some_and(|c| c.proven())
+                || self.played(),
+            "stage: needs a control measurement that is a proof, or a person who played it",
         )?;
         check(
             self.stage < Stage::InGame || self.vouched.is_some(),
@@ -845,6 +847,11 @@ mod tests {
         assert!(claim(Stage::Responds, Who::Agent, Some(proof), None));
         assert!(!claim(Stage::InGame, Who::Agent, Some(proof), None));
         assert!(claim(Stage::InGame, Who::Agent, Some(proof), Some(Who::Agent)));
+        // A person who played it needs no measurement, and vouches for it themselves.
+        assert!(claim(Stage::InGame, Who::Person, None, Some(Who::Person)));
+        assert!(claim(Stage::Responds, Who::Person, None, Some(Who::Person)));
+        assert!(!claim(Stage::InGame, Who::Person, None, Some(Who::Agent)));
+        assert!(!claim(Stage::InGame, Who::Agent, None, Some(Who::Person)));
     }
 
     #[test]

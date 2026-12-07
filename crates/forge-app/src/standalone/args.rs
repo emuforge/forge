@@ -53,6 +53,8 @@ usage: {name} GAME [options]
   --screenshot-dir DIR  where screenshots are (default: in the data folder)
   --env NAME=VALUE    set an environment variable for this run: an emulator's
                       developer switches, also on Android, which has no shell
+  --play-record FILE  when the game ends, write what a person's session did to
+                      FILE, for a lab to report (`LAB play` gives it)
   --control[=PATH]    let programs control the game through a Unix socket, at
                       PATH or in $XDG_RUNTIME_DIR/emuforge (the log says where)
   --core              a core for a front end, which loads games and controls it
@@ -102,6 +104,8 @@ pub struct Options {
     /// Values of settings for this run, by their places in the list: what a front end gave
     /// with `--core`.
     pub settings: Vec<(usize, i32)>,
+    /// Where to write what a person's session did, when it ends (`--play-record FILE`).
+    pub play_record: Option<PathBuf>,
 }
 
 impl Options {
@@ -158,6 +162,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         env: Vec::new(),
         control: None,
         settings: Vec::new(),
+        play_record: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -194,6 +199,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             "--frames" => o.frames = Some(number(&name, &value()?)?),
             "--screenshot-at" => o.screenshot_at = Some(number(&name, &value()?)?),
             "--screenshot-dir" => o.screenshot_dir = Some(value()?.into()),
+            "--play-record" => o.play_record = Some(value()?.into()),
             "--state" => {
                 let state = value()?.into_string();
                 o.state = Some(state.map_err(|_| "--state cannot be read")?);

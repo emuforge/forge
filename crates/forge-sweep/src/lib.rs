@@ -1,6 +1,7 @@
 //! The lab of a stepped console: it runs games without a window and with nobody looking
 //! (`sweep`), says what they did (`summary`), notes what somebody saw of them (`vouch`), and makes
-//! what is published of them (`pack`).
+//! what is published of them (`pack`). A person can also play a game in the emulator's app, and
+//! say how far it got (`play` and `played`, in [`person`]).
 //!
 //! An emulator's lab is a [`Lab`], its list of games, and a call of [`main`]. It is the same for
 //! every console, so that their results are about the same things:
@@ -28,6 +29,7 @@
 
 pub mod games;
 mod notes;
+mod person;
 mod play;
 mod record;
 mod steady;
@@ -111,6 +113,14 @@ impl Lab {
       folder, and MOVIE is as in forge's data::Movie. In game needs a proof
       that the directions work, and somebody who saw in control.jpg that they
       were measured in the game. Playable needs a movie whose ending was seen
+  {0}-lab play GAME --app PATH [--state SLOT] [--out DIR]
+      play GAME in the emulator's app (PATH, of the same build), which keeps
+      what the session did as its run: how long it ran, whether it showed a
+      picture, whether buttons were held, and whether it stopped. SLOT is a
+      savestate to start from
+  {0}-lab played RUN nothing|picture|responds|in-game|playable [--out DIR]
+      how far the person says that a session got. What the app saw has to
+      back it up, and only a session with this is packed
   {0}-lab pack FOLDER --database DIR [--out DIR]
       write what is published of this build's runs to a new folder: a batch for
       results/, its pictures for a release, and titles.json; look at them first
@@ -368,6 +378,10 @@ named in it. Only what pack writes is to be shared.",
                 other += 1;
                 continue;
             };
+            if record.person && record.reached.is_none() {
+                println!("left out: {}, as nobody said how far it got (played)", folder.display());
+                continue;
+            }
             let title = titles.entry(record.id.clone()).or_insert_with(|| game.title());
             let pictures = if title.pictures { play::scenes(&folder) } else { Vec::new() };
             let pictures = pictures[data::chosen(pictures.len())].to_vec();
@@ -426,6 +440,8 @@ pub fn main(lab: &Lab) -> ExitCode {
         "summary" => read(&["out"]).map(|a| summary(&a.out())),
         "vouch" => read(&["by", "out"]).and_then(|a| lab.vouch(&a)),
         "pack" => read(&["database", "out"]).and_then(|a| lab.pack(&a)),
+        "play" => read(&["app", "state", "out"]).and_then(|a| lab.play(&a)),
+        "played" => read(&["out"]).and_then(|a| lab.played(&a)),
         "identify" => read(&["jobs"]).and_then(|a| lab.identify(&a)),
         "notes" => Args::read_with(rest, &["out"], &["all"]).and_then(|a| {
             if !a.plain.is_empty() {
@@ -593,9 +609,9 @@ mod tests {
     use super::*;
     use forge_lab::picture::Control;
 
-    const LIST_ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+    pub(crate) const LIST_ID: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
 
-    const LAB: Lab = Lab {
+    pub(crate) const LAB: Lab = Lab {
         emulator: "testemu",
         system: "test",
         commit: "0123456789ab",

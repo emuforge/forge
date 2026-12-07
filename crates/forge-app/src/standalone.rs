@@ -45,6 +45,7 @@ mod controls;
 mod core_mode;
 mod mouse;
 pub(crate) mod pads;
+mod played;
 mod rumble;
 pub mod session;
 pub(crate) mod settings;
@@ -706,6 +707,8 @@ pub(crate) struct App {
     /// The socket that programs control the game through (`--control`).
     #[cfg(unix)]
     server: Option<Server>,
+    /// What a person's session did, when it is recorded (`--play-record`).
+    played: Option<played::Played>,
 }
 
 impl App {
@@ -764,6 +767,9 @@ impl App {
         if !keys.is_empty() {
             self.session.console.set_keys(controls::held_keys(keys, &self.keys));
         }
+        if let Some(played) = &mut self.played {
+            played.frame(&seen);
+        }
         let own = self.session.pace == Pace::Own;
         let fast = self.fast && !own;
         for _ in 0..if fast { FAST } else { 1 } {
@@ -810,8 +816,43 @@ impl App {
         if self.options.screenshot_at == Some(self.frames) {
             self.screenshot();
         }
+        self.look_for_picture();
         if self.frames.is_multiple_of(KEEP_EVERY) {
             self.session.keep_saves();
+        }
+    }
+
+    /// For a session that is recorded, about once a second until it is there: whether the
+    /// picture has more than one colour.
+    fn look_for_picture(&mut self) {
+        let rate = self.session.console.frame_rate();
+        if !self.played.as_ref().is_some_and(|played| played.looks(self.frames, rate)) {
+            return;
+        }
+        let (_, rgba) = self.shown_picture();
+        let seconds = self.played_seconds();
+        if let Some(played) = &mut self.played {
+            played.picture(&rgba, seconds);
+        }
+    }
+
+    /// How long the console has run, in its own seconds.
+    fn played_seconds(&self) -> f64 {
+        let rate = self.session.console.frame_rate();
+        if rate > 0.0 { self.frames as f64 / rate } else { 0.0 }
+    }
+
+    /// Writes what a person's session did, when it is recorded.
+    fn write_played(&self) {
+        let (Some(played), Some(path)) = (&self.played, &self.options.play_record) else {
+            return;
+        };
+        let version = args::version(self.session.emulator);
+        let stopped = self.session.stopped.as_deref();
+        if let Err(why) =
+            played.write(path, &version, &self.session.id, self.played_seconds(), stopped)
+        {
+            log::error!(target: "app", "the session's record was not written: {why}");
         }
     }
 
@@ -1856,6 +1897,7 @@ pub(crate) fn open(
         listened,
         #[cfg(unix)]
         server,
+        played: options.play_record.is_some().then(played::Played::default),
         options,
     };
     // The session told the console who is plugged in: no gamepad is there yet.
@@ -1882,6 +1924,7 @@ fn start(core: Core, options: Options) -> Result<u8, String> {
     let result = events.run_app(&mut app);
     app.session.keep_saves();
     app.rumble.stop();
+    app.write_played();
     app.event(Event::GameEnded);
     app.serve();
     if app.options.frames.is_some() {

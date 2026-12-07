@@ -13,7 +13,7 @@ use crate::games::Game;
 
 const FILE: &str = "sweep.json";
 
-/// One unattended run of one release.
+/// One run of one release: unattended, or a person's session (`play`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     /// The title's id, and which release of it.
@@ -44,6 +44,20 @@ pub struct Record {
     /// The movie that ran it to its end.
     #[serde(default)]
     pub movie: Option<Movie>,
+    /// Whether a person played it, in the app (`play`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person: bool,
+    /// For how many frames the person held a button or moved a stick.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held: u64,
+    /// How far the person says it got (`played`). Until they say it, nothing of the run is packed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<Stage>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde gives a reference
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Record {
@@ -65,6 +79,9 @@ impl Record {
             directions: false,
             vouched: None,
             movie: None,
+            person: false,
+            held: 0,
+            reached: None,
         }
     }
 
@@ -102,8 +119,12 @@ impl Record {
         }
     }
 
-    /// How far it got. Each stage needs its evidence, as forge checks too.
+    /// How far it got. Each stage needs its evidence, as forge checks too. A person's session is
+    /// where they say, which `played` checked against what the app saw.
     fn stage(&self) -> Stage {
+        if let (true, Some(reached)) = (self.person, self.reached) {
+            return reached;
+        }
         match (&self.movie, self.control.filter(Control::proven), self.vouched) {
             (Some(_), _, Some(_)) => Stage::Playable,
             (_, Some(_), Some(_)) => Stage::InGame,
@@ -120,7 +141,7 @@ impl Record {
             title: self.id.clone(),
             release: self.release.clone(),
             backend: "interpreter".into(),
-            method: Who::Unattended,
+            method: if self.person { Who::Person } else { Who::Unattended },
             stage,
             outcome: self.outcome,
             reason: signature(&self.why),
@@ -128,7 +149,11 @@ impl Record {
             first_picture: self.first_picture.map(tenths),
             scenes: self.scenes,
             control: self.control,
-            vouched: self.vouched.filter(|_| stage >= Stage::InGame),
+            vouched: if self.person {
+                self.reached.map(|_| Who::Person)
+            } else {
+                self.vouched.filter(|_| stage >= Stage::InGame)
+            },
             movie: self.movie.clone().filter(|_| stage == Stage::Playable),
             pictures: 0,
         }

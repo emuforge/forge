@@ -1,21 +1,23 @@
-# Tells Discord about a new pull request to a compatibility database. A database's own
-# announce.yml calls this:
+# Tells Discord about a new pull request to a compatibility database, once its first check has
+# ended, and how it went. A database's own announce.yml calls this:
 #
 #   on:
-#     pull_request_target:
-#       types: [opened, ready_for_review]
+#     workflow_run:
+#       workflows: [Check]
+#       types: [completed]
 #   permissions: {}
 #   jobs:
 #     announce:
-#       permissions: { pull-requests: read }
+#       permissions: { actions: read, contents: read, pull-requests: read }
 #       uses: emuforge/forge/.github/workflows/database-announce.yml@main
 #       secrets:
 #         webhook: ${{ secrets.DISCORD_COMPATIBILITY_WEBHOOK }}
 #
-# A pull request from a fork gets no secrets, so this is pull_request_target: it runs main's
+# A pull request from a fork gets no secrets, and GitHub does not let a public repository use
+# pull_request_target without a policy for it. So this runs after the database's Check, as main's
 # workflow, with the webhook. NEVER check out the pull request here, or run or build anything from
-# it. The script only reads its title, author and file names from GitHub's API, and shows them as
-# text. database-check.yml checks the files, with no secrets.
+# it. The script only reads the check's run, and the pull request's title, author and file names,
+# from GitHub's API, and shows them as text. database-check.yml checks the files, with no secrets.
 name: Announce a database's pull request
 on:
   workflow_call:
@@ -27,9 +29,11 @@ permissions: {}
 jobs:
   announce:
     name: Announce
-    if: github.event_name == 'pull_request_target' && !github.event.pull_request.draft
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
+      contents: read
       pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,11 +41,11 @@ jobs:
           repository: emuforge/forge
           path: forge
           persist-credentials: false
-      - name: Read the pull request
+      - name: Read the check and its pull request
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.pull_request.number }}
-        run: python3 forge/tools/announce.py pull "$GITHUB_REPOSITORY" "$NUMBER" out
+          RUN: ${{ github.event.workflow_run.id }}
+        run: python3 forge/tools/announce.py checked "$GITHUB_REPOSITORY" "$RUN" out
       - name: Tell Discord
         env:
           DISCORD_WEBHOOK: ${{ secrets.webhook }}

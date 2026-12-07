@@ -107,6 +107,34 @@ class Pulls(unittest.TestCase):
         title = announce.pull_message("o/emu-compatibility", pull, [names])["embeds"][0]["title"]
         self.assertEqual(title, "emu-compatibility #4: database change")
 
+    def test_the_message_after_a_check_says_how_it_went(self):
+        pull = {"title": "Games", "number": 4, "user": {"login": "someone"}, "html_url": "https://github.com/o/d/pull/4"}
+        passed = announce.pull_message("o/d", pull, [], "success")["embeds"][0]
+        self.assertIn("✅ The database's check passed", passed["description"])
+        failed = announce.pull_message("o/d", pull, [], "failure")["embeds"][0]
+        self.assertIn("❌ The database's check failed", failed["description"])
+        self.assertEqual(failed["color"], announce.DARK_RED)
+
+    def test_a_pull_request_from_a_fork_is_found_by_the_commit_that_was_checked(self):
+        fork = {"number": 1, "head": {"sha": "b" * 40, "ref": "played", "repo": {"full_name": "me/d"}}}
+        other = {"number": 2, "head": {"sha": "c" * 40, "ref": "x", "repo": {"full_name": "o/d"}}}
+        run = {"id": 10, "head_sha": "b" * 40, "pull_requests": [], "created_at": "2026-12-07T00:25:40Z"}
+        self.assertEqual(announce.pull_of(run, [other, fork]), fork)
+        self.assertIsNone(announce.pull_of({**run, "head_sha": "d" * 40}, [other, fork]))
+        # An earlier commit of the pull request, from its fork's branch
+        earlier = {**run, "head_sha": "d" * 40, "head_branch": "played", "head_repository": {"full_name": "me/d"}}
+        self.assertEqual(announce.pull_of(earlier, [other, fork]), fork)
+        self.assertEqual(announce.pull_of({**run, "head_sha": "d" * 40, "pull_requests": [{"number": 2}]}, [other, fork]), other)
+
+    def test_only_the_first_check_of_a_pull_request_is_announced(self):
+        pull = {"head": {"sha": "b" * 40, "ref": "played", "repo": {"full_name": "me/d"}}}
+        mine = {"head_branch": "played", "head_repository": {"full_name": "me/d"}}
+        first = {**mine, "id": 10, "created_at": "2026-12-07T00:25:40Z"}
+        later = {**mine, "id": 11, "created_at": "2026-12-07T00:27:06Z"}
+        elsewhere = {"head_branch": "played", "head_repository": {"full_name": "you/d"}, "id": 9, "created_at": "2026-12-06T00:00:00Z"}
+        self.assertTrue(announce.is_first(first, [later, first, elsewhere], pull))
+        self.assertFalse(announce.is_first(later, [later, first], pull))
+
 
 class Posting(unittest.TestCase):
     def post(self, webhook, **patch):

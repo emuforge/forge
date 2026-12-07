@@ -4,6 +4,8 @@
     announce.py build REPOSITORY RUN OUT     read a finished run: OUT/report.json, report.md, message.json
     announce.py attach REPOSITORY OUT        put the report on the run's release, when there is one
     announce.py pull REPOSITORY NUMBER OUT   read a database's pull request: OUT/message.json
+    announce.py checked REPOSITORY RUN OUT   the same, after the first check of a pull request ended:
+                                             RUN is the check's run, and the message says how it went
     announce.py post OUT                     send OUT/message.json to $DISCORD_WEBHOOK
 
 Only `post` needs the webhook, and only `attach` changes anything on GitHub, so the others can be
@@ -203,7 +205,7 @@ def build_message(report, subject):
     )
 
 
-def pull_message(repository, pull, files):
+def pull_message(repository, pull, files, checked=None):
     added = [f for f in files if re.fullmatch(r"results/[^/]+\.json", f["filename"]) and f["status"] == "added"]
     what = "new compatibility report" if added else "database change"
     count = len(files)
@@ -214,10 +216,44 @@ def pull_message(repository, pull, files):
         f"{len(added)} new batch{'' if len(added) == 1 else 'es'} of results",
     ]
     lines += [shown(f["filename"].removeprefix("results/"), 120) for f in added[:5]]
+    shade = BLUE
+    if checked:
+        passed = checked == "success"
+        lines.append(f"{'✅' if passed else '❌'} The database's check {WORDS.get(checked, checked)}")
+        shade = BLUE if passed else DARK_RED
     lines += ["", f"[Review it]({pull['html_url']}/files) · [Checks]({pull['html_url']}/checks)"]
     return message(
-        f"{repository.split('/')[-1]} #{pull['number']}: {what}", pull["html_url"], "\n".join(lines), BLUE
+        f"{repository.split('/')[-1]} #{pull['number']}: {what}", pull["html_url"], "\n".join(lines), shade
     )
+
+
+def pull_of(run, pulls):
+    """The open pull request that a check's run was for. A pull request from a fork is not named in
+    the run, so it is found by the commit that was checked, or the branch and repository it is from."""
+    named = {p["number"] for p in run.get("pull_requests") or []}
+    source = (run.get("head_repository") or {}).get("full_name"), run.get("head_branch")
+    for pull in pulls:
+        head = pull["head"]
+        if (
+            pull["number"] in named
+            or head["sha"] == run["head_sha"]
+            or ((head.get("repo") or {}).get("full_name"), head["ref"]) == source
+        ):
+            return pull
+    return None
+
+
+def is_first(run, runs, pull):
+    """Whether no other run of the check was for the pull request before this one. Another attempt
+    of the same run is the same run."""
+    repo = pull["head"]["repo"]["full_name"] if pull["head"].get("repo") else None
+    for other in runs:
+        same = other["head_branch"] == pull["head"]["ref"] and (
+            (other.get("head_repository") or {}).get("full_name") == repo
+        )
+        if same and other["id"] != run["id"] and other["created_at"] < run["created_at"]:
+            return False
+    return True
 
 
 def message(title, url, text, shade):
@@ -296,6 +332,25 @@ def cmd_pull(repository, number, out):
     write(Path(out), "message.json", pull_message(repository, pull, files))
 
 
+def cmd_checked(repository, number, out):
+    run = api(f"repos/{repository}/actions/runs/{int(number)}")
+    if run["event"] != "pull_request":
+        print("This check was not of a pull request: nothing to say.")
+        return
+    pull = pull_of(run, pages(f"repos/{repository}/pulls?state=open"))
+    if not pull or pull.get("draft"):
+        print("There is no open pull request that is ready for this check: nothing to say.")
+        return
+    runs = pages(
+        f"repos/{repository}/actions/workflows/{run['workflow_id']}/runs?event=pull_request", "workflow_runs"
+    )
+    if not is_first(run, runs, pull):
+        print("The pull request was already announced, after its first check.")
+        return
+    files = pages(f"repos/{repository}/pulls/{pull['number']}/files")
+    write(Path(out), "message.json", pull_message(repository, pull, files, run["conclusion"]))
+
+
 def cmd_post(out):
     path = Path(out) / "message.json"
     if not path.exists():
@@ -332,7 +387,13 @@ def cmd_post(out):
     raise SystemExit(problem)
 
 
-COMMANDS = {"build": (cmd_build, 3), "attach": (cmd_attach, 2), "pull": (cmd_pull, 3), "post": (cmd_post, 1)}
+COMMANDS = {
+    "build": (cmd_build, 3),
+    "attach": (cmd_attach, 2),
+    "pull": (cmd_pull, 3),
+    "checked": (cmd_checked, 3),
+    "post": (cmd_post, 1),
+}
 
 
 def main(args):

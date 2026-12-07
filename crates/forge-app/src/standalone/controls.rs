@@ -110,7 +110,7 @@ const KEYS: &[(&str, KeyCode)] = &keys!(
     Digit8 Digit9 ArrowUp ArrowDown ArrowLeft ArrowRight Enter Backspace Space ShiftLeft ShiftRight
     ControlLeft ControlRight AltRight Comma Period Slash Semicolon Quote BracketLeft BracketRight
     Minus Equal Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9
-    NumpadEnter NumpadAdd NumpadDecimal Backquote Backslash Insert Delete Home End PageUp PageDown
+    NumpadEnter NumpadAdd NumpadSubtract NumpadMultiply NumpadDivide NumpadDecimal Backquote Backslash Insert Delete Home End PageUp PageDown
     AltLeft
 );
 

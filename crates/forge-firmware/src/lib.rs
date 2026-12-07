@@ -129,6 +129,15 @@ pub trait Watched: Clone {
     fn note_reads(&mut self);
     /// What was noted since [`Watched::note_reads`], which stops noting.
     fn take_reads(&mut self) -> Vec<u32>;
+    /// What else was noted since [`Watched::note_reads`]: the console's program's bytes that were
+    /// read as data by another part of the machine, such as a second processor that runs a part of
+    /// the program that the original copied to its RAM. Values equal to these are hidden too, but
+    /// they do not make a call one that copies its content ([`Options::bulk`]), as such a processor
+    /// reads its own variables all the time. Their addresses are as [`Watched::firmware_byte`]
+    /// takes them. None, unless an emulator has such a part.
+    fn take_other_reads(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
     /// A byte of the console's program, to hide values equal to it. Never shown.
     fn firmware_byte(&self, address: u32) -> u8;
     /// Puts our program in place of the original.
@@ -553,10 +562,11 @@ pub fn compare<W: Watched>(
         machine.note_reads();
         let real_ran = run_call(machine, call.back, budget);
         let read: BTreeSet<u32> = machine.take_reads().into_iter().collect();
+        let elsewhere: BTreeSet<u32> = machine.take_other_reads().into_iter().collect();
         let our_ran = run_call(&mut other, call.back, budget);
         let mask = Mask {
             bulk: read.len() >= options.bulk,
-            values: read.iter().map(|&at| machine.firmware_byte(at)).collect(),
+            values: read.iter().chain(&elsewhere).map(|&at| machine.firmware_byte(at)).collect(),
         };
         let found = differences(
             &before,
@@ -679,6 +689,9 @@ mod tests {
         reads: Option<Vec<u32>>,
         /// The stack is in RAM, from $7004 down, and ours leaves a byte of its own there.
         stack: bool,
+        /// The original's byte is read by another part of the machine, and not by the call.
+        elsewhere: bool,
+        other_reads: Option<Vec<u32>>,
     }
 
     const ROM_BYTE: u8 = 0x42;
@@ -695,6 +708,8 @@ mod tests {
                 cycles: 0,
                 reads: None,
                 stack: false,
+                elsewhere: false,
+                other_reads: None,
             }
         }
 
@@ -721,7 +736,9 @@ mod tests {
                 }
                 if !self.ours {
                     self.x = self.x.wrapping_add(1);
-                    if let Some(reads) = &mut self.reads {
+                    let reads =
+                        if self.elsewhere { &mut self.other_reads } else { &mut self.reads };
+                    if let Some(reads) = reads {
                         reads.push(0x20);
                     }
                     self.ram[1] = ROM_BYTE;
@@ -777,6 +794,10 @@ mod tests {
         }
         fn note_reads(&mut self) {
             self.reads = Some(Vec::new());
+            self.other_reads = Some(Vec::new());
+        }
+        fn take_other_reads(&mut self) -> Vec<u32> {
+            self.other_reads.take().unwrap_or_default()
         }
         fn take_reads(&mut self) -> Vec<u32> {
             self.reads.take().unwrap_or_default()
@@ -842,6 +863,20 @@ mod tests {
         let first = report.entries[&0x10].first.clone().unwrap_or_default();
         assert!(first.contains("copies its own content"), "{first}");
         assert!(!first.contains("02/01") && first.contains("rom"), "{first}");
+    }
+
+    #[test]
+    fn a_read_elsewhere_hides_its_value_but_is_no_copy() {
+        let mut toy = Toy { elsewhere: true, ..Toy::new() };
+        let report =
+            compare(&mut toy, &|_| 0, &Options { frames: 1, bulk: 1, ..Options::default() });
+        let first = report.entries[&0x10].first.clone().unwrap_or_default();
+        assert!(!first.contains("copies its own content"), "{first}");
+        assert!(
+            first.contains("7001 written by the original") && first.contains("02/01"),
+            "{first}"
+        );
+        assert!(!first.contains("42"), "the original's byte was shown: {first}");
     }
 
     #[test]

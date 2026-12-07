@@ -3,7 +3,7 @@
 not change what games do. It knows no console: each build is the emulator's own developer program.
 
     tools/builds.py cases OUT.json --games FOLDER --end .zip [--every N] [-- ARGS...]
-    tools/builds.py compare OLD NEW CASES --out RESULTS.jsonl [--jobs N] [--headless]
+    tools/builds.py compare OLD NEW CASES --out RESULTS.jsonl [--jobs N] [--headless] [--skip PART]
     tools/builds.py reload NEW CASES [--jobs N]
     tools/builds.py times OLD NEW CASES [--cpu N] [--rounds N] [--quiet]
 
@@ -56,21 +56,26 @@ def said(result):
     return (result.stderr.strip() or result.stdout.strip())[-300:] or f"status {result.returncode}"
 
 
-def difference(old, new, parts):
-    """The first frame that differs, what differs in it, and how many frames do. None if none."""
+def difference(old, new, parts, skip=()):
+    """The first frame that differs, what differs in it, and how many frames do. None if none. The
+    parts in `skip` are not compared."""
     size = 8 * len(parts)
     if old == new and old:
         return None
     frames = min(len(old), len(new)) // size
-    bad = [f for f in range(frames) if old[f * size : (f + 1) * size] != new[f * size : (f + 1) * size]]
+    kept = [i for i, p in enumerate(parts) if p not in skip]
+    frame = lambda data, f: [data[f * size + 8 * i :][:8] for i in kept]
+    bad = [f for f in range(frames) if frame(old, f) != frame(new, f)]
     if not bad:
+        if len(old) == len(new):
+            return None
         return {"frame": frames, "parts": ["length"], "frames": 0, "of": frames}
     at = bad[0] * size
-    changed = [p for i, p in enumerate(parts) if old[at + 8 * i :][:8] != new[at + 8 * i :][:8]]
+    changed = [p for i, p in enumerate(parts) if p not in skip and old[at + 8 * i :][:8] != new[at + 8 * i :][:8]]
     return {"frame": bad[0], "parts": changed, "frames": len(bad), "of": frames}
 
 
-def compare_one(old, new, case, headless):
+def compare_one(old, new, case, headless, skip=()):
     """Compares a case. Only `same` and `refused` mean that nothing is wrong."""
     runs = [("verify", PARTS, [])] + ([("core", ["core"], ["--headless"])] if headless else [])
     with tempfile.TemporaryDirectory() as folder:
@@ -86,7 +91,7 @@ def compare_one(old, new, case, headless):
             if before.returncode or after.returncode:
                 failed = before if before.returncode else after
                 return {"result": "failed", "command": command, "why": said(failed)}
-            found = difference(files[0].read_bytes(), files[1].read_bytes(), parts)
+            found = difference(files[0].read_bytes(), files[1].read_bytes(), parts, skip)
             if found:
                 return {"result": "differs", "command": command, **found}
     return {"result": "same"}
@@ -164,7 +169,7 @@ def compare(options):
     cases = json.loads(options.cases.read_text(encoding="utf-8"))
     begin, counts = time.monotonic(), {}
     with open(options.out, "w", encoding="utf-8") as out:
-        work = lambda case: compare_one(options.old, options.new, case, options.headless)
+        work = lambda case: compare_one(options.old, options.new, case, options.headless, options.skip)
         for done, (case, found) in enumerate(all_cases(cases, options.jobs, work), 1):
             out.write(json.dumps({"name": case["name"], **found}) + "\n")
             counts[found["result"]] = counts.get(found["result"], 0) + 1
@@ -241,6 +246,9 @@ def main(arguments):
         if name == "compare":
             command.add_argument("--out", type=Path, required=True)
             command.add_argument("--headless", action="store_true")
+            # A part that is known to differ, such as states that name the code of a console's
+            # own program when that changed
+            command.add_argument("--skip", action="append", default=[], choices=PARTS)
         if name == "times":
             command.add_argument("--cpu", type=int, default=4)
             command.add_argument("--rounds", type=int, default=3)

@@ -51,10 +51,10 @@ class Builds(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return builds.main([str(argument) for argument in arguments])
 
-    def compare(self, old, new):
+    def compare(self, old, new, *more):
         self.run_it("cases", self.cases, "--games", self.folder / "games", "--end", ".nes")
         out = self.folder / "out.jsonl"
-        status = self.run_it("compare", old, new, self.cases, "--out", out, "--headless")
+        status = self.run_it("compare", old, new, self.cases, "--out", out, "--headless", *more)
         lines = out.read_text(encoding="utf-8").splitlines()
         return status, {line["name"]: line for line in map(json.loads, lines)}
 
@@ -75,6 +75,10 @@ class Builds(unittest.TestCase):
         found = {key: results["a"][key] for key in ("result", "frame", "parts", "frames", "of")}
         wanted = {"result": "differs", "frame": 1, "parts": ["sound"], "frames": 1, "of": 3}
         self.assertEqual((status, found), (1, wanted))
+
+    def test_a_part_that_is_skipped_is_not_compared(self):
+        status, results = self.compare(self.build("old"), self.build("new", changed=True), "--skip", "sound")
+        self.assertEqual((status, results["a"]["result"]), (0, "same"))
 
     def test_a_game_that_only_the_new_build_runs_is_new_and_one_it_lost_is_wrong(self):
         status, results = self.compare(self.build("old"), self.build("new", refuses=False))

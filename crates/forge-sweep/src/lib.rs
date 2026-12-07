@@ -113,11 +113,13 @@ impl Lab {
       folder, and MOVIE is as in forge's data::Movie. In game needs a proof
       that the directions work, and somebody who saw in control.jpg that they
       were measured in the game. Playable needs a movie whose ending was seen
-  {0}-lab play GAME --app PATH [--state SLOT] [--out DIR]
+  {0}-lab play GAME --app PATH [--state SLOT] [--control SOCKET] [--out DIR]
       play GAME in the emulator's app (PATH, of the same build), which keeps
       what the session did as its run: how long it ran, whether it showed a
       picture, whether buttons were held, and whether it stopped. SLOT is a
-      savestate to start from
+      savestate to start from. With SOCKET, a program can control the game
+      (forge-app's --control): its quit ends the session as closing the
+      window does
   {0}-lab played RUN nothing|picture|responds|in-game|playable [--out DIR]
       how far the person says that a session got. What the app saw has to
       back it up, and only a session with this is packed
@@ -126,6 +128,10 @@ impl Lab {
       results/, its pictures for a release, and titles.json; look at them first
   {0}-lab identify GAME|FOLDER...
       what identifies each game, as games.tsv has it, and its file's name
+  {0}-lab list GAME|FOLDER... [--jobs N]
+      the games that the lab runs, a line for each file with a tab between
+      the title's id, the release, the title's name and the file's path;
+      how many files were left out, and why, goes to standard error
   {0}-lab notes [--all] [--out DIR]
       what the core noted of the runs (notes.json, beside each record, which
       is never published): what identifies the game, the run, its outcome,
@@ -323,6 +329,27 @@ named in it. Only what pack writes is to be shared.",
         Ok(())
     }
 
+    /// The person's games that the lab runs, for a person to choose from: what they are and where.
+    fn list(&self, args: &Args) -> Result<(), String> {
+        let paths = self.find(&args.plain)?;
+        let list = games::all(self.games);
+        let mut found = side_by_side(paths, args.jobs()?, |path| {
+            (path.clone(), self.known(path, &list).map(|(_, record)| record))
+        });
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut left_out = BTreeMap::<&str, usize>::new();
+        for (path, record) in found {
+            match record {
+                Ok(r) => println!("{}\t{}\t{}\t{}", r.id, r.release, r.name, path.display()),
+                Err(why) => *left_out.entry(why).or_default() += 1,
+            }
+        }
+        for (why, files) in left_out {
+            eprintln!("left out: {files:5}  {why}");
+        }
+        Ok(())
+    }
+
     /// Notes what somebody saw. Nothing is written when anything is wrong.
     fn vouch(&self, args: &Args) -> Result<(), String> {
         let path = args.one()?;
@@ -440,9 +467,10 @@ pub fn main(lab: &Lab) -> ExitCode {
         "summary" => read(&["out"]).map(|a| summary(&a.out())),
         "vouch" => read(&["by", "out"]).and_then(|a| lab.vouch(&a)),
         "pack" => read(&["database", "out"]).and_then(|a| lab.pack(&a)),
-        "play" => read(&["app", "state", "out"]).and_then(|a| lab.play(&a)),
+        "play" => read(&["app", "state", "control", "out"]).and_then(|a| lab.play(&a)),
         "played" => read(&["out"]).and_then(|a| lab.played(&a)),
         "identify" => read(&["jobs"]).and_then(|a| lab.identify(&a)),
+        "list" => read(&["jobs"]).and_then(|a| lab.list(&a)),
         "notes" => Args::read_with(rest, &["out"], &["all"]).and_then(|a| {
             if !a.plain.is_empty() {
                 return Err("notes takes no games, only --all and --out DIR".into());

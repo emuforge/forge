@@ -55,6 +55,9 @@ impl Lab {
         if let Some(state) = args.options.get("state") {
             command.args(["--state", state]);
         }
+        if let Some(socket) = args.options.get("control") {
+            command.arg(format!("--control={socket}"));
+        }
         let status = command.status().map_err(|e| format!("{}: {e}", app.display()))?;
         self.keep(&mut record, &file, status.success())?;
         record.write(&folder)?;

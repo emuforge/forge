@@ -82,6 +82,10 @@ pub trait Bus {
     fn expander(&mut self, _port: u8, _op: u8, _value: u8, _at: u64) -> u8 {
         0x0F
     }
+    /// An interrupt is taken (`serving` true), or `RETR` ends one (false). A machine that changes
+    /// what the CPU sees with its own state, such as a bank of program memory, can keep it apart
+    /// for the interrupt.
+    fn interrupt_state(&mut self, _serving: bool, _at: u64) {}
     /// The `T0` pin: true when high.
     fn t0(&mut self, _at: u64) -> bool {
         true
@@ -296,6 +300,7 @@ impl Cpu {
         self.push();
         self.pc = vector;
         self.in_interrupt = true;
+        bus.interrupt_state(true, self.cycles);
         self.advance(bus, 2);
     }
 
@@ -705,6 +710,9 @@ impl Cpu {
             }
             0x93 => {
                 self.pop(true);
+                if self.in_interrupt {
+                    bus.interrupt_state(false, t + 1);
+                }
                 self.in_interrupt = false;
                 2
             }

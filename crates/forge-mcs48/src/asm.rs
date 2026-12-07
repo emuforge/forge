@@ -84,7 +84,12 @@ pub fn assemble(source: &str) -> Result<Image, Vec<Error>> {
         }
         match &line.body {
             Body::None => {}
-            Body::Equ(name, expr) => constants.push((*number, name.clone(), expr.clone())),
+            // A constant of known values is defined at once, so that an `org` or `ds` after it can
+            // use it; one that names later labels waits until they are all known.
+            Body::Equ(name, expr) => match expr.eval(&labels, pc) {
+                Ok(v) => define(&mut labels, name, v, *number, &mut errors),
+                Err(_) => constants.push((*number, name.clone(), expr.clone())),
+            },
             Body::Org(expr) => match expr.eval(&labels, pc) {
                 Ok(v) => pc = v,
                 Err(m) => errors.push(Error { line: *number, message: m }),
@@ -891,6 +896,13 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn org_can_use_a_constant_defined_before_it() {
+        let image = super::assemble("BACK equ $00F\n        org BACK + 1\n        ret\n").unwrap();
+        assert_eq!(image.bytes[0x10], 0x83);
+        assert!(image.written[0x10]);
+    }
+
     use super::assemble;
 
     #[test]

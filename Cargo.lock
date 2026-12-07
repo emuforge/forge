@@ -665,6 +665,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-arm7tdmi"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-bench"
 version = "0.1.0"
 dependencies = [

@@ -113,7 +113,41 @@ class Pulls(unittest.TestCase):
         self.assertIn("✅ The database's check passed", passed["description"])
         failed = announce.pull_message("o/d", pull, [], "failure")["embeds"][0]
         self.assertIn("❌ The database's check failed", failed["description"])
-        self.assertEqual(failed["color"], announce.DARK_RED)
+        self.assertEqual(failed["color"], announce.RED)
+
+    def test_each_game_says_how_its_status_changed_and_the_colour_says_which_way(self):
+        pull = {"title": "Played", "number": 1, "user": {"login": "me"}, "html_url": "https://github.com/o/d/pull/1"}
+        now = {"monaco-gp": ("Monaco GP", "responds"), "othello": ("Othello", "picture"), "zaxxon": ("Zaxxon", "in-game")}
+        run = {"release": "r", "method": "person", "seconds": 38.9}
+        up = announce.changes([{**run, "title": "monaco-gp", "stage": "in-game"}], now)
+        self.assertEqual(up[0]["step"], 1)
+        text = announce.pull_message("o/d", pull, [], "success", up)["embeds"][0]
+        self.assertIn("⬆️ `Monaco GP`: Responds → In game, 38 s, played by a person", text["description"])
+        self.assertEqual(text["color"], announce.GREEN)
+        both = announce.changes([
+            {**run, "title": "monaco-gp", "stage": "in-game"},
+            {**run, "title": "othello", "stage": "nothing", "method": "unattended", "seconds": 600},
+            {**run, "title": "zaxxon", "stage": "in-game"},
+            {**run, "title": "new-one", "stage": "picture"},
+            {"title": "odd", "stage": "flying"},
+        ], now)
+        self.assertEqual([c["step"] for c in both], [-1, 1, 1, 0], "down first, then up, then the same")
+        text = announce.pull_message("o/d", pull, [], "success", both)["embeds"][0]
+        self.assertIn("4 games: 2 up, 1 down, 1 the same", text["description"])
+        self.assertIn("⬇️ `Othello`: Picture → No picture, 10 min, an automatic test", text["description"])
+        self.assertIn("⬆️ `new-one`: Untested → Picture", text["description"])
+        self.assertEqual(text["color"], announce.RED)
+        same = announce.changes([{**run, "title": "zaxxon", "stage": "in-game"}], now)
+        self.assertEqual(announce.pull_message("o/d", pull, [], "success", same)["embeds"][0]["color"], announce.BLUE)
+        self.assertEqual(announce.pull_message("o/d", pull, [], "failure", up)["embeds"][0]["color"], announce.RED)
+
+    def test_a_long_list_is_cut_to_fit_in_discord(self):
+        pull = {"title": "Sweep", "number": 2, "user": {"login": "me"}, "html_url": "https://github.com/o/d/pull/2"}
+        runs = [{"title": f"game-{n:04}", "stage": "in-game", "release": "r", "seconds": 45} for n in range(2000)]
+        text = announce.pull_message("o/d", pull, [], "success", announce.changes(runs, {}))["embeds"][0]["description"]
+        self.assertLessEqual(len(text), 4096)
+        self.assertRegex(text, r"… and \d+ more")
+        self.assertTrue(text.rstrip().endswith("/checks)"), "the links are still there")
 
     def test_a_pull_request_from_a_fork_is_found_by_the_commit_that_was_checked(self):
         fork = {"number": 1, "head": {"sha": "b" * 40, "ref": "played", "repo": {"full_name": "me/d"}}}

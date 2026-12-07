@@ -15,6 +15,7 @@ Titles and commit messages are strangers' text. They are only ever shown as code
 makes no links and no mentions of them, and every mention is off as well.
 """
 
+import base64
 import json
 import os
 import re
@@ -34,6 +35,13 @@ GREY = 0x8B949E
 BLUE = 0x5865F2
 
 SCHEMA = 1
+# How far a title got, in order, as the site names it.
+STAGES = {"nothing": "No picture", "picture": "Picture", "responds": "Responds", "in-game": "In game", "playable": "Playable"}
+ORDER = list(STAGES)
+WHO = {"person": "played by a person", "agent": "driven by an agent", "unattended": "an automatic test"}
+HUB = "https://emuforge.org/hub/api/v1"
+# Discord takes 4096 letters in a description. The end of the message has to fit after the list.
+ROOM = 3600
 MARK = "<!-- ci-report -->"
 FAILED = {"failure", "timed_out", "startup_failure"}
 WORDS = {"success": "passed", "failure": "failed", "timed_out": "timed out", "skipped": "not run"}
@@ -205,8 +213,63 @@ def build_message(report, subject):
     )
 
 
-def pull_message(repository, pull, files, checked=None):
-    added = [f for f in files if re.fullmatch(r"results/[^/]+\.json", f["filename"]) and f["status"] == "added"]
+def added_results(files):
+    return [f for f in files if re.fullmatch(r"results/[^/]+\.json", f["filename"]) and f["status"] == "added"]
+
+
+def played(secs):
+    secs = int(secs or 0)
+    if secs < 120:
+        return f"{secs} s"
+    return f"{secs // 60} min" if secs < 7200 else f"{secs // 3600} h {secs % 3600 // 60} min"
+
+
+def changes(runs, now):
+    """What each run says of its title, against what the site shows now: the most that went down
+    first, then up, then the same. `now` has each title's name and stage, by its id."""
+    found = []
+    for run in runs:
+        if not isinstance(run, dict) or run.get("stage") not in STAGES:
+            continue
+        name, before = now.get(run.get("title"), (None, None))
+        after = run["stage"]
+        if before in STAGES:
+            step = (ORDER.index(after) > ORDER.index(before)) - (ORDER.index(after) < ORDER.index(before))
+        else:
+            step = 1  # untested before
+        found.append({
+            "title": str(run.get("title", "")),
+            "name": name or str(run.get("title", "")),
+            "release": str(run.get("release", "")),
+            "seconds": run.get("seconds") or 0,
+            "who": WHO.get(run.get("method"), "an automatic test"),
+            "before": before,
+            "after": after,
+            "step": step,
+        })
+    found.sort(key=lambda c: ({-1: 0, 1: 1, 0: 2}[c["step"]], c["name"].lower()))
+    return found
+
+
+def change_line(c):
+    mark = {1: "⬆️", -1: "⬇️", 0: "➖"}[c["step"]]
+    before = STAGES.get(c["before"], "Untested")
+    return f"{mark} {shown(c['name'], 60)}: {before} → {STAGES[c['after']]}, {played(c['seconds'])}, {c['who']}"
+
+
+def fitted(lines, room):
+    """As many lines as fit in `room` letters, and how many more there were."""
+    kept, used = [], 0
+    for n, line in enumerate(lines):
+        if used + len(line) + 1 > room:
+            return kept + [f"… and {len(lines) - n} more"]
+        kept.append(line)
+        used += len(line) + 1
+    return kept
+
+
+def pull_message(repository, pull, files, checked=None, found=()):
+    added = added_results(files)
     what = "new compatibility report" if added else "database change"
     count = len(files)
     lines = [
@@ -215,12 +278,18 @@ def pull_message(repository, pull, files, checked=None):
         f"By {shown(pull['user']['login'], 40)}: {count} file{'' if count == 1 else 's'} changed, "
         f"{len(added)} new batch{'' if len(added) == 1 else 'es'} of results",
     ]
-    lines += [shown(f["filename"].removeprefix("results/"), 120) for f in added[:5]]
-    shade = BLUE
+    if found:
+        up, down = sum(c["step"] > 0 for c in found), sum(c["step"] < 0 for c in found)
+        lines.append(f"{len(found)} game{'' if len(found) == 1 else 's'}: {up} up, {down} down, {len(found) - up - down} the same")
+        lines += fitted([change_line(c) for c in found], ROOM - sum(len(line) + 1 for line in lines))
+    else:
+        lines += [shown(f["filename"].removeprefix("results/"), 120) for f in added[:5]]
+    # Red for anything that went down, green for something that went up.
+    shade = RED if any(c["step"] < 0 for c in found) else GREEN if any(c["step"] > 0 for c in found) else BLUE
     if checked:
         passed = checked == "success"
         lines.append(f"{'✅' if passed else '❌'} The database's check {WORDS.get(checked, checked)}")
-        shade = BLUE if passed else DARK_RED
+        shade = shade if passed else RED
     lines += ["", f"[Review it]({pull['html_url']}/files) · [Checks]({pull['html_url']}/checks)"]
     return message(
         f"{repository.split('/')[-1]} #{pull['number']}: {what}", pull["html_url"], "\n".join(lines), shade
@@ -326,10 +395,40 @@ def cmd_attach(repository, out):
     )
 
 
+def shown_now(repository):
+    """Each title's name and stage as the site shows them now, by its id, from the hub. Nothing when
+    the hub cannot be read: every game is then new."""
+    emulator = repository.split("/")[-1].removesuffix("-compatibility")
+    try:
+        request = urllib.request.Request(f"{HUB}/{emulator}/titles.json", headers={"User-Agent": "ci-announce/1"})
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            titles = json.loads(answer.read(20_000_000))
+        return {t["id"]: (t.get("name"), t.get("stage")) for t in titles if isinstance(t, dict) and "id" in t}
+    except (OSError, ValueError, TypeError, KeyError):
+        print("::notice::The hub could not be read: every game is shown as new.")
+        return {}
+
+
+def runs_of(files):
+    """The runs in the batches that a pull request adds. They are only read, as data."""
+    runs = []
+    for f in added_results(files)[:10]:
+        try:
+            got = api(f["contents_url"].removeprefix("https://api.github.com/"))
+            if got.get("size", 0) > 5_000_000 or got.get("encoding") != "base64":
+                continue
+            batch = json.loads(base64.b64decode(got["content"]))
+            runs += batch.get("runs", [])[:5000] if isinstance(batch, dict) else []
+        except (Missing, ValueError, TypeError, KeyError):
+            continue
+    return runs
+
+
 def cmd_pull(repository, number, out):
     pull = api(f"repos/{repository}/pulls/{int(number)}")
     files = pages(f"repos/{repository}/pulls/{int(number)}/files")
-    write(Path(out), "message.json", pull_message(repository, pull, files))
+    found = changes(runs_of(files), shown_now(repository))
+    write(Path(out), "message.json", pull_message(repository, pull, files, found=found))
 
 
 def cmd_checked(repository, number, out):
@@ -348,7 +447,8 @@ def cmd_checked(repository, number, out):
         print("The pull request was already announced, after its first check.")
         return
     files = pages(f"repos/{repository}/pulls/{pull['number']}/files")
-    write(Path(out), "message.json", pull_message(repository, pull, files, run["conclusion"]))
+    found = changes(runs_of(files), shown_now(repository))
+    write(Path(out), "message.json", pull_message(repository, pull, files, run["conclusion"], found))
 
 
 def cmd_post(out):

@@ -184,6 +184,8 @@ pub struct Options {
     pub followed: usize,
     /// Hexadecimal digits of an address.
     pub digits: usize,
+    /// How many writes to ports are shown of each side, from the first that differs.
+    pub writes: usize,
 }
 
 impl Default for Options {
@@ -198,6 +200,7 @@ impl Default for Options {
             follow: 60,
             followed: 3,
             digits: 4,
+            writes: 6,
         }
     }
 }
@@ -230,7 +233,13 @@ fn run_call<W: Watched>(machine: &mut W, back: u32, budget: u64) -> Ran {
 }
 
 /// Where the writes to ports of both sides first differ, and a few from there on.
-fn writes_differ(real: &Ran, ours: &Ran, mask: &Mask, digits: usize) -> Option<String> {
+fn writes_differ(
+    real: &Ran,
+    ours: &Ran,
+    mask: &Mask,
+    digits: usize,
+    most: usize,
+) -> Option<String> {
     let (a, b) = (&real.writes, &ours.writes);
     if a == b {
         return None;
@@ -240,7 +249,7 @@ fn writes_differ(real: &Ran, ours: &Ran, mask: &Mask, digits: usize) -> Option<S
         let shown: Vec<String> = list
             .iter()
             .skip(first)
-            .take(6)
+            .take(most)
             .map(|w| {
                 let value = (0..w.bytes).map(|i| (w.value >> (8 * i)) as u8);
                 let value = if hide && value.into_iter().any(|v| mask.hides(v)) {
@@ -364,7 +373,7 @@ fn differences<W: Watched>(
             |m: &W| format!("{} SP {}", hex(m.pc().into(), digits), hex(m.sp().into(), digits));
         out.push(("place", format!("back at {}, ours {}", at(real.machine), at(ours.machine))));
     }
-    if let Some(text) = writes_differ(real.ran, ours.ran, mask, digits) {
+    if let Some(text) = writes_differ(real.ran, ours.ran, mask, digits, options.writes) {
         out.push(("ports", text));
     }
     if real.ran.interrupts != ours.ran.interrupts {

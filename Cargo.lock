@@ -771,11 +771,25 @@ name = "forge-planar"
 version = "0.1.0"
 
 [[package]]
+name = "forge-pokey"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-pulse"
 version = "0.1.0"
 dependencies = [
  "log",
  "pulseaudio",
+]
+
+[[package]]
+name = "forge-riot"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
 ]
 
 [[package]]
@@ -806,6 +820,13 @@ dependencies = [
  "forge-app",
  "forge-c",
  "serde_json",
+]
+
+[[package]]
+name = "forge-tia"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
 ]
 
 [[package]]

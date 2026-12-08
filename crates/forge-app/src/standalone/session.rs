@@ -849,7 +849,11 @@ impl Session {
 
 /// Resamples a picture whose dots are not square (such as 640 by 240 on a 4:3 television) into square dots at `shape`
 /// (width / height) so saved slot thumbnails keep their displayed proportions. Already-square pictures are borrowed without copying.
-fn shape_picture<'a>(size: (u32, u32), rgba: &'a [u8], shape: f64) -> ((u32, u32), std::borrow::Cow<'a, [u8]>) {
+fn shape_picture<'a>(
+    size: (u32, u32),
+    rgba: &'a [u8],
+    shape: f64,
+) -> ((u32, u32), std::borrow::Cow<'a, [u8]>) {
     use std::borrow::Cow;
     let (w, h) = size;
     let expected = (w as usize).saturating_mul(h as usize).saturating_mul(4);

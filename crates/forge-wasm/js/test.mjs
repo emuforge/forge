@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { loadCore, EmuforgeError } from "./emuforge-wasm.mjs";
+import { loadCore, EmuforgeError, mapGamepad } from "./emuforge-wasm.mjs";
 
 const wasmPath = process.argv[2];
 if (!wasmPath) {
@@ -114,4 +114,49 @@ assert.equal(
 );
 
 session.close();
+
+// 11) Generic W3C Gamepad mapper (`mapGamepad`) using `hello.buttons`.
+{
+  const makeBtns = (pressedIndices, analogValues = {}) =>
+    Array.from({ length: 16 }, (_, i) => ({
+      pressed: pressedIndices.includes(i),
+      value: analogValues[i] ?? (pressedIndices.includes(i) ? 1 : 0),
+    }));
+
+  // Slot 0 is null (phantom/empty), active controller is in slot 1.
+  const gp1 = {
+    connected: true,
+    mapping: "standard",
+    buttons: makeBtns([0, 9, 12], { 6: 0.9 }), // south, start, up, L2 analog trigger
+    axes: [0.5, -1.0, -0.25, 0.5],
+  };
+  const nesHello = {
+    buttons: [
+      { name: "a", pad: "east" },
+      { name: "b", pad: "south" },
+      { name: "select", pad: "select" },
+      { name: "start", pad: "start" },
+      { name: "up", pad: "up" },
+      { name: "down", pad: "down" },
+      { name: "left", pad: "left" },
+      { name: "right", pad: "right" },
+    ],
+  };
+  const mappedNes = mapGamepad(nesHello, [null, gp1]);
+  // b(bit 1), start(bit 3), up(bit 4), right(bit 7 from lx=+0.5)
+  assert.equal(mappedNes.buttons, (1 << 1) | (1 << 3) | (1 << 4) | (1 << 7));
+  assert.deepEqual(mappedNes.axes, [16384, 32767, -8192, -16384]);
+
+  // L2 trigger falls back to l1 only when the core does not expose l2 itself.
+  const snesLike = [{ name: "l", pad: "l1" }];
+  assert.equal(mapGamepad(snesLike, [gp1]).buttons, 1);
+  const dualShoulder = [{ name: "l1", pad: "l1" }, { name: "l2", pad: "l2" }];
+  assert.equal(mapGamepad(dualShoulder, [gp1]).buttons, 1 << 1);
+
+  // Explicit player selection skips null/disconnected slots.
+  const gp0 = { connected: false, mapping: "standard", buttons: makeBtns([1]), axes: [0, 0] };
+  const gp2 = { connected: true, mapping: "standard", buttons: makeBtns([1]), axes: [0, 0] };
+  assert.equal(mapGamepad(nesHello, [gp0, gp1, gp2], { player: 1 }).buttons, 1 << 0); // east -> a
+}
+
 console.log(`forge-wasm conformance OK (${(bytes.length / 1024).toFixed(1)} KiB, 0 imports)`);

@@ -92,3 +92,49 @@ export class Session {
   readMemory(region: string, address: number, length: number): { data: string };
   writeMemory(region: string, address: number, dataHex: string): { written: number };
 }
+
+export interface GamepadInput {
+  buttons: number;
+  axes: [number, number, number, number];
+}
+
+export interface MapGamepadOptions {
+  /** Select the Nth connected gamepad (`0..3`); omit to OR all connected pads together. */
+  player?: number;
+  /** Analog stick / hat axis threshold for directional buttons (default `0.4`). */
+  deadzone?: number;
+}
+
+export function mapGamepad(
+  hello: CoreHello | CoreButton[],
+  gamepads?: ArrayLike<Gamepad | null> | null,
+  options?: MapGamepadOptions,
+): GamepadInput;
+
+export interface AudioPlayerOptions {
+  /** Target ring-buffer cushion in milliseconds (default `60`). */
+  targetMs?: number;
+  /** Initial prefill before audio output begins in milliseconds (default `32`). */
+  primeMs?: number;
+  /** Maximum smooth rate adjustment fraction for clock-skew absorption (default `0.006`). */
+  maxRateAdjust?: number;
+  /** Initial output volume `0..1` (default `1.0`). */
+  volume?: number;
+  /** Destination node (default `audioCtx.destination`). */
+  destination?: AudioNode;
+}
+
+export interface AudioPlayer {
+  readonly mode: "worklet" | "script" | "none";
+  readonly gain: GainNode;
+  push(sound: SoundView): void;
+  clear(): void;
+  setVolume(volume: number): void;
+  resume(): Promise<void>;
+  close(): void;
+}
+
+export function createAudioPlayer(
+  audioCtx: AudioContext,
+  options?: AudioPlayerOptions,
+): Promise<AudioPlayer>;

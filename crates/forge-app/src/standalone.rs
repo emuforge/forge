@@ -34,79 +34,124 @@
 //! [`Emulator`] that names it. A value that is kept is kept by its name, so a list that changes
 //! later does not choose another one.
 
-// The keyboard, the mouse and what they do are not read on Android yet (`android.rs`).
-#![cfg_attr(target_os = "android", allow(dead_code))]
+// The keyboard, the mouse and the standalone menu are unused on Android / WebAssembly.
+#![cfg_attr(any(target_os = "android", target_family = "wasm"), allow(dead_code))]
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(not(target_family = "wasm"))]
 mod args;
 mod controls;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 mod core_mode;
 mod mouse;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod pads;
+#[cfg(not(target_family = "wasm"))]
 mod played;
+#[cfg(not(target_family = "wasm"))]
 mod rumble;
 pub mod session;
 pub(crate) mod settings;
 mod start;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_family = "wasm"))]
+use std::path::PathBuf;
 #[cfg(not(target_os = "android"))]
 use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use std::sync::{Mutex, PoisonError};
+#[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
 use forge_disc::Disc;
+#[cfg(not(target_family = "wasm"))]
 use forge_menu::{Menu, Navigator, Outcome, Press};
+#[cfg(not(target_family = "wasm"))]
 use gilrs::{Button as PadButton, Gilrs};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use winit::application::ApplicationHandler;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use winit::event::{ElementState, MouseButton, WindowEvent};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use winit::keyboard::PhysicalKey;
+#[cfg(not(target_family = "wasm"))]
 use winit::keyboard::{KeyCode, ModifiersState};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use winit::window::WindowId;
 
+#[cfg(not(target_family = "wasm"))]
 use crate::audio::Audio;
+#[cfg(not(target_family = "wasm"))]
 use crate::basics::{self, Action, Clicks, Line, Rate};
 #[cfg(unix)]
 use crate::control::Server;
+#[cfg(not(target_family = "wasm"))]
 use crate::control::{self, Control, Event, Target};
+#[cfg(not(target_family = "wasm"))]
 use crate::files;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use crate::logger;
+#[cfg(not(target_family = "wasm"))]
 use crate::overlay::{Change, Overlay};
 use crate::screen::Screen;
+#[cfg(not(target_family = "wasm"))]
 use crate::video::Video;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use args::Command;
+#[cfg(not(target_family = "wasm"))]
 use args::{Games, Options};
+#[cfg(not(target_family = "wasm"))]
 use controls::{CHOOSE, Source};
+#[cfg(not(target_family = "wasm"))]
 use mouse::Mouse;
+#[cfg(not(target_family = "wasm"))]
 use pads::{Gamepads, PadEvent, PadId};
+#[cfg(not(target_family = "wasm"))]
 use rumble::Rumble;
+#[cfg(not(target_family = "wasm"))]
 use session::{NotOn, ResetHow, Session};
-use settings::{FULLSCREEN, INTEGER, QUIT, RESET, SHAPE, SHOW_FPS, Settings, VOLUME, VSYNC};
+use settings::Settings;
+#[cfg(not(target_family = "wasm"))]
+use settings::{FULLSCREEN, INTEGER, QUIT, RESET, SHAPE, SHOW_FPS, VOLUME, VSYNC};
 
+#[cfg(not(target_family = "wasm"))]
 pub use crate::audio::SoundFeed;
 #[cfg(target_os = "android")]
 pub use android::{
     Activity, AndroidApp, Ended, Opened, documents, main as android_main,
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
 };
-pub use controls::{Axis, Button, Controls, DEAD_ZONE, without_dead_zone};
+#[cfg(not(target_family = "wasm"))]
+pub use controls::Controls;
+pub use controls::{Axis, Button, DEAD_ZONE, without_dead_zone};
 pub use forge_menu::{Files, Values};
 pub use mouse::Pointer;
 pub use settings::{MOST_FILES, Setting, find_files};
 pub use start::Start;
+
+/// Placeholder sound feed on WebAssembly, where consoles are stepped and return sound per frame.
+#[cfg(target_family = "wasm")]
+#[derive(Clone, Debug)]
+pub struct SoundFeed(());
+
+#[cfg(target_family = "wasm")]
+impl SoundFeed {
+    /// Discards samples pushed from a live core's thread (unused on WebAssembly).
+    pub fn push(&self, _samples: &[i16]) {}
+
+    /// Always zero on WebAssembly.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        0
+    }
+}
 
 /// The most players that can have a gamepad.
 pub const PLAYERS: usize = 4;
@@ -132,6 +177,7 @@ pub struct Input {
     pub pressure: [u8; ANALOG],
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Input {
     /// What two give together: the buttons of both, the axes added, up to their ends, and the
     /// more of each pressure.
@@ -202,7 +248,7 @@ impl Waker {
     }
 
     /// One that sends the app's event loop one event until the app has looked.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_family = "wasm")))]
     fn new(proxy: EventLoopProxy<()>) -> (Self, Arc<AtomicBool>) {
         let proxy = Mutex::new(proxy);
         Self::once(move || {
@@ -212,6 +258,7 @@ impl Waker {
     }
 
     /// One that calls `send` once until the app has looked.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn once(send: impl Fn() + Send + Sync + 'static) -> (Self, Arc<AtomicBool>) {
         let pending = Arc::new(AtomicBool::new(false));
         let sent = pending.clone();
@@ -576,12 +623,16 @@ fn missing(new: &str, old: &str) -> ! {
 }
 
 /// How often the menu looks for new gamepads while there are none.
+#[cfg(not(target_family = "wasm"))]
 const NO_GAMEPAD: Duration = Duration::from_millis(100);
 /// How often a save that changed is written, in frames.
+#[cfg(not(target_family = "wasm"))]
 const KEEP_EVERY: u64 = 120;
 /// How many frames are run for each one shown, when they go fast.
+#[cfg(not(target_family = "wasm"))]
 const FAST: u32 = 4;
 /// The status of a run that ended after the game stopped with an error.
+#[cfg(not(target_family = "wasm"))]
 const STOPPED: u8 = 3;
 
 /// How the names of discs can end.
@@ -622,6 +673,7 @@ pub struct Core {
     pub opens: Opens,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Opens {
     fn games(self) -> Games {
         match self {
@@ -633,6 +685,7 @@ impl Opens {
 }
 
 /// What a player holds that the game does not see.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, Default)]
 struct Hidden {
     buttons: u32,
@@ -641,6 +694,7 @@ struct Hidden {
 }
 
 /// Whose menu is over the game.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuBy {
     /// forge's own, `forge-menu`: standalone.
@@ -652,6 +706,7 @@ pub(crate) enum MenuBy {
     None,
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct App {
     options: Options,
     /// The game that runs, with its saves, slots, settings and controls.
@@ -717,6 +772,7 @@ pub(crate) struct App {
     played: Option<played::Played>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl App {
     /// What each player holds.
     fn input(&self) -> [Input; PLAYERS] {
@@ -1477,6 +1533,7 @@ impl App {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Control for App {
     fn session(&self) -> &Session {
         &self.session
@@ -1564,7 +1621,7 @@ impl Control for App {
 }
 
 /// What the app does next, after a turn of its loop.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub(crate) enum Turn {
     /// The game ends.
     End,
@@ -1574,7 +1631,7 @@ pub(crate) enum Turn {
     NoWindow,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 impl App {
     /// The console woke the app: it has a new picture.
     pub(crate) fn woke(&mut self) {
@@ -1675,7 +1732,7 @@ impl App {
 
 /// **Opens a game in a core** with the command line's arguments (the game first), for a front
 /// end's window ([`App::take_window`]).
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub(crate) fn open_for(
     core: Core,
     args: impl IntoIterator<Item = std::ffi::OsString>,
@@ -1690,7 +1747,7 @@ pub(crate) fn open_for(
     open(core, options, Devices::All, menu_by, Some(waker))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 impl ApplicationHandler for App {
     /// A console that runs by itself has a new picture.
     fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
@@ -1736,6 +1793,7 @@ impl ApplicationHandler for App {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl App {
     /// Runs what is due now, if there is a window, and says whether the app goes on. The next
     /// turn is due at `next`. Calls are answered first, whatever is due.
@@ -1782,12 +1840,14 @@ impl App {
 
 /// Opens the sound device, or says why there is none. A console that runs by itself is given
 /// where to push its sound.
+#[cfg(not(target_family = "wasm"))]
 fn open_audio(console: &mut dyn Console, settings: &Settings) -> Option<Audio> {
     let audio = open_device(console, settings)?;
     console.sound_feed(audio.feed());
     Some(audio)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn open_device(console: &dyn Console, settings: &Settings) -> Option<Audio> {
     if !crate::basics::sound_allowed() {
         return None;
@@ -1798,6 +1858,7 @@ fn open_device(console: &dyn Console, settings: &Settings) -> Option<Audio> {
 }
 
 /// Which devices a game has.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Devices {
     /// The sound device and the gamepads.
@@ -1809,6 +1870,7 @@ pub(crate) enum Devices {
 
 /// Turns the console on, with its files, settings and controls, and the devices. `waker` wakes
 /// the app's loop, if there is one, with whether it was sent and not yet seen.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn open(
     core: Core,
     options: Options,
@@ -1925,7 +1987,7 @@ pub(crate) fn open(
     Ok(app)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn start(core: Core, options: Options) -> Result<u8, String> {
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
     let waker = Waker::new(events.create_proxy());
@@ -1964,14 +2026,30 @@ fn start(core: Core, options: Options) -> Result<u8, String> {
 /// Does all that the program does. Its `main` only calls this.
 #[cfg(not(target_os = "android"))]
 pub fn main(emulator: &'static Emulator) -> ExitCode {
-    run(Core { emulator, opens: Opens::Files })
+    #[cfg(not(target_family = "wasm"))]
+    {
+        run(Core { emulator, opens: Opens::Files })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = emulator;
+        ExitCode::FAILURE
+    }
 }
 
 /// [`main`] for a console that has discs too. A game can also be a `.cue` file, with the files
 /// that it names beside it, a `.chd` file, or a `.zip` with one of them. `discs` turns the console on with one.
 #[cfg(not(target_os = "android"))]
 pub fn main_with_discs(emulator: &'static Emulator, discs: LoadDisc) -> ExitCode {
-    run(Core { emulator, opens: Opens::Discs(discs) })
+    #[cfg(not(target_family = "wasm"))]
+    {
+        run(Core { emulator, opens: Opens::Discs(discs) })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (emulator, discs);
+        ExitCode::FAILURE
+    }
 }
 
 /// [`main`] for a console whose games it opens itself, by their paths: those whose names end as
@@ -1979,23 +2057,31 @@ pub fn main_with_discs(emulator: &'static Emulator, discs: LoadDisc) -> ExitCode
 /// never called.
 #[cfg(not(target_os = "android"))]
 pub fn main_with_paths(emulator: &'static Emulator, open: LoadPath) -> ExitCode {
-    run(Core { emulator, opens: Opens::Paths(open) })
+    #[cfg(not(target_family = "wasm"))]
+    {
+        run(Core { emulator, opens: Opens::Paths(open) })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (emulator, open);
+        ExitCode::FAILURE
+    }
 }
 
 /// **Runs a core as its own program does**, with these arguments in place of the command line's
 /// (the game first): for a program with several cores in it, such as a front end, which starts
 /// itself again for each game.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub fn main_core(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
     run_with(core, args)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn run(core: Core) -> ExitCode {
     run_with(core, std::env::args_os().skip(1))
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn run_with(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
     let (emulator, opens) = (core.emulator, core.opens);
     // An app that did not say what it is has its emulator's name, and no icon.
@@ -2062,5 +2148,5 @@ fn run_with(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> E
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;

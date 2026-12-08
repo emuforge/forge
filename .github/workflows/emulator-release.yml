@@ -107,9 +107,41 @@ jobs:
           path: emulator/target/release-android/libretro/*
           if-no-files-found: ignore
           retention-days: 7
+  wasm:
+    name: WebAssembly / wasm32
+    needs: label
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Install wasm-opt (Binaryen)
+        env:
+          ID: ${{ needs.label.outputs.id }}
+        run: |
+          if [ -f "emulator/apps/$ID-wasm/Cargo.toml" ]; then
+            sudo apt-get -o Acquire::Retries=5 update -qq && sudo apt-get -o Acquire::Retries=5 install -y -qq binaryen
+          fi
+      - name: Build and verify the Wasm core
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+        run: forge/release/build-wasm.sh emulator "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-wasm
+          path: emulator/target/release-wasm/dist/*
+          if-no-files-found: ignore
+          retention-days: 7
   publish:
     name: Publish the pre-release
-    needs: [label, linux, android]
+    needs: [label, linux, android, wasm]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -149,8 +181,11 @@ jobs:
           cd dist
           ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz *-arm64-android.apk SHA256SUMS
           sha256sum --check --strict SHA256SUMS
-          # The Linux packages' sums, and the app's.
+          # The Linux packages' sums, the Android app's, and the Wasm core's when present.
           sha256sum -- *-arm64-android.apk >> SHA256SUMS
+          if [ -f "$ID-$LABEL-wasm32.zip" ]; then
+            sha256sum -- "$ID-$LABEL-wasm32.zip" >> SHA256SUMS
+          fi
           core="../libretro/${ID}_libretro_android.so"
           info="../libretro/${ID}_libretro.info"
           if [ -f "$core" ] || [ -f "$info" ]; then

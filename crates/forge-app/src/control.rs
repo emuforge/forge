@@ -497,13 +497,23 @@ pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value
             json!({ "how": reset_name(how) })
         }
         "screenshot" => {
-            let path = text("path").map_or_else(|| host.screenshot_file(), PathBuf::from);
-            let (size, rgba) = host.picture();
-            if size.0 == 0 || size.1 == 0 {
-                return Err(Error::failed("there is no picture yet"));
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let path = text("path").map_or_else(|| host.screenshot_file(), PathBuf::from);
+                let (size, rgba) = host.picture();
+                if size.0 == 0 || size.1 == 0 {
+                    return Err(Error::failed("there is no picture yet"));
+                }
+                crate::files::write_png(&path, size, &rgba).map_err(Error::failed)?;
+                json!({ "path": path.to_string_lossy() })
             }
-            crate::files::write_png(&path, size, &rgba).map_err(Error::failed)?;
-            json!({ "path": path.to_string_lossy() })
+            #[cfg(target_family = "wasm")]
+            {
+                return Err(Error::new(
+                    Code::NotSupported,
+                    "screenshots to files are not supported on WebAssembly",
+                ));
+            }
         }
         "memory" => Value::Array(
             (host.session().memory().iter())

@@ -367,6 +367,15 @@ impl Console for TestCore {
         Some(&self.battery)
     }
 
+    fn load_battery(&mut self, kept: &[u8]) -> bool {
+        let Ok(bytes) = <[u8; 4]>::try_from(kept) else {
+            return false;
+        };
+        self.ram.presses = u32::from_le_bytes(bytes);
+        self.battery = bytes.to_vec();
+        true
+    }
+
     fn memory(&self) -> &'static [Memory] {
         &MEMORY
     }
@@ -399,7 +408,10 @@ fn span(region: usize, at: u64, length: usize) -> Result<std::ops::Range<usize>,
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 forge_c::export!(CORE);
+#[cfg(target_family = "wasm")]
+forge_wasm::export!(CORE);
 
 #[cfg(test)]
 mod tests;

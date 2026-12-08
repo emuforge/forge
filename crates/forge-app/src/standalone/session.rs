@@ -11,8 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use forge_disc::Disc;
-use forge_menu::{SLOTS, Values};
+#[cfg(not(target_family = "wasm"))]
+use forge_menu::SLOTS;
+use forge_menu::Values;
 
+#[cfg(not(target_family = "wasm"))]
 use super::controls::Controls;
 use super::settings::{self, OWN, SHAPE, Settings};
 use super::start::{Asked, Now, Start};
@@ -21,6 +24,7 @@ use super::{
     Waker,
 };
 use crate::files::{self, Battery};
+#[cfg(not(target_family = "wasm"))]
 use crate::slots::Slots;
 
 /// What the console is turned on with.
@@ -266,6 +270,11 @@ pub struct Session {
     pub(crate) data_dir: PathBuf,
     /// The game's save, and the player's own for the ports.
     pub(crate) kept: Vec<Kept>,
+    /// Whether this session was opened from bytes in memory (no files on disk).
+    pub(crate) in_memory: bool,
+    /// FNV-1a hash of the last battery RAM snapshot seen by the host (for [`Session::battery_dirty`]).
+    battery_hash: Option<u64>,
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) slots: Slots,
     /// What is used now, and what the file has: the command line changes only the first.
     pub(crate) settings: Settings,
@@ -274,6 +283,7 @@ pub struct Session {
     pub(crate) files: bool,
     /// The console's own settings when it was turned on.
     pub(crate) turned_on_with: Vec<i32>,
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) controls: Controls,
     /// How the console keeps time.
     pub(crate) pace: Pace,
@@ -348,40 +358,48 @@ impl Session {
         }
         let kept = keep_saves(&mut *console, asked, save, Vec::new())?;
         let analog = console.analog();
-        let defaults = Controls::new(emulator.name, emulator.buttons, console.axes());
-        let controls = if files {
-            let at = data_dir.join("controls.txt");
-            if !at.exists()
-                && let Err(e) = files::replace(&at, defaults.write().as_bytes())
-            {
-                log::warn!(target: "app", "cannot write {}: {e}", at.display());
-            }
-            let text = std::fs::read_to_string(&at).unwrap_or_default();
-            defaults.read(&text).map_err(|e| format!("{}, {e}", at.display()))?
-        } else {
-            defaults
+        #[cfg(not(target_family = "wasm"))]
+        let controls = {
+            let defaults = Controls::new(emulator.name, emulator.buttons, console.axes());
+            let controls = if files {
+                let at = data_dir.join("controls.txt");
+                if !at.exists()
+                    && let Err(e) = files::replace(&at, defaults.write().as_bytes())
+                {
+                    log::warn!(target: "app", "cannot write {}: {e}", at.display());
+                }
+                let text = std::fs::read_to_string(&at).unwrap_or_default();
+                defaults.read(&text).map_err(|e| format!("{}, {e}", at.display()))?
+            } else {
+                defaults
+            };
+            controls.with_analog(analog)
         };
-        let controls = controls.with_analog(analog);
         let rumbles = console.rumbles();
         if rumbles {
             console.set_rumble(now.is_on(settings::rumble(emulator.settings)));
         }
         let stem = || path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let name = console.title().unwrap_or_else(stem);
+        let battery_hash = console.battery().map(fnv1a);
         let mut session = Self {
             emulator,
             game,
             path: path.to_owned(),
             name,
+            #[cfg(not(target_family = "wasm"))]
             slots: Slots::new(data_dir, emulator.name, &id),
             id,
             data_dir: data_dir.to_owned(),
             console,
             kept,
+            in_memory: false,
+            battery_hash,
             turned_on_with: now.own(emulator.settings).to_vec(),
             settings: now,
             saved,
             files,
+            #[cfg(not(target_family = "wasm"))]
             controls,
             pace,
             analog,
@@ -393,6 +411,111 @@ impl Session {
         session.plug([true, false, false, false], true);
         log::info!(target: "core", "running '{}' ({})", session.name, &session.id[..8]);
         Ok(session)
+    }
+
+    /// **Opens a game from bytes in memory,** without reading or writing any files on disk (for
+    /// WebAssembly and other sandboxed hosts). A `.zip` archive is unpacked automatically.
+    /// Battery saves stay in memory and are read/written through [`Session::battery`],
+    /// [`Session::load_battery`] and [`Session::battery_dirty`].
+    ///
+    /// # Errors
+    /// The game cannot be read or the console cannot be turned on, in words for the player.
+    pub fn open_bytes(
+        core: Core,
+        bytes: &[u8],
+        name: &str,
+        settings: &[(usize, i32)],
+    ) -> Result<Self, String> {
+        if matches!(core.opens, Opens::Paths(_) | Opens::Loaded(_)) {
+            return Err("this core opens games by path and cannot open from bytes in memory".into());
+        }
+        let emulator = core.emulator;
+        let rom = files::read_game_bytes(bytes, emulator.files)?;
+        let game = Game::File(rom);
+        let saved = Settings::read(emulator, "");
+        let mut now = saved.clone();
+        for &(setting, value) in settings {
+            if let Some(slot) = now.0.get_mut(setting) {
+                *slot = value;
+            }
+        }
+        let nowhere = PathBuf::new();
+        let start =
+            Start::new(now.own(emulator.settings), &nowhere, Some(Now::default()), Waker::none())
+                .with_settings(emulator.settings);
+        let mut console = game.turn_on(emulator, &start)?;
+        let pace = console.pace();
+        let id = files::game_id(&console.data());
+        let analog = console.analog();
+        #[cfg(not(target_family = "wasm"))]
+        let controls =
+            Controls::new(emulator.name, emulator.buttons, console.axes()).with_analog(analog);
+        let rumbles = console.rumbles();
+        if rumbles {
+            console.set_rumble(now.is_on(settings::rumble(emulator.settings)));
+        }
+        let title = console.title().unwrap_or_else(|| {
+            Path::new(name)
+                .file_stem()
+                .map_or_else(|| name.to_owned(), |s| s.to_string_lossy().into_owned())
+        });
+        let battery_hash = console.battery().map(fnv1a);
+        let mut session = Self {
+            emulator,
+            game,
+            path: PathBuf::from(name),
+            name: title,
+            #[cfg(not(target_family = "wasm"))]
+            slots: Slots::new(&nowhere, emulator.name, &id),
+            id,
+            data_dir: nowhere,
+            console,
+            kept: Vec::new(),
+            in_memory: true,
+            battery_hash,
+            turned_on_with: now.own(emulator.settings).to_vec(),
+            settings: now,
+            saved,
+            files: false,
+            #[cfg(not(target_family = "wasm"))]
+            controls,
+            pace,
+            analog,
+            rumbles,
+            waker: Waker::none(),
+            plugged: [false; PLAYERS],
+            stopped: None,
+        };
+        session.plug([true, false, false, false], true);
+        log::info!(target: "core", "running '{}' ({})", session.name, &session.id[..8]);
+        Ok(session)
+    }
+
+    /// The game's battery-backed save RAM right now, if the cartridge has one.
+    #[must_use]
+    pub fn battery(&self) -> Option<&[u8]> {
+        self.console.battery()
+    }
+
+    /// Loads battery-backed save RAM into the running console and resets the dirty flag.
+    pub fn load_battery(&mut self, data: &[u8]) -> bool {
+        let ok = self.console.load_battery(data);
+        if ok {
+            self.battery_hash = self.console.battery().map(fnv1a);
+        }
+        ok
+    }
+
+    /// Whether the battery-backed save RAM changed since the last check or load. Calling this
+    /// clears the dirty state to the current contents.
+    pub fn battery_dirty(&mut self) -> bool {
+        let Some(now) = self.console.battery() else {
+            return false;
+        };
+        let hash = fnv1a(now);
+        let changed = self.battery_hash != Some(hash);
+        self.battery_hash = Some(hash);
+        changed
     }
 
     /// What the emulator is.
@@ -543,6 +666,7 @@ impl Session {
     }
 
     /// The controls changed: they are kept, when the session keeps its files.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn keep_controls(&self) {
         if self.files {
             self.keep_file("controls.txt", &self.controls.write());
@@ -553,15 +677,32 @@ impl Session {
     /// keyboard.
     #[must_use]
     pub fn controls(&self) -> Vec<forge_menu::Control> {
-        self.controls.shown()
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.controls.shown()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.emulator
+                .buttons
+                .iter()
+                .map(|b| forge_menu::Control {
+                    name: b.name.to_owned(),
+                    is: [b.pad.to_owned(), String::new()],
+                })
+                .collect()
+        }
     }
 
     /// Puts every control back to its default.
     pub fn default_controls(&mut self) {
-        let emulator = self.emulator;
-        self.controls = Controls::new(emulator.name, emulator.buttons, self.console.axes())
-            .with_analog(self.analog);
-        self.keep_controls();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let emulator = self.emulator;
+            self.controls = Controls::new(emulator.name, emulator.buttons, self.console.axes())
+                .with_analog(self.analog);
+            self.keep_controls();
+        }
     }
 
     /// Whether a setting that the console cannot change while it runs has another value now.
@@ -610,18 +751,23 @@ impl Session {
         {
             console.load_battery(kept);
         }
-        let save = self.data_dir.join("saves").join(format!("{}.sav", self.id));
-        let before = std::mem::take(&mut self.kept);
-        self.kept = match keep_saves(&mut *console, asked, save, before) {
-            Ok(kept) => kept,
-            Err(e) => return Err(NotOn::Still(e)),
-        };
+        if !self.in_memory {
+            let save = self.data_dir.join("saves").join(format!("{}.sav", self.id));
+            let before = std::mem::take(&mut self.kept);
+            self.kept = match keep_saves(&mut *console, asked, save, before) {
+                Ok(kept) => kept,
+                Err(e) => return Err(NotOn::Still(e)),
+            };
+        }
         // The old console stops before the new one has the window and the sound.
         drop(std::mem::replace(&mut self.console, console));
         self.turned_on_with = own;
         self.pace = self.console.pace();
         self.analog = self.console.analog();
-        self.controls = self.controls.clone().with_analog(self.analog);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.controls = self.controls.clone().with_analog(self.analog);
+        }
         if let Some(title) = self.console.title() {
             self.name = title;
         }
@@ -640,6 +786,7 @@ impl Session {
     ///
     /// # Errors
     /// Why it was not saved, in words for the player. The slot is as it was then.
+    #[cfg(not(target_family = "wasm"))]
     pub fn save_slot(&mut self, slot: usize, picture: ((u32, u32), &[u8])) -> Result<(), String> {
         if slot >= SLOTS {
             return Err(format!("there is no slot {slot}"));
@@ -733,6 +880,7 @@ impl Session {
     ///
     /// # Errors
     /// Why it was not loaded, in words for the player. Nothing changed then.
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_slot(&mut self, slot: usize) -> Result<bool, String> {
         if slot >= SLOTS {
             return Err(format!("there is no slot {slot}"));
@@ -752,6 +900,7 @@ impl Session {
     ///
     /// # Errors
     /// Why it was not loaded.
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_named(&mut self, name: &str) -> Result<bool, String> {
         // A slot's state has its files beside it, and a file's has them in it.
         let files = self.slots.files().ok().filter(|_| name.parse::<usize>().is_ok());
@@ -763,12 +912,14 @@ impl Session {
     ///
     /// # Errors
     /// Why it was not loaded, in words for the player. Nothing changed then.
+    #[cfg(not(target_family = "wasm"))]
     pub fn load_file(&mut self, path: &Path) -> Result<bool, String> {
         let state = self.slots.load_path(path)?;
         self.go_on_from(&state, None)
     }
 
     /// The picture of a slot's state: its size, and four bytes for each dot.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn slot_picture(&self, slot: usize) -> Option<((u32, u32), Vec<u8>)> {
         self.slots.picture(slot)
@@ -777,16 +928,24 @@ impl Session {
     /// The ten slots, with when each was saved.
     #[must_use]
     pub fn slots(&self) -> Vec<SlotNow> {
-        (0..SLOTS)
-            .map(|slot| {
-                let state = self.slots.state_path(slot);
-                let saved = std::fs::metadata(&state).and_then(|m| m.modified()).ok();
-                SlotNow { slot, saved, picture: state.with_extension("bmp"), state }
-            })
-            .collect()
+        #[cfg(not(target_family = "wasm"))]
+        {
+            (0..SLOTS)
+                .map(|slot| {
+                    let state = self.slots.state_path(slot);
+                    let saved = std::fs::metadata(&state).and_then(|m| m.modified()).ok();
+                    SlotNow { slot, saved, picture: state.with_extension("bmp"), state }
+                })
+                .collect()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Vec::new()
+        }
     }
 
     /// The slots as the menu shows them.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn shown_slots(&self) -> [Option<forge_menu::Slot>; SLOTS] {
         self.slots.shown()
     }
@@ -794,7 +953,15 @@ impl Session {
     /// Whether a slot has a state.
     #[must_use]
     pub fn is_used(&self, slot: usize) -> bool {
-        self.slots.is_used(slot)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.slots.is_used(slot)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = slot;
+            false
+        }
     }
 
     /// Where the session's files are.
@@ -804,11 +971,15 @@ impl Session {
             let kept = self.kept.iter().find(|kept| kept.which == which)?;
             Some(kept.file.path().to_owned())
         };
+        #[cfg(not(target_family = "wasm"))]
+        let states = self.slots.folder().to_owned();
+        #[cfg(target_family = "wasm")]
+        let states = PathBuf::new();
         Paths {
             data: self.data_dir.clone(),
             save: file(Which::Battery),
             cards: (0..PLAYERS).filter_map(|port| file(Which::Card(port))).collect(),
-            states: self.slots.folder().to_owned(),
+            states,
             screenshots: self.data_dir.join("screenshots"),
             settings: self.files.then(|| self.data_dir.join("settings.txt")),
         }
@@ -849,6 +1020,7 @@ impl Session {
 
 /// Resamples a picture whose dots are not square (such as 640 by 240 on a 4:3 television) into square dots at `shape`
 /// (width / height) so saved slot thumbnails keep their displayed proportions. Already-square pictures are borrowed without copying.
+#[cfg(not(target_family = "wasm"))]
 fn shape_picture<'a>(
     size: (u32, u32),
     rgba: &'a [u8],
@@ -906,6 +1078,16 @@ fn shape_picture<'a>(
         }
     }
     ((new_w, new_h), Cow::Owned(out))
+}
+
+/// 64-bit FNV-1a checksum used to detect changes in battery-backed save RAM.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]

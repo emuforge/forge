@@ -13,6 +13,7 @@
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 
+#[cfg(not(target_family = "wasm"))]
 use crate::video::Video;
 
 /// One buffer of a GPU's memory that a core shares with the app, which imports it once. Its
@@ -82,6 +83,7 @@ pub(crate) enum Shown {
     /// Pixels of this size.
     Pixels((u32, u32)),
     /// A shared picture.
+    #[cfg(not(target_family = "wasm"))]
     Shared(SharedPicture),
 }
 
@@ -89,6 +91,7 @@ impl Shown {
     pub(crate) fn size(self) -> (u32, u32) {
         match self {
             Shown::Pixels(size) => size,
+            #[cfg(not(target_family = "wasm"))]
             Shown::Shared(picture) => picture.size,
         }
     }
@@ -97,6 +100,7 @@ impl Shown {
 /// Where a console puts the picture of the frame that it ran, in [`Console::present`]
 /// (crate::standalone::Console::present). It puts one there, or none for "the same as before".
 pub struct Screen<'a> {
+    #[cfg(not(target_family = "wasm"))]
     video: Option<&'a mut Video>,
     /// The pixels when there is no window.
     memory: &'a mut Vec<u8>,
@@ -106,6 +110,7 @@ pub struct Screen<'a> {
 }
 
 impl<'a> Screen<'a> {
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn new(
         video: Option<&'a mut Video>,
         memory: &'a mut Vec<u8>,
@@ -117,7 +122,14 @@ impl<'a> Screen<'a> {
     /// A screen without a window, which keeps the pixels in `memory`: for tests, and for whatever runs a console without one.
     /// [`Console::present`](crate::standalone::Console::present)'s default uses `scratch`.
     pub fn in_memory(memory: &'a mut Vec<u8>, scratch: &'a mut Vec<u8>) -> Self {
-        Self::new(None, memory, scratch)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::new(None, memory, scratch)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Self { memory, scratch, shown: None }
+        }
     }
 
     /// Memory for a picture of this size, with four bytes for each dot (red, green, blue and
@@ -127,20 +139,26 @@ impl<'a> Screen<'a> {
     pub fn pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
         self.shown = Some(Shown::Pixels((width, height)));
         let bytes = width as usize * height as usize * 4;
-        match &mut self.video {
-            Some(video) => video.map_pixels((width, height)),
-            None => {
-                self.memory.resize(bytes, 0);
-                &mut self.memory[..]
-            }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(video) = &mut self.video {
+            return video.map_pixels((width, height));
         }
+        self.memory.resize(bytes, 0);
+        &mut self.memory[..]
     }
 
     /// Which GPU the app draws with, if it can share buffers with a core on it: only in a
     /// window, and only where its OpenGL has `GL_EXT_memory_object_fd`, `GL_EXT_semaphore_fd`
     /// and texture buffers.
     pub fn sharing(&self) -> Option<Sharing> {
-        self.video.as_ref().and_then(|video| video.sharing())
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.video.as_ref().and_then(|video| video.sharing())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            None
+        }
     }
 
     /// Imports a new set of buffers, after the app has dropped all that it had (without
@@ -162,12 +180,15 @@ impl<'a> Screen<'a> {
     /// # Errors
     /// No buffer has its id, or it is too small for the picture.
     pub fn shared(&mut self, picture: SharedPicture) -> Result<(), String> {
-        let Some(video) = &mut self.video else {
-            return Err("there is no window to share buffers with".into());
-        };
-        video.show_shared(picture)?;
-        self.shown = Some(Shown::Shared(picture));
-        Ok(())
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(video) = &mut self.video {
+            video.show_shared(picture)?;
+            self.shown = Some(Shown::Shared(picture));
+            return Ok(());
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = picture;
+        Err("there is no window to share buffers with".into())
     }
 
     /// **The size of the pixels that the console put here,** if it put pixels: none is "the same
@@ -181,6 +202,7 @@ impl<'a> Screen<'a> {
 
     /// What was put there, after the console is done.
     pub(crate) fn finish(self) -> Option<Shown> {
+        #[cfg(not(target_family = "wasm"))]
         if let (Some(video), Some(Shown::Pixels(_))) = (self.video, self.shown) {
             video.upload_pixels();
         }

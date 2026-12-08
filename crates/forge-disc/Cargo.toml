@@ -16,6 +16,8 @@ all = { level = "deny", priority = -1 }
 
 [dependencies]
 chd = "0.4"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 crc32fast = "1.5"
 miniz_oxide = "0.9.1"
 zip = { version = "9.9", default-features = false, features = ["deflate"] }

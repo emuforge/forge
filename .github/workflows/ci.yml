@@ -22,6 +22,8 @@ jobs:
       - run: cargo test --workspace --locked
       # The API's OpenAPI document, which only the hub builds
       - run: cargo test -p forge-lab --features schema --locked api::tests
-      # The core interface from a program, in Rust and in C, with the test core.
+      # The core interface from a program, in Rust, in C and in WebAssembly, with the test core.
       - run: cargo run -p forge-testcore --example step --locked -- "$RUNNER_TEMP/rust-example"
       - run: tools/c-example.sh
+      - run: rustup target add wasm32-unknown-unknown
+      - run: tools/wasm-example.sh

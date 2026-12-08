@@ -1,0 +1,494 @@
+//! Flat WebAssembly ABI functions backed by [`forge_app::library::Library`].
+
+use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
+use std::slice;
+use std::sync::{Mutex, PoisonError};
+
+use forge_app::control::{Code, Error};
+use forge_app::library::Library;
+use forge_app::standalone::{Core, Input, PLAYERS, Pointer};
+use serde_json::{Map, Value, json};
+
+/// The version of the emuforge interface: major version in the upper 16 bits (`0.1`).
+pub const INTERFACE: u32 = 1;
+
+/// One running game exposed to a WebAssembly host.
+pub struct Session {
+    library: Library,
+    inputs: [Input; PLAYERS],
+    sound: Vec<i16>,
+    save_buf: Vec<u8>,
+    call_buf: Vec<u8>,
+    event_buf: Vec<u8>,
+}
+
+static HELLO: Mutex<Vec<(&'static str, &'static [u8])>> = Mutex::new(Vec::new());
+static LAST_ERROR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+fn set_error(error: &Error) {
+    let text = json!({ "code": error.code.name(), "text": error.text }).to_string();
+    *LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner) = text.into_bytes();
+}
+
+fn hello_bytes(core: fn() -> Core) -> &'static [u8] {
+    let core = core();
+    let mut all = HELLO.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, bytes)) = all.iter().find(|(name, _)| *name == core.emulator.name) {
+        return bytes;
+    }
+    let text = forge_app::control::hello(core.emulator).to_string();
+    let leaked: &'static [u8] = Box::leak(text.into_bytes().into_boxed_slice());
+    all.push((core.emulator.name, leaked));
+    leaked
+}
+
+/// Allocates `len` bytes aligned to 16 bytes in linear memory.
+pub fn alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let Ok(layout) = Layout::from_size_align(len, 16) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `len > 0` and alignment 16 is a valid power of two.
+    unsafe { rust_alloc(layout) }
+}
+
+/// Frees memory previously returned by [`alloc`].
+///
+/// # Safety
+/// `ptr` must have been returned by [`alloc`] with the exact same `len`.
+pub unsafe fn dealloc(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(len, 16) {
+        // SAFETY: caller guarantees `ptr` came from `alloc(len)`.
+        unsafe { rust_dealloc(ptr, layout) };
+    }
+}
+
+/// Sets the host's local wall-clock time on WebAssembly.
+pub fn set_time(seconds: u64) {
+    #[cfg(target_family = "wasm")]
+    forge_app::clock::set_local_time(seconds);
+    #[cfg(not(target_family = "wasm"))]
+    let _ = seconds;
+}
+
+/// Pointer to the core's UTF-8 `hello` JSON.
+pub fn hello_ptr(core: fn() -> Core) -> *const u8 {
+    hello_bytes(core).as_ptr()
+}
+
+/// Byte length of the core's UTF-8 `hello` JSON.
+pub fn hello_len(core: fn() -> Core) -> usize {
+    hello_bytes(core).len()
+}
+
+/// Pointer to the last error's UTF-8 JSON.
+pub fn last_error_ptr() -> *const u8 {
+    LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()
+}
+
+/// Byte length of the last error's UTF-8 JSON.
+pub fn last_error_len() -> usize {
+    LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner).len()
+}
+
+/// Reads a byte slice from raw host pointers (empty when `len == 0` or `ptr` is null).
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` valid readable bytes.
+unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: caller guarantees `ptr..ptr+len` is valid for reads.
+    unsafe { slice::from_raw_parts(ptr, len) }
+}
+
+/// Dereferences a mutable session pointer if non-null.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+unsafe fn session_mut<'a>(session: *mut Session) -> Option<&'a mut Session> {
+    // SAFETY: caller guarantees `session` is live and exclusively accessed.
+    unsafe { session.as_mut() }
+}
+
+/// Opens a game from bytes in memory.
+///
+/// # Safety
+/// Every `(ptr, len)` pair with `len > 0` must point to valid readable bytes.
+pub unsafe fn open(
+    core: fn() -> Core,
+    rom_ptr: *const u8,
+    rom_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    settings_ptr: *const u8,
+    settings_len: usize,
+) -> *mut Session {
+    // SAFETY: caller guarantees valid readable slices for all non-empty buffers.
+    let rom = unsafe { bytes(rom_ptr, rom_len) };
+    // SAFETY: caller guarantees valid readable slices for all non-empty buffers.
+    let name_raw = unsafe { bytes(name_ptr, name_len) };
+    // SAFETY: caller guarantees valid readable slices for all non-empty buffers.
+    let settings_raw = unsafe { bytes(settings_ptr, settings_len) };
+
+    let name = std::str::from_utf8(name_raw).unwrap_or("game");
+    let settings = if settings_raw.is_empty() {
+        Map::new()
+    } else {
+        match std::str::from_utf8(settings_raw)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            Some(Value::Object(map)) => map,
+            _ => {
+                set_error(&Error::new(Code::BadRequest, "settings must be a UTF-8 JSON object"));
+                return std::ptr::null_mut();
+            }
+        }
+    };
+
+    match Library::open_bytes(core(), rom, name, &settings) {
+        Ok(library) => {
+            LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            Box::into_raw(Box::new(Session {
+                library,
+                inputs: [Input::default(); PLAYERS],
+                sound: Vec::new(),
+                save_buf: Vec::new(),
+                call_buf: Vec::new(),
+                event_buf: Vec::new(),
+            }))
+        }
+        Err(err) => {
+            set_error(&err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Closes a session and frees its memory.
+///
+/// # Safety
+/// `session` must be null or a pointer returned by [`open`] and not previously closed.
+pub unsafe fn close(session: *mut Session) {
+    if !session.is_null() {
+        // SAFETY: caller transfers ownership of the boxed session back to Rust.
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+
+/// Sets one player's buttons and axes.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn set_input(
+    session: *mut Session,
+    player: u32,
+    buttons: u32,
+    ax0: i32,
+    ax1: i32,
+    ax2: i32,
+    ax3: i32,
+) {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return;
+    };
+    let Ok(slot) = usize::try_from(player) else {
+        return;
+    };
+    let Some(input) = s.inputs.get_mut(slot) else {
+        return;
+    };
+    let clamp = |v: i32| v.clamp(-i32::from(i16::MAX), i32::from(i16::MAX)) as i16;
+    input.buttons = buttons;
+    input.axes = [clamp(ax0), clamp(ax1), clamp(ax2), clamp(ax3)];
+}
+
+/// Sets pointer coordinates (light gun / mouse / paddle) for subsequent frames.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn set_pointer(
+    session: *mut Session,
+    valid: u32,
+    x: i32,
+    y: i32,
+    left: u32,
+    right: u32,
+) {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return;
+    };
+    let pointer = Pointer { dot: (valid != 0).then_some((x, y)), buttons: [left != 0, right != 0] };
+    s.library.set_pointer(pointer);
+}
+
+/// Sets which players are plugged in.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn plug(session: *mut Session, players: u32) {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return;
+    };
+    let plugged = std::array::from_fn(|n| players & (1u32 << n) != 0);
+    s.library.plug(plugged);
+}
+
+/// Runs one frame and caches the frame's audio buffer.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn step(session: *mut Session) -> i32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return -1;
+    };
+    let inputs = s.inputs;
+    match s.library.step(&inputs) {
+        Ok(()) => {
+            s.sound.clear();
+            s.sound.extend_from_slice(s.library.sound());
+            0
+        }
+        Err(why) => {
+            set_error(&Error::new(Code::Stopped, why));
+            -1
+        }
+    }
+}
+
+/// Pointer to the latest RGBA8888 picture bytes.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn picture_ptr(session: *mut Session) -> *const u8 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(std::ptr::null(), |s| s.library.picture().1.as_ptr())
+}
+
+/// Latest picture width in pixels.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn picture_width(session: *mut Session) -> u32 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(0, |s| s.library.picture().0.0)
+}
+
+/// Latest picture height in pixels.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn picture_height(session: *mut Session) -> u32 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(0, |s| s.library.picture().0.1)
+}
+
+/// Display aspect ratio (`width / height`).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn aspect(session: *mut Session) -> f64 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(4.0 / 3.0, |s| s.library.aspect())
+}
+
+/// Exact console frame rate.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn frame_rate(session: *mut Session) -> f64 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(0.0, |s| s.library.frame_rate())
+}
+
+/// Pointer to the latest interleaved stereo `i16` samples.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn sound_ptr(session: *mut Session) -> *const i16 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(std::ptr::null(), |s| s.sound.as_ptr())
+}
+
+/// Number of stereo sample pairs from the latest frame.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn sound_frames(session: *mut Session) -> usize {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(0, |s| s.sound.len() / 2)
+}
+
+/// Sound sample rate in stereo frames per second.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn sound_rate(session: *mut Session) -> f64 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(0.0, |s| s.library.sound_rate())
+}
+
+/// Captures a savestate and returns its byte length (`0` on error).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn save(session: *mut Session) -> usize {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return 0;
+    };
+    match s.library.save() {
+        Ok(bytes) => {
+            s.save_buf = bytes;
+            s.save_buf.len()
+        }
+        Err(why) => {
+            set_error(&Error::new(Code::Failed, why));
+            0
+        }
+    }
+}
+
+/// Pointer to the bytes captured by [`save`].
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn save_ptr(session: *mut Session) -> *const u8 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(std::ptr::null(), |s| s.save_buf.as_ptr())
+}
+
+/// Loads a savestate. Returns `0` on success, `-1` on error.
+///
+/// # Safety
+/// `session` must be live and `(ptr, len)` must point to valid readable bytes.
+pub unsafe fn load(session: *mut Session, ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return -1;
+    };
+    // SAFETY: caller guarantees `(ptr, len)` is readable.
+    let state = unsafe { bytes(ptr, len) };
+    match s.library.load(state) {
+        Ok(()) => 0,
+        Err(why) => {
+            set_error(&Error::new(Code::Failed, why));
+            -1
+        }
+    }
+}
+
+/// Pointer to battery-backed save RAM, or null when none.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn save_data_ptr(session: *mut Session) -> *const u8 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }
+        .and_then(|s| s.library.save_data())
+        .map_or(std::ptr::null(), <[u8]>::as_ptr)
+}
+
+/// Byte length of battery-backed save RAM (`0` when none).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn save_data_len(session: *mut Session) -> usize {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.and_then(|s| s.library.save_data()).map_or(0, <[u8]>::len)
+}
+
+/// Loads battery-backed save RAM. Returns `0` on success, `-1` on failure.
+///
+/// # Safety
+/// `session` must be live and `(ptr, len)` must point to valid readable bytes.
+pub unsafe fn load_save_data(session: *mut Session, ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return -1;
+    };
+    // SAFETY: caller guarantees `(ptr, len)` is readable.
+    let data = unsafe { bytes(ptr, len) };
+    if s.library.load_save_data(data) { 0 } else { -1 }
+}
+
+/// Returns `1` if battery-backed save RAM changed since the last check or load, else `0`.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn save_data_dirty(session: *mut Session) -> u32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return 0;
+    };
+    u32::from(s.library.save_data_dirty())
+}
+
+/// Executes a JSON control call and returns the byte length of the JSON response.
+///
+/// # Safety
+/// `session` must be live and `(ptr, len)` must point to valid readable bytes.
+pub unsafe fn call(session: *mut Session, ptr: *const u8, len: usize) -> usize {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return 0;
+    };
+    // SAFETY: caller guarantees `(ptr, len)` is readable.
+    let raw = unsafe { bytes(ptr, len) };
+    let answer = match std::str::from_utf8(raw) {
+        Ok(text) => s.library.call(text),
+        Err(_) => json!({ "error": { "code": "bad_request", "text": "not UTF-8" } }).to_string(),
+    };
+    s.call_buf = answer.into_bytes();
+    s.call_buf.len()
+}
+
+/// Pointer to the most recent JSON response from [`call`].
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn call_ptr(session: *mut Session) -> *const u8 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(std::ptr::null(), |s| s.call_buf.as_ptr())
+}
+
+/// Pops the next queued JSON event and returns its byte length (`0` when empty).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn next_event(session: *mut Session) -> usize {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return 0;
+    };
+    match s.library.next_event() {
+        Some(event) => {
+            s.event_buf = event.into_bytes();
+            s.event_buf.len()
+        }
+        None => {
+            s.event_buf.clear();
+            0
+        }
+    }
+}
+
+/// Pointer to the most recent JSON event from [`next_event`].
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn event_ptr(session: *mut Session) -> *const u8 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }.map_or(std::ptr::null(), |s| s.event_buf.as_ptr())
+}

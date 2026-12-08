@@ -13,6 +13,7 @@
 mod chd;
 mod cue;
 pub mod opened;
+#[cfg(not(target_family = "wasm"))]
 mod zip;
 
 #[cfg(test)]
@@ -155,7 +156,15 @@ impl Disc {
                 Ok(Box::new(file) as Box<dyn Source>)
             })
         } else if extension == "zip" {
-            zip::read(path, whole)
+            #[cfg(not(target_family = "wasm"))]
+            {
+                zip::read(path, whole)
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = whole;
+                Err("zip discs are not supported on WebAssembly".into())
+            }
         } else {
             Err("it is not a .cue, a .chd or a .zip".into())
         };
@@ -165,7 +174,16 @@ impl Disc {
     /// Whether this is a zip with a disc. It only looks at the names in it.
     #[must_use]
     pub fn is_in_zip(path: &Path) -> bool {
-        path.extension().is_some_and(|end| end.eq_ignore_ascii_case("zip")) && zip::has_disc(path)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            path.extension().is_some_and(|end| end.eq_ignore_ascii_case("zip"))
+                && zip::has_disc(path)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = path;
+            false
+        }
     }
 
     /// Reads a cue sheet. `open` is given the name of each of its files, which never has a folder

@@ -7,6 +7,7 @@
 //! in the player's own folders (`~/.local/share/applications` and `icons`), and the emulators'
 //! `--install-desktop` calls it. A package that installs its own entry needs none.
 
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -35,11 +36,13 @@ pub fn app() -> Option<App> {
 }
 
 /// The icon as RGBA pixels, with its size.
+#[cfg(not(target_family = "wasm"))]
 pub fn icon_rgba() -> Option<(Vec<u8>, (u32, u32))> {
     decode_png(app()?.icon?)
 }
 
 /// A PNG's pixels, as RGBA, and its size.
+#[cfg(not(target_family = "wasm"))]
 pub fn decode_png(png: &[u8]) -> Option<(Vec<u8>, (u32, u32))> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -66,6 +69,7 @@ pub fn decode_png(png: &[u8]) -> Option<(Vec<u8>, (u32, u32))> {
 ///
 /// # Errors
 /// The app said no entry or icon, there is no home folder, or a file cannot be written.
+#[cfg(not(target_family = "wasm"))]
 pub fn install() -> Result<Vec<PathBuf>, String> {
     let app = app().ok_or("the app did not say what it is")?;
     let (Some(icon), Some(entry)) = (app.icon, app.entry) else {
@@ -92,6 +96,7 @@ pub fn install() -> Result<Vec<PathBuf>, String> {
     Ok(files.into_iter().map(|(path, _)| path).collect())
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -100,6 +105,7 @@ fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// A desktop entry that starts `program`, and that the desktop matches to the app's windows.
+#[cfg(not(target_family = "wasm"))]
 fn entry_for(entry: &str, id: &str, program: &Path) -> String {
     let quoted = format!("\"{}\"", program.display().to_string().replace('"', "\\\""));
     let mut lines: Vec<String> = Vec::new();
@@ -116,7 +122,7 @@ fn entry_for(entry: &str, id: &str, program: &Path) -> String {
     lines.join("\n") + "\n"
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
 

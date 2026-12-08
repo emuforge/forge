@@ -24,7 +24,12 @@ all = { level = "deny", priority = -1 }
 
 [dependencies]
 forge-app = { path = "../forge-app" }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 forge-c = { path = "../forge-c" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+forge-wasm = { path = "../forge-wasm" }
 
 [dev-dependencies]
 serde_json = "1"

@@ -96,6 +96,42 @@ impl Library {
         Ok(library)
     }
 
+    /// **Opens a game from bytes in memory,** without reading or writing any files on disk (for
+    /// WebAssembly and other sandboxed hosts). The first picture is there at once.
+    ///
+    /// # Errors
+    /// The game cannot be opened, or the core runs by itself (`not_supported`).
+    pub fn open_bytes(
+        core: Core,
+        game: &[u8],
+        name: &str,
+        settings: &Map<String, Value>,
+    ) -> Result<Self, Error> {
+        let given = settings_by_name(core, settings)?;
+        let failed = |why: String| Error::new(Code::Failed, why);
+        let session = Session::open_bytes(core, game, name, &given).map_err(failed)?;
+        if session.pace() == Pace::Own {
+            return Err(Error::new(
+                Code::NotSupported,
+                "this core runs by itself, and a library is only for one that is stepped",
+            ));
+        }
+        let mut library = Self {
+            session,
+            memory: Vec::new(),
+            scratch: Vec::new(),
+            size: (0, 0),
+            events: VecDeque::new(),
+            paused: false,
+            frames: 0,
+            ended: false,
+        };
+        library.present().map_err(failed)?;
+        let (title, id) = (library.session.title().to_owned(), library.session.id().to_owned());
+        library.event(Event::GameStarted { title, id });
+        Ok(library)
+    }
+
     /// The game.
     #[must_use]
     pub fn session(&self) -> &Session {
@@ -171,6 +207,30 @@ impl Library {
         self.session.console().frame_rate()
     }
 
+    /// The picture's display aspect ratio (width / height), following the console's own shape or
+    /// 4:3 for television consoles.
+    pub fn aspect(&mut self) -> f64 {
+        let square = self.session.console().square();
+        self.session.emulator().first_shape(square)
+    }
+
+    /// The game's battery-backed save RAM right now, if the cartridge has one.
+    #[must_use]
+    pub fn save_data(&self) -> Option<&[u8]> {
+        self.session.battery()
+    }
+
+    /// Loads battery-backed save RAM into the running console and clears the dirty flag.
+    pub fn load_save_data(&mut self, data: &[u8]) -> bool {
+        self.session.load_battery(data)
+    }
+
+    /// Whether the battery-backed save RAM changed since the last check or load. Calling this
+    /// clears the dirty state to the current contents.
+    pub fn save_data_dirty(&mut self) -> bool {
+        self.session.battery_dirty()
+    }
+
     /// **The whole state, as bytes,** to go back to with [`Library::load`]: for rewind,
     /// run-ahead, a search or a test.
     ///
@@ -194,6 +254,11 @@ impl Library {
     /// Tells the core which players are plugged in. The first one always is.
     pub fn plug(&mut self, plugged: [bool; PLAYERS]) {
         self.session.plug(plugged, false);
+    }
+
+    /// Sets mouse / light-gun / paddle pointer coordinates and buttons for subsequent frames.
+    pub fn set_pointer(&mut self, pointer: crate::standalone::Pointer) {
+        self.session.console().set_pointer(pointer);
     }
 
     /// **A control message** ([`crate::control`]): one call as JSON, and its answer as JSON.
@@ -261,27 +326,43 @@ impl Control for Library {
     }
 
     fn save_state(&mut self, to: &Target) -> Result<(), String> {
-        match to {
-            Target::Slot(slot) => {
-                let picture = (self.size, &self.memory[..]);
-                let (size, rgba) = (picture.0, picture.1.to_vec());
-                self.session.save_slot(*slot, (size, &rgba))?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            match to {
+                Target::Slot(slot) => {
+                    let picture = (self.size, &self.memory[..]);
+                    let (size, rgba) = (picture.0, picture.1.to_vec());
+                    self.session.save_slot(*slot, (size, &rgba))?;
+                }
+                Target::Path(path) => self.session.save_file(path)?,
             }
-            Target::Path(path) => self.session.save_file(path)?,
+            self.event(Event::StateSaved(to.clone()));
+            Ok(())
         }
-        self.event(Event::StateSaved(to.clone()));
-        Ok(())
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = to;
+            Err("file savestate slots are not supported on WebAssembly; use emuforge_save".into())
+        }
     }
 
     fn load_state(&mut self, from: &Target) -> Result<bool, String> {
-        let differs = match from {
-            Target::Slot(slot) => self.session.load_slot(*slot)?,
-            Target::Path(path) => self.session.load_file(path)?,
-        };
-        self.session.stopped = None;
-        self.present()?;
-        self.event(Event::StateLoaded(from.clone()));
-        Ok(differs)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let differs = match from {
+                Target::Slot(slot) => self.session.load_slot(*slot)?,
+                Target::Path(path) => self.session.load_file(path)?,
+            };
+            self.session.stopped = None;
+            self.present()?;
+            self.event(Event::StateLoaded(from.clone()));
+            Ok(differs)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = from;
+            Err("file savestate slots are not supported on WebAssembly; use emuforge_load".into())
+        }
     }
 
     fn reset(&mut self, hard: bool) -> Result<ResetHow, String> {

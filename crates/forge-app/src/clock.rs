@@ -1,6 +1,20 @@
 //! What time it is for the player, for cartridges and consoles with a clock.
 
+#[cfg(not(target_family = "wasm"))]
 use jiff::{Zoned, civil::DateTime, tz::Offset};
+#[cfg(target_family = "wasm")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Default wall-clock time on WebAssembly when the host has not set one: 2000-01-01 00:00:00.
+#[cfg(target_family = "wasm")]
+static WASM_LOCAL_TIME: AtomicU64 = AtomicU64::new(946_684_800);
+
+/// Sets the local clock time (seconds since 1970-01-01 00:00:00, without a time zone) on
+/// WebAssembly, where there is no host clock API in `std`.
+#[cfg(target_family = "wasm")]
+pub fn set_local_time(seconds: u64) {
+    WASM_LOCAL_TIME.store(seconds, Ordering::Relaxed);
+}
 
 /// Whole seconds from 1970-01-01 00:00:00 to what the player's clock shows, **without a time zone.**
 /// It is what a console's clock would be set to. It jumps when summer time begins and ends, and is
@@ -9,16 +23,24 @@ use jiff::{Zoned, civil::DateTime, tz::Offset};
 /// Only an app reads it. A core gets it as a setting, so that its runs can be repeated.
 #[must_use]
 pub fn local_time() -> u64 {
-    seconds(Zoned::now().datetime())
+    #[cfg(not(target_family = "wasm"))]
+    {
+        seconds(Zoned::now().datetime())
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        WASM_LOCAL_TIME.load(Ordering::Relaxed)
+    }
 }
 
 /// As if the clock were in UTC.
+#[cfg(not(target_family = "wasm"))]
 fn seconds(shown: DateTime) -> u64 {
     let time = Offset::UTC.to_timestamp(shown).map_or(0, |time| time.as_second());
     time.try_into().unwrap_or(0)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use jiff::civil::date;
     use jiff::tz::{Offset, TimeZone};

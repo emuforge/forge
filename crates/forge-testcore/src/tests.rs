@@ -164,3 +164,31 @@ fn the_c_api_opens_steps_saves_loads_and_answers_calls() {
         emuforge_free(error);
     }
 }
+
+#[test]
+fn library_open_bytes_runs_without_files_and_tracks_save_data() {
+    use forge_app::library::Library;
+    use forge_app::standalone::{Input, PLAYERS};
+    use serde_json::Map;
+
+    let mut lib = Library::open_bytes(CORE, &[1, 2, 3, 4], "memory.test", &Map::new()).unwrap();
+    assert!(!lib.save_data_dirty());
+    assert!(lib.aspect() > 1.0);
+
+    let mut input = [Input::default(); PLAYERS];
+    input[0].buttons = 1 << 7; // Start increments the battery save counter.
+    lib.step(&input).unwrap();
+    assert!(lib.save_data_dirty());
+    assert!(!lib.save_data_dirty());
+    assert_eq!(lib.save_data(), Some(&1u32.to_le_bytes()[..]));
+
+    let loaded = 9u32.to_le_bytes();
+    assert!(lib.load_save_data(&loaded));
+    assert!(!lib.save_data_dirty());
+    assert_eq!(lib.save_data(), Some(&loaded[..]));
+
+    // Power-cycle reset preserves in-memory battery save without touching disk.
+    let reset = lib.call(r#"{"call":"reset","hard":true}"#);
+    assert!(reset.contains("\"power\""), "{reset}");
+    assert_eq!(lib.save_data(), Some(&loaded[..]));
+}

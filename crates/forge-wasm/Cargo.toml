@@ -1,0 +1,22 @@
+[package]
+name = "forge-wasm"
+description = "emuforge's core interface for WebAssembly: one macro gives a stepped core a zero-import Wasm module with settings, controls, savestates, saves and memory."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+forge-app = { path = "../forge-app" }
+log = "0.4.29"
+serde_json = "1"

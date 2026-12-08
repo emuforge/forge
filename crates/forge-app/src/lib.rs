@@ -5,20 +5,29 @@
 //! console gives [`standalone`] a description of itself and its core, and writes no app.
 #![deny(unsafe_code)]
 
+#[cfg(not(target_family = "wasm"))]
 pub mod audio;
+#[cfg(not(target_family = "wasm"))]
 pub mod awake;
+#[cfg(not(target_family = "wasm"))]
 pub mod basics;
 pub mod clock;
 pub mod control;
 pub mod desktop;
 pub mod files;
 pub mod library;
+#[cfg(not(target_family = "wasm"))]
 pub mod libretro;
+#[cfg(not(target_family = "wasm"))]
 pub mod logger;
+#[cfg(not(target_family = "wasm"))]
 pub mod overlay;
 pub mod screen;
+#[cfg(not(target_family = "wasm"))]
 pub mod shell;
+#[cfg(not(target_family = "wasm"))]
 pub mod slots;
 pub mod standalone;
 pub use standalone::session;
+#[cfg(not(target_family = "wasm"))]
 pub mod video;

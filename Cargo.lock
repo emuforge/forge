@@ -819,6 +819,7 @@ version = "0.1.0"
 dependencies = [
  "forge-app",
  "forge-c",
+ "forge-wasm",
  "serde_json",
 ]
 
@@ -835,6 +836,15 @@ version = "0.1.0"
 dependencies = [
  "forge-planar",
  "forge-state",
+]
+
+[[package]]
+name = "forge-wasm"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "log",
+ "serde_json",
 ]
 
 [[package]]

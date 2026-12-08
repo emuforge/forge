@@ -19,20 +19,65 @@ pub fn read_game(path: &Path, kinds: &[&str]) -> Result<Vec<u8>, String> {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
         return read(&mut file).map_err(|e| wrong(&e));
     }
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| wrong(&e))?;
-    let kind_of = |name: &str| {
-        let end = name.rsplit_once('.').map_or("", |(_, end)| end);
-        kinds.iter().position(|kind| kind.eq_ignore_ascii_case(end))
-    };
-    let name = zip
-        .file_names()
-        .filter_map(Result::ok)
-        .filter(|name| kind_of(name).is_some())
-        .min_by_key(|name| kind_of(name))
-        .ok_or_else(|| wrong(&format!("there is no .{} file in it", kinds.join(" or ."))))?
-        .into_owned();
-    let mut game = zip.by_name(&name).map_err(|e| wrong(&e))?;
-    read(&mut game).map_err(|e| wrong(&e))
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| wrong(&e))?;
+        let kind_of = |name: &str| {
+            let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+            kinds.iter().position(|kind| kind.eq_ignore_ascii_case(end))
+        };
+        let name = zip
+            .file_names()
+            .filter_map(Result::ok)
+            .filter(|name| kind_of(name).is_some())
+            .min_by_key(|name| kind_of(name))
+            .ok_or_else(|| wrong(&format!("there is no .{} file in it", kinds.join(" or ."))))?
+            .into_owned();
+        let mut game = zip.by_name(&name).map_err(|e| wrong(&e))?;
+        read(&mut game).map_err(|e| wrong(&e))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = kinds;
+        Err(wrong(&"zip files are unpacked by the host on WebAssembly"))
+    }
+}
+
+/// Reads a game from bytes in memory. On native hosts a `.zip` archive is unpacked automatically;
+/// on WebAssembly the host unpacks `.zip` archives before passing the ROM bytes.
+///
+/// # Errors
+/// `data` is too large, or is a `.zip` that cannot be unpacked.
+pub fn read_game_bytes(data: &[u8], kinds: &[&str]) -> Result<Vec<u8>, String> {
+    if data.len() as u64 > LARGEST {
+        return Err("it is too large for a game".into());
+    }
+    if data.starts_with(b"PK\x03\x04") {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let wrong = |e: &dyn std::fmt::Display| format!("cannot read zip: {e}");
+            let mut zip = zip::ZipArchive::new(io::Cursor::new(data)).map_err(|e| wrong(&e))?;
+            let kind_of = |name: &str| {
+                let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+                kinds.iter().position(|kind| kind.eq_ignore_ascii_case(end))
+            };
+            let name = zip
+                .file_names()
+                .filter_map(Result::ok)
+                .filter(|name| kind_of(name).is_some())
+                .min_by_key(|name| kind_of(name))
+                .ok_or_else(|| wrong(&format!("there is no .{} file in it", kinds.join(" or ."))))?
+                .into_owned();
+            let mut game = zip.by_name(&name).map_err(|e| wrong(&e))?;
+            return read(&mut game).map_err(|e| wrong(&e));
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = kinds;
+            return Err("zip archives must be unpacked by the host before opening".into());
+        }
+    }
+    Ok(data.to_vec())
 }
 
 fn read(from: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -158,6 +203,7 @@ const BACKUPS: usize = 10;
 
 /// Writes a JPEG file, with a number in its name that is not taken. The picture has three bytes
 /// for each dot.
+#[cfg(not(target_family = "wasm"))]
 pub fn screenshot(
     folder: &Path,
     name: &str,
@@ -190,6 +236,7 @@ pub fn screenshot(
 ///
 /// # Errors
 /// It cannot be written, in words for whoever asked.
+#[cfg(not(target_family = "wasm"))]
 pub fn write_png(path: &Path, (width, height): (u32, u32), rgba: &[u8]) -> Result<(), String> {
     if rgba.len() != width as usize * height as usize * 4 {
         return Err(format!("a picture of {width} by {height} has {} bytes", rgba.len()));
@@ -312,6 +359,7 @@ mod tests {
         assert_eq!(game_id(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_screenshot_is_a_jpeg_and_never_replaces_another() {
         let folder = folder("shot");

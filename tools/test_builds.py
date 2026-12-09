@@ -13,12 +13,17 @@ import builds
 
 # Eight bytes for each part of three frames. In `changed` builds, the sound of frame 1 is another.
 PROGRAM = """#!{python}
-import sys
+import json, sys
 command, game, *args = sys.argv[1:]
 if game.endswith("refused.nes") and {refuses}:
     sys.exit(3)
 if command == "reload":
     sys.exit({broken})
+if command == "run":
+    us = {us}
+    ram = "0000000000000002" if {changed} else "0000000000000001"
+    print(json.dumps({{"frames": 3, "us": us, "ram": ram}}))
+    sys.exit(0)
 if command in ("verify", "core"):
     size = 4 if command == "verify" else 1
     frames = [[bytes([frame + part]) * 8 for part in range(size)] for frame in range(3)]
@@ -40,9 +45,11 @@ class Builds(unittest.TestCase):
         # Never opened: it is no game.
         (self.folder / "games" / "[BIOS] Console (World).nes").touch()
 
-    def build(self, name, changed=False, refuses=True, broken=0):
+    def build(self, name, changed=False, refuses=True, broken=0, us=100.0):
         path = self.folder / name
-        text = PROGRAM.format(python=sys.executable, changed=changed, refuses=refuses, broken=broken)
+        text = PROGRAM.format(
+            python=sys.executable, changed=changed, refuses=refuses, broken=broken, us=us
+        )
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
         return str(path)
@@ -96,6 +103,40 @@ class Builds(unittest.TestCase):
         self.cases.write_text("[]", encoding="utf-8")
         out, build = self.folder / "out.jsonl", self.build("old")
         self.assertEqual(self.run_it("compare", build, build, self.cases, "--out", out), 1)
+        self.assertEqual(self.run_it("sweep", build, build, self.cases, "--out", out), 1)
+
+    def test_cases_accepts_multiple_folders(self):
+        more = self.folder / "more"
+        more.mkdir()
+        (more / "c.nes").touch()
+        args = ["cases", self.cases, "--games", self.folder / "games", more, "--end", ".nes"]
+        self.assertEqual(self.run_it(*args), 0)
+        cases = json.loads(self.cases.read_text(encoding="utf-8"))
+        self.assertEqual([case["name"] for case in cases], ["a", "b", "refused", "c"])
+
+    def test_sweep_records_ratios_and_catches_ram_differences(self):
+        self.run_it("cases", self.cases, "--games", self.folder / "games", "--end", ".nes")
+        out = self.folder / "sweep.jsonl"
+        old = self.build("old", us=100.0)
+        new = self.build("new", us=80.0)
+        status = self.run_it("sweep", old, new, self.cases, "--out", out, "--jobs", 2, "--top", 2)
+        rows = {row["name"]: row for row in map(json.loads, out.read_text(encoding="utf-8").splitlines())}
+        self.assertEqual(status, 0)
+        self.assertEqual(rows["refused"]["result"], "refused")
+        self.assertEqual(rows["a"]["result"], "same")
+        self.assertAlmostEqual(rows["a"]["ratio"], 0.8)
+
+        bad = self.build("bad", changed=True, us=90.0)
+        status = self.run_it("sweep", old, bad, self.cases, "--out", out, "--jobs", 2)
+        rows = {row["name"]: row for row in map(json.loads, out.read_text(encoding="utf-8").splitlines())}
+        self.assertEqual(status, 1)
+        self.assertEqual(rows["a"]["result"], "differs")
+
+        added = self.build("added", refuses=False, us=100.0)
+        status = self.run_it("sweep", old, added, self.cases, "--out", out, "--jobs", 2)
+        rows = {row["name"]: row for row in map(json.loads, out.read_text(encoding="utf-8").splitlines())}
+        self.assertEqual(status, 0)
+        self.assertEqual(rows["refused"]["result"], "new")
 
 
 if __name__ == "__main__":

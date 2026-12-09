@@ -2,10 +2,11 @@
 """Compares two builds of an emulator's core frame by frame, or times them, for a change that must
 not change what games do. It knows no console: each build is the emulator's own developer program.
 
-    tools/builds.py cases OUT.json --games FOLDER --end .zip [--every N] [-- ARGS...]
+    tools/builds.py cases OUT.json --games FOLDER [FOLDER...] --end .zip [--every N] [-- ARGS...]
     tools/builds.py compare OLD NEW CASES --out RESULTS.jsonl [--jobs N] [--headless] [--skip PART]
     tools/builds.py reload NEW CASES [--jobs N]
     tools/builds.py times OLD NEW CASES [--cpu N] [--rounds N] [--quiet]
+    tools/builds.py sweep OLD NEW CASES --out RESULTS.jsonl [--jobs N] [--top N]
 
 CASES is a list of {"name": NAME, "args": [GAME, ARGS...]} as JSON. `cases` makes one from a folder
 of games, with the same arguments for each. A list of movies can be made in the same form.
@@ -25,6 +26,9 @@ of games in it, so keep it outside of every repository.
 throws away a run when other work used 2.5 CPUs or more, or 8% or more of the other thread of this
 core (Linux only), and it stops if that does not end. **Without --quiet, a difference of less than
 10% means nothing.** With it, time a copy of a build against that build first: their difference is noise.
+`sweep` runs both builds across a whole library in parallel (`--jobs`), alternating OLD/NEW order
+per game, checking that final memory hashes match, writing per-game timings to `--out`, and ranking
+the biggest slowdowns and speedups. Verify individual outliers with `times --quiet`.
 """
 
 import argparse
@@ -148,13 +152,18 @@ def time_once(build, case, cpu, quiet):
 
 
 def make_cases(options):
-    """Writes a case for each game of a folder."""
+    """Writes a case for each game of one or more folders."""
     # A file or folder whose name has "[BIOS]" is never opened (the harness's rules).
-    games = sorted(
-        path
-        for path in options.games.rglob("*")
-        if path.name.endswith(options.end) and "[BIOS]" not in str(path.relative_to(options.games))
-    )
+    games = []
+    for folder in options.games:
+        games.extend(
+            sorted(
+                path
+                for path in folder.rglob("*")
+                if path.name.endswith(options.end)
+                and "[BIOS]" not in str(path.relative_to(folder))
+            )
+        )
     cases = [
         {"name": game.name[: -len(options.end)], "args": [str(game), *options.args]}
         for game in games[:: options.every]
@@ -220,6 +229,94 @@ def times(options):
     return bool(ratios) and same
 
 
+def run_timed(build, args):
+    """Runs `build run *args` and returns `(returncode, parsed_json_or_None, error_text)`."""
+    result = start(build, "run", args, low=False)
+    if result.returncode != 0:
+        return result.returncode, None, said(result)
+    try:
+        return 0, json.loads(result.stdout.strip().splitlines()[-1]), ""
+    except (IndexError, json.JSONDecodeError) as exc:
+        return 1, None, f"bad output: {exc}"
+
+
+def sweep_one(old, new, index, case):
+    """Times `old` and `new` back-to-back on one case, alternating order by `index`."""
+    order = (("old", old), ("new", new)) if index % 2 == 0 else (("new", new), ("old", old))
+    got = {label: run_timed(build, case["args"]) for label, build in order}
+    (old_rc, old_data, old_err), (new_rc, new_data, new_err) = got["old"], got["new"]
+    if old_rc == REFUSED:
+        kind = "refused" if new_rc == REFUSED else ("new" if new_rc == 0 else "failed")
+        return {"result": kind, "why": new_err} if kind == "failed" else {"result": kind}
+    if old_rc != 0 or new_rc != 0:
+        return {"result": "failed", "why": old_err if old_rc else new_err}
+    old_us, new_us = old_data["us"], new_data["us"]
+    ratio = new_us / old_us if old_us > 0 else 1.0
+    same = old_data["ram"] == new_data["ram"]
+    return {
+        "result": "same" if same else "differs",
+        "old_us": old_us,
+        "new_us": new_us,
+        "ratio": ratio,
+        "old_ram": old_data["ram"],
+        "new_ram": new_data["ram"],
+    }
+
+
+def sweep(options):
+    """Times both builds across a whole library in parallel, checks final RAM, and ranks diffs."""
+    cases = json.loads(options.cases.read_text(encoding="utf-8"))
+    begin, counts, ok = time.monotonic(), {}, []
+    with open(options.out, "w", encoding="utf-8") as out:
+        indexed = list(enumerate(cases))
+        with ThreadPoolExecutor(options.jobs) as pool:
+            waiting = {
+                pool.submit(sweep_one, options.old, options.new, idx, case): case
+                for idx, case in indexed
+            }
+            for done, fut in enumerate(as_completed(waiting), 1):
+                case, found = waiting[fut], fut.result()
+                row = {"name": case["name"], **found}
+                out.write(json.dumps(row) + "\n")
+                counts[found["result"]] = counts.get(found["result"], 0) + 1
+                if found["result"] == "same":
+                    ok.append(row)
+                elif found["result"] in ("differs", "failed"):
+                    print("WRONG:", case["name"], json.dumps(found), flush=True)
+                if done % 500 == 0:
+                    print(f"{done} of {len(cases)}, {time.monotonic() - begin:.0f} s", flush=True)
+    print(f"{len(cases)} cases in {time.monotonic() - begin:.0f} s:", counts)
+    if ok:
+        ratios = sorted(row["ratio"] for row in ok)
+        mean = math.exp(statistics.mean(math.log(r) for r in ratios if r > 0))
+        median = statistics.median(ratios)
+        p5 = ratios[int(0.05 * len(ratios))]
+        p95 = ratios[min(len(ratios) - 1, int(0.95 * len(ratios)))]
+        total_old = sum(row["old_us"] for row in ok)
+        total_new = sum(row["new_us"] for row in ok)
+        total_ratio = total_new / total_old if total_old > 0 else 1.0
+        print(
+            f"geomean={mean:.4f}x  median={median:.4f}x  p5={p5:.3f}x  p95={p95:.3f}x  "
+            f"total_us_ratio={total_ratio:.4f}x (n={len(ok)})"
+        )
+        ranked = sorted(ok, key=lambda row: row["ratio"], reverse=True)
+        top = min(options.top, len(ranked))
+        if top > 0:
+            print(f"slowest {top} (new / old):")
+            for row in ranked[:top]:
+                print(
+                    f"  {row['ratio']:.3f}x  {row['old_us']:8.1f} -> {row['new_us']:8.1f} us  "
+                    f"{row['name']}"
+                )
+            print(f"fastest {top} (new / old):")
+            for row in ranked[-top:][::-1]:
+                print(
+                    f"  {row['ratio']:.3f}x  {row['old_us']:8.1f} -> {row['new_us']:8.1f} us  "
+                    f"{row['name']}"
+                )
+    return bool(cases) and not counts.get("differs") and not counts.get("failed")
+
+
 def main(arguments):
     """Runs a command. Its status is 0 only when nothing is wrong."""
     arguments, extra = (
@@ -234,21 +331,24 @@ def main(arguments):
 
     make = commands.add_parser("cases")
     make.add_argument("out", type=Path)
-    make.add_argument("--games", type=Path, required=True)
+    make.add_argument("--games", type=Path, nargs="+", required=True)
     make.add_argument("--end", required=True)
     make.add_argument("--every", type=int, default=1)
-    for name in ("compare", "reload", "times"):
+    for name in ("compare", "reload", "times", "sweep"):
         command = commands.add_parser(name)
         if name != "reload":
             command.add_argument("old")
         command.add_argument("new")
         command.add_argument("cases", type=Path)
-        if name == "compare":
+        if name in ("compare", "sweep"):
             command.add_argument("--out", type=Path, required=True)
+        if name == "compare":
             command.add_argument("--headless", action="store_true")
             # A part that is known to differ, such as states that name the code of a console's
             # own program when that changed
             command.add_argument("--skip", action="append", default=[], choices=PARTS)
+        if name == "sweep":
+            command.add_argument("--top", type=int, default=20)
         if name == "times":
             command.add_argument("--cpu", type=int, default=4)
             command.add_argument("--rounds", type=int, default=3)
@@ -257,7 +357,7 @@ def main(arguments):
             command.add_argument("--jobs", type=int, default=jobs)
     options = parser.parse_args(arguments)
     options.args = extra
-    run = {"cases": make_cases, "compare": compare, "reload": reload, "times": times}
+    run = {"cases": make_cases, "compare": compare, "reload": reload, "times": times, "sweep": sweep}
     return 0 if run[options.command](options) else 1
 
 

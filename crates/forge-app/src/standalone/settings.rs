@@ -103,7 +103,7 @@ const ALL: [Setting; OWN] = [
     // A console with a screen of its own has it at first (`defaults`).
     setting("aspect", "Aspect", Values::Choice(&["4:3", "Console", "Stretch", "16:9"]), 0),
     // The picture's height a whole multiple of the console's lines, so that each is as high as
-    // the others; its width follows the aspect (`video::place_integer`).
+    // the others; its width follows the aspect (`place::place_integer`).
     setting("integer_scale", "Integer scaling", Values::Toggle, 0),
     // A console's rate is not quite a screen's, so the game keeps the time by itself.
     setting("vsync", "VSync", Values::Toggle, 0),

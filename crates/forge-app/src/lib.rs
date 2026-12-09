@@ -22,6 +22,8 @@ pub mod libretro;
 pub mod logger;
 #[cfg(not(target_family = "wasm"))]
 pub mod overlay;
+#[cfg(not(target_family = "wasm"))]
+mod place;
 pub mod screen;
 #[cfg(not(target_family = "wasm"))]
 pub mod shell;
@@ -29,5 +31,8 @@ pub mod shell;
 pub mod slots;
 pub mod standalone;
 pub use standalone::session;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+pub mod video;
+#[cfg(target_os = "macos")]
+#[path = "video_metal.rs"]
 pub mod video;

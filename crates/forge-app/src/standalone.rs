@@ -2002,7 +2002,7 @@ fn start(core: Core, options: Options) -> Result<u8, String> {
     if app.options.frames.is_some() {
         let pads = app.players.iter().flatten().count();
         eprintln!(
-            "{}: {} frames in {:.2} s, {} late; sound {}, {} gamepad(s), OpenGL error {:?}",
+            "{}: {} frames in {:.2} s, {} late; sound {}, {} gamepad(s), video error {:?}",
             core.emulator.name,
             app.frames,
             began.elapsed().as_secs_f64(),

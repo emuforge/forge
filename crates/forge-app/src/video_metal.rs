@@ -1,0 +1,812 @@
+//! The window, its picture and what is over it, with Metal: macOS's own way to draw, which every
+//! Mac that runs macOS 12 has. Whoever uses it sees what OpenGL's (`video.rs`) gives: the same
+//! functions, the same places ([`crate::place`]) and the same picture.
+//!
+//! **The console writes its pixels once,** into a buffer that the GPU reads them from
+//! ([`Video::map_pixels`]). There are [`FRAMES`] of them, so that the console writes one while
+//! the GPU still reads another. Each pixel of the window is the average of the dots under it,
+//! weighed by how much of it each covers, as with OpenGL, so dots stay sharp and even at any
+//! size. The menu and messages are one image with straight alpha that is blended over the
+//! picture, from a texture that is uploaded only when it changes. Colours are sRGB, which macOS
+//! turns into the screen's own.
+//!
+//! **Buffers that a core on the GPU shares are not taken yet:** [`Video::sharing`] is `None`, so
+//! such a core gives pixels. Every call to Metal goes through Objective-C, so this module allows
+//! `unsafe`; most calls are safe in `objc2-metal`, and each one that is not says why it is sound.
+#![allow(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+use std::error::Error;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use forge_menu::canvas_size;
+use objc2::Message;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::NSView;
+use objc2_core_foundation::CGSize;
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLFunction, MTLLanguageVersion, MTLLibrary,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+    MTLTextureUsage, MTLViewport,
+};
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event_loop::ActiveEventLoop;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Fullscreen, Window};
+
+use crate::place::{Place, bytes, dot_at, place, place_integer, place_overlay, top};
+use crate::screen::{SharedBuffer, SharedPicture, Sharing};
+
+/// How many pictures can be on their way at once: one that the console writes, one that the GPU
+/// draws, and one that waits to be shown.
+const FRAMES: usize = 3;
+
+/// What the window has: four bytes for each pixel, blue first.
+const FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
+
+/// The shaders, in the Metal Shading Language, compiled when the window opens, so that building
+/// needs no more than Apple's command line tools. What they do is OpenGL's (`video.rs`).
+const SHADERS: &str = "
+#include <metal_stdlib>
+using namespace metal;
+
+struct Covered {
+    float4 position [[position]];
+    float2 at;
+};
+
+// Covers the whole viewport, as a strip of four corners. It needs no vertices.
+vertex Covered cover(uint id [[vertex_id]]) {
+    float2 corner = float2(id & 1, id >> 1);
+    Covered out;
+    out.at = float2(corner.x, 1.0 - corner.y);
+    out.position = float4(corner * 2.0 - 1.0, 0.0, 1.0);
+    return out;
+}
+
+// Draws a texture over the whole viewport.
+fragment float4 overlay(Covered in [[stage_in]], texture2d<float> image [[texture(0)]],
+                        sampler smooth [[sampler(0)]]) {
+    return image.sample(smooth, in.at);
+}
+
+// The picture's size in dots, the dots from one row to the next, and its place in the window:
+// its left and top edges, and its size.
+struct Picture {
+    int2 size;
+    int stride;
+    float4 place;
+};
+
+// At most this many dots across a pixel, in each direction: a picture up to five times as large
+// as its place.
+constant int MOST = 6;
+
+// Each pixel is the average of the dots under it, weighed by how much of the pixel each covers.
+fragment float4 picture(Covered in [[stage_in]], constant Picture &picture [[buffer(0)]],
+                        device const uchar4 *dots [[buffer(1)]]) {
+    float2 per_pixel = float2(picture.size) / picture.place.zw;
+    float2 centre = (in.position.xy - picture.place.xy) * per_pixel;
+    float2 low = centre - 0.5 * per_pixel;
+    float2 high = centre + 0.5 * per_pixel;
+    int2 first = int2(floor(low));
+    int2 last = min(int2(floor(high)), first + (MOST - 1));
+    float3 sum = float3(0.0);
+    float total = 0.0;
+    for (int y = first.y; y <= last.y; y++) {
+        float cover_y = min(high.y, float(y + 1)) - max(low.y, float(y));
+        if (cover_y <= 0.0) continue;
+        for (int x = first.x; x <= last.x; x++) {
+            float weight = (min(high.x, float(x + 1)) - max(low.x, float(x))) * cover_y;
+            if (weight <= 0.0) continue;
+            int2 at = clamp(int2(x, y), int2(0), picture.size - 1);
+            sum += weight * float3(dots[at.y * picture.stride + at.x].rgb) / 255.0;
+            total += weight;
+        }
+    }
+    return float4(sum / max(total, 1e-6), 1.0);
+}
+";
+
+/// [`SHADERS`]' `Picture`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PictureUniforms {
+    size: [i32; 2],
+    stride: i32,
+    /// `float4` starts at a multiple of 16 bytes.
+    _pad: i32,
+    place: [f32; 4],
+}
+
+type Device = ProtocolObject<dyn MTLDevice>;
+type Queue = ProtocolObject<dyn MTLCommandQueue>;
+type Commands = ProtocolObject<dyn MTLCommandBuffer>;
+type Buffer = ProtocolObject<dyn MTLBuffer>;
+type Texture = ProtocolObject<dyn MTLTexture>;
+type Pipeline = ProtocolObject<dyn MTLRenderPipelineState>;
+type Sampler = ProtocolObject<dyn MTLSamplerState>;
+
+/// Something that the GPU reads, with the last commands that read it: it is written again only
+/// when they are done.
+struct Slot<T: ?Sized> {
+    item: Option<Retained<T>>,
+    read_by: RefCell<Option<Retained<Commands>>>,
+}
+
+impl<T: ?Sized> Slot<T> {
+    fn empty() -> Self {
+        Self { item: None, read_by: RefCell::new(None) }
+    }
+
+    /// Waits until the GPU is done with it.
+    fn wait(&mut self) {
+        if let Some(commands) = self.read_by.get_mut().take() {
+            commands.waitUntilCompleted();
+        }
+    }
+}
+
+/// A window with a picture, and perhaps something over it.
+pub struct Video {
+    device: Retained<Device>,
+    queue: Retained<Queue>,
+    layer: Retained<CAMetalLayer>,
+    picture_pipeline: Retained<Pipeline>,
+    overlay_pipeline: Retained<Pipeline>,
+    sampler: Retained<Sampler>,
+    /// The buffers of pixels, and the size of the picture in each.
+    pixels: [(Slot<Buffer>, (u32, u32)); FRAMES],
+    /// The buffer that is shown.
+    shown: usize,
+    /// The buffer that the console writes into now, and the size of its picture.
+    writing: Option<(usize, (u32, u32))>,
+    /// Where a picture without dots, or one that the GPU had no memory for, is written.
+    spare: Vec<u8>,
+    /// The textures of the image over the picture, and the one that is shown.
+    overlays: [Slot<Texture>; FRAMES],
+    overlay_at: usize,
+    /// The picture's size.
+    size: (u32, u32),
+    overlay_is_on: bool,
+    /// Whether the image over the picture covers the whole window, at its pixels: a front end's
+    /// own menu.
+    overlay_whole: bool,
+    /// The picture's width for its height, or the window's shape.
+    shape: Option<f64>,
+    /// Integer scaling ([`place_integer`]).
+    integer: bool,
+    /// The size that the layer's drawables have.
+    drawable: Cell<(u32, u32)>,
+    /// The last commands that were sent, for [`Video::error`].
+    last: RefCell<Option<Retained<Commands>>>,
+    /// The window. It is dropped last, as the layer is in its view.
+    window: Window,
+}
+
+impl Video {
+    /// Opens a window for pictures of this size.
+    pub fn new(
+        events: &ActiveEventLoop,
+        title: &str,
+        size: (u32, u32),
+        fullscreen: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut attributes = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(960, 720))
+            .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+        // macOS shows the icon of the app's bundle, and winit's own does nothing here; it is
+        // given as everywhere else.
+        if crate::desktop::app().is_some() {
+            let icon = crate::desktop::icon_rgba()
+                .and_then(|(rgba, (w, h))| winit::window::Icon::from_rgba(rgba, w, h).ok());
+            attributes = attributes.with_window_icon(icon);
+        }
+        let window = events.create_window(attributes)?;
+        let device = MTLCreateSystemDefaultDevice().ok_or("there is no GPU for Metal")?;
+        let queue = device.newCommandQueue().ok_or("Metal gave no command queue")?;
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&options()))
+            .map_err(|e| format!("the shaders do not compile: {e}"))?;
+        let function = |name: &str| {
+            library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| format!("the shaders have no {name}"))
+        };
+        let (cover, picture, overlay) =
+            (function("cover")?, function("picture")?, function("overlay")?);
+        let picture_pipeline = pipeline(&device, &cover, &picture, false)?;
+        let overlay_pipeline = pipeline(&device, &cover, &overlay, true)?;
+        let sampler = {
+            let descriptor = MTLSamplerDescriptor::new();
+            descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
+            descriptor.setMagFilter(MTLSamplerMinMagFilter::Linear);
+            descriptor.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            descriptor.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            device.newSamplerStateWithDescriptor(&descriptor).ok_or("Metal gave no sampler")?
+        };
+
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&device));
+        layer.setPixelFormat(FORMAT);
+        layer.setOpaque(true);
+        let srgb = CGColorSpace::with_name(Some(
+            // SAFETY: a constant of CoreGraphics, which is linked.
+            unsafe { kCGColorSpaceSRGB },
+        ));
+        layer.setColorspace(srgb.as_deref());
+        let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
+            return Err("the window is not an AppKit window".into());
+        };
+        // SAFETY: it is the view of `window`, which outlives this call, and this runs on the
+        // main thread, as winit's event loop does.
+        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+        // The layer is given before the view wants one, so that it hosts it as it is.
+        view.setLayer(Some(&layer));
+        view.setWantsLayer(true);
+
+        let video = Self {
+            device,
+            queue,
+            layer,
+            picture_pipeline,
+            overlay_pipeline,
+            sampler,
+            pixels: std::array::from_fn(|_| (Slot::empty(), (0, 0))),
+            shown: 0,
+            writing: None,
+            spare: Vec::new(),
+            overlays: std::array::from_fn(|_| Slot::empty()),
+            overlay_at: 0,
+            size,
+            overlay_is_on: false,
+            overlay_whole: false,
+            shape: None,
+            integer: false,
+            drawable: Cell::new((0, 0)),
+            last: RefCell::new(None),
+            window,
+        };
+        let inner = video.window.inner_size();
+        video.resize(inner.width, inner.height);
+        log::info!(target: "video", "{}, Metal", video.device.name());
+        Ok(video)
+    }
+
+    /// Follows the window's new size.
+    pub fn resize(&self, width: u32, height: u32) {
+        self.layer.setContentsScale(self.window.scale_factor());
+        let size = (width.max(1), height.max(1));
+        if self.drawable.get() != size {
+            self.layer.setDrawableSize(CGSize::new(f64::from(size.0), f64::from(size.1)));
+            self.drawable.set(size);
+        }
+    }
+
+    /// Whether the window fills its screen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.window.fullscreen().is_some()
+    }
+
+    /// Makes the window fill its screen, or not. The pointer stays, for a double click.
+    pub fn set_fullscreen(&self, full: bool) {
+        self.window.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
+    }
+
+    /// Sets the window's title.
+    pub fn set_title(&self, title: &str) {
+        self.window.set_title(title);
+    }
+
+    /// The window's size in pixels, which a picture of its own size fills dot for dot.
+    pub fn window_pixels(&self) -> (u32, u32) {
+        let size = self.window_size();
+        (size.width, size.height)
+    }
+
+    /// The window's size in pixels.
+    fn window_size(&self) -> PhysicalSize<u32> {
+        self.window.inner_size()
+    }
+
+    /// Sets whether showing a picture waits for the screen. Without it, the game alone keeps the
+    /// time.
+    pub fn set_vsync(&self, on: bool) {
+        self.layer.setDisplaySyncEnabled(on);
+    }
+
+    /// Sets the picture's width for its height. `None` is the window's shape.
+    pub fn set_shape(&mut self, shape: Option<f64>) {
+        self.shape = shape;
+    }
+
+    /// Sets whether the picture's height is a whole multiple of its lines ([`place_integer`]).
+    pub fn set_integer(&mut self, on: bool) {
+        self.integer = on;
+    }
+
+    /// Where the picture is in a window of this size.
+    fn picture_place(&self, width: u32, height: u32) -> Place {
+        if self.integer {
+            place_integer(width, height, self.shape, self.size)
+        } else {
+            place(width, height, self.shape)
+        }
+    }
+
+    /// The size of the picture that is shown.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Which dot of the picture is at this point of the window, for light guns and others that
+    /// point. It can be outside of the picture.
+    pub fn dot_at(&self, point: (f64, f64)) -> (i32, i32) {
+        let window = self.window_size();
+        dot_at(self.picture_place(window.width, window.height), self.size, point)
+    }
+
+    /// How large the image over the picture has to be now.
+    pub fn overlay_size(&self) -> (u32, u32) {
+        let window = self.window_size();
+        if window.width == 0 || window.height == 0 {
+            return canvas_size(0, 0);
+        }
+        if self.overlay_whole {
+            return (window.width, window.height);
+        }
+        let [_, _, w, h] = place_overlay(window.width, window.height, self.shape);
+        canvas_size(w.unsigned_abs(), h.unsigned_abs())
+    }
+
+    /// Where the image over the picture is in the window.
+    fn overlay_place(&self, width: u32, height: u32) -> Place {
+        if self.overlay_whole {
+            return [0, 0, width as i32, height as i32];
+        }
+        place_overlay(width, height, self.shape)
+    }
+
+    /// **Puts the image over the picture over the whole window,** at the window's own pixels
+    /// ([`Video::window_pixels`]), for a front end's own menu, or back over the picture.
+    pub fn set_overlay_whole(&mut self, whole: bool) {
+        self.overlay_whole = whole;
+    }
+
+    /// Which dot of the image over the picture ([`Video::overlay_size`]) is at this point of
+    /// the window, for a tap on a menu or a list. It can be outside of the image.
+    pub fn overlay_dot_at(&self, point: (f64, f64)) -> (i32, i32) {
+        let window = self.window_size();
+        let place = self.overlay_place(window.width, window.height);
+        dot_at(place, self.overlay_size(), point)
+    }
+
+    /// Shows this image over the picture from now on, or none. It has four bytes for each dot.
+    pub fn set_overlay(&mut self, image: Option<(&[u8], (u32, u32))>) {
+        self.overlay_is_on = image.is_some();
+        let Some((rgba, (width, height))) = image else { return };
+        assert_eq!(rgba.len(), bytes((width, height)));
+        if width == 0 || height == 0 {
+            self.overlay_is_on = false;
+            return;
+        }
+        let at = (self.overlay_at + 1) % FRAMES;
+        let slot = &mut self.overlays[at];
+        slot.wait();
+        let fits = slot
+            .item
+            .as_ref()
+            .is_some_and(|t| (t.width(), t.height()) == (width as usize, height as usize));
+        if !fits {
+            slot.item = texture(&self.device, (width, height), RGBA, MTLTextureUsage::ShaderRead);
+        }
+        let Some(overlay) = &slot.item else {
+            log::warn!(target: "video", "Metal gave no texture for the menu");
+            self.overlay_is_on = false;
+            return;
+        };
+        // SAFETY: the texture is `width` by `height`, with four bytes for each dot as `rgba`
+        // has, and no commands read it now.
+        unsafe {
+            overlay.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region((0, 0), (width, height)),
+                0,
+                NonNull::from(rgba).cast(),
+                bytes((width, 1)),
+            );
+        }
+        self.overlay_at = at;
+    }
+
+    /// Memory for the next picture's pixels, of this size: the buffer that the GPU reads them
+    /// from, so nothing copies them. [`Video::upload_pixels`] shows them.
+    pub(crate) fn map_pixels(&mut self, size: (u32, u32)) -> &mut [u8] {
+        let length = bytes(size);
+        let at = (self.shown + 1) % FRAMES;
+        self.writing = Some((at, size));
+        let (slot, _) = &mut self.pixels[at];
+        slot.wait();
+        if length > 0 && slot.item.as_ref().is_none_or(|b| b.length() < length) {
+            slot.item = self.device.newBufferWithLength_options(
+                length,
+                MTLResourceOptions::CPUCacheModeDefaultCache
+                    | MTLResourceOptions::StorageModeShared,
+            );
+        }
+        match &slot.item {
+            Some(buffer) if length > 0 => {
+                // SAFETY: the buffer is in memory that the CPU shares, and has at least `length`
+                // bytes. No commands read it now, and none will until `upload_pixels`, which
+                // needs `&mut self`, as the next call does: the slice is gone by then.
+                unsafe { std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast(), length) }
+            }
+            _ => {
+                if length > 0 {
+                    log::warn!(target: "video", "Metal gave no memory for the picture");
+                }
+                self.spare.resize(length, 0);
+                &mut self.spare
+            }
+        }
+    }
+
+    /// Shows the pixels that were written since [`Video::map_pixels`], from the next drawing on.
+    pub(crate) fn upload_pixels(&mut self) {
+        let Some((at, size)) = self.writing.take() else { return };
+        let written = bytes(size) == 0 || self.pixels[at].0.item.is_some();
+        if !written {
+            return;
+        }
+        self.pixels[at].1 = size;
+        self.shown = at;
+        self.size = size;
+    }
+
+    /// Shows these pixels, of this size, as [`Video::map_pixels`] and [`Video::upload_pixels`]
+    /// do. For a picture that is not the console's, such as that of a saved state.
+    pub fn set_pixels(&mut self, size: (u32, u32), rgba: &[u8]) {
+        let into = self.map_pixels(size);
+        if into.len() == rgba.len() {
+            into.copy_from_slice(rgba);
+        } else {
+            into.fill(0);
+        }
+        self.upload_pixels();
+    }
+
+    /// Which GPU draws, if it can share buffers with a core: none yet with Metal.
+    pub(crate) fn sharing(&self) -> Option<Sharing> {
+        None
+    }
+
+    /// Takes buffers that a core shares: not with Metal yet, so the core gives pixels.
+    pub(crate) fn import(&mut self, buffers: Vec<SharedBuffer>) -> Result<(), String> {
+        drop(buffers);
+        Err("Metal cannot share buffers here yet".into())
+    }
+
+    /// Shows a picture in a shared buffer: none can be shared with Metal yet.
+    pub(crate) fn show_shared(&mut self, picture: SharedPicture) -> Result<(), String> {
+        Err(format!("buffer {} was never shared", picture.id))
+    }
+
+    /// Shows the picture again, with what is over it.
+    pub fn show(&self) {
+        let window = self.window_size();
+        if window.width == 0 || window.height == 0 {
+            return;
+        }
+        self.resize(window.width, window.height);
+        autoreleasepool(|_| {
+            let Some(drawable) = self.layer.nextDrawable() else { return };
+            let Some(commands) = self.queue.commandBuffer() else { return };
+            let target = drawable.texture();
+            let size = (target.width() as u32, target.height() as u32);
+            self.encode(&commands, &target, size, Some(self.picture_place(size.0, size.1)), true);
+            self.window.pre_present_notify();
+            commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            commands.commit();
+            self.last.replace(Some(commands));
+        });
+    }
+
+    /// The last picture as it is in the window, with what is over it: its size, and three bytes
+    /// for each dot.
+    pub fn capture(&self) -> Option<((u32, u32), Vec<u8>)> {
+        let window = self.window_size();
+        if window.width == 0 || window.height == 0 {
+            return None;
+        }
+        let size = (window.width, window.height);
+        let place = if self.overlay_is_on {
+            self.overlay_place(size.0, size.1)
+        } else {
+            self.picture_place(size.0, size.1)
+        };
+        let picture = Some(self.picture_place(size.0, size.1));
+        let bgra = self.read(size, picture, true, place)?;
+        let (width, height) = (place[2].unsigned_abs(), place[3].unsigned_abs());
+        let rgb = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
+        Some(((width, height), rgb))
+    }
+
+    /// The picture that is shown, at its own size, with four bytes for each dot and the top row
+    /// first: for the picture of a saved state. It is read from the GPU only now.
+    pub fn picture(&self) -> Option<((u32, u32), Vec<u8>)> {
+        let (width, height) = self.size;
+        let (w, h) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let whole = [0, 0, w, h];
+        let bgra = self.read(self.size, Some(whole), false, whole)?;
+        let rgba = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        Some((self.size, rgba))
+    }
+
+    /// Draws a window of this size into a texture of its own, and reads `place` of it back:
+    /// four bytes for each dot, blue first, and the top row first.
+    fn read(
+        &self,
+        size: (u32, u32),
+        picture: Option<Place>,
+        overlay: bool,
+        place: Place,
+    ) -> Option<Vec<u8>> {
+        let [x, _, w, h] = place;
+        let (width, height) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+        let (x, y) = (u32::try_from(x).ok()?, u32::try_from(top(place, size.1)).ok()?);
+        if width == 0 || height == 0 || x + width > size.0 || y + height > size.1 {
+            return None;
+        }
+        autoreleasepool(|_| {
+            let usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+            let target = texture(&self.device, size, FORMAT, usage)?;
+            let length = bytes((width, height));
+            let buffer = self
+                .device
+                .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)?;
+            let commands = self.queue.commandBuffer()?;
+            self.encode(&commands, &target, size, picture, overlay);
+            let blit = commands.blitCommandEncoder()?;
+            // SAFETY: the place is inside the texture, as was checked, and the buffer has four
+            // bytes for each of its dots, without anything between the rows. Both are kept until
+            // the commands are done.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &target,
+                    0,
+                    0,
+                    MTLOrigin { x: x as usize, y: y as usize, z: 0 },
+                    MTLSize { width: width as usize, height: height as usize, depth: 1 },
+                    &buffer,
+                    0,
+                    bytes((width, 1)),
+                    length,
+                );
+            }
+            blit.endEncoding();
+            commands.commit();
+            commands.waitUntilCompleted();
+            let failed = commands.status() == MTLCommandBufferStatus::Error;
+            self.last.replace(Some(commands));
+            if failed {
+                return None;
+            }
+            // SAFETY: the commands are done, and the buffer is in memory that the CPU shares,
+            // with `length` bytes.
+            let read = unsafe {
+                std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), length)
+            };
+            Some(read.to_vec())
+        })
+    }
+
+    /// Draws into `target`, of this size: black, the picture in its place if there is one, and
+    /// what is over it if `overlay` and there is something.
+    fn encode(
+        &self,
+        commands: &Commands,
+        target: &Texture,
+        size: (u32, u32),
+        picture: Option<Place>,
+        overlay: bool,
+    ) {
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        // SAFETY: a render pass has colour attachment 0.
+        let colour = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        colour.setTexture(Some(target));
+        colour.setLoadAction(MTLLoadAction::Clear);
+        colour.setStoreAction(MTLStoreAction::Store);
+        colour.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+        let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else { return };
+        let (pixels, (width, height)) = &self.pixels[self.shown];
+        if let (Some(place), Some(dots)) = (picture, &pixels.item)
+            && *width > 0
+            && *height > 0
+            && place[2] > 0
+            && place[3] > 0
+        {
+            let [x, _, w, h] = place;
+            let y = top(place, size.1);
+            let uniforms = PictureUniforms {
+                size: [*width as i32, *height as i32],
+                stride: *width as i32,
+                _pad: 0,
+                place: [x as f32, y as f32, w as f32, h as f32],
+            };
+            encoder.setRenderPipelineState(&self.picture_pipeline);
+            encoder.setViewport(viewport([x, y, w, h]));
+            // SAFETY: the uniforms are `Picture` of the shader, which Metal copies now. The
+            // buffer has a picture of `width` by `height` dots, which is all that the shader
+            // reads, and it is not written until these commands are done (`read_by`).
+            unsafe {
+                encoder.setFragmentBytes_length_atIndex(
+                    NonNull::from(&uniforms).cast::<c_void>(),
+                    size_of::<PictureUniforms>(),
+                    0,
+                );
+                encoder.setFragmentBuffer_offset_atIndex(Some(dots), 0, 1);
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
+            pixels.read_by.replace(Some(commands.retain()));
+        }
+        let slot = &self.overlays[self.overlay_at];
+        if overlay
+            && self.overlay_is_on
+            && let Some(image) = &slot.item
+        {
+            let place = self.overlay_place(size.0, size.1);
+            let [x, _, w, h] = place;
+            encoder.setRenderPipelineState(&self.overlay_pipeline);
+            encoder.setViewport(viewport([x, top(place, size.1), w, h]));
+            // SAFETY: the texture and sampler are the shader's, and the texture is not written
+            // until these commands are done (`read_by`).
+            unsafe {
+                encoder.setFragmentTexture_atIndex(Some(image), 0);
+                encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
+            slot.read_by.replace(Some(commands.retain()));
+        }
+        encoder.endEncoding();
+    }
+
+    /// Whether Metal has had an error, for checks: the code of the last commands' error.
+    pub fn error(&self) -> Option<u32> {
+        let last = self.last.borrow();
+        let commands = last.as_ref()?;
+        if commands.status() != MTLCommandBufferStatus::Error {
+            return None;
+        }
+        Some(commands.error().map_or(u32::MAX, |e| e.code() as u32))
+    }
+}
+
+/// What the image over the picture has: four bytes for each dot, red first.
+const RGBA: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
+
+/// The language of [`SHADERS`]: 2.3, which macOS 11 and later have.
+fn options() -> Retained<MTLCompileOptions> {
+    let options = MTLCompileOptions::new();
+    options.setLanguageVersion(MTLLanguageVersion::Version2_3);
+    options
+}
+
+/// A pipeline that draws into the window's format, blending with straight alpha if `blend`. The
+/// window's own alpha stays as it is.
+fn pipeline(
+    device: &Device,
+    vertex: &ProtocolObject<dyn MTLFunction>,
+    fragment: &ProtocolObject<dyn MTLFunction>,
+    blend: bool,
+) -> Result<Retained<Pipeline>, String> {
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setVertexFunction(Some(vertex));
+    descriptor.setFragmentFunction(Some(fragment));
+    // SAFETY: a pipeline has colour attachment 0.
+    let colour = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    colour.setPixelFormat(FORMAT);
+    if blend {
+        colour.setBlendingEnabled(true);
+        colour.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+        colour.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        colour.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
+        colour.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+    }
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .map_err(|e| format!("no pipeline: {e}"))
+}
+
+/// A texture of this size and format. Its storage is managed, so the CPU writes it and Metal
+/// sees to it that the GPU has it, on every Mac.
+fn texture(
+    device: &Device,
+    (width, height): (u32, u32),
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+) -> Option<Retained<Texture>> {
+    // SAFETY: a 2D texture of a size that is not 0, without mipmaps.
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format,
+            width.max(1) as usize,
+            height.max(1) as usize,
+            false,
+        )
+    };
+    descriptor.setUsage(usage);
+    let storage = if usage.contains(MTLTextureUsage::RenderTarget) {
+        MTLStorageMode::Private
+    } else {
+        MTLStorageMode::Managed
+    };
+    descriptor.setStorageMode(storage);
+    device.newTextureWithDescriptor(&descriptor)
+}
+
+/// A place with its top left corner at `origin`, of this size.
+fn region(origin: (u32, u32), (width, height): (u32, u32)) -> MTLRegion {
+    MTLRegion {
+        origin: MTLOrigin { x: origin.0 as usize, y: origin.1 as usize, z: 0 },
+        size: MTLSize { width: width as usize, height: height as usize, depth: 1 },
+    }
+}
+
+/// The viewport of a place whose second number is its top edge.
+fn viewport([x, y, w, h]: Place) -> MTLViewport {
+    MTLViewport {
+        originX: f64::from(x),
+        originY: f64::from(y),
+        width: f64::from(w),
+        height: f64::from(h),
+        znear: 0.0,
+        zfar: 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_uniforms_are_laid_out_as_the_shader_s() {
+        // int2 at 0, int at 8, float4 at 16: 32 bytes.
+        assert_eq!(size_of::<PictureUniforms>(), 32);
+        assert_eq!(std::mem::offset_of!(PictureUniforms, place), 16);
+    }
+
+    #[test]
+    fn the_shaders_compile_where_there_is_a_gpu() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("note: no GPU for Metal, so the shaders were not compiled");
+            return;
+        };
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&options()))
+            .expect("the shaders compile");
+        for name in ["cover", "picture", "overlay"] {
+            assert!(library.newFunctionWithName(&NSString::from_str(name)).is_some(), "{name}");
+        }
+    }
+}

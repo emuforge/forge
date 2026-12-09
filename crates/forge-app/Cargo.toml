@@ -32,14 +32,28 @@ jpeg-encoder = "0.7"
 # MIT OR Apache-2.0: the app's icon (desktop.rs).
 png = "0.18"
 winit = "0.30.13"
-glutin = "0.32.3"
-glow = "0.16"
 gilrs = "0.11.2"
 cpal = "0.18.2"
 
+# OpenGL, everywhere but macOS, which has Metal (video_metal.rs).
+[target.'cfg(not(any(target_os = "macos", target_family = "wasm")))'.dependencies]
+glutin = "0.32.3"
+glow = "0.16"
+
 # The desktop's window, through winit. Android's is the activity's own.
-[target.'cfg(not(any(target_os = "android", target_family = "wasm")))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "macos", target_family = "wasm")))'.dependencies]
 glutin-winit = "0.5.0"
+
+# macOS draws with Metal into a CAMetalLayer on winit's view (video_metal.rs). Each is
+# Zlib OR Apache-2.0 OR MIT, and objc2 is MIT.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.3"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSGeometry"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-quartz-core", "NSResponder", "NSView"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "CALayer", "CAMetalLayer"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes"] }
 
 # PipeWire and PulseAudio, without a system library. cpal's own feature for them stays off.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -3,8 +3,10 @@
 //! app is opened from the Finder, the Dock or Launchpad, which give it no arguments. macOS has
 //! it (NSOpenPanel); other desktops do not yet ([`AVAILABLE`]), and say "which game?" as before.
 //!
-//! It runs after winit made the event loop, as winit has to make the application itself, and
-//! before the game's window opens.
+//! It runs in the event loop, once the system has finished starting the app, and before the
+//! game's window opens. Shown before the event loop runs, the window made macOS finish starting
+//! the app before winit listened: the app had no menu, and the game's window never came to the
+//! front.
 
 use std::path::PathBuf;
 
@@ -18,19 +20,14 @@ pub(crate) const AVAILABLE: bool = cfg!(target_os = "macos");
 pub(crate) fn pick_game(emulator: &str, kinds: &[String]) -> Result<Option<PathBuf>, String> {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSModalResponseOK, NSOpenPanel,
-    };
+    use objc2_app_kit::{NSApplication, NSModalResponseOK, NSOpenPanel};
     use objc2_foundation::{NSArray, NSString};
     use objc2_uniform_type_identifiers::UTType;
 
     let main = MainThreadMarker::new().ok_or("a game is picked on the main thread")?;
-    let app = NSApplication::sharedApplication(main);
-    // Before the event loop runs, the app is not in the Dock or in front yet: the window would
-    // open behind the Finder.
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // In front of what the player started the app from, such as the Finder.
     #[allow(deprecated, reason = "NSApplication's activate() needs macOS 14, and this runs on 12")]
-    app.activateIgnoringOtherApps(true);
+    NSApplication::sharedApplication(main).activateIgnoringOtherApps(true);
     let panel = NSOpenPanel::openPanel(main);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);

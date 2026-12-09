@@ -1997,17 +1997,87 @@ fn start(core: Core, options: Options) -> Result<u8, String> {
 /// ends quietly when none is picked.
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn pick_and_start(core: Core) -> Result<u8, String> {
-    // winit makes the application, so it is there before the window for picking opens.
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
-    let kinds = args::game_kinds(core.emulator, core.opens.games());
-    let Some(game) = crate::picker::pick_game(core.emulator.name, &kinds)? else {
-        log::info!(target: "app", "no game was picked");
-        return Ok(0);
-    };
-    log::info!(target: "app", "picked {}", game.display());
-    match args::parse([game.into_os_string()])? {
-        Command::Run(options) => start_in(events, core, options),
-        _ => Err("the game that was picked cannot be opened".into()),
+    let waker = Some(Waker::new(events.create_proxy()));
+    let mut picking = Picking { core, waker, app: None, failed: None };
+    let began = Instant::now();
+    let result = events.run_app(&mut picking);
+    if let Some(why) = picking.failed {
+        return Err(why);
+    }
+    match picking.app {
+        Some(app) => finish(app, core, began, result),
+        None => {
+            log::info!(target: "app", "no game was picked");
+            result.map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+    }
+}
+
+/// The app before it has a game: the window for picking one opens once the event loop runs,
+/// when the system has finished starting the app (on macOS, winit makes its menu then, and only
+/// then can a window come to the front). From the game on, it is that game's [`App`].
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+struct Picking {
+    core: Core,
+    waker: Option<(Waker, Arc<AtomicBool>)>,
+    app: Option<App>,
+    failed: Option<String>,
+}
+
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+impl Picking {
+    /// Lets the player pick a game, and opens it.
+    fn pick(&mut self) -> Result<Option<App>, String> {
+        let core = self.core;
+        let kinds = args::game_kinds(core.emulator, core.opens.games());
+        let Some(game) = crate::picker::pick_game(core.emulator.name, &kinds)? else {
+            return Ok(None);
+        };
+        log::info!(target: "app", "picked {}", game.display());
+        let Command::Run(options) = args::parse([game.into_os_string()])? else {
+            return Err("the game that was picked cannot be opened".into());
+        };
+        open(core, options, Devices::All, MenuBy::Core, self.waker.take()).map(Some)
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+impl ApplicationHandler for Picking {
+    fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+        if let Some(app) = &mut self.app {
+            app.user_event(events, ());
+        }
+    }
+
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if let Some(app) = &mut self.app {
+            return app.resumed(events);
+        }
+        match self.pick() {
+            Ok(Some(mut app)) => {
+                app.resumed(events);
+                self.app = Some(app);
+            }
+            Ok(None) => events.exit(),
+            Err(why) => {
+                self.failed = Some(why);
+                events.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+        if let Some(app) = &mut self.app {
+            app.window_event(events, window, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some(app) = &mut self.app {
+            app.about_to_wait(events);
+        }
     }
 }
 
@@ -2018,6 +2088,17 @@ fn start_in(events: EventLoop<()>, core: Core, options: Options) -> Result<u8, S
     let mut app = open(core, options, Devices::All, MenuBy::Core, Some(waker))?;
     let began = Instant::now();
     let result = events.run_app(&mut app);
+    finish(app, core, began, result)
+}
+
+/// After the event loop: keeps the game's saves, says how it went, and gives the exit status.
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+fn finish(
+    mut app: App,
+    core: Core,
+    began: Instant,
+    result: Result<(), winit::error::EventLoopError>,
+) -> Result<u8, String> {
     app.session.keep_saves();
     app.rumble.stop();
     app.write_played();

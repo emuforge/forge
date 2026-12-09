@@ -269,8 +269,9 @@ fn a_core_of_ours_through_libretro_is_the_core_itself() {
 
 #[test]
 fn a_library_that_is_not_there_is_an_error() {
-    let found: &'static Found =
-        Box::leak(Box::new(Found::new(Path::new("/nonexistent/x_libretro.so").into())));
+    // The platform's own name for a library: x_libretro.so, .dylib or .dll.
+    let path = format!("/nonexistent/x_libretro{}", std::env::consts::DLL_SUFFIX);
+    let found: &'static Found = Box::leak(Box::new(Found::new(Path::new(&path).into())));
     assert!(found.core().err().unwrap().contains("cannot load"));
     assert_eq!(found.name(), "x");
 }

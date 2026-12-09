@@ -99,7 +99,7 @@ next emulator will need is made here, and not in an emulator's own repository.
 | `database-check.yml` | checks a database; for pull requests, with no rights |
 | `database-media.yml` | publishes the pictures a database shows |
 | `emulator.yml` | an emulator's checks: each part of its `tools/check.sh` as a step of its own, and licenses and advisories as a job. It makes no documentation, as the site does |
-| `emulator-release.yml` | an emulator's Linux packages, published as a pre-release for each commit to main |
+| `emulator-release.yml` | an emulator's Linux, Android, WebAssembly and universal macOS release packages, published as a pre-release for each commit to main |
 | `build-report.yml` | after an emulator's CI: its report on the release, and a message in Discord, also when the build failed |
 | `database-announce.yml` | a message in Discord for a new pull request to a database, after its first check, with how that went. It runs after the database's Check (`workflow_run`), as GitHub does not let a public repository use `pull_request_target` without a policy for it. It has a secret, so it never checks out the pull request |
 

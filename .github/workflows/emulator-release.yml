@@ -1,11 +1,14 @@
-# Builds an emulator's Linux packages and its Android app, starts the packages on bare systems,
-# and, for a push to its main branch, publishes them as a pre-release that is named by the commit.
+# Builds an emulator's Linux packages, Android app, WebAssembly core and (when enabled) universal
+# macOS app, starts the packages on bare systems, and, for a push to its main branch, publishes
+# them as a pre-release that is named by the commit.
 # An emulator's own ci.yml calls this after its checks:
 #
 #   release:
 #     needs: emulator
 #     permissions: { contents: write, id-token: write, attestations: write }
 #     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+#     with:
+#       macos: true
 #     secrets: inherit
 #
 # The Android app is signed with emuforge's key for apps installed by hand (the organization's
@@ -22,6 +25,11 @@
 name: An emulator's release
 on:
   workflow_call:
+    inputs:
+      macos:
+        description: Build and publish the universal macOS app (arm64 + x86_64)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -139,10 +147,72 @@ jobs:
           path: emulator/target/release-wasm/dist/*
           if-no-files-found: ignore
           retention-days: 7
+  macos:
+    name: macOS / universal
+    if: ${{ inputs.macos }}
+    needs: label
+    runs-on: macos-15
+    env:
+      CARGO_NET_RETRY: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Install Rust targets
+        run: |
+          set -euo pipefail
+          # shellcheck source=release/retry.sh
+          . forge/release/retry.sh
+          (cd emulator && retry rustup target add aarch64-apple-darwin x86_64-apple-darwin)
+      - name: Build and package
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          ARCHS: arm64 x86_64
+        run: forge/release/build-macos.sh emulator "$LABEL"
+      - name: Start the packaged app
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+        run: |
+          set -euo pipefail
+          zip="emulator/target/release-macos/dist/$ID-$LABEL-universal-macos.zip"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          ditto -x -k "$zip" "$stage"
+          codesign --verify --deep --strict "$stage/$ID.app"
+          "$stage/$ID.app/Contents/MacOS/$ID" --version | tee version.txt
+          grep -qF "($LABEL)" version.txt
+          if [ -f "$stage/$ID.app/Contents/MacOS/lib${ID}_libretro.dylib" ]; then
+            cores="$stage/cores"
+            "$stage/$ID.app/Contents/MacOS/$ID" --install-libretro "$cores" >/dev/null
+            grep -q "corename = " "$cores/${ID}_libretro.info"
+            cmp "$stage/$ID.app/Contents/MacOS/lib${ID}_libretro.dylib" "$cores/${ID}_libretro.dylib"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos
+          path: emulator/target/release-macos/dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
   publish:
     name: Publish the pre-release
-    needs: [label, linux, android, wasm]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [label, linux, android, wasm, macos]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.label.result == 'success' &&
+      needs.linux.result == 'success' &&
+      needs.android.result == 'success' &&
+      needs.wasm.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -177,14 +247,19 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          MACOS: ${{ inputs.macos }}
         run: |
           cd dist
           ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz *-arm64-android.apk SHA256SUMS
           sha256sum --check --strict SHA256SUMS
-          # The Linux packages' sums, the Android app's, and the Wasm core's when present.
+          # The Linux packages' sums, the Android app's, and the Wasm and macOS builds' when present.
           sha256sum -- *-arm64-android.apk >> SHA256SUMS
           if [ -f "$ID-$LABEL-wasm32.zip" ]; then
             sha256sum -- "$ID-$LABEL-wasm32.zip" >> SHA256SUMS
+          fi
+          if [ "$MACOS" = "true" ]; then
+            ls -- "$ID-$LABEL-universal-macos.zip"
+            sha256sum -- "$ID-$LABEL-universal-macos.zip" >> SHA256SUMS
           fi
           core="../libretro/${ID}_libretro_android.so"
           info="../libretro/${ID}_libretro.info"

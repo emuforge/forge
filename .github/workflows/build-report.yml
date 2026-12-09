@@ -8,7 +8,7 @@
 #   permissions: {}
 #   jobs:
 #     report:
-#       permissions: { actions: read, contents: write }
+#       permissions: { actions: write, contents: write }
 #       uses: emuforge/forge/.github/workflows/build-report.yml@main
 #       secrets:
 #         webhook: ${{ secrets.DISCORD_BUILDS_WEBHOOK }}
@@ -44,7 +44,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
-      actions: read
+      actions: write
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,7 +52,16 @@ jobs:
           repository: emuforge/forge
           path: forge
           persist-credentials: false
+      # When a hosted runner (such as macOS) was never acquired, retry only the failed jobs after
+      # exponential backoff rather than reporting a false failure. Real build errors are never retried.
+      - name: Retry runner-starved jobs
+        id: retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: python3 forge/tools/announce.py retry "$GITHUB_REPOSITORY" "$RUN"
       - name: Read the run
+        if: ${{ steps.retry.outputs.retried != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
@@ -60,19 +69,20 @@ jobs:
           python3 forge/tools/announce.py build "$GITHUB_REPOSITORY" "$RUN" out
           if [ -f out/report.md ]; then cat out/report.md >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Put the report on the release
+        if: ${{ steps.retry.outputs.retried != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 forge/tools/announce.py attach "$GITHUB_REPOSITORY" out
       # Also when the report could not be put there: the build is still news.
       - name: Tell Discord
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.retry.outputs.retried != 'true' }}
         env:
           DISCORD_WEBHOOK: ${{ secrets.webhook }}
         run: python3 forge/tools/announce.py post out
       # Trigger the site only when CI succeeded, so new builds and checked docs go live at once.
       - name: Check publish app credentials
         id: publish-config
-        if: ${{ !cancelled() && github.event.workflow_run.conclusion == 'success' }}
+        if: ${{ !cancelled() && steps.retry.outputs.retried != 'true' && github.event.workflow_run.conclusion == 'success' }}
         env:
           APP_ID: ${{ secrets.app_id }}
           APP_KEY: ${{ secrets.app_key }}
@@ -84,7 +94,7 @@ jobs:
           fi
       - name: Mint site publish token
         id: publish-token
-        if: ${{ !cancelled() && steps.publish-config.outputs.enabled == 'true' }}
+        if: ${{ !cancelled() && steps.retry.outputs.retried != 'true' && steps.publish-config.outputs.enabled == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.app_id }}
@@ -92,7 +102,7 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.repository_owner }}.github.io
       - name: Trigger site publish
-        if: ${{ !cancelled() && steps.publish-token.outputs.token != '' }}
+        if: ${{ !cancelled() && steps.retry.outputs.retried != 'true' && steps.publish-token.outputs.token != '' }}
         env:
           GH_TOKEN: ${{ steps.publish-token.outputs.token }}
         run: |

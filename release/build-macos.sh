@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Builds an emulator's macOS release on a Mac, and packages it as an app:
+#   release/build-macos.sh EMULATOR [LABEL]
+# EMULATOR is its checkout, and the app is its package apps/<id>, as with build-linux.sh. LABEL
+# names the files, and --version says it; without one, it is the commit's first 7 letters and
+# "-local", so that nobody takes the build for one that CI made.
+#
+# It runs on macOS 12 and later: every build sets MACOSX_DEPLOYMENT_TARGET to $MACOS_FLOOR, so it
+# also runs there and uses nothing newer. ARCHS chooses what it is built for: arm64 (Apple
+# silicon), the default, or "arm64 x86_64" for one universal program for Apple silicon and Intel
+# Macs, which lipo joins. It needs Rust's targets for them (rustup target add aarch64-apple-darwin
+# x86_64-apple-darwin) and Apple's command line tools, and no Xcode.
+#
+# <id>.app has the program in Contents/MacOS, with the core's libretro library beside it where
+# there is apps/<id>-libretro (lib<id>_libretro.dylib, which `<id> --install-libretro DIR`
+# copies), the icon from packaging/linux/<id>.png, and COPYING, ATTRIBUTION.md, README.md and
+# licenses/ in Contents/Resources. It says that it is a game (LSSupportsGameMode): macOS gives it
+# Game Mode, and lets it have a gamepad's home button for its menu (forge-app's home_button.rs),
+# which it does not let a bare program have. It is signed for this machine only (ad hoc), which is what
+# Apple silicon needs to run it; it is not signed with a Developer ID or notarized, so a Mac that
+# downloads it asks the player to allow it in System Settings, Privacy & Security.
+#
+# The files are in EMULATOR/target/release-macos/dist: <id>-<label>-<arch>-macos.zip, where arch
+# is arm64 or universal, and SHA256SUMS. Nothing is sent anywhere.
+set -euo pipefail
+# shellcheck source=release/retry.sh
+. "$(dirname "$0")/retry.sh"
+emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
+id=${ID:-$(basename "$emulator")}
+[[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-macos: '$id' is not an emulator's id" >&2; exit 1; }
+[[ -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-macos: there is no apps/$id" >&2; exit 1; }
+[[ $(uname -s) == Darwin ]] || { echo "build-macos: this builds on macOS" >&2; exit 1; }
+label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
+[[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-macos: '$label' cannot name files" >&2; exit 1; }
+floor=${MACOS_FLOOR:-12.0}
+read -r -a archs <<<"${ARCHS:-arm64}"
+targets=()
+for arch in "${archs[@]}"; do
+  case $arch in
+    arm64) targets+=(aarch64-apple-darwin) ;;
+    x86_64) targets+=(x86_64-apple-darwin) ;;
+    *) echo "build-macos: '$arch' is not arm64 or x86_64" >&2; exit 1 ;;
+  esac
+done
+((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
+
+out=$emulator/target/release-macos
+mkdir -p "$out/dist"
+# Files of other builds are not this build's.
+find "$out/dist" -maxdepth 1 -type f \( -name "$id-*" -o -name SHA256SUMS \) -delete
+packages=(-p "$id")
+library=
+if [[ -f $emulator/apps/$id-libretro/Cargo.toml ]]; then
+  packages+=(-p "$id-libretro")
+  library=lib${id}_libretro.dylib
+fi
+
+cd "$emulator"
+for target in "${targets[@]}"; do
+  retry cargo fetch --locked --target "$target"
+  MACOSX_DEPLOYMENT_TARGET=$floor EMUFORGE_BUILD_COMMIT=$label CARGO_TARGET_DIR=$out \
+    cargo build --release --locked --offline --target "$target" "${packages[@]}"
+done
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# One program (and library) for all the architectures.
+join() {
+  local file=$1 into=$2 parts=()
+  for target in "${targets[@]}"; do parts+=("$out/$target/release/$file"); done
+  lipo -create "${parts[@]}" -output "$into"
+}
+app=$work/$id.app
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+join "$id" "$app/Contents/MacOS/$id"
+[[ -z $library ]] || join "$library" "$app/Contents/MacOS/$library"
+
+# A program that would not start on the floor was built wrongly, and is not packaged.
+for file in "$app/Contents/MacOS/"*; do
+  for arch in "${archs[@]}"; do
+    minos=$(otool -arch "$arch" -l "$file" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
+    if [[ $minos != "$floor" ]]; then
+      echo "build-macos: $(basename "$file") ($arch) is for macOS $minos, and not $floor" >&2
+      exit 1
+    fi
+  done
+done
+
+version=$("$app/Contents/MacOS/$id" --version | awk '{ print $2 }')
+cat >"$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>$id</string>
+  <key>CFBundleIconFile</key><string>$id</string>
+  <key>CFBundleIdentifier</key><string>org.emuforge.$id</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>$id</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$label</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+  <key>LSMinimumSystemVersion</key><string>$floor</string>
+  <key>LSSupportsGameMode</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+plutil -lint "$app/Contents/Info.plist" >/dev/null
+
+# The icon, at each size that macOS asks for, from the one that Linux has.
+icons=$work/$id.iconset
+mkdir "$icons"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "packaging/linux/$id.png" --out "$icons/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  sips -z "$double" "$double" "packaging/linux/$id.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/$id.icns"
+
+texts=(COPYING ATTRIBUTION.md README.md)
+[[ ! -d licenses ]] || texts+=(licenses)
+cp -R "${texts[@]}" "$app/Contents/Resources/"
+
+codesign --force --sign - --timestamp=none "$app/Contents/MacOS/"*
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --strict "$app"
+
+name=$id-$label-$kind-macos
+ditto -c -k --keepParent "$app" "$out/dist/$name.zip"
+(cd "$out/dist" && shasum -a 256 -- "$id-$label"-* >SHA256SUMS)
+echo "build-macos: $out/dist/$name.zip (macOS $floor and later, ${archs[*]})"

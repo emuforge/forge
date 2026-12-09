@@ -48,7 +48,10 @@ glutin-winit = "0.5.0"
 # Zlib OR Apache-2.0 OR MIT, and objc2 is MIT.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.3"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSGeometry"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSString", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSOperation"] }
+# The home button of a gamepad, for the app's menu and not the system's overlay (home_button.rs).
+objc2-game-controller = { version = "0.3.2", default-features = false, features = ["std", "GCController", "GCControllerButtonInput", "GCControllerElement", "GCExtendedGamepad", "GCPhysicalInputProfile"] }
+block2 = "0.6.2"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-quartz-core", "NSResponder", "NSView"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace"] }

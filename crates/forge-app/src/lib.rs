@@ -15,6 +15,8 @@ pub mod clock;
 pub mod control;
 pub mod desktop;
 pub mod files;
+#[cfg(target_os = "macos")]
+mod home_button;
 pub mod library;
 #[cfg(not(target_family = "wasm"))]
 pub mod libretro;

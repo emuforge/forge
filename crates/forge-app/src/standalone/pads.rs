@@ -33,6 +33,10 @@ pub(crate) struct Gamepads {
 impl Gamepads {
     /// gilrs' gamepads, if there are any, and on Android the app's own.
     pub(crate) fn new(gilrs: Option<Gilrs>) -> Self {
+        #[cfg(target_os = "macos")]
+        if gilrs.is_some() {
+            crate::home_button::claim();
+        }
         Self {
             gilrs,
             #[cfg(target_os = "android")]

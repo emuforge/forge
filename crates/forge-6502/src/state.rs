@@ -37,6 +37,7 @@ impl Stateful for Cpu {
             let mut kind = match variant {
                 Variant::Nmos => 0u8,
                 Variant::Ricoh2A03 => 1,
+                Variant::Cmos65sc02 => 2,
             };
             kind.state(io);
             cycles.state(io);
@@ -52,6 +53,7 @@ impl Stateful for Cpu {
                 *variant = match kind {
                     0 => Variant::Nmos,
                     1 => Variant::Ricoh2A03,
+                    2 => Variant::Cmos65sc02,
                     _ => {
                         io.fail("the 6502 has no variant of this number");
                         *variant

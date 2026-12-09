@@ -66,6 +66,7 @@
 #![forbid(unsafe_code)]
 
 mod alu;
+mod cmos;
 mod execute;
 mod state;
 mod wait;
@@ -142,6 +143,12 @@ pub enum Variant {
     /// Ricoh's 2A03 and 2A07: the NMOS 6502 without decimal mode.
     #[default]
     Ricoh2A03,
+    /// The CMOS 65SC02 (GTE/WDC G65SC02, as in Atari Lynx's Mikey): adds CMOS instructions
+    /// (`BRA`, `PHX`/`PLX`, `PHY`/`PLY`, `STZ`, `TRB`/`TSB`, `INC A`/`DEC A`, `(zp)` indirect,
+    /// `JMP (abs,X)`, `BIT #imm`/`zp,X`/`abs,X`), fixes `JMP (abs)` page-crossing and CMOS
+    /// decimal mode flags, clears `D` on reset/interrupt/BRK, and treats undefined opcodes as
+    /// NOPs without Rockwell bit operations or WDC `WAI`/`STP`.
+    Cmos65sc02,
 }
 
 /// The bits of [`Cpu::p`], the flags (wiki, "Status flags").
@@ -244,6 +251,12 @@ impl Cpu {
     #[must_use]
     pub fn variant(&self) -> Variant {
         self.variant
+    }
+
+    /// Whether this variant is a CMOS 65SC02.
+    #[inline(always)]
+    pub(crate) fn is_cmos(&self) -> bool {
+        self.variant == Variant::Cmos65sc02
     }
 
     /// The reset button: the next [`Cpu::step`] runs the reset sequence, which also ends a jam.
@@ -352,6 +365,10 @@ impl Cpu {
         self.push(bus, pushed);
         let low = self.read(bus, vector);
         self.p |= flag::I;
+        if self.is_cmos() {
+            // WDC/GTE 65SC02 datasheet: interrupts and BRK clear the D flag after pushing P.
+            self.p &= !flag::D;
+        }
         let high = self.read(bus, vector + 1);
         self.pc = u16::from_le_bytes([low, high]);
         self.interrupt = false;
@@ -371,6 +388,10 @@ impl Cpu {
         }
         let low = self.read(bus, RESET_VECTOR);
         self.p |= flag::I;
+        if self.is_cmos() {
+            // WDC/GTE 65SC02 datasheet: reset clears the D flag.
+            self.p &= !flag::D;
+        }
         let high = self.read(bus, RESET_VECTOR + 1);
         self.pc = u16::from_le_bytes([low, high]);
         self.resetting = false;

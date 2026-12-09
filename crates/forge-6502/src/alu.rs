@@ -23,11 +23,11 @@ impl Cpu {
         }
     }
 
-    /// Whether `ADC` and `SBC` work in decimal: D is set on an NMOS 6502. The 2A03 has no decimal
-    /// mode (wiki, "Status flags", D).
+    /// Whether `ADC` and `SBC` work in decimal: D is set on an NMOS 6502 or CMOS 65SC02.
+    /// The 2A03 has no decimal mode (wiki, "Status flags", D).
     #[inline(always)]
     fn decimal(&self) -> bool {
-        self.p & D != 0 && self.variant == Variant::Nmos
+        self.p & D != 0 && matches!(self.variant, Variant::Nmos | Variant::Cmos65sc02)
     }
 
     /// `LDA`.
@@ -87,6 +87,26 @@ impl Cpu {
             (self.p & !(N | V | Z)) | (value & (N | V)) | if self.a & value == 0 { Z } else { 0 };
     }
 
+    /// `BIT #imm` on CMOS 65SC02: only modifies Z; N and V are unchanged (G65SC02 datasheet).
+    #[inline(always)]
+    pub(crate) fn bit_imm(&mut self, value: u8) {
+        self.set_flag(Z, self.a & value == 0);
+    }
+
+    /// `TSB` on CMOS 65SC02: sets Z from A AND value, returns value OR A (G65SC02 datasheet).
+    #[inline(always)]
+    pub(crate) fn tsb(&mut self, value: u8) -> u8 {
+        self.set_flag(Z, self.a & value == 0);
+        value | self.a
+    }
+
+    /// `TRB` on CMOS 65SC02: sets Z from A AND value, returns value AND NOT A (G65SC02 datasheet).
+    #[inline(always)]
+    pub(crate) fn trb(&mut self, value: u8) -> u8 {
+        self.set_flag(Z, self.a & value == 0);
+        value & !self.a
+    }
+
     /// `CMP`, `CPX` and `CPY`: `register` - `value`, which sets N, Z and C as a subtraction
     /// without borrow, C set when there is no borrow (wiki, "Status flags", C).
     #[inline(always)]
@@ -119,11 +139,21 @@ impl Cpu {
             i16::from((self.a & 0xF0) as i8) + i16::from((value & 0xF0) as i8) + i16::from(low);
         let adjusted = if sum >= 0xA0 { sum + 0x60 } else { sum };
         self.a = adjusted as u8;
-        self.p = (self.p & !(N | V | Z | C))
-            | (signed as u8 & N)
-            | if !(-128..=127).contains(&signed) { V } else { 0 }
-            | if binary == 0 { Z } else { 0 }
-            | if adjusted > 0xFF { C } else { 0 };
+        if self.is_cmos() {
+            // Clark's appendix A (65C02): N and Z come from the adjusted BCD result; V from
+            // sequence 2 before high-digit adjustment; C from carry out of bit 7.
+            self.p = (self.p & !(N | V | Z | C))
+                | (self.a & N)
+                | if !(-128..=127).contains(&signed) { V } else { 0 }
+                | if self.a == 0 { Z } else { 0 }
+                | if adjusted > 0xFF { C } else { 0 };
+        } else {
+            self.p = (self.p & !(N | V | Z | C))
+                | (signed as u8 & N)
+                | if !(-128..=127).contains(&signed) { V } else { 0 }
+                | if binary == 0 { Z } else { 0 }
+                | if adjusted > 0xFF { C } else { 0 };
+        }
     }
 
     /// A + `value` + C in binary, which sets N, Z, C (the carry out of bit 7) and V (the signed
@@ -150,15 +180,30 @@ impl Cpu {
             self.a = binary;
             return;
         }
-        let mut low = i16::from(self.a & 0x0F) - i16::from(value & 0x0F) - borrow;
-        if low < 0 {
-            low = ((low - 0x06) & 0x0F) - 0x10;
+        if self.is_cmos() {
+            // Clark's appendix A, sequence 4 (65C02): low-nibble borrow subtracts 6 and overall
+            // borrow subtracts $60; N and Z come from the final adjusted BCD result.
+            let low = i16::from(self.a & 0x0F) - i16::from(value & 0x0F) - borrow;
+            let mut difference = i16::from(self.a) - i16::from(value) - borrow;
+            if difference < 0 {
+                difference -= 0x60;
+            }
+            if low < 0 {
+                difference -= 0x06;
+            }
+            self.a = difference as u8;
+            self.set_nz(self.a);
+        } else {
+            let mut low = i16::from(self.a & 0x0F) - i16::from(value & 0x0F) - borrow;
+            if low < 0 {
+                low = ((low - 0x06) & 0x0F) - 0x10;
+            }
+            let mut difference = i16::from(self.a & 0xF0) - i16::from(value & 0xF0) + low;
+            if difference < 0 {
+                difference -= 0x60;
+            }
+            self.a = difference as u8;
         }
-        let mut difference = i16::from(self.a & 0xF0) - i16::from(value & 0xF0) + low;
-        if difference < 0 {
-            difference -= 0x60;
-        }
-        self.a = difference as u8;
     }
 
     /// `ASL`: bit 7 goes to C.
@@ -346,7 +391,7 @@ impl Cpu {
     pub(crate) fn lxa(&mut self, value: u8) {
         let constant = match self.variant {
             Variant::Ricoh2A03 => 0xFF,
-            Variant::Nmos => 0xEE,
+            Variant::Nmos | Variant::Cmos65sc02 => 0xEE,
         };
         let result = (self.a | constant) & value;
         self.lax(result);

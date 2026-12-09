@@ -33,12 +33,18 @@ pub(crate) enum Mode {
     IndX,
     /// `(d),Y`: the address at a zero-page address, plus Y.
     IndY,
+    /// `(d)`: the address at a zero-page address (CMOS 65SC02).
+    IndZp,
 }
 
 impl Cpu {
     /// Fetches the opcode and runs its instruction.
     pub(crate) fn execute(&mut self, bus: &mut impl Bus) {
         let op = self.fetch(bus);
+        if self.is_cmos() {
+            self.execute_cmos(bus, op);
+            return;
+        }
         // The flags before the instruction, for the poll of CLI, SEI and PLP.
         let p = self.p;
         match op {
@@ -1113,6 +1119,7 @@ impl Cpu {
                 let base = self.pointer(bus);
                 self.indexed(bus, base, self.y, write)
             }
+            Mode::IndZp => self.pointer(bus),
         }
     }
 
@@ -1166,7 +1173,7 @@ impl Cpu {
     /// the byte after the opcode is read and dropped, then the stack at S, and S goes up before
     /// the pulled byte is read.
     #[inline(always)]
-    fn pull(&mut self, bus: &mut impl Bus) -> u8 {
+    pub(crate) fn pull(&mut self, bus: &mut impl Bus) -> u8 {
         self.idle(bus);
         let _ = self.stack_read(bus);
         self.s = self.s.wrapping_add(1);
@@ -1175,7 +1182,7 @@ impl Cpu {
 
     /// `PLP`: bits 4 and 5 of the pulled byte are not registers (wiki, "Status flags").
     #[inline(always)]
-    fn pull_p(&mut self, bus: &mut impl Bus) {
+    pub(crate) fn pull_p(&mut self, bus: &mut impl Bus) {
         let value = self.pull(bus);
         self.p = (value & !B) | U;
     }
@@ -1187,7 +1194,7 @@ impl Cpu {
     /// It polls for interrupts in its second cycle, and again in the fourth when there is one,
     /// but not in the third (wiki, "CPU interrupts", "Branch instructions and interrupts"): an
     /// interrupt seen in either poll is taken.
-    fn branch(&mut self, bus: &mut impl Bus, taken: bool) {
+    pub(crate) fn branch(&mut self, bus: &mut impl Bus, taken: bool) {
         let offset = self.fetch(bus);
         self.poll(self.p);
         if !taken {
@@ -1206,14 +1213,14 @@ impl Cpu {
 
     /// `BRK`: the byte after it is read and PC moves past it, then the interrupt sequence pushes
     /// P with B set (wiki, "CPU interrupts", "Interrupt hijacking").
-    fn brk(&mut self, bus: &mut impl Bus) {
+    pub(crate) fn brk(&mut self, bus: &mut impl Bus) {
         let _ = self.fetch(bus);
         self.run_interrupt(bus, true);
     }
 
     /// `JSR` (64doc): the low byte of the address, a read of the stack, the pushes of PC (which
     /// is then at the high byte of the address), and the high byte.
-    fn jsr(&mut self, bus: &mut impl Bus) {
+    pub(crate) fn jsr(&mut self, bus: &mut impl Bus) {
         let low = self.fetch(bus);
         let _ = self.stack_read(bus);
         let [pcl, pch] = self.pc.to_le_bytes();
@@ -1225,7 +1232,7 @@ impl Cpu {
 
     /// `RTI` (64doc): P and PC are pulled. Its poll uses the pulled I flag (wiki, "CPU
     /// interrupts": "RTI affects IRQ inhibition immediately").
-    fn rti(&mut self, bus: &mut impl Bus) {
+    pub(crate) fn rti(&mut self, bus: &mut impl Bus) {
         self.pull_p(bus);
         self.s = self.s.wrapping_add(1);
         let low = self.stack_read(bus);
@@ -1235,7 +1242,7 @@ impl Cpu {
     }
 
     /// `RTS` (64doc): PC is pulled, then the byte at it is read while PC moves on.
-    fn rts(&mut self, bus: &mut impl Bus) {
+    pub(crate) fn rts(&mut self, bus: &mut impl Bus) {
         let low = self.pull(bus);
         self.s = self.s.wrapping_add(1);
         let high = self.stack_read(bus);

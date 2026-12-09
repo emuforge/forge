@@ -1990,6 +1990,30 @@ pub(crate) fn open(
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn start(core: Core, options: Options) -> Result<u8, String> {
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
+    start_in(events, core, options)
+}
+
+/// **Starts without a game:** the player picks one ([`crate::picker`]), and the app plays it. It
+/// ends quietly when none is picked.
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+fn pick_and_start(core: Core) -> Result<u8, String> {
+    // winit makes the application, so it is there before the window for picking opens.
+    let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
+    let kinds = args::game_kinds(core.emulator, core.opens.games());
+    let Some(game) = crate::picker::pick_game(core.emulator.name, &kinds)? else {
+        log::info!(target: "app", "no game was picked");
+        return Ok(0);
+    };
+    log::info!(target: "app", "picked {}", game.display());
+    match args::parse([game.into_os_string()])? {
+        Command::Run(options) => start_in(events, core, options),
+        _ => Err("the game that was picked cannot be opened".into()),
+    }
+}
+
+/// Plays a game with this event loop.
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+fn start_in(events: EventLoop<()>, core: Core, options: Options) -> Result<u8, String> {
     let waker = Waker::new(events.create_proxy());
     let mut app = open(core, options, Devices::All, MenuBy::Core, Some(waker))?;
     let began = Instant::now();
@@ -2087,6 +2111,9 @@ fn run_with(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> E
     // An app that did not say what it is has its emulator's name, and no icon.
     crate::desktop::set(crate::desktop::App { id: emulator.name, icon: None, entry: None });
     let usage = || args::usage(emulator, opens.games());
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    // Opened from the Finder, the Dock or Launchpad, the app has no arguments.
+    let launched = args.is_empty();
     let result = match args::parse(args) {
         Ok(Command::Help) => {
             print!("{}", usage());
@@ -2133,6 +2160,11 @@ fn run_with(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> E
             logger::init(options.log);
             options.set_env();
             core_mode::run(core, options)
+        }
+        // No game: the player picks one, where the system has a window for that.
+        Err(_) if launched && crate::picker::AVAILABLE => {
+            logger::init(log::LevelFilter::Info);
+            pick_and_start(core)
         }
         Err(e) => {
             eprintln!("{}: {e}\n\n{}", emulator.name, usage());

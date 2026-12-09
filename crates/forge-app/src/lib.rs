@@ -24,6 +24,8 @@ pub mod libretro;
 pub mod logger;
 #[cfg(not(target_family = "wasm"))]
 pub mod overlay;
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+mod picker;
 #[cfg(not(target_family = "wasm"))]
 mod place;
 pub mod screen;

@@ -19,6 +19,18 @@ pub enum Games {
     Paths,
 }
 
+/// What the names of a game's files end in (without the dot), for the window that picks one
+/// ([`crate::picker`]): the emulator's own, a `.zip` with one, and discs where it has them.
+pub fn game_kinds(emulator: &Emulator, games: Games) -> Vec<String> {
+    let mut kinds: Vec<String> = emulator.files.iter().map(|f| (*f).to_owned()).collect();
+    match games {
+        Games::Files => kinds.push("zip".into()),
+        Games::Discs => kinds.extend(["zip", "cue", "chd"].map(String::from)),
+        Games::Paths => {}
+    }
+    kinds
+}
+
 /// What `--help` says.
 pub fn usage(emulator: &Emulator, games: Games) -> String {
     let files = emulator.files.iter().map(|f| format!(".{f}")).collect::<Vec<_>>().join(", ");

@@ -1217,3 +1217,10 @@ fn an_aspect_that_the_player_saved_stays_as_it_is_for_a_console_with_a_screen_of
     drop(app);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn the_window_that_picks_a_game_shows_the_files_that_the_app_opens() {
+    assert_eq!(args::game_kinds(&EMULATOR, Games::Files), ["bin", "zip"]);
+    assert_eq!(args::game_kinds(&EMULATOR, Games::Discs), ["bin", "zip", "cue", "chd"]);
+    assert_eq!(args::game_kinds(&EMULATOR, Games::Paths), ["bin"]);
+}

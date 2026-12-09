@@ -13,6 +13,8 @@ pub mod awake;
 pub mod basics;
 pub mod clock;
 pub mod control;
+#[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+pub(crate) mod dbus;
 pub mod desktop;
 pub mod files;
 #[cfg(target_os = "macos")]

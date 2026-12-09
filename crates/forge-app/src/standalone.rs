@@ -1999,7 +1999,7 @@ fn start(core: Core, options: Options) -> Result<u8, String> {
 fn pick_and_start(core: Core) -> Result<u8, String> {
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
     let waker = Some(Waker::new(events.create_proxy()));
-    let mut picking = Picking { core, waker, app: None, failed: None };
+    let mut picking = Picking { core, waker, app: None, failed: None, done: false };
     let began = Instant::now();
     let result = events.run_app(&mut picking);
     if let Some(why) = picking.failed {
@@ -2024,6 +2024,7 @@ struct Picking {
     waker: Option<(Waker, Arc<AtomicBool>)>,
     app: Option<App>,
     failed: Option<String>,
+    done: bool,
 }
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
@@ -2036,7 +2037,9 @@ impl Picking {
             return Ok(None);
         };
         log::info!(target: "app", "picked {}", game.display());
-        let Command::Run(options) = args::parse([game.into_os_string()])? else {
+        let Command::Run(options) =
+            args::parse([std::ffi::OsString::from("--"), game.into_os_string()])?
+        else {
             return Err("the game that was picked cannot be opened".into());
         };
         open(core, options, Devices::All, MenuBy::Core, self.waker.take()).map(Some)
@@ -2055,6 +2058,10 @@ impl ApplicationHandler for Picking {
         if let Some(app) = &mut self.app {
             return app.resumed(events);
         }
+        if self.done {
+            return;
+        }
+        self.done = true;
         match self.pick() {
             Ok(Some(mut app)) => {
                 app.resumed(events);

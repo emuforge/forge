@@ -52,9 +52,10 @@ pub fn usage(emulator: &Emulator, games: Games) -> String {
     };
     format!(
         "\
-usage: {name} GAME [options]
+usage: {name} [GAME] [options]
 
-  GAME                {game}
+  GAME                {game}.
+                      Without arguments, opens a window to pick a game
   --fullscreen        start in fullscreen, and keep the setting
   --volume N          0 to 100, for this run
 {cpu}  --state STATE       start from a savestate: a slot's number (0 to 9) or a file

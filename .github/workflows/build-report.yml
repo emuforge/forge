@@ -1,5 +1,5 @@
-# Reports a finished CI run of an emulator: puts the report on its pre-release or version, and
-# tells Discord. An emulator's own report.yml calls this:
+# Reports a finished CI run of an emulator: puts the report on its pre-release or version, tells
+# Discord, and triggers a site rebuild when CI succeeded. An emulator's own report.yml calls this:
 #
 #   on:
 #     workflow_run:
@@ -12,18 +12,26 @@
 #       uses: emuforge/forge/.github/workflows/build-report.yml@main
 #       secrets:
 #         webhook: ${{ secrets.DISCORD_BUILDS_WEBHOOK }}
+#         app_id: ${{ secrets.EMUFORGE_PUBLISH_APP_ID }}
+#         app_key: ${{ secrets.EMUFORGE_PUBLISH_APP_KEY }}
 #
 # It is a workflow of its own, after CI, because a job inside a run cannot say how that run ended.
 # So it also reports a build whose publishing failed, and Discord being down fails no build.
 #
-# It has the webhook and can write, so it runs forge's script only: it never checks out the
-# emulator, or uses a file that the run made.
+# It has the webhook and publish app credentials and can write, so it runs forge's script only:
+# it never checks out the emulator, or uses a file that the run made.
 name: Report a build
 on:
   workflow_call:
     secrets:
       webhook:
         description: The Discord webhook of the room for builds. Without it nothing is sent.
+        required: false
+      app_id:
+        description: GitHub App ID with Actions write access on the site repository. Without it the site is not triggered.
+        required: false
+      app_key:
+        description: Private key of that GitHub App.
         required: false
 permissions: {}
 jobs:
@@ -61,3 +69,37 @@ jobs:
         env:
           DISCORD_WEBHOOK: ${{ secrets.webhook }}
         run: python3 forge/tools/announce.py post out
+      # Trigger the site only when CI succeeded, so new builds and checked docs go live at once.
+      - name: Check publish app credentials
+        id: publish-config
+        if: ${{ !cancelled() && github.event.workflow_run.conclusion == 'success' }}
+        env:
+          APP_ID: ${{ secrets.app_id }}
+          APP_KEY: ${{ secrets.app_key }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint site publish token
+        id: publish-token
+        if: ${{ !cancelled() && steps.publish-config.outputs.enabled == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app_id }}
+          private-key: ${{ secrets.app_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.repository_owner }}.github.io
+      - name: Trigger site publish
+        if: ${{ !cancelled() && steps.publish-token.outputs.token != '' }}
+        env:
+          GH_TOKEN: ${{ steps.publish-token.outputs.token }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh workflow run publish.yml -R "$GITHUB_REPOSITORY_OWNER/$GITHUB_REPOSITORY_OWNER.github.io"; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::Could not dispatch site publish; the scheduled run will catch up."

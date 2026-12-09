@@ -1,10 +1,17 @@
 # Publishes the pictures a database shows, on its repository's Pages: made
 # again from the releases each time, so nothing is kept in git and a lost
 # deploy is repaired by the next. The job that handles the pictures has no
-# rights; another publishes what it made.
+# rights; another publishes what it made, and a third triggers the hub.
 name: Publish a database's pictures
 on:
   workflow_call:
+    secrets:
+      app_id:
+        description: GitHub App ID with Actions write access on hub. Without it the hub is not triggered.
+        required: false
+      app_key:
+        description: Private key of that GitHub App.
+        required: false
 permissions:
   contents: read
 env:
@@ -48,3 +55,41 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+  notify:
+    name: Trigger hub publish
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check publish app credentials
+        id: config
+        env:
+          APP_ID: ${{ secrets.app_id }}
+          APP_KEY: ${{ secrets.app_key }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint hub publish token
+        id: token
+        if: steps.config.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app_id }}
+          private-key: ${{ secrets.app_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: hub
+      - name: Trigger hub publish
+        if: steps.token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh workflow run publish.yml -R "$GITHUB_REPOSITORY_OWNER/hub"; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::Could not dispatch hub publish; the scheduled run will catch up."

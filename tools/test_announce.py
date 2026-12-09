@@ -2,6 +2,7 @@
 
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -202,6 +203,68 @@ class Posting(unittest.TestCase):
         said, opened = self.post(secret, side_effect=[busy, mock.MagicMock()])
         self.assertIn("Sent.", said)
         self.assertEqual(opened.call_count, 2)
+
+
+class RunnerRetry(unittest.TestCase):
+    def test_runner_starvation_detection(self):
+        ok = {"name": "release / Linux", "conclusion": "success", "runner_name": "ubuntu-1", "steps": [{"name": "build"}]}
+        starved = {"name": "release / macOS", "conclusion": "cancelled", "runner_name": "", "steps": []}
+        skipped = {"name": "release / Publish", "conclusion": "skipped", "runner_name": "", "steps": []}
+        self.assertEqual(announce.runner_starved([ok, starved, skipped]), [starved])
+        # A real build failure is never retried.
+        broken = {"name": "release / macOS", "conclusion": "failure", "runner_name": "mac-1", "steps": [{"name": "build"}]}
+        self.assertEqual(announce.runner_starved([ok, broken, skipped]), [])
+        # A job cancelled after acquiring a runner (e.g. manual cancel) is never retried.
+        manual = {"name": "release / Linux", "conclusion": "cancelled", "runner_name": "ubuntu-1", "steps": [{"name": "build"}]}
+        self.assertEqual(announce.runner_starved([ok, manual, starved]), [])
+        # Nothing succeeded (e.g. cancelled before any job ran) is never retried.
+        self.assertEqual(announce.runner_starved([starved, skipped]), [])
+
+    def test_retry_delay_grows_and_stops(self):
+        d1 = announce.retry_delay(1, "emuforge/msemu", 100)
+        d2 = announce.retry_delay(2, "emuforge/msemu", 100)
+        d3 = announce.retry_delay(3, "emuforge/msemu", 100)
+        self.assertTrue(120 <= d1 <= 210)
+        self.assertTrue(300 <= d2 <= 420)
+        self.assertTrue(600 <= d3 <= 780)
+        self.assertIsNone(announce.retry_delay(4, "emuforge/msemu", 100))
+
+    def test_cmd_retry_reruns_starved_jobs_with_backoff(self):
+        run = {"id": 42, "conclusion": "failure", "run_attempt": 1}
+        jobs = [
+            {"name": "release / Linux", "conclusion": "success", "runner_name": "u1", "steps": [{"name": "x"}]},
+            {"name": "release / macOS", "conclusion": "cancelled", "runner_name": "", "steps": []},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "gh_out"
+            ok = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
+                    mock.patch.object(announce, "api", return_value=run), \
+                    mock.patch.object(announce, "pages", return_value=jobs), \
+                    mock.patch("time.sleep") as slept, \
+                    mock.patch("subprocess.run", return_value=ok) as ran:
+                announce.cmd_retry("emuforge/msemu", 42)
+            slept.assert_called_once()
+            ran.assert_called_once()
+            self.assertIn("rerun-failed-jobs", ran.call_args.args[0][4])
+            self.assertEqual(out.read_text(encoding="utf-8").strip(), "retried=true")
+
+    def test_cmd_retry_falls_back_on_missing_permission(self):
+        run = {"id": 42, "conclusion": "failure", "run_attempt": 1}
+        jobs = [
+            {"name": "release / Linux", "conclusion": "success", "runner_name": "u1", "steps": [{"name": "x"}]},
+            {"name": "release / macOS", "conclusion": "cancelled", "runner_name": "", "steps": []},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "gh_out"
+            denied = subprocess.CompletedProcess([], 1, "", "gh: Resource not accessible by integration (HTTP 403)")
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
+                    mock.patch.object(announce, "api", return_value=run), \
+                    mock.patch.object(announce, "pages", return_value=jobs), \
+                    mock.patch("time.sleep"), \
+                    mock.patch("subprocess.run", return_value=denied):
+                announce.cmd_retry("emuforge/msemu", 42)
+            self.assertEqual(out.read_text(encoding="utf-8").strip(), "retried=false")
 
 
 if __name__ == "__main__":

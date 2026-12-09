@@ -124,9 +124,12 @@ texts=(COPYING ATTRIBUTION.md README.md)
 [[ ! -d licenses ]] || texts+=(licenses)
 cp -R "${texts[@]}" "$app/Contents/Resources/"
 
-codesign --force --sign - --timestamp=none "$app/Contents/MacOS/"*
+# Sign nested libraries before the main bundle executable, or codesign rejects the bundle when
+# the executable's name sorts before lib<id>_libretro.dylib.
+[[ -z $library ]] || codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$library"
+codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$id"
 codesign --force --sign - --timestamp=none "$app"
-codesign --verify --strict "$app"
+codesign --verify --deep --strict "$app"
 
 name=$id-$label-$kind-macos
 ditto -c -k --keepParent "$app" "$out/dist/$name.zip"

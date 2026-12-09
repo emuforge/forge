@@ -3,6 +3,7 @@
 
     announce.py build REPOSITORY RUN OUT     read a finished run: OUT/report.json, report.md, message.json
     announce.py attach REPOSITORY OUT        put the report on the run's release, when there is one
+    announce.py retry REPOSITORY RUN         re-run failed jobs with backoff when a runner was never acquired
     announce.py pull REPOSITORY NUMBER OUT   read a database's pull request: OUT/message.json
     announce.py checked REPOSITORY RUN OUT   the same, after the first check of a pull request ended:
                                              RUN is the check's run, and the message says how it went
@@ -16,6 +17,7 @@ makes no links and no mentions of them, and every mention is off as well.
 """
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -45,6 +47,8 @@ ROOM = 3600
 MARK = "<!-- ci-report -->"
 FAILED = {"failure", "timed_out", "startup_failure"}
 WORDS = {"success": "passed", "failure": "failed", "timed_out": "timed out", "skipped": "not run"}
+# Backoff windows (base seconds, max jitter seconds) when GitHub fails to acquire a hosted runner.
+RETRY_BACKOFF = [(120, 90), (300, 120), (600, 180)]
 
 
 class Missing(Exception):
@@ -487,9 +491,77 @@ def cmd_post(out):
     raise SystemExit(problem)
 
 
+def runner_starved(jobs):
+    """Jobs cancelled by GitHub before acquiring a runner, provided no job had a real failure or
+    was cancelled after starting (never retry a build, test, packaging error, or manual cancel)."""
+    if not any(j.get("conclusion") == "success" for j in jobs):
+        return []
+    if any(j.get("conclusion") in FAILED for j in jobs):
+        return []
+    cancelled = [j for j in jobs if j.get("conclusion") == "cancelled"]
+    if not cancelled:
+        return []
+    if any((j.get("runner_name") or "").strip() or j.get("steps") for j in cancelled):
+        return []
+    return cancelled
+
+
+def retry_delay(attempt, repository, run_id):
+    """Deterministic exponential backoff + jitter in seconds, or None once retries are exhausted."""
+    if attempt < 1 or attempt > len(RETRY_BACKOFF):
+        return None
+    base, spread = RETRY_BACKOFF[attempt - 1]
+    digest = hashlib.sha256(f"{repository}:{run_id}:{attempt}".encode()).digest()
+    jitter = int.from_bytes(digest[:4], "big") % (spread + 1)
+    return base + jitter
+
+
+def set_output(name, value):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(f"{name}={value}\n")
+
+
+def cmd_retry(repository, number):
+    run = api(f"repos/{repository}/actions/runs/{int(number)}")
+    attempt = int(run.get("run_attempt") or 1)
+    if run.get("conclusion") == "success":
+        set_output("retried", "false")
+        return
+    jobs = pages(f"repos/{repository}/actions/runs/{int(number)}/jobs?filter=latest", "jobs")
+    starved = runner_starved(jobs)
+    if not starved:
+        set_output("retried", "false")
+        return
+    wait = retry_delay(attempt, repository, int(number))
+    names = ", ".join(j.get("name", "?") for j in starved)
+    if wait is None:
+        print(f"Runner was not acquired for {names}, but attempt {attempt} exhausted retries.")
+        set_output("retried", "false")
+        return
+    print(f"Runner was not acquired for {names} (attempt {attempt}); retrying failed jobs after {wait}s backoff.")
+    time.sleep(wait)
+    done = subprocess.run(
+        ["gh", "api", "-X", "POST", f"repos/{repository}/actions/runs/{int(number)}/rerun-failed-jobs"],
+        capture_output=True,
+        text=True,
+    )
+    if done.returncode == 0:
+        print(f"Queued rerun of failed jobs for run {int(number)}.")
+        set_output("retried", "true")
+        return
+    if "403" in done.stderr or "Resource not accessible by integration" in done.stderr:
+        print(f"::notice::Could not rerun failed jobs (needs actions: write): {done.stderr.strip()}")
+        set_output("retried", "false")
+        return
+    raise SystemExit(f"gh api rerun-failed-jobs: {done.stderr.strip()}")
+
+
 COMMANDS = {
     "build": (cmd_build, 3),
     "attach": (cmd_attach, 2),
+    "retry": (cmd_retry, 2),
     "pull": (cmd_pull, 3),
     "checked": (cmd_checked, 3),
     "post": (cmd_post, 1),

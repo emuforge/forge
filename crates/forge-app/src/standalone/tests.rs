@@ -259,6 +259,7 @@ static SETTINGS: [Setting; 1] = [Setting {
     at_reset: true,
     on_controls: false,
     excludes: "",
+    per_game: false,
 }];
 
 pub(super) const EMULATOR: Emulator = Emulator {
@@ -735,6 +736,7 @@ fn a_console_with_many_settings_has_a_menu() {
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     }; 30];
     static MANY_EMULATOR: Emulator = Emulator { settings: &MANY, ..EMULATOR };
     let folder = folder("many");
@@ -766,6 +768,7 @@ fn the_menu_scrolls_a_long_value_without_allocating() {
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     }];
     static LONG_EMULATOR: Emulator = Emulator { settings: &LONG, ..EMULATOR };
     let folder = folder("scroll");
@@ -804,6 +807,7 @@ fn the_render_scale_is_first_after_resume_as_in_xbemu() {
             at_reset: true,
             on_controls: false,
             excludes: "",
+            per_game: false,
         },
         Setting {
             name: "render_scale",
@@ -813,6 +817,7 @@ fn the_render_scale_is_first_after_resume_as_in_xbemu() {
             at_reset: false,
             on_controls: false,
             excludes: "",
+            per_game: false,
         },
     ];
     let labels: Vec<&str> =
@@ -845,6 +850,7 @@ static LIVE_SETTINGS: [Setting; 1] = [Setting {
     at_reset: true,
     on_controls: false,
     excludes: "",
+    per_game: false,
 }];
 
 static LIVE: Emulator = Emulator {
@@ -1144,6 +1150,7 @@ fn a_setting_of_files_offers_the_files_in_its_folder_after_its_own_choices_and_k
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     }];
     static WITH_FILES: Emulator = Emulator { settings: &OWN_FILES, ..EMULATOR };
     let files_of = |emulator: &Emulator| match emulator.settings[0].values {
@@ -1190,6 +1197,97 @@ fn a_setting_of_files_offers_the_files_in_its_folder_after_its_own_choices_and_k
     std::fs::remove_file(palettes.join("b.pal")).unwrap();
     let gone = find_files(&WITH_FILES, &data);
     assert_eq!(Settings::read(gone, &text).0[OWN], 0);
+    let _ = std::fs::remove_dir_all(data);
+}
+
+#[test]
+fn a_per_game_setting_sticks_to_its_game_and_stays_out_of_global_settings() {
+    use forge_menu::Files;
+    static PER_GAME_FILES: [Setting; 1] = [Setting {
+        name: "overlay",
+        label: "Overlay",
+        values: Values::Files(Files::new(&["None"], "overlays")),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: true,
+    }];
+    static WITH_OVERLAY: Emulator = Emulator { settings: &PER_GAME_FILES, ..EMULATOR };
+
+    let data = folder("per-game");
+    let overlays = data.join("overlays");
+    std::fs::create_dir_all(&overlays).unwrap();
+    for name in ["alpha.ovr", "beta.ovr"] {
+        std::fs::write(overlays.join(name), name).unwrap();
+    }
+
+    let game_a = data.join("game_a.bin");
+    let game_b = data.join("game_b.bin");
+    std::fs::write(&game_a, b"GAME-A-BYTES").unwrap();
+    std::fs::write(&game_b, b"GAME-B-BYTES").unwrap();
+
+    // Pick alpha.ovr (index 1) for Game A: saved under games/<idA>.txt, NOT settings.txt.
+    let mut sess_a = Session::open(
+        Core { emulator: &WITH_OVERLAY, opens: Opens::Files },
+        &game_a,
+        &data,
+        true,
+        &[],
+        Waker::none(),
+    )
+    .unwrap();
+    assert_eq!(sess_a.settings.0[OWN], 0);
+    sess_a.set(OWN, 1);
+    assert_eq!(sess_a.settings.0[OWN], 1);
+    let global_text = std::fs::read_to_string(data.join("settings.txt")).unwrap_or_default();
+    assert!(!global_text.contains("overlay ="), "global settings must not store per_game keys");
+    let id_a = sess_a.id.clone();
+    drop(sess_a);
+
+    // Game B starts at None (0) and remembers beta.ovr (2) independently.
+    let mut sess_b = Session::open(
+        Core { emulator: &WITH_OVERLAY, opens: Opens::Files },
+        &game_b,
+        &data,
+        true,
+        &[],
+        Waker::none(),
+    )
+    .unwrap();
+    assert_eq!(sess_b.settings.0[OWN], 0);
+    sess_b.set(OWN, 2);
+    drop(sess_b);
+
+    // Reopening Game A restores alpha.ovr (1), even if the file was renamed!
+    let renamed_a = data.join("renamed_a.bin");
+    std::fs::rename(&game_a, &renamed_a).unwrap();
+    let sess_a2 = Session::open(
+        Core { emulator: &WITH_OVERLAY, opens: Opens::Files },
+        &renamed_a,
+        &data,
+        true,
+        &[],
+        Waker::none(),
+    )
+    .unwrap();
+    assert_eq!(sess_a2.id, id_a);
+    assert_eq!(sess_a2.settings.0[OWN], 1);
+    drop(sess_a2);
+
+    // Removing alpha.ovr falls back cleanly to None (0).
+    std::fs::remove_file(overlays.join("alpha.ovr")).unwrap();
+    let sess_a3 = Session::open(
+        Core { emulator: &WITH_OVERLAY, opens: Opens::Files },
+        &renamed_a,
+        &data,
+        true,
+        &[],
+        Waker::none(),
+    )
+    .unwrap();
+    assert_eq!(sess_a3.settings.0[OWN], 0);
+
     let _ = std::fs::remove_dir_all(data);
 }
 

@@ -147,6 +147,25 @@ impl<'a> Screen<'a> {
         &mut self.memory[..]
     }
 
+    /// The pixel size `(width, height)` of the picture area in the current window (after applying
+    /// the active aspect ratio), or `None` when there is no window or it is minimized.
+    ///
+    /// Resolution-independent renderers (such as vector displays) can use this to render directly
+    /// at native 1:1 display pixels for any arbitrary or fractional window size.
+    pub fn viewport(&self) -> Option<(u32, u32)> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.video
+                .as_ref()
+                .map(|video| video.picture_viewport())
+                .filter(|&(w, h)| w > 0 && h > 0)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            None
+        }
+    }
+
     /// Which GPU the app draws with, if it can share buffers with a core on it: only in a
     /// window, and only where its OpenGL has `GL_EXT_memory_object_fd`, `GL_EXT_semaphore_fd`
     /// and texture buffers.
@@ -226,6 +245,7 @@ mod tests {
     fn without_a_window_pixels_are_kept_in_memory() {
         let (mut memory, mut scratch) = (Vec::new(), Vec::new());
         let mut screen = Screen::new(None, &mut memory, &mut scratch);
+        assert!(screen.viewport().is_none());
         assert!(screen.sharing().is_none());
         screen.pixels(2, 1).copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
         let picture = SharedPicture { id: 0, size: (1, 1), offset: 0, stride: 4 };

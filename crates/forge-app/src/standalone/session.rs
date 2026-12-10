@@ -325,6 +325,17 @@ impl Session {
             String::new()
         };
         let mut saved = Settings::read(emulator, &text);
+        let pre_id = match &game {
+            Game::File(bytes) if files => {
+                let id = files::game_id(bytes);
+                let game_text =
+                    std::fs::read_to_string(data_dir.join("games").join(format!("{id}.txt")))
+                        .unwrap_or_default();
+                saved.read_game(emulator.settings, &game_text);
+                Some(id)
+            }
+            _ => None,
+        };
         // What is given is for this run only.
         let mut now = saved.clone();
         for &(setting, value) in settings {
@@ -349,6 +360,26 @@ impl Session {
             }
         }
         let id = files::game_id(&console.data());
+        if files && pre_id.as_deref() != Some(id.as_str()) {
+            let game_text =
+                std::fs::read_to_string(data_dir.join("games").join(format!("{id}.txt")))
+                    .unwrap_or_default();
+            if !game_text.is_empty() {
+                saved.read_game(emulator.settings, &game_text);
+                for (i, s) in emulator.settings.iter().enumerate() {
+                    if s.per_game {
+                        let idx = OWN + i;
+                        let overridden = settings.iter().any(|&(k, _)| k == idx);
+                        if !overridden && now.0[idx] != saved.0[idx] {
+                            now.0[idx] = saved.0[idx];
+                            if !s.at_reset {
+                                console.set(i, now.0[idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let save = data_dir.join("saves").join(format!("{id}.sav"));
         let asked = start.asked();
         if let Some((at, _)) = &asked.battery
@@ -650,8 +681,14 @@ impl Session {
         if self.saved.0[setting] != value {
             self.saved.0[setting] = value;
             if self.files {
-                let text = self.saved.write(own, self.rumbles);
-                self.keep_file("settings.txt", &text);
+                let is_per_game = (OWN..rumble).contains(&setting) && own[setting - OWN].per_game;
+                if is_per_game {
+                    let text = self.saved.write_game(own);
+                    self.keep_file(&format!("games/{}.txt", self.id), &text);
+                } else {
+                    let text = self.saved.write(own, self.rumbles);
+                    self.keep_file("settings.txt", &text);
+                }
             }
         }
         changed.push(Changed { index: setting, value, waits });

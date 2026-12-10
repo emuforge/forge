@@ -332,6 +332,7 @@ fn setting(option: &CoreOption, leak: impl Fn(String) -> &'static str) -> Settin
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     }
 }
 

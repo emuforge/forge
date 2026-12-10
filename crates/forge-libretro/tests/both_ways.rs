@@ -38,6 +38,7 @@ static SETTINGS: [Setting; 2] = [
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "level",
@@ -47,6 +48,7 @@ static SETTINGS: [Setting; 2] = [
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
 ];
 

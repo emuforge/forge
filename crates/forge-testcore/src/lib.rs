@@ -66,6 +66,7 @@ pub static SETTINGS: [Setting; 3] = [
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "speed",
@@ -75,6 +76,7 @@ pub static SETTINGS: [Setting; 3] = [
         at_reset: false,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "region",
@@ -84,6 +86,7 @@ pub static SETTINGS: [Setting; 3] = [
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
 ];
 

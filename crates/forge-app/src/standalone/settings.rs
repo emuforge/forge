@@ -26,11 +26,14 @@ pub struct Setting {
     /// **The name of a setting that this one excludes** (its own console's, or the app's, such as `rumble`), or "". Only one of
     /// the two is on at a time: turning either on turns the other off.
     pub excludes: &'static str,
+    /// **Whether this setting is kept per game** (`games/<id>.txt`) instead of globally in
+    /// `settings.txt`: useful for per-title choices such as CRT overlays or accessories.
+    pub per_game: bool,
 }
 
-/// **The most files that a setting of files offers,** after its own choices: libretro shows at
-/// most 127 values of a setting.
-pub const MOST_FILES: usize = 100;
+/// **The most files that a setting of files offers** in standalone mode, after its own choices
+/// (libretro applies its own 127-value option cap in `forge-libretro`).
+pub const MOST_FILES: usize = 1024;
 
 /// **The emulator with the files of each setting of files found,** in its folder of `data_dir`,
 /// which is made if it is not there: the files that are not hidden, by name, at most
@@ -93,7 +96,16 @@ pub const RESET: usize = 0;
 pub const QUIT: usize = 1;
 
 const fn setting(name: &'static str, label: &'static str, values: Values, default: i32) -> Setting {
-    Setting { name, label, values, default, at_reset: false, on_controls: false, excludes: "" }
+    Setting {
+        name,
+        label,
+        values,
+        default,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    }
 }
 
 /// What every app has.
@@ -218,16 +230,37 @@ pub fn excluded(own: &[Setting], setting: usize) -> Vec<usize> {
         .collect()
 }
 
+fn format_setting(setting: &Setting, value: i32) -> String {
+    match setting.values {
+        // By its name, so that new choices can be put anywhere.
+        Values::Choice(_) | Values::Files(_) => {
+            format!("{} = {}\n", setting.name, setting.values.show(value))
+        }
+        _ => format!("{} = {value}\n", setting.name),
+    }
+}
+
 impl Settings {
-    /// Reads an emulator's settings file. What it does not have, or what cannot be, has its
-    /// default ([`defaults`]).
+    /// Reads an emulator's global settings file (`settings.txt`). Per-game settings are ignored
+    /// here and stay at their defaults until [`Settings::read_game`] reads `games/<id>.txt`.
     pub fn read(emulator: &Emulator, text: &str) -> Self {
-        let own = emulator.settings;
-        let mut values = defaults(emulator);
+        let mut settings = Self(defaults(emulator));
+        settings.apply_text(emulator.settings, text, false);
+        settings
+    }
+
+    /// Reads per-game settings (`games/<id>.txt`) into `self`, leaving global settings untouched.
+    pub fn read_game(&mut self, own: &[Setting], text: &str) {
+        self.apply_text(own, text, true);
+    }
+
+    fn apply_text(&mut self, own: &[Setting], text: &str, per_game: bool) {
         for (name, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let (name, value) = (name.trim(), value.trim());
             let number = || value.parse::<i32>().ok();
-            for (i, setting) in all(own).enumerate().filter(|(_, s)| s.name == name) {
+            for (i, setting) in
+                all(own).enumerate().filter(|(_, s)| s.name == name && s.per_game == per_game)
+            {
                 let read = match setting.values {
                     Values::Toggle => number().filter(|n| (0..=1).contains(n)),
                     Values::Choice(_) | Values::Files(_) => {
@@ -239,25 +272,28 @@ impl Settings {
                         number().filter(|n| (first..=last).contains(n))
                     }
                 };
-                values[i] = read.unwrap_or(values[i]);
+                self.0[i] = read.unwrap_or(self.0[i]);
             }
         }
-        Self(values)
     }
 
-    /// The settings as a file. Rumble is in it only for a console that rumbles.
+    /// Global settings as a file (`settings.txt`). Rumble is in it only for a console that
+    /// rumbles; per-game settings go to [`Settings::write_game`].
     pub fn write(&self, own: &[Setting], rumbles: bool) -> String {
         all(own)
             .zip(&self.0)
             .enumerate()
-            .filter(|&(i, _)| is_there(own, i, rumbles))
-            .map(|(_, (setting, &value))| match setting.values {
-                // By its name, so that new choices can be put anywhere.
-                Values::Choice(_) | Values::Files(_) => {
-                    format!("{} = {}\n", setting.name, setting.values.show(value))
-                }
-                _ => format!("{} = {value}\n", setting.name),
-            })
+            .filter(|&(i, (s, _))| is_there(own, i, rumbles) && !s.per_game)
+            .map(|(_, (setting, &value))| format_setting(setting, value))
+            .collect()
+    }
+
+    /// Per-game settings as a file (`games/<id>.txt`).
+    pub fn write_game(&self, own: &[Setting]) -> String {
+        all(own)
+            .zip(&self.0)
+            .filter(|(s, _)| s.per_game)
+            .map(|(setting, &value)| format_setting(setting, value))
             .collect()
     }
 
@@ -294,6 +330,7 @@ mod tests {
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     }];
 
     /// An emulator of a console that is shown on a television, with [`OWN_SETTINGS`].

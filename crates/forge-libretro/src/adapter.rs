@@ -1345,6 +1345,7 @@ mod tests {
             at_reset: false,
             on_controls: false,
             excludes: "",
+            per_game: false,
         };
         let names = |values| values_names(&setting(values));
         assert_eq!(names(Values::Toggle), ["disabled", "enabled"]);

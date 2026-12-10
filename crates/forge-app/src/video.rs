@@ -436,6 +436,17 @@ impl Video {
         self.size
     }
 
+    /// The pixel size of the area where the console's picture is drawn in the current window
+    /// (after applying the active aspect ratio), or `(0, 0)` when the window is minimized.
+    pub(crate) fn picture_viewport(&self) -> (u32, u32) {
+        let window = self.window_size();
+        if window.width == 0 || window.height == 0 {
+            return (0, 0);
+        }
+        let [_, _, w, h] = place(window.width, window.height, self.shape);
+        (w.unsigned_abs(), h.unsigned_abs())
+    }
+
     /// Which dot of the picture is at this point of the window, for light guns and others that
     /// point. It can be outside of the picture.
     pub fn dot_at(&self, point: (f64, f64)) -> (i32, i32) {

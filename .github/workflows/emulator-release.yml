@@ -1,6 +1,7 @@
-# Builds an emulator's Linux packages, Android app, WebAssembly core and (when enabled) universal
-# macOS app, starts the packages on bare systems, and, for a push to its main branch, publishes
-# them as a pre-release that is named by the commit.
+# Builds an emulator's Linux packages, Android app, WebAssembly core and (when enabled) macOS app
+# (universal by default, or the architectures in macos_archs, optionally bundling MoltenVK), starts
+# the packages on bare systems, and, for a push to its main branch, publishes them as a pre-release
+# that is named by the commit.
 # An emulator's own ci.yml calls this after its checks:
 #
 #   release:
@@ -27,7 +28,15 @@ on:
   workflow_call:
     inputs:
       macos:
-        description: Build and publish the universal macOS app (arm64 + x86_64)
+        description: Build and publish the macOS app (universal by default, or macos_archs)
+        type: boolean
+        default: false
+      macos_archs:
+        description: Architectures for the macOS app (arm64, x86_64, or "arm64 x86_64" for universal)
+        type: string
+        default: arm64 x86_64
+      macos_moltenvk:
+        description: Bundle Homebrew's MoltenVK in the macOS app (for emulators using Vulkan)
         type: boolean
         default: false
 permissions:
@@ -148,7 +157,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   macos:
-    name: macOS / universal
+    name: macOS / ${{ inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal' }}
     if: ${{ inputs.macos }}
     needs: label
     runs-on: macos-15
@@ -164,29 +173,56 @@ jobs:
           repository: emuforge/forge
           path: forge
           persist-credentials: false
-      - name: Install Rust targets
+      - name: Install MoltenVK
+        if: ${{ inputs.macos_moltenvk }}
         run: |
           set -euo pipefail
           # shellcheck source=release/retry.sh
           . forge/release/retry.sh
-          (cd emulator && retry rustup target add aarch64-apple-darwin x86_64-apple-darwin)
+          retry brew install molten-vk
+          brew list --versions molten-vk
+      - name: Install Rust targets
+        env:
+          ARCHS: ${{ inputs.macos_archs }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=release/retry.sh
+          . forge/release/retry.sh
+          read -r -a archs <<<"$ARCHS"
+          targets=()
+          for arch in "${archs[@]}"; do
+            case "$arch" in
+              arm64) targets+=(aarch64-apple-darwin) ;;
+              x86_64) targets+=(x86_64-apple-darwin) ;;
+              *) echo "emulator-release: '$arch' is not arm64 or x86_64" >&2; exit 1 ;;
+            esac
+          done
+          (cd emulator && retry rustup target add "${targets[@]}")
       - name: Build and package
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
-          ARCHS: arm64 x86_64
+          ARCHS: ${{ inputs.macos_archs }}
+          MOLTENVK: ${{ inputs.macos_moltenvk && 'brew' || '' }}
         run: forge/release/build-macos.sh emulator "$LABEL"
       - name: Start the packaged app
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          ARCHS: ${{ inputs.macos_archs }}
+          MOLTENVK: ${{ inputs.macos_moltenvk }}
         run: |
           set -euo pipefail
-          zip="emulator/target/release-macos/dist/$ID-$LABEL-universal-macos.zip"
+          read -r -a archs <<<"$ARCHS"
+          ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
+          zip="emulator/target/release-macos/dist/$ID-$LABEL-$kind-macos.zip"
           stage=$(mktemp -d)
           trap 'rm -rf "$stage"' EXIT
           ditto -x -k "$zip" "$stage"
           codesign --verify --deep --strict "$stage/$ID.app"
+          if [ "$MOLTENVK" = "true" ]; then
+            test -f "$stage/$ID.app/Contents/Frameworks/libMoltenVK.dylib"
+          fi
           "$stage/$ID.app/Contents/MacOS/$ID" --version | tee version.txt
           grep -qF "($LABEL)" version.txt
           if [ -f "$stage/$ID.app/Contents/MacOS/lib${ID}_libretro.dylib" ]; then
@@ -248,6 +284,7 @@ jobs:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
           MACOS: ${{ inputs.macos }}
+          MACOS_ARCHS: ${{ inputs.macos_archs }}
         run: |
           cd dist
           ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz *-arm64-android.apk SHA256SUMS
@@ -258,8 +295,10 @@ jobs:
             sha256sum -- "$ID-$LABEL-wasm32.zip" >> SHA256SUMS
           fi
           if [ "$MACOS" = "true" ]; then
-            ls -- "$ID-$LABEL-universal-macos.zip"
-            sha256sum -- "$ID-$LABEL-universal-macos.zip" >> SHA256SUMS
+            read -r -a archs <<<"$MACOS_ARCHS"
+            ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
+            ls -- "$ID-$LABEL-$kind-macos.zip"
+            sha256sum -- "$ID-$LABEL-$kind-macos.zip" >> SHA256SUMS
           fi
           core="../libretro/${ID}_libretro_android.so"
           info="../libretro/${ID}_libretro.info"

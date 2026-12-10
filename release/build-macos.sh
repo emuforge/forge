@@ -13,7 +13,9 @@
 #
 # <id>.app has the program in Contents/MacOS, with the core's libretro library beside it where
 # there is apps/<id>-libretro (lib<id>_libretro.dylib, which `<id> --install-libretro DIR`
-# copies), the icon from packaging/linux/<id>.png, and COPYING, ATTRIBUTION.md, README.md and
+# copies), an optional MoltenVK library in Contents/Frameworks when MOLTENVK is set (a path to
+# libMoltenVK.dylib, or "brew" for Homebrew's molten-vk), the icon from packaging/macos/<id>.icns
+# when present or else from packaging/linux/<id>.png, and COPYING, ATTRIBUTION.md, README.md and
 # licenses/ in Contents/Resources. It says that it is a game (LSSupportsGameMode): macOS gives it
 # Game Mode, and lets it have a gamepad's home button for its menu (forge-app's home_button.rs),
 # which it does not let a bare program have. It is signed for this machine only (ad hoc), which is what
@@ -43,6 +45,34 @@ for arch in "${archs[@]}"; do
   esac
 done
 ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
+
+moltenvk=
+moltenvk_license=
+if [[ -n ${MOLTENVK:-} ]]; then
+  if [[ $MOLTENVK == brew ]]; then
+    brew_prefix=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
+    moltenvk=$brew_prefix/opt/molten-vk/lib/libMoltenVK.dylib
+  else
+    moltenvk=$MOLTENVK
+  fi
+  [[ -f $moltenvk ]] || { echo "build-macos: no MoltenVK at $moltenvk" >&2; exit 1; }
+  moltenvk_license=$(dirname "$(dirname "$moltenvk")")/LICENSE
+  [[ -f $moltenvk_license ]] || { echo "build-macos: no MoltenVK license beside $moltenvk" >&2; exit 1; }
+  # MoltenVK has to need nothing but the system's, and carry every architecture we package.
+  moltenvk_deps=$(otool -L "$moltenvk" | tail -n +3)
+  if grep -vqE '^[[:space:]]+(/System/Library/|/usr/lib/)' <<<"$moltenvk_deps"; then
+    echo "build-macos: $moltenvk links libraries outside the system:" >&2
+    otool -L "$moltenvk" >&2
+    exit 1
+  fi
+  moltenvk_archs=" $(lipo -archs "$moltenvk") "
+  for arch in "${archs[@]}"; do
+    if [[ $moltenvk_archs != *" $arch "* ]]; then
+      echo "build-macos: $moltenvk has ($moltenvk_archs) and lacks $arch" >&2
+      exit 1
+    fi
+  done
+fi
 
 out=$emulator/target/release-macos
 mkdir -p "$out/dist"
@@ -76,15 +106,30 @@ join "$id" "$app/Contents/MacOS/$id"
 [[ -z $library ]] || join "$library" "$app/Contents/MacOS/$library"
 
 # A program that would not start on the floor was built wrongly, and is not packaged.
+minos_of() {
+  otool -arch "$1" -l "$2" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }'
+}
 for file in "$app/Contents/MacOS/"*; do
   for arch in "${archs[@]}"; do
-    minos=$(otool -arch "$arch" -l "$file" | awk '/LC_BUILD_VERSION/ { found = 1 } found && $1 == "minos" { print $2; exit }')
+    minos=$(minos_of "$arch" "$file")
     if [[ $minos != "$floor" ]]; then
       echo "build-macos: $(basename "$file") ($arch) is for macOS $minos, and not $floor" >&2
       exit 1
     fi
   done
 done
+
+minimum=$floor
+if [[ -n $moltenvk ]]; then
+  mkdir -p "$app/Contents/Frameworks"
+  install -m644 "$moltenvk" "$app/Contents/Frameworks/libMoltenVK.dylib"
+  for arch in "${archs[@]}"; do
+    m=$(minos_of "$arch" "$moltenvk")
+    if [[ -n $m ]]; then
+      minimum=$(printf '%s\n%s\n' "$minimum" "$m" | sort -V | tail -1)
+    fi
+  done
+fi
 
 version=$("$app/Contents/MacOS/$id" --version | awk '{ print $2 }')
 cat >"$app/Contents/Info.plist" <<EOF
@@ -102,7 +147,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$label</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
-  <key>LSMinimumSystemVersion</key><string>$floor</string>
+  <key>LSMinimumSystemVersion</key><string>$minimum</string>
   <key>LSSupportsGameMode</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -110,22 +155,31 @@ cat >"$app/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-# The icon, at each size that macOS asks for, from the one that Linux has.
-icons=$work/$id.iconset
-mkdir "$icons"
-for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" "packaging/linux/$id.png" --out "$icons/icon_${size}x${size}.png" >/dev/null
-  double=$((size * 2))
-  sips -z "$double" "$double" "packaging/linux/$id.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$icons" -o "$app/Contents/Resources/$id.icns"
+# The icon: a pre-rendered macOS icon when the emulator has one, else made from Linux's PNG.
+if [[ -f packaging/macos/$id.icns ]]; then
+  install -m644 "packaging/macos/$id.icns" "$app/Contents/Resources/$id.icns"
+else
+  icons=$work/$id.iconset
+  mkdir "$icons"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "packaging/linux/$id.png" --out "$icons/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "packaging/linux/$id.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$icons" -o "$app/Contents/Resources/$id.icns"
+fi
 
 texts=(COPYING ATTRIBUTION.md README.md)
 [[ ! -d licenses ]] || texts+=(licenses)
 cp -R "${texts[@]}" "$app/Contents/Resources/"
+if [[ -n $moltenvk ]]; then
+  mkdir -p "$app/Contents/Resources/licenses"
+  install -m644 "$moltenvk_license" "$app/Contents/Resources/licenses/MoltenVK-LICENSE"
+fi
 
 # Sign nested libraries before the main bundle executable, or codesign rejects the bundle when
 # the executable's name sorts before lib<id>_libretro.dylib.
+[[ -z $moltenvk ]] || codesign --force --sign - --timestamp=none "$app/Contents/Frameworks/libMoltenVK.dylib"
 [[ -z $library ]] || codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$library"
 codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$id"
 codesign --force --sign - --timestamp=none "$app"
@@ -134,4 +188,4 @@ codesign --verify --deep --strict "$app"
 name=$id-$label-$kind-macos
 ditto -c -k --keepParent "$app" "$out/dist/$name.zip"
 (cd "$out/dist" && shasum -a 256 -- "$id-$label"-* >SHA256SUMS)
-echo "build-macos: $out/dist/$name.zip (macOS $floor and later, ${archs[*]})"
+echo "build-macos: $out/dist/$name.zip (macOS $minimum and later, ${archs[*]})"

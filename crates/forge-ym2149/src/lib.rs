@@ -261,22 +261,88 @@ impl Ym2149 {
     }
 
     /// Advances the chip by `clocks` input clocks. Produces the exact same state as calling
-    /// [`Ym2149::clock`] `clocks` times.
-    pub fn clock_many(&mut self, mut clocks: u32) {
-        let step = u32::from(self.clocks_per_step());
-        let rem = step - u32::from(self.prescale);
-        if clocks < rem {
-            self.prescale += clocks as u8;
+    /// [`Ym2149::clock`] `clocks` times, advancing tone, noise, and envelope counters in O(1)
+    /// and re-mixing output only when a generator state actually changes.
+    pub fn clock_many(&mut self, clocks: u32) {
+        if clocks == 0 {
             return;
         }
-        clocks -= rem;
-        self.prescale = 0;
-        self.step_generators();
-        while clocks >= step {
-            clocks -= step;
-            self.step_generators();
+        let shift: u32 = match self.chip {
+            Chip::Ym2149 => 4,                  // 16 clocks per step
+            Chip::Ay38910 | Chip::Ay38914 => 3, // 8 clocks per step
+        };
+        let mask = (1u64 << shift) - 1;
+        let total_clocks = u64::from(self.prescale) + u64::from(clocks);
+        let steps = (total_clocks >> shift) as u32;
+        self.prescale = (total_clocks & mask) as u8;
+        if steps == 0 {
+            return;
         }
-        self.prescale = clocks as u8;
+
+        let mut changed = false;
+
+        for ch in 0..3 {
+            let period = u32::from(self.tone_period(ch));
+            let (next_c, flips) = advance_counter(u32::from(self.tone_count[ch]), period, steps);
+            self.tone_count[ch] = next_c as u16;
+            if (flips & 1) != 0 {
+                self.tone_high[ch] = !self.tone_high[ch];
+                changed = true;
+            }
+        }
+
+        let noise_period = u32::from(self.noise_period());
+        let (next_n, noise_flips) =
+            advance_counter(u32::from(self.noise_count), noise_period, steps);
+        self.noise_count = next_n as u8;
+        if noise_flips > 0 {
+            let lfsr_ticks = (noise_flips + u32::from(self.noise_half)) >> 1;
+            if (noise_flips & 1) != 0 {
+                self.noise_half = !self.noise_half;
+            }
+            if lfsr_ticks > 0 {
+                let prev_out = self.lfsr & 1;
+                for _ in 0..lfsr_ticks {
+                    let bit = (self.lfsr ^ (self.lfsr >> 3)) & 1;
+                    self.lfsr = (self.lfsr >> 1) | (bit << 16);
+                }
+                if (self.lfsr & 1) != prev_out {
+                    changed = true;
+                }
+            }
+        }
+
+        let env_ticks = match self.chip {
+            Chip::Ym2149 => steps,
+            Chip::Ay38910 | Chip::Ay38914 => {
+                let ticks = (steps + u32::from(self.env_half)) >> 1;
+                if (steps & 1) != 0 {
+                    self.env_half = !self.env_half;
+                }
+                ticks
+            }
+        };
+        if env_ticks > 0 {
+            let env_period = self.env_period();
+            let (next_e, wraps) = advance_counter(self.env_count, env_period, env_ticks);
+            self.env_count = next_e;
+            if !self.env_holding && wraps > 0 {
+                let prev_env = self.envelope();
+                for _ in 0..wraps {
+                    self.envelope_step();
+                    if self.env_holding {
+                        break;
+                    }
+                }
+                if self.envelope() != prev_env {
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.level = self.mix();
+        }
     }
 
     /// Advances tone, noise, and envelope counters by one prescaled step.
@@ -320,7 +386,22 @@ impl Ym2149 {
         }
         self.level = self.mix();
     }
+}
 
+/// Advances a wrap-on-`>= period` counter by `steps > 0` in O(1), returning `(next_count, wraps)`.
+#[inline]
+fn advance_counter(count: u32, period: u32, steps: u32) -> (u32, u32) {
+    if count >= period {
+        let rem = steps - 1;
+        (rem % period, 1 + rem / period)
+    } else {
+        let total = u64::from(count) + u64::from(steps);
+        let p = u64::from(period);
+        if total < p { (total as u32, 0) } else { ((total % p) as u32, (total / p) as u32) }
+    }
+}
+
+impl Ym2149 {
     /// Returns the 12-bit tone period for channel `ch` (0..2).
     #[inline]
     fn tone_period(&self, ch: usize) -> u16 {
@@ -842,6 +923,38 @@ mod tests {
                 assert_eq!(single.output().to_bits(), batch.output().to_bits());
                 assert_eq!(single.envelope(), batch.envelope());
                 assert_eq!(single.lfsr, batch.lfsr);
+            }
+
+            // Randomized stress test including period-lowering edge cases (`count >= period`).
+            let mut rng = 0x1234_5678_9ABC_DEF0u64 ^ (chip as u64);
+            let mut next_u32 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng as u32
+            };
+            for _ in 0..300 {
+                let r = (next_u32() & 0x0F) as u8;
+                let v = (next_u32() & 0xFF) as u8;
+                single.write(r, v);
+                batch.write(r, v);
+                let step = (next_u32() % 600) + 1;
+                for _ in 0..step {
+                    single.clock();
+                }
+                batch.clock_many(step);
+                assert_eq!(single.prescale, batch.prescale);
+                assert_eq!(single.tone_count, batch.tone_count);
+                assert_eq!(single.tone_high, batch.tone_high);
+                assert_eq!(single.noise_count, batch.noise_count);
+                assert_eq!(single.noise_half, batch.noise_half);
+                assert_eq!(single.lfsr, batch.lfsr);
+                assert_eq!(single.env_count, batch.env_count);
+                assert_eq!(single.env_half, batch.env_half);
+                assert_eq!(single.env_step, batch.env_step);
+                assert_eq!(single.env_rising, batch.env_rising);
+                assert_eq!(single.env_holding, batch.env_holding);
+                assert_eq!(single.output().to_bits(), batch.output().to_bits());
             }
         }
     }

@@ -19,7 +19,7 @@ use forge_menu::{SLOTS, Values};
 use serde_json::{Map, Value, json};
 
 use crate::session::{Owner, ResetHow, Session, SettingNow};
-use crate::standalone::Emulator;
+use crate::standalone::{Core, Emulator, Opens};
 
 #[cfg(unix)]
 mod server;
@@ -293,6 +293,37 @@ pub trait Control {
 /// defaults, and what can be asked of it. It needs no game.
 #[must_use]
 pub fn hello(emulator: &Emulator) -> Value {
+    hello_with_files(emulator, emulator.files)
+}
+
+/// Like [`hello`], with the exact file extensions supported by `core` on this target (adding
+/// `"chd"` for [`Opens::Discs`] cores and `"zip"` for archive support, and omitting `"cue"` on
+/// WebAssembly where multi-file cue/bin directories are not opened from memory).
+#[must_use]
+pub fn hello_core(core: Core) -> Value {
+    let mut files: Vec<&'static str> = core
+        .emulator
+        .files
+        .iter()
+        .copied()
+        .filter(|ext| !(cfg!(target_family = "wasm") && ext.eq_ignore_ascii_case("cue")))
+        .collect();
+    let mut push = |ext: &'static str| {
+        if !files.iter().any(|k| k.eq_ignore_ascii_case(ext)) {
+            files.push(ext);
+        }
+    };
+    if matches!(core.opens, Opens::Discs(_)) {
+        if !cfg!(target_family = "wasm") {
+            push("cue");
+        }
+        push("chd");
+    }
+    push("zip");
+    hello_with_files(core.emulator, &files)
+}
+
+fn hello_with_files(emulator: &Emulator, files: &[&str]) -> Value {
     let defaults = crate::standalone::settings::defaults(emulator);
     let settings = crate::session::describe(emulator, &defaults, true);
     json!({
@@ -301,7 +332,7 @@ pub fn hello(emulator: &Emulator) -> Value {
             "name": emulator.name,
             "version": emulator.version,
             "commit": emulator.commit,
-            "files": emulator.files,
+            "files": files,
         },
         "buttons": emulator.buttons.iter().map(|b| json!({"name": b.name, "pad": b.pad})).collect::<Vec<_>>(),
         "settings": settings.iter().map(setting_json).collect::<Vec<_>>(),

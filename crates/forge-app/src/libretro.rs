@@ -16,11 +16,18 @@ use crate::standalone::{Core, Emulator, Opens};
 #[must_use]
 pub fn kinds(core: Core) -> (Vec<&'static str>, bool) {
     let mut kinds = core.emulator.files.to_vec();
+    let mut push = |ext: &'static str| {
+        if !kinds.iter().any(|k| k.eq_ignore_ascii_case(ext)) {
+            kinds.push(ext);
+        }
+    };
     match core.opens {
         Opens::Files => (kinds, false),
         // A disc can be in a ZIP, which forge-disc reads.
         Opens::Discs(_) => {
-            kinds.extend(["cue", "chd", "zip"]);
+            for ext in ["cue", "chd", "zip"] {
+                push(ext);
+            }
             (kinds, true)
         }
         Opens::Paths(_) | Opens::Loaded(_) => (kinds, true),

@@ -199,6 +199,21 @@ impl Disc {
         cue::read(sheet, open)?.checked()
     }
 
+    /// Returns `true` when `bytes` starts with the MAME CHD magic header (`MComprHD`).
+    #[must_use]
+    pub fn is_chd_bytes(bytes: &[u8]) -> bool {
+        bytes.len() >= 8 && &bytes[..8] == b"MComprHD"
+    }
+
+    /// Reads a CHD of a CD from an owned byte buffer in memory (such as on WebAssembly).
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn from_chd_bytes(bytes: impl AsRef<[u8]> + Send + 'static) -> Result<Self, String> {
+        Self::from_chd(Box::new(io::Cursor::new(bytes)))
+    }
+
     /// Reads a CHD of a CD.
     ///
     /// # Errors

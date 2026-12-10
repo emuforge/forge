@@ -8,6 +8,7 @@
 //! a session and what it has of its own.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use forge_disc::Disc;
@@ -32,6 +33,8 @@ pub(crate) enum Game {
     File(Vec<u8>),
     /// It is opened each time.
     Disc(PathBuf, LoadDisc),
+    /// An in-memory CHD disc image (for WebAssembly and other memory-only hosts).
+    DiscBytes(Arc<[u8]>, LoadDisc),
     /// The console opens it, each time.
     Path(PathBuf, LoadPath),
     /// A core that was found when the program ran opens it, each time.
@@ -39,14 +42,24 @@ pub(crate) enum Game {
 }
 
 impl Game {
+    #[cfg(test)]
     pub(crate) fn read(path: &Path, emulator: &Emulator, opens: Opens) -> Result<Self, String> {
+        Self::read_named(path, emulator, opens).map(|(game, _)| game)
+    }
+
+    pub(crate) fn read_named(
+        path: &Path,
+        emulator: &Emulator,
+        opens: Opens,
+    ) -> Result<(Self, String), String> {
         let end = path.extension().unwrap_or_default();
+        let fallback = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match opens {
             Opens::Discs(load)
                 if DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc))
                     || Disc::is_in_zip(path) =>
             {
-                Ok(Self::Disc(path.into(), load))
+                Ok((Self::Disc(path.into(), load), fallback))
             }
             Opens::Paths(_) | Opens::Loaded(_) => {
                 if !emulator.files.iter().any(|kind| end.eq_ignore_ascii_case(kind)) {
@@ -55,13 +68,19 @@ impl Game {
                 }
                 forge_disc::opened::open(path)
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                Ok(match opens {
-                    Opens::Loaded(core) => Self::Loaded(path.into(), core),
-                    Opens::Paths(load) => Self::Path(path.into(), load),
-                    _ => unreachable!("only these two open games by their paths"),
-                })
+                Ok((
+                    match opens {
+                        Opens::Loaded(core) => Self::Loaded(path.into(), core),
+                        Opens::Paths(load) => Self::Path(path.into(), load),
+                        _ => unreachable!("only these two open games by their paths"),
+                    },
+                    fallback,
+                ))
             }
-            _ => files::read_game(path, emulator.files).map(Self::File),
+            _ => {
+                let (bytes, inner_name) = files::read_game_named(path, emulator.files)?;
+                Ok((Self::File(bytes), inner_name))
+            }
         }
     }
 
@@ -75,6 +94,11 @@ impl Game {
             Self::Disc(path, load) => {
                 let disc =
                     Disc::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                load(disc, start)
+            }
+            Self::DiscBytes(bytes, load) => {
+                let disc = Disc::from_chd_bytes(Arc::clone(bytes))
+                    .map_err(|e| format!("cannot read disc: {e}"))?;
                 load(disc, start)
             }
             Self::Path(path, load) => load(path, start),
@@ -262,6 +286,8 @@ pub struct Session {
     pub(crate) game: Game,
     /// The game's file.
     pub(crate) path: PathBuf,
+    /// Filename (or inner archive entry name) passed to [`Start::game_name`].
+    pub(crate) game_name: String,
     pub(crate) console: Box<dyn Console>,
     /// The game's name.
     pub(crate) name: String,
@@ -318,7 +344,7 @@ impl Session {
         // The player's files in the folders of settings of files
         let emulator = settings::find_files(core.emulator, data_dir);
         let core = Core { emulator, ..core };
-        let game = Game::read(path, emulator, core.opens)?;
+        let (game, game_name) = Game::read_named(path, emulator, core.opens)?;
         let text = if files {
             std::fs::read_to_string(data_dir.join("settings.txt")).unwrap_or_default()
         } else {
@@ -344,7 +370,8 @@ impl Session {
             }
         }
         let start = Start::new(now.own(emulator.settings), data_dir, None, waker.clone())
-            .with_settings(emulator.settings);
+            .with_settings(emulator.settings)
+            .with_game_name(game_name.clone());
         let mut console = game.turn_on(emulator, &start)?;
         let pace = console.pace();
         if pace == Pace::Own {
@@ -417,6 +444,7 @@ impl Session {
             emulator,
             game,
             path: path.to_owned(),
+            game_name,
             name,
             #[cfg(not(target_family = "wasm"))]
             slots: Slots::new(data_dir, emulator.name, &id),
@@ -445,7 +473,9 @@ impl Session {
     }
 
     /// **Opens a game from bytes in memory,** without reading or writing any files on disk (for
-    /// WebAssembly and other sandboxed hosts). A `.zip` archive is unpacked automatically.
+    /// WebAssembly and other sandboxed hosts). Bare ROMs, `.zip` archives (both single-ROM zips
+    /// unpacked by forge and core-handled multi-file `.zip` sets), and `.chd` disc images (for
+    /// [`Opens::Discs`] cores) are supported with zero host imports.
     /// Battery saves stay in memory and are read/written through [`Session::battery`],
     /// [`Session::load_battery`] and [`Session::battery_dirty`].
     ///
@@ -457,12 +487,22 @@ impl Session {
         name: &str,
         settings: &[(usize, i32)],
     ) -> Result<Self, String> {
-        if matches!(core.opens, Opens::Paths(_) | Opens::Loaded(_)) {
+        if matches!(core.opens, Opens::Loaded(_)) {
             return Err("this core opens games by path and cannot open from bytes in memory".into());
         }
         let emulator = core.emulator;
-        let rom = files::read_game_bytes(bytes, emulator.files)?;
-        let game = Game::File(rom);
+        let (game, game_name) = if Disc::is_chd_bytes(bytes) {
+            let Opens::Discs(load) = core.opens else {
+                return Err("this core does not open disc images".into());
+            };
+            if bytes.len() as u64 > files::LARGEST_DISC {
+                return Err("it is too large for a disc image".into());
+            }
+            (Game::DiscBytes(Arc::from(bytes), load), name.to_owned())
+        } else {
+            let (rom, inner_name) = files::read_game_bytes_named(bytes, emulator.files, name)?;
+            (Game::File(rom), inner_name)
+        };
         let saved = Settings::read(emulator, "");
         let mut now = saved.clone();
         for &(setting, value) in settings {
@@ -473,7 +513,8 @@ impl Session {
         let nowhere = PathBuf::new();
         let start =
             Start::new(now.own(emulator.settings), &nowhere, Some(Now::default()), Waker::none())
-                .with_settings(emulator.settings);
+                .with_settings(emulator.settings)
+                .with_game_name(game_name.clone());
         let mut console = game.turn_on(emulator, &start)?;
         let pace = console.pace();
         let id = files::game_id(&console.data());
@@ -495,6 +536,7 @@ impl Session {
             emulator,
             game,
             path: PathBuf::from(name),
+            game_name,
             name: title,
             #[cfg(not(target_family = "wasm"))]
             slots: Slots::new(&nowhere, emulator.name, &id),
@@ -767,7 +809,8 @@ impl Session {
         };
         let own = self.settings.own(self.emulator.settings).to_vec();
         let start = Start::new(&own, &self.data_dir, Some(now.clone()), self.waker.clone())
-            .with_settings(self.emulator.settings);
+            .with_settings(self.emulator.settings)
+            .with_game_name(self.game_name.clone());
         // A console that runs by itself can be on only once.
         let off = self.pace == Pace::Own;
         if off {

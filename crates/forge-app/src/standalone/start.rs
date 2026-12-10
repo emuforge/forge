@@ -25,6 +25,8 @@ pub struct Start {
     /// The console's own settings, with the files that were found ([`super::find_files`]).
     own: &'static [Setting],
     data_dir: PathBuf,
+    /// Optional game filename (or inner ZIP entry name), for region / variant detection.
+    game_name: Option<String>,
     /// What the console that is turned on again had: its battery and the player's own saves.
     now: Option<Now>,
     asked: RefCell<Asked>,
@@ -58,7 +60,24 @@ impl Start {
     pub(super) fn new(settings: &[i32], data_dir: &Path, now: Option<Now>, waker: Waker) -> Self {
         let settings = settings.to_vec();
         let asked = RefCell::default();
-        Self { settings, own: &[], data_dir: data_dir.into(), now, asked, waker }
+        Self { settings, own: &[], data_dir: data_dir.into(), game_name: None, now, asked, waker }
+    }
+
+    /// Sets the game's filename (or inner archive entry name) for [`Start::game_name`].
+    #[must_use]
+    pub fn with_game_name(self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let game_name = if name.is_empty() { None } else { Some(name) };
+        Self { game_name, ..self }
+    }
+
+    /// The game's filename (or inner archive entry name when unpacked from a `.zip`), when known.
+    /// Cores that need the filename for region auto-detection or file-extension disambiguation
+    /// (such as `.gg` vs `.sms`, `.sc` vs `.sg`, or `.sgx`) can read it here on both native hosts
+    /// and WebAssembly.
+    #[must_use]
+    pub fn game_name(&self) -> Option<&str> {
+        self.game_name.as_deref()
     }
 
     /// With the console's own settings, as whatever runs it found their files

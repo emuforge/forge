@@ -1,0 +1,22 @@
+[package]
+name = "forge-zip"
+description = "Pure-Rust ZIP reader for emuforge cores and hosts, with zero WebAssembly host imports."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[dev-dependencies]
+zip = { version = "9.9", default-features = false, features = ["deflate"] }

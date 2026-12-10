@@ -36,7 +36,7 @@ fn hello_bytes(core: fn() -> Core) -> &'static [u8] {
     if let Some((_, bytes)) = all.iter().find(|(name, _)| *name == core.emulator.name) {
         return bytes;
     }
-    let text = forge_app::control::hello(core.emulator).to_string();
+    let text = forge_app::control::hello_core(core).to_string();
     let leaked: &'static [u8] = Box::leak(text.into_bytes().into_boxed_slice());
     all.push((core.emulator.name, leaked));
     leaked

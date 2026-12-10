@@ -23,9 +23,18 @@ pub enum Games {
 /// ([`crate::picker`]): the emulator's own, a `.zip` with one, and discs where it has them.
 pub fn game_kinds(emulator: &Emulator, games: Games) -> Vec<String> {
     let mut kinds: Vec<String> = emulator.files.iter().map(|f| (*f).to_owned()).collect();
+    let mut push = |ext: &str| {
+        if !kinds.iter().any(|k| k.eq_ignore_ascii_case(ext)) {
+            kinds.push(ext.to_owned());
+        }
+    };
     match games {
-        Games::Files => kinds.push("zip".into()),
-        Games::Discs => kinds.extend(["zip", "cue", "chd"].map(String::from)),
+        Games::Files => push("zip"),
+        Games::Discs => {
+            for ext in ["zip", "cue", "chd"] {
+                push(ext);
+            }
+        }
         Games::Paths => {}
     }
     kinds

@@ -160,7 +160,9 @@ fn a_chd_has_the_same_sectors_as_the_cue_sheet_that_it_was_made_from() {
     let audio = "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:200 PREGAP:150 PGTYPE:VAUDIO PGSUB:RW \
         POSTGAP:0";
     let bytes = chd(&[(data, files[0].1.clone()), (audio, swapped(&files[1].1))]);
-    let mut from_chd = Disc::from_chd(Box::new(Cursor::new(bytes))).unwrap();
+    assert!(Disc::is_chd_bytes(&bytes));
+    assert!(!Disc::is_chd_bytes(b"not a chd"));
+    let mut from_chd = Disc::from_chd_bytes(bytes).unwrap();
 
     assert_eq!(from_chd.tracks(), from_cue.tracks());
     // Both ways, so that the hunk that is kept is not always the right one

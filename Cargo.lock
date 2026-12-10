@@ -644,11 +644,13 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "block2 0.6.2",
+ "chd",
  "cpal",
  "forge-disc",
  "forge-menu",
  "forge-pulse",
  "forge-state",
+ "forge-zip",
  "gilrs",
  "glow",
  "glutin",
@@ -878,6 +880,15 @@ dependencies = [
  "forge-state",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "forge-zip"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "zip",
 ]
 
 [[package]]

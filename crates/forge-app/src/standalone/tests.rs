@@ -1322,3 +1322,121 @@ fn the_window_that_picks_a_game_shows_the_files_that_the_app_opens() {
     assert_eq!(args::game_kinds(&EMULATOR, Games::Discs), ["bin", "zip", "cue", "chd"]);
     assert_eq!(args::game_kinds(&EMULATOR, Games::Paths), ["bin"]);
 }
+
+#[test]
+fn open_bytes_unpacks_zip_passes_raw_zip_for_zip_cores_and_opens_chd_in_memory() {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    let make_zip = |files: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cur);
+            for &(name, data) in files {
+                z.start_file(name, SimpleFileOptions::default()).unwrap();
+                z.write_all(data).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        cur.into_inner()
+    };
+
+    // 1) Standard core: deflated .zip is unpacked and Start::game_name() receives the inner name.
+    static RECORD_NAME: Emulator = Emulator {
+        files: &["bin"],
+        load: |game, start| {
+            assert_eq!(game, b"rom-bytes");
+            assert_eq!(start.game_name(), Some("inner (Europe).bin"));
+            Test::load(game, start)
+        },
+        ..EMULATOR
+    };
+    let zipped = make_zip(&[("inner (Europe).bin", b"rom-bytes")]);
+    let session = Session::open_bytes(
+        Core { emulator: &RECORD_NAME, opens: Opens::Files },
+        &zipped,
+        "a.zip",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(session.game_name, "inner (Europe).bin");
+
+    // 2) Core that handles .zip natively (e.g. MAME Neo Geo sets): raw .zip bytes pass through.
+    static RAW_ZIP: Emulator = Emulator {
+        files: &["neo", "zip"],
+        load: |game, start| {
+            assert!(forge_zip::is_zip(game));
+            assert_eq!(start.game_name(), Some("mslug.zip"));
+            Test::load(game, start)
+        },
+        ..EMULATOR
+    };
+    let mame_zip = make_zip(&[("201-p1.rom", b"p1"), ("201-c1.rom", b"c1")]);
+    Session::open_bytes(
+        Core { emulator: &RAW_ZIP, opens: Opens::Files },
+        &mame_zip,
+        "mslug.zip",
+        &[],
+    )
+    .unwrap();
+
+    // 3) Zipped .cue/.bin is rejected with a clear message telling callers to use .chd.
+    let cue_zip = make_zip(&[("game.cue", b"FILE \"game.bin\" BINARY\n"), ("game.bin", &[0; 64])]);
+    let err = Session::open_bytes(
+        Core { emulator: &RECORD_NAME, opens: Opens::Files },
+        &cue_zip,
+        "disc.zip",
+        &[],
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("zipped disc images are not supported"), "{err}");
+
+    // 4) In-memory .chd opens through Opens::Discs and survives a hard reset.
+    let chd_bytes = {
+        use ::chd::metadata::KnownMetadata;
+        use ::chd::write::{ChdWriteOptions, ChdWriter};
+        let stride = forge_disc::SECTOR + 96;
+        let mut raw = vec![0u8; 4 * stride];
+        raw[0..4].copy_from_slice(b"DISC");
+        let opts = ChdWriteOptions::cd().logical_bytes(raw.len() as u64);
+        let hunk = opts.sizes().0 as usize;
+        raw.resize(raw.len().next_multiple_of(hunk), 0);
+        let mut w = ChdWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+        for chunk in raw.chunks(hunk) {
+            w.write_hunk(chunk).unwrap();
+        }
+        let meta = "TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:4 PREGAP:0 PGTYPE:MODE1 PGSUB:RW POSTGAP:0\0";
+        w.add_metadata(KnownMetadata::CdRomTrack2, meta.as_bytes(), true).unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    fn load_disc(mut disc: forge_disc::Disc, start: &Start) -> Result<Box<dyn Console>, String> {
+        assert_eq!(disc.tracks().len(), 1);
+        assert_eq!(start.game_name(), Some("game (USA).chd"));
+        let mut sec = [0u8; forge_disc::SECTOR];
+        disc.read(0, &mut sec).unwrap();
+        assert_eq!(&sec[0..4], b"DISC");
+        Test::load(&sec[0..4], start)
+    }
+    let mut disc_session = Session::open_bytes(
+        Core { emulator: &RAW_ZIP, opens: Opens::Discs(load_disc) },
+        &chd_bytes,
+        "game (USA).chd",
+        &[],
+    )
+    .unwrap();
+    assert!(disc_session.turn_on_again().is_ok());
+
+    // 5) Deduplication in game_kinds, libretro::kinds, and control::hello_core.
+    assert_eq!(args::game_kinds(&RAW_ZIP, Games::Discs), ["neo", "zip", "cue", "chd"]);
+    let hello =
+        crate::control::hello_core(Core { emulator: &RAW_ZIP, opens: Opens::Discs(load_disc) });
+    let files: Vec<&str> = hello["emulator"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(files.contains(&"neo") && files.contains(&"chd") && files.contains(&"zip"));
+    assert_eq!(files.iter().filter(|&&f| f == "zip").count(), 1);
+}

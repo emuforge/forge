@@ -9,75 +9,108 @@ use sha1::{Digest, Sha1};
 /// More than any cartridge has: the largest of the Nintendo 64's are 64 MiB. It only keeps a file that is not a game from filling memory.
 const LARGEST: u64 = 256 << 20;
 
+/// More than any compressed CD CHD image read into memory (such as on WebAssembly).
+pub(crate) const LARGEST_DISC: u64 = 1 << 30;
+
+fn wants_raw_zip(kinds: &[&str]) -> bool {
+    kinds.iter().any(|kind| kind.eq_ignore_ascii_case("zip"))
+}
+
+fn archive_has_disc(archive: &forge_zip::Archive<'_>) -> bool {
+    archive.entries().iter().filter(|e| !e.is_dir()).any(|e| {
+        e.name().rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("cue") || ext.eq_ignore_ascii_case("chd")
+        })
+    })
+}
+
+fn unpack_zip(data: &[u8], kinds: &[&str], reject_disc: bool) -> Result<(Vec<u8>, String), String> {
+    let archive = forge_zip::Archive::open(data)?;
+    // On in-memory hosts (such as WebAssembly), reject zipped disc images before matching
+    // cartridge extensions (some consoles such as Mega Drive include `.bin` for cartridges, which
+    // would otherwise match a `.cue` + `.bin` CD track).
+    if reject_disc && archive_has_disc(&archive) {
+        return Err(
+            "zipped disc images are not supported in memory; pass the .chd file directly".into()
+        );
+    }
+    let kind_of = |name: &str| {
+        let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+        kinds.iter().position(|kind| kind.eq_ignore_ascii_case(end))
+    };
+    let best = archive
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.is_dir())
+        .filter_map(|(idx, entry)| Some((kind_of(entry.name())?, idx, entry.name())))
+        .min_by_key(|(rank, _, _)| *rank);
+    if let Some((_, idx, name)) = best {
+        let bytes = archive.read_entry(idx, LARGEST)?;
+        return Ok((bytes, name.to_owned()));
+    }
+    Err(format!("there is no .{} file in it", kinds.join(" or .")))
+}
+
 /// Reads a game from a file, or from a `.zip`: the first file whose name ends with a dot and one of
 /// these kinds. When there are several, the kind that comes first here is what counts first. (A
 /// game can come with another chip, whose file can be before its own.)
 pub fn read_game(path: &Path, kinds: &[&str]) -> Result<Vec<u8>, String> {
+    read_game_named(path, kinds).map(|(bytes, _)| bytes)
+}
+
+/// Like [`read_game`], also returning the game's filename (or the inner entry's name when unpacked
+/// from a `.zip`).
+pub(crate) fn read_game_named(path: &Path, kinds: &[&str]) -> Result<(Vec<u8>, String), String> {
     let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
     // A file that the player picked on Android is opened as the picker allows.
     let mut file = forge_disc::opened::open(path).map_err(|e| wrong(&e))?;
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-        return read(&mut file).map_err(|e| wrong(&e));
+    let bytes = read(&mut file).map_err(|e| wrong(&e))?;
+    let fallback = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) || wants_raw_zip(kinds) {
+        return Ok((bytes, fallback));
     }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let mut zip = zip::ZipArchive::new(file).map_err(|e| wrong(&e))?;
-        let kind_of = |name: &str| {
-            let end = name.rsplit_once('.').map_or("", |(_, end)| end);
-            kinds.iter().position(|kind| kind.eq_ignore_ascii_case(end))
-        };
-        let name = zip
-            .file_names()
-            .filter_map(Result::ok)
-            .filter(|name| kind_of(name).is_some())
-            .min_by_key(|name| kind_of(name))
-            .ok_or_else(|| wrong(&format!("there is no .{} file in it", kinds.join(" or ."))))?
-            .into_owned();
-        let mut game = zip.by_name(&name).map_err(|e| wrong(&e))?;
-        read(&mut game).map_err(|e| wrong(&e))
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        let _ = kinds;
-        Err(wrong(&"zip files are unpacked by the host on WebAssembly"))
-    }
+    unpack_zip(&bytes, kinds, false).map_err(|e| wrong(&e))
 }
 
-/// Reads a game from bytes in memory. On native hosts a `.zip` archive is unpacked automatically;
-/// on WebAssembly the host unpacks `.zip` archives before passing the ROM bytes.
+/// Reads a game from bytes in memory. When `data` is a `.zip` archive and `"zip"` is not itself in
+/// `kinds`, the best matching entry is unpacked using `forge-zip` (with zero Wasm host imports).
+/// Returns `(bytes, name)`, where `name` is the inner entry's name if unpacked or `fallback_name`.
+///
+/// # Errors
+/// `data` is too large, or is a `.zip` that cannot be unpacked.
+pub fn read_game_bytes_named(
+    data: &[u8],
+    kinds: &[&str],
+    fallback_name: &str,
+) -> Result<(Vec<u8>, String), String> {
+    if data.len() as u64 > LARGEST {
+        return Err("it is too large for a game".into());
+    }
+    if forge_zip::is_zip(data) {
+        if wants_raw_zip(kinds) {
+            if let Ok(archive) = forge_zip::Archive::open(data)
+                && archive_has_disc(&archive)
+            {
+                return Err(
+                    "cannot read zip: zipped disc images are not supported in memory; pass the .chd file directly"
+                        .into(),
+                );
+            }
+            return Ok((data.to_vec(), fallback_name.to_owned()));
+        }
+        return unpack_zip(data, kinds, true).map_err(|e| format!("cannot read zip: {e}"));
+    }
+    Ok((data.to_vec(), fallback_name.to_owned()))
+}
+
+/// Reads a game from bytes in memory. A `.zip` archive is unpacked automatically unless `"zip"` is
+/// itself listed in `kinds`.
 ///
 /// # Errors
 /// `data` is too large, or is a `.zip` that cannot be unpacked.
 pub fn read_game_bytes(data: &[u8], kinds: &[&str]) -> Result<Vec<u8>, String> {
-    if data.len() as u64 > LARGEST {
-        return Err("it is too large for a game".into());
-    }
-    if data.starts_with(b"PK\x03\x04") {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let wrong = |e: &dyn std::fmt::Display| format!("cannot read zip: {e}");
-            let mut zip = zip::ZipArchive::new(io::Cursor::new(data)).map_err(|e| wrong(&e))?;
-            let kind_of = |name: &str| {
-                let end = name.rsplit_once('.').map_or("", |(_, end)| end);
-                kinds.iter().position(|kind| kind.eq_ignore_ascii_case(end))
-            };
-            let name = zip
-                .file_names()
-                .filter_map(Result::ok)
-                .filter(|name| kind_of(name).is_some())
-                .min_by_key(|name| kind_of(name))
-                .ok_or_else(|| wrong(&format!("there is no .{} file in it", kinds.join(" or ."))))?
-                .into_owned();
-            let mut game = zip.by_name(&name).map_err(|e| wrong(&e))?;
-            return read(&mut game).map_err(|e| wrong(&e));
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = kinds;
-            return Err("zip archives must be unpacked by the host before opening".into());
-        }
-    }
-    Ok(data.to_vec())
+    read_game_bytes_named(data, kinds, "").map(|(bytes, _)| bytes)
 }
 
 fn read(from: &mut impl Read) -> io::Result<Vec<u8>> {

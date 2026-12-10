@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import zlib from "node:zlib";
 import { loadCore, EmuforgeError, mapGamepad } from "./emuforge-wasm.mjs";
 
 const wasmPath = process.argv[2];
@@ -23,6 +24,7 @@ const core = await loadCore(mod);
 // 2) Self-describing hello manifest (no ROM needed).
 assert.equal(core.hello.interface, "0.1");
 assert.equal(core.hello.emulator.name, "forge-testcore");
+assert.ok(core.hello.emulator.files.includes("test") && core.hello.emulator.files.includes("zip"));
 assert.ok(Array.isArray(core.hello.buttons) && core.hello.buttons.length === 8);
 assert.ok(Array.isArray(core.hello.settings) && core.hello.settings.length >= 3);
 
@@ -114,6 +116,75 @@ assert.equal(
 );
 
 session.close();
+
+// 10b) Opening a deflate-compressed .zip directly in Wasm (zero host imports) and rejecting zipped .cue.
+{
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const b of buf) {
+      c ^= b;
+      for (let i = 0; i < 8; i++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const makeZip = (entries) => {
+    const locals = [];
+    const centrals = [];
+    let offset = 0;
+    for (const { name, data, deflate = true } of entries) {
+      const nameBuf = Buffer.from(name, "utf8");
+      const raw = Buffer.from(data);
+      const comp = deflate ? zlib.deflateRawSync(raw) : raw;
+      const method = deflate ? 8 : 0;
+      const crc = crc32(raw);
+
+      const local = Buffer.alloc(30 + nameBuf.length);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(method, 8);
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(comp.length, 18);
+      local.writeUInt32LE(raw.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(local, 30);
+      locals.push(local, comp);
+
+      const cd = Buffer.alloc(46 + nameBuf.length);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(method, 10);
+      cd.writeUInt32LE(crc, 16);
+      cd.writeUInt32LE(comp.length, 20);
+      cd.writeUInt32LE(raw.length, 24);
+      cd.writeUInt16LE(nameBuf.length, 28);
+      cd.writeUInt32LE(offset, 42);
+      nameBuf.copy(cd, 46);
+      centrals.push(cd);
+      offset += local.length + comp.length;
+    }
+    const cdBuf = Buffer.concat(centrals);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, cdBuf, eocd]);
+  };
+
+  const zippedRom = makeZip([{ name: "smoke.test", data: Uint8Array.from([1, 2, 3, 4]) }]);
+  const zSession = core.open(zippedRom, { name: "smoke.zip" });
+  zSession.step();
+  assert.equal(zSession.picture().rgba[0], 1);
+  zSession.close();
+
+  const zippedCue = makeZip([
+    { name: "disc.cue", data: Buffer.from('FILE "disc.bin" BINARY\n') },
+    { name: "disc.bin", data: Buffer.alloc(64) },
+  ]);
+  assert.throws(() => core.open(zippedCue, { name: "disc.zip" }), EmuforgeError);
+}
 
 // 11) Generic W3C Gamepad mapper (`mapGamepad`) using `hello.buttons`.
 {

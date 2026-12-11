@@ -309,9 +309,9 @@ impl Menu {
         std::mem::take(&mut self.dirty)
     }
 
-    /// Opens it at its first row.
+    /// Opens it on the main page, remembering the last selected row (starting at row 0).
     pub fn open(&mut self) {
-        self.selected = 0;
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
         self.go(Some(Page::Main));
     }
 
@@ -605,15 +605,18 @@ mod tests {
     }
 
     #[test]
-    fn it_opens_at_its_first_row_and_closes_from_there_in_three_ways() {
+    fn it_opens_at_the_first_row_then_remembers_the_last_selected_row() {
         for press in [Press::Select, Press::Back, Press::Close] {
             let mut menu = menu();
-            select(&mut menu, 2);
-            menu.open();
             assert_eq!(menu.press(press), Outcome::Closed);
             assert!(!menu.is_open());
             assert_eq!(menu.press(Press::Down), Outcome::None);
         }
+        let mut menu = menu();
+        select(&mut menu, 3);
+        menu.close();
+        menu.open();
+        assert_eq!(menu.press(Press::Right), Outcome::Changed(0, 100));
     }
 
     #[test]

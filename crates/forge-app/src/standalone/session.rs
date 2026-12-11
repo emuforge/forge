@@ -921,7 +921,9 @@ impl Session {
         let (size, rgba) = shape_picture(
             picture.0,
             picture.1,
-            self.settings.shape(self.console.square()).unwrap_or_else(|| self.console.square()),
+            self.settings
+                .shape_for(self.console.square(), self.console.preferred_shape())
+                .unwrap_or_else(|| self.console.square()),
         );
         let saved = state.and_then(|(state, needs)| {
             self.slots.save_with(slot, &state, size, &rgba, &needs).map_err(|e| e.to_string())

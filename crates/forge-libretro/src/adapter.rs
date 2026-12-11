@@ -1156,7 +1156,9 @@ impl Playing {
         let size = playing.present().unwrap_or((0, 0));
         let fps = playing.console.frame_rate();
         let sample_rate = playing.console.sound_rate();
-        let aspect = emulator.first_shape(playing.console.square()) as f32;
+        let aspect = emulator
+            .first_shape_for(playing.console.square(), playing.console.preferred_shape())
+            as f32;
         *lock(&AV) = SystemAvInfo {
             geometry: GameGeometry {
                 base_width: size.0,
@@ -1278,15 +1280,23 @@ impl Playing {
         Some((width, height))
     }
 
-    /// Tells the front end of a picture of another size.
+    /// Tells the front end of a picture of another size or aspect ratio.
     fn resize(&self, (width, height): (u32, u32)) {
         let mut av = *lock(&AV);
         let geometry = &mut av.geometry;
-        if (geometry.base_width, geometry.base_height) == (width, height) || geometry.max_width == 0
-        {
+        if geometry.max_width == 0 {
+            return;
+        }
+        let aspect =
+            self.emulator.first_shape_for(self.console.square(), self.console.preferred_shape())
+                as f32;
+        let size_changed = (geometry.base_width, geometry.base_height) != (width, height);
+        let aspect_changed = (geometry.aspect_ratio - aspect).abs() > 1e-4;
+        if !size_changed && !aspect_changed {
             return;
         }
         (geometry.base_width, geometry.base_height) = (width, height);
+        geometry.aspect_ratio = aspect;
         let larger = width > geometry.max_width || height > geometry.max_height;
         if larger {
             geometry.max_width = geometry.max_width.max(width);

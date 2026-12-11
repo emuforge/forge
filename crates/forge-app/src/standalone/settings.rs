@@ -299,10 +299,18 @@ impl Settings {
 
     /// The picture's width for its height, when dots that are as wide as they are high make it
     /// `square`. `None` is the window's shape.
+    #[cfg(test)]
     pub fn shape(&self, square: f64) -> Option<f64> {
+        self.shape_for(square, None)
+    }
+
+    /// The picture's width for its height, honoring a console-requested display aspect
+    /// (`preferred`, such as an active 16:9 widescreen mode) unless the player forced `Stretch`
+    /// or `16:9`.
+    pub fn shape_for(&self, square: f64, preferred: Option<f64>) -> Option<f64> {
         match self.0[SHAPE] {
-            0 => Some(4.0 / 3.0),
-            1 => Some(square),
+            0 => Some(preferred.unwrap_or(4.0 / 3.0)),
+            1 => Some(preferred.unwrap_or(square)),
             3 => Some(16.0 / 9.0),
             _ => None,
         }

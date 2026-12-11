@@ -312,7 +312,13 @@ impl Emulator {
     /// libretro's front end, shows the picture in this shape.
     #[must_use]
     pub fn first_shape(&self, square: f64) -> f64 {
-        Settings(settings::defaults(self)).shape(square).unwrap_or(square)
+        self.first_shape_for(square, None)
+    }
+
+    /// Like [`Emulator::first_shape`], honoring a console-requested aspect override (`preferred`).
+    #[must_use]
+    pub fn first_shape_for(&self, square: f64, preferred: Option<f64>) -> f64 {
+        Settings(settings::defaults(self)).shape_for(square, preferred).unwrap_or(square)
     }
 }
 
@@ -509,6 +515,14 @@ pub trait Console {
     /// The picture's width for its height when its dots are square. A console whose dots
     /// are drawn at half their height says so here.
     fn square(&self) -> f64;
+
+    /// Optional display aspect ratio requested by an active console mode (such as a 16:9
+    /// widescreen extra or native widescreen video mode). When `Some(ratio)`, hosts use `ratio`
+    /// instead of defaulting TV consoles to 4:3, while still respecting explicit `Stretch` or
+    /// `16:9` overrides.
+    fn preferred_shape(&self) -> Option<f64> {
+        None
+    }
 
     /// The last frame's sound, left and right in turn.
     fn sound(&self) -> &[i16];
@@ -1039,10 +1053,18 @@ impl App {
         }
     }
 
+    /// The picture's current display aspect ratio for the active console and app settings.
+    fn current_shape(&self) -> Option<f64> {
+        self.session
+            .settings
+            .shape_for(self.session.console.square(), self.session.console.preferred_shape())
+    }
+
     /// The picture has this size now. Its shape can have changed too.
     fn set_size(&mut self, size: (u32, u32)) {
+        let shape = self.current_shape();
         if let Some(video) = &mut self.video {
-            video.set_shape(self.session.settings.shape(self.session.console.square()));
+            video.set_shape(shape);
         }
         self.size = size;
     }
@@ -1223,7 +1245,7 @@ impl App {
     }
 
     fn show_slots(&mut self) {
-        self.menu.set_slots_shape(self.session.settings.shape(self.session.console.square()));
+        self.menu.set_slots_shape(self.current_shape());
         self.menu.set_slots(self.session.shown_slots(), "");
     }
 
@@ -1290,14 +1312,15 @@ impl App {
         }
     }
 
-    /// Uses one of the app's settings.
+    /// Uses one of the app's settings (and refreshes video shape after console setting changes).
     fn apply(&mut self, setting: usize) {
         let value = self.session.settings.0[setting];
         let rumble = settings::rumble(self.session.emulator.settings);
+        let shape = self.current_shape();
         match (setting, &mut self.video, &mut self.audio) {
             (FULLSCREEN, Some(video), _) => video.set_fullscreen(value != 0),
             (SHAPE, Some(video), _) => {
-                video.set_shape(self.session.settings.shape(self.session.console.square()));
+                video.set_shape(shape);
                 self.redraw();
             }
             (INTEGER, Some(video), _) => {
@@ -1307,6 +1330,10 @@ impl App {
             (VSYNC, Some(video), _) => video.set_vsync(value != 0),
             (VOLUME, _, Some(audio)) => audio.set_volume(value as u8),
             (s, ..) if s == rumble && value == 0 => self.rumble.stop(),
+            (s, Some(video), _) if s >= settings::OWN && s < rumble => {
+                video.set_shape(shape);
+                self.redraw();
+            }
             _ => {}
         }
     }

@@ -223,11 +223,12 @@ impl Library {
         self.session.console().frame_rate()
     }
 
-    /// The picture's display aspect ratio (width / height), following the console's own shape or
-    /// 4:3 for television consoles.
+    /// The picture's display aspect ratio (width / height), following the console's own shape,
+    /// active widescreen override, or 4:3 for television consoles.
     pub fn aspect(&mut self) -> f64 {
         let square = self.session.console().square();
-        self.session.emulator().first_shape(square)
+        let preferred = self.session.console().preferred_shape();
+        self.session.emulator().first_shape_for(square, preferred)
     }
 
     /// The game's battery-backed save RAM right now, if the cartridge has one.

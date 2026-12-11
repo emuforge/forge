@@ -2,11 +2,11 @@
 
 use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
 use std::slice;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use forge_app::control::{Code, Error};
 use forge_app::library::Library;
-use forge_app::standalone::{Core, Input, PLAYERS, Pointer};
+use forge_app::standalone::{CompanionFiles, Core, Input, PLAYERS, Pointer};
 use serde_json::{Map, Value, json};
 
 /// The version of the emuforge interface: major version in the upper 16 bits (`0.1`).
@@ -24,6 +24,7 @@ pub struct Session {
 
 static HELLO: Mutex<Vec<(&'static str, &'static [u8])>> = Mutex::new(Vec::new());
 static LAST_ERROR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static MOUNTS: Mutex<Vec<(String, Arc<[u8]>)>> = Mutex::new(Vec::new());
 
 fn set_error(error: &Error) {
     let text = json!({ "code": error.code.name(), "text": error.text }).to_string();
@@ -74,6 +75,37 @@ pub fn set_time(seconds: u64) {
     forge_app::clock::set_local_time(seconds);
     #[cfg(not(target_family = "wasm"))]
     let _ = seconds;
+}
+
+/// Mounts a named companion file in memory for subsequent [`open`] calls.
+///
+/// # Safety
+/// Every `(ptr, len)` pair with `len > 0` must point to valid readable bytes.
+pub unsafe fn mount_file(
+    name_ptr: *const u8,
+    name_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) {
+    // SAFETY: caller guarantees valid readable slices for all non-empty buffers.
+    let name_raw = unsafe { bytes(name_ptr, name_len) };
+    // SAFETY: caller guarantees valid readable slices for all non-empty buffers.
+    let data = unsafe { bytes(data_ptr, data_len) };
+    let Ok(name) = std::str::from_utf8(name_raw) else { return };
+    if name.is_empty() {
+        return;
+    }
+    let mut mounts = MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, existing)) = mounts.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        *existing = Arc::from(data);
+    } else {
+        mounts.push((name.to_owned(), Arc::from(data)));
+    }
+}
+
+/// Clears all previously mounted companion files.
+pub fn clear_mounts() {
+    MOUNTS.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 /// Pointer to the core's UTF-8 `hello` JSON.
@@ -153,7 +185,11 @@ pub unsafe fn open(
         }
     };
 
-    match Library::open_bytes(core(), rom, name, &settings) {
+    let companions = {
+        let mounts = MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        CompanionFiles::from_memory(mounts.clone())
+    };
+    match Library::open_bytes_with_companions(core(), rom, name, &settings, companions) {
         Ok(library) => {
             LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner).clear();
             Box::into_raw(Box::new(Session {

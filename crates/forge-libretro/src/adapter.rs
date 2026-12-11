@@ -33,8 +33,8 @@ use forge_app::basics::PadRead;
 use forge_app::files::{self, Battery};
 use forge_app::screen::Screen;
 use forge_app::standalone::{
-    Console, Controls, Core, Emulator, Input, LoadDisc, LoadPath, LoadPaths, Opens, PLAYERS, Pace,
-    Pointer, Setting, Start, Values,
+    CompanionFiles, Console, Controls, Core, Emulator, Input, LoadDisc, LoadPath, LoadPaths, Opens,
+    PLAYERS, Pace, Pointer, Setting, Start, Values,
 };
 use forge_disc::Disc;
 use gilrs::{Axis as PadAxis, Button as PadButton};
@@ -42,9 +42,11 @@ use gilrs::{Axis as PadAxis, Button as PadButton};
 use crate::RETROPAD;
 use crate::sys::{
     self, AudioSample, AudioSampleBatch, ControllerDescription, ControllerInfo,
-    CoreOptionDefinition, CoreOptionValue, Environment, GameGeometry, GameInfo, InputDescriptor,
-    InputPoll, InputState, LogCallback, LogPrintf, Message, RumbleInterface, SetRumbleState,
-    SystemAvInfo, SystemInfo, SystemTiming, Variable, VideoRefresh,
+    CoreOptionDefinition, CoreOptionDisplay, CoreOptionV2Category, CoreOptionV2Definition,
+    CoreOptionValue, CoreOptionsV2, Environment, GameGeometry, GameInfo, InputDescriptor,
+    InputPoll, InputState, LogCallback, LogPrintf, Message, NetpacketCallback,
+    NetpacketPollReceive, NetpacketSend, RumbleInterface, SetRumbleState, SystemAvInfo, SystemInfo,
+    SystemTiming, Variable, VideoRefresh,
 };
 
 /// How often a save that changed is written, in frames, as the app does.
@@ -94,6 +96,68 @@ static AV: Mutex<SystemAvInfo> = Mutex::new(SystemAvInfo {
 
 /// The game that is played.
 static PLAYING: Mutex<Option<Only>> = Mutex::new(None);
+
+/// Active libretro netpacket transport callbacks while a link-capable session is in netplay.
+#[derive(Clone, Copy, Default)]
+struct NetpacketHost {
+    send: Option<NetpacketSend>,
+    poll_receive: Option<NetpacketPollReceive>,
+}
+
+static NETPACKET: Mutex<NetpacketHost> =
+    Mutex::new(NetpacketHost { send: None, poll_receive: None });
+
+unsafe extern "C" fn netpacket_start(
+    _client_id: u16,
+    send: Option<NetpacketSend>,
+    poll_receive: Option<NetpacketPollReceive>,
+) {
+    let mut host = lock(&NETPACKET);
+    host.send = send;
+    host.poll_receive = poll_receive;
+}
+
+unsafe extern "C" fn netpacket_receive(buf: *const c_void, len: usize, client_id: u16) {
+    if buf.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: front end guarantees `buf` holds `len` readable bytes for this callback.
+    let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
+    with_playing("netpacket_receive", |playing| {
+        playing.console.netpacket_receive(client_id, data);
+    });
+}
+
+unsafe extern "C" fn netpacket_stop() {
+    let mut host = lock(&NETPACKET);
+    host.send = None;
+    host.poll_receive = None;
+}
+
+unsafe extern "C" fn netpacket_poll() {
+    let host = *lock(&NETPACKET);
+    if let Some(poll_rx) = host.poll_receive {
+        // SAFETY: front end provided `poll_receive` in `netpacket_start`.
+        unsafe { poll_rx() };
+    }
+    let Some(send) = host.send else { return };
+    let mut out = Vec::new();
+    with_playing("netpacket_poll", |playing| {
+        playing.console.netpacket_poll(&mut out);
+    });
+    for (dest, payload) in out {
+        if !payload.is_empty() {
+            // SAFETY: `payload` is valid for the duration of the synchronous `send` call.
+            unsafe { send(sys::NETPACKET_RELIABLE, payload.as_ptr().cast(), payload.len(), dest) };
+        }
+    }
+}
+
+unsafe extern "C" fn netpacket_connected(_client_id: u16) -> bool {
+    true
+}
+
+unsafe extern "C" fn netpacket_disconnected(_client_id: u16) {}
 
 /// The front end's log.
 static LOG: Mutex<Option<LogPrintf>> = Mutex::new(None);
@@ -466,15 +530,27 @@ pub fn region() -> c_uint {
     if lock(&AV).timing.fps < 55.0 { 1 } else { 0 }
 }
 
-/// `retro_get_memory_data`: nothing. The console's memory is not in forge-app's interface yet,
-/// and its saves are kept as files ([`Playing::keep_saves`]).
-pub fn memory_data(_id: c_uint) -> *mut c_void {
-    std::ptr::null_mut()
+/// `retro_get_memory_data`: exposes primary system RAM (`MEMORY_SYSTEM_RAM`) when the core
+/// implements [`Console::system_ram`], enabling RetroArch cheats and RetroAchievements.
+pub fn memory_data(id: c_uint) -> *mut c_void {
+    if id != sys::MEMORY_SYSTEM_RAM {
+        return std::ptr::null_mut();
+    }
+    with_playing("retro_get_memory_data", |playing| {
+        playing.console.system_ram().map_or(std::ptr::null_mut(), |ram| ram.as_mut_ptr().cast())
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
-/// `retro_get_memory_size`: none ([`memory_data`]).
-pub fn memory_size(_id: c_uint) -> usize {
-    0
+/// `retro_get_memory_size`: byte length of `MEMORY_SYSTEM_RAM` when exposed by the core.
+pub fn memory_size(id: c_uint) -> usize {
+    if id != sys::MEMORY_SYSTEM_RAM {
+        return 0;
+    }
+    with_playing("retro_get_memory_size", |playing| {
+        playing.console.system_ram().map_or(0, |ram| ram.len())
+    })
+    .unwrap_or(0)
 }
 
 /// The game that is played. libretro calls a core from one thread at a time, and this is only
@@ -670,14 +746,61 @@ fn options(emulator: &'static Emulator) -> &'static Options {
 }
 
 impl Options {
-    /// Tells the front end, as core options where it has them, and as variables otherwise.
+    /// Tells the front end, as core options v2 (or v1) where it has them, and as variables otherwise.
     fn offer(&self) {
         if self.settings.is_empty() {
             return;
         }
         let mut version: c_uint = 0;
-        if environment(sys::ENVIRONMENT_GET_CORE_OPTIONS_VERSION, &mut version) && version >= 1 {
-            let none = CoreOptionValue { value: std::ptr::null(), label: std::ptr::null() };
+        let has_version = environment(sys::ENVIRONMENT_GET_CORE_OPTIONS_VERSION, &mut version);
+        let none = CoreOptionValue { value: std::ptr::null(), label: std::ptr::null() };
+        if has_version && version >= 2 {
+            let categories = [CoreOptionV2Category {
+                key: std::ptr::null(),
+                desc: std::ptr::null(),
+                info: std::ptr::null(),
+            }];
+            let mut definitions: Vec<CoreOptionV2Definition> = self
+                .settings
+                .iter()
+                .zip(&self.labels)
+                .map(|((key, names, default), label)| {
+                    let mut values = [none; sys::NUM_CORE_OPTION_VALUES_MAX];
+                    for (into, (name, label)) in values.iter_mut().zip(names) {
+                        let label = label.as_ref().map_or(std::ptr::null(), |l| l.as_ptr());
+                        *into = CoreOptionValue { value: name.as_ptr(), label };
+                    }
+                    CoreOptionV2Definition {
+                        key: key.as_ptr(),
+                        desc: label.as_ptr(),
+                        desc_categorized: std::ptr::null(),
+                        info: std::ptr::null(),
+                        info_categorized: std::ptr::null(),
+                        category_key: std::ptr::null(),
+                        values,
+                        default_value: default.as_ptr(),
+                    }
+                })
+                .collect();
+            definitions.push(CoreOptionV2Definition {
+                key: std::ptr::null(),
+                desc: std::ptr::null(),
+                desc_categorized: std::ptr::null(),
+                info: std::ptr::null(),
+                info_categorized: std::ptr::null(),
+                category_key: std::ptr::null(),
+                values: [none; sys::NUM_CORE_OPTION_VALUES_MAX],
+                default_value: std::ptr::null(),
+            });
+            let mut v2 = CoreOptionsV2 {
+                categories: categories.as_ptr(),
+                definitions: definitions.as_ptr(),
+            };
+            if environment(sys::ENVIRONMENT_SET_CORE_OPTIONS_V2, &mut v2) {
+                return;
+            }
+        }
+        if has_version && version >= 1 {
             let mut definitions: Vec<CoreOptionDefinition> = self
                 .settings
                 .iter()
@@ -921,6 +1044,8 @@ struct Playing {
     console: Box<dyn Console>,
     emulator: &'static Emulator,
     source: Source,
+    companions: CompanionFiles,
+    game_name: Option<String>,
     data_dir: PathBuf,
     /// The console's own settings now, and when it was turned on.
     values: Vec<i32>,
@@ -946,11 +1071,23 @@ impl Playing {
     fn load(core: Core, path: Option<PathBuf>, data: Option<Vec<u8>>) -> Result<Self, String> {
         let emulator = found(core.emulator);
         let (kinds, _) = kinds(core);
+        let game_name =
+            path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let companions =
+            match path.as_ref().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
+                Some(dir) => CompanionFiles::from_dir(dir.to_path_buf()),
+                None => CompanionFiles::empty(),
+            };
         let source = Source::new(core.opens, &kinds, path, data)?;
         let data_dir = data_dir(emulator);
         let options = options(emulator);
         let values = options.read();
-        let start = Start::in_folder(&values, &data_dir).with_settings(emulator.settings);
+        let mut start = Start::in_folder(&values, &data_dir)
+            .with_settings(emulator.settings)
+            .with_companions(companions.clone());
+        if let Some(name) = &game_name {
+            start = start.with_game_name(name.clone());
+        }
         let mut console = source.turn_on(emulator, &start)?;
         if console.pace() == Pace::Own {
             return Err(format!(
@@ -975,6 +1112,8 @@ impl Playing {
             controls,
             emulator,
             source,
+            companions,
+            game_name,
             data_dir,
             turned_on_with: values.clone(),
             values,
@@ -999,7 +1138,20 @@ impl Playing {
             }
             playing.console.set_rumble(playing.rumble.is_some());
         }
+        if playing.console.uses_netpacket() {
+            let mut cb = NetpacketCallback {
+                start: Some(netpacket_start),
+                receive: Some(netpacket_receive),
+                stop: Some(netpacket_stop),
+                poll: Some(netpacket_poll),
+                connected: Some(netpacket_connected),
+                disconnected: Some(netpacket_disconnected),
+                protocol_version: std::ptr::null(),
+            };
+            environment(sys::ENVIRONMENT_SET_NETPACKET_INTERFACE, &mut cb);
+        }
         playing.turned_on();
+        playing.update_option_visibility();
         // The first picture says the picture's size before the first frame.
         let size = playing.present().unwrap_or((0, 0));
         let fps = playing.console.frame_rate();
@@ -1184,6 +1336,16 @@ impl Playing {
         }
     }
 
+    /// Mirrors [`Console::shows_setting`] into libretro's `SET_CORE_OPTIONS_DISPLAY`.
+    fn update_option_visibility(&self) {
+        let opts = options(self.emulator);
+        for (i, (key, _, _)) in opts.settings.iter().enumerate() {
+            let mut disp =
+                CoreOptionDisplay { key: key.as_ptr(), visible: self.console.shows_setting(i) };
+            environment(sys::ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &mut disp);
+        }
+    }
+
     /// Takes the settings that the front end changed: at once, or at the next reset.
     fn update_settings(&mut self) {
         let mut updated = false;
@@ -1220,6 +1382,7 @@ impl Playing {
                 }
             }
         }
+        self.update_option_visibility();
     }
 
     /// The state for `retro_serialize`, made once until the next frame.
@@ -1276,8 +1439,12 @@ impl Playing {
     /// Turns the console off and on, with the settings that waited. What it keeps stays.
     fn turn_on_again(&mut self) {
         self.keep_saves();
-        let start =
-            Start::in_folder(&self.values, &self.data_dir).with_settings(self.emulator.settings);
+        let mut start = Start::in_folder(&self.values, &self.data_dir)
+            .with_settings(self.emulator.settings)
+            .with_companions(self.companions.clone());
+        if let Some(name) = &self.game_name {
+            start = start.with_game_name(name.clone());
+        }
         let mut console = match self.source.turn_on(self.emulator, &start) {
             Ok(console) => console,
             Err(why) => return say(&why),
@@ -1294,6 +1461,7 @@ impl Playing {
         self.stopped = None;
         self.state = None;
         self.turned_on();
+        self.update_option_visibility();
     }
 
     /// The game stops, until a state is loaded or it is reset.

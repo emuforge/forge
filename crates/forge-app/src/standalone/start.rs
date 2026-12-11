@@ -5,11 +5,146 @@ use std::cell::RefCell;
 use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use forge_menu::{Files, Values};
 
 use super::{PLAYERS, Setting, Waker};
 use crate::files::game_id;
+
+/// Named companion files available alongside the loaded game (such as MSU-1 `.msu`/`.pcm`,
+/// MD+/MSU-MD audio tracks, HDNes packs, palettes, or overlays).
+///
+/// Supports both in-memory mounts (WebAssembly `emuforge_mount_file` and `.zip` archive siblings)
+/// and lazy on-demand reads from the loaded ROM's parent directory on native hosts. Zero I/O
+/// happens unless a core or extra asks for a companion file.
+#[derive(Clone, Debug, Default)]
+pub struct CompanionFiles {
+    /// Parent directory of the game file on native hosts (read lazily on demand).
+    dir: Option<PathBuf>,
+    /// In-memory named companion files (checked before `dir`).
+    memory: Arc<Vec<(String, Arc<[u8]>)>>,
+}
+
+impl CompanionFiles {
+    /// No companion files.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Companion files resolved lazily from `dir` on disk.
+    #[must_use]
+    pub fn from_dir(dir: PathBuf) -> Self {
+        Self { dir: Some(dir), memory: Arc::new(Vec::new()) }
+    }
+
+    /// Companion files held in memory (such as from WebAssembly mounts or a `.zip` archive).
+    #[must_use]
+    pub fn from_memory(files: Vec<(String, Arc<[u8]>)>) -> Self {
+        Self { dir: None, memory: Arc::new(files) }
+    }
+
+    /// Adds in-memory companion files ahead of any disk directory lookup.
+    #[must_use]
+    pub fn with_memory(mut self, mut extra: Vec<(String, Arc<[u8]>)>) -> Self {
+        if extra.is_empty() {
+            return self;
+        }
+        let mut combined = (*self.memory).clone();
+        combined.append(&mut extra);
+        self.memory = Arc::new(combined);
+        self
+    }
+
+    /// Whether there are neither in-memory files nor a backing directory.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dir.is_none() && self.memory.is_empty()
+    }
+
+    /// Reads a companion file by exact relative name or basename (case-insensitive).
+    /// Path traversal (`..` or absolute paths) is refused.
+    #[must_use]
+    pub fn read(&self, name: &str) -> Option<Arc<[u8]>> {
+        if name.is_empty() || !is_safe_rel_path(name) {
+            return None;
+        }
+        let norm = normalize_rel(name);
+        // Check exact relative path match in memory first, then basename match.
+        if let Some((_, bytes)) = self.memory.iter().find(|(n, _)| normalize_rel(n) == norm) {
+            return Some(Arc::clone(bytes));
+        }
+        let base = basename(&norm);
+        if let Some((_, bytes)) =
+            self.memory.iter().find(|(n, _)| basename(&normalize_rel(n)) == base)
+        {
+            return Some(Arc::clone(bytes));
+        }
+        // Native disk fallback: direct relative path, then case-insensitive sibling scan.
+        let dir = self.dir.as_ref()?;
+        let direct = dir.join(name);
+        if let Ok(bytes) = std::fs::read(&direct) {
+            return Some(Arc::from(bytes));
+        }
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if fname.to_string_lossy().eq_ignore_ascii_case(base)
+                && entry.path().is_file()
+                && let Ok(bytes) = std::fs::read(entry.path())
+            {
+                return Some(Arc::from(bytes));
+            }
+        }
+        None
+    }
+
+    /// Lists known companion filenames (in-memory names plus top-level files in the backing dir).
+    #[must_use]
+    pub fn list(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.memory.iter().map(|(n, _)| n.clone()).collect();
+        if let Some(dir) = &self.dir
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                if entry.path().is_file()
+                    && let Ok(name) = entry.file_name().into_string()
+                    && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    out.push(name);
+                }
+            }
+        }
+        out.sort_by_key(|n| n.to_ascii_lowercase());
+        out
+    }
+
+    /// Lists companion filenames whose extension matches `ext` (without leading dot, case-insensitive).
+    #[must_use]
+    pub fn find_by_ext(&self, ext: &str) -> Vec<String> {
+        self.list()
+            .into_iter()
+            .filter(|name| name.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext)))
+            .collect()
+    }
+}
+
+fn is_safe_rel_path(name: &str) -> bool {
+    let p = Path::new(name);
+    if p.is_absolute() {
+        return false;
+    }
+    !name.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn normalize_rel(name: &str) -> String {
+    name.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase()
+}
+
+fn basename(norm: &str) -> &str {
+    norm.rsplit('/').next().unwrap_or(norm)
+}
 
 /// What a console is turned on with: the values of its own settings, and its saves, which it asks
 /// for. [`super::Load`] and [`super::LoadDisc`] are given it.
@@ -27,6 +162,8 @@ pub struct Start {
     data_dir: PathBuf,
     /// Optional game filename (or inner ZIP entry name), for region / variant detection.
     game_name: Option<String>,
+    /// Named companion files available alongside the game (MSU-1, MD+, HDNes, palettes, overlays).
+    companions: CompanionFiles,
     /// What the console that is turned on again had: its battery and the player's own saves.
     now: Option<Now>,
     asked: RefCell<Asked>,
@@ -60,7 +197,34 @@ impl Start {
     pub(super) fn new(settings: &[i32], data_dir: &Path, now: Option<Now>, waker: Waker) -> Self {
         let settings = settings.to_vec();
         let asked = RefCell::default();
-        Self { settings, own: &[], data_dir: data_dir.into(), game_name: None, now, asked, waker }
+        Self {
+            settings,
+            own: &[],
+            data_dir: data_dir.into(),
+            game_name: None,
+            companions: CompanionFiles::empty(),
+            now,
+            asked,
+            waker,
+        }
+    }
+
+    /// Attaches companion files (sibling disk directory, ZIP entries, or Wasm host mounts).
+    #[must_use]
+    pub fn with_companions(self, companions: CompanionFiles) -> Self {
+        Self { companions, ..self }
+    }
+
+    /// All companion files available alongside the loaded game.
+    #[must_use]
+    pub fn companions(&self) -> &CompanionFiles {
+        &self.companions
+    }
+
+    /// Reads one companion file by relative name or basename (case-insensitive).
+    #[must_use]
+    pub fn companion(&self, name: &str) -> Option<Arc<[u8]>> {
+        self.companions.read(name)
     }
 
     /// Sets the game's filename (or inner archive entry name) for [`Start::game_name`].
@@ -315,5 +479,22 @@ mod tests {
         assert_eq!(start.battery(b"x").unwrap(), Some(vec![5]));
         assert_eq!(start.card(1).unwrap(), Some(vec![6]));
         assert_eq!(start.card(0).unwrap(), None);
+    }
+
+    #[test]
+    fn companion_files_resolve_memory_and_disk_and_block_traversal() {
+        let dir = folder("companions");
+        std::fs::write(dir.join("Game.msu"), b"S-MSU1").unwrap();
+        let comp = CompanionFiles::from_dir(dir).with_memory(vec![(
+            "tracks/game-1.pcm".into(),
+            Arc::from(&b"MSU1\x00\x00\x00\x00"[..]),
+        )]);
+        assert_eq!(comp.read("game.msu").as_deref(), Some(&b"S-MSU1"[..]));
+        assert_eq!(comp.read("GAME-1.PCM").as_deref(), Some(&b"MSU1\x00\x00\x00\x00"[..]));
+        assert_eq!(comp.read("tracks/game-1.pcm").as_deref(), Some(&b"MSU1\x00\x00\x00\x00"[..]));
+        assert!(comp.read("../secret").is_none());
+        assert!(comp.read("/etc/passwd").is_none());
+        assert_eq!(comp.find_by_ext("msu"), vec!["Game.msu"]);
+        assert_eq!(comp.find_by_ext("pcm"), vec!["tracks/game-1.pcm"]);
     }
 }

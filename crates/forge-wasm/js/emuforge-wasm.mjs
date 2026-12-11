@@ -84,10 +84,44 @@ export class Core {
   }
 
   /**
+   * Mounts a named companion file (MSU-1 `.msu`/`.pcm`, MD+, HDNes pack file, `.pal`, `.ovr`)
+   * in Wasm memory for subsequent `open()` calls.
+   */
+  mountFile(name, data) {
+    const w = this._w;
+    if (typeof w.emuforge_mount_file !== "function") return;
+    const nameBytes = encoder.encode(String(name));
+    const dataBytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    let namePtr = 0;
+    let dataPtr = 0;
+    try {
+      namePtr = this._writeTemp(nameBytes);
+      dataPtr = this._writeTemp(dataBytes);
+      w.emuforge_mount_file(namePtr, nameBytes.length, dataPtr, dataBytes.length);
+    } finally {
+      this._freeTemp(dataPtr, dataBytes.length);
+      this._freeTemp(namePtr, nameBytes.length);
+    }
+  }
+
+  /** Clears all companion files previously mounted with `mountFile()`. */
+  clearMounts() {
+    if (typeof this._w.emuforge_clear_mounts === "function") {
+      this._w.emuforge_clear_mounts();
+    }
+  }
+
+  /**
    * Opens a game from ROM bytes (`Uint8Array` or `ArrayBuffer`).
-   * Pass `{ name, settings, time }` optionally.
+   * Pass `{ name, settings, time, files }` optionally (`files` is a map of companion filenames to bytes).
    */
   open(rom, options = {}) {
+    if (options.files) {
+      this.clearMounts();
+      for (const [fname, fdata] of Object.entries(options.files)) {
+        this.mountFile(fname, fdata);
+      }
+    }
     const w = this._w;
     const romBytes = rom instanceof Uint8Array ? rom : new Uint8Array(rom);
     const nameBytes = encoder.encode(options.name || "game");

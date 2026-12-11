@@ -16,7 +16,7 @@ use crate::control::{self, Code, Control, Error, Event, Target};
 use crate::screen::Screen;
 use crate::session::{NotOn, ResetHow, Session, describe};
 use crate::standalone::settings;
-use crate::standalone::{Core, Input, PLAYERS, Pace, Waker};
+use crate::standalone::{CompanionFiles, Core, Input, PLAYERS, Pace, Waker};
 
 /// The most events that are kept for a caller that does not read them.
 const MOST_EVENTS: usize = 256;
@@ -107,9 +107,25 @@ impl Library {
         name: &str,
         settings: &Map<String, Value>,
     ) -> Result<Self, Error> {
+        Self::open_bytes_with_companions(core, game, name, settings, CompanionFiles::empty())
+    }
+
+    /// Like [`Library::open_bytes`], also supplying host-mounted [`CompanionFiles`] (for
+    /// WebAssembly MSU-1, MD+, HDNes packs, palettes, and overlays).
+    ///
+    /// # Errors
+    /// The game cannot be opened, or the core runs by itself (`not_supported`).
+    pub fn open_bytes_with_companions(
+        core: Core,
+        game: &[u8],
+        name: &str,
+        settings: &Map<String, Value>,
+        companions: CompanionFiles,
+    ) -> Result<Self, Error> {
         let given = settings_by_name(core, settings)?;
         let failed = |why: String| Error::new(Code::Failed, why);
-        let session = Session::open_bytes(core, game, name, &given).map_err(failed)?;
+        let session = Session::open_bytes_with_companions(core, game, name, &given, companions)
+            .map_err(failed)?;
         if session.pace() == Pace::Own {
             return Err(Error::new(
                 Code::NotSupported,

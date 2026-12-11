@@ -114,6 +114,10 @@ pub const ENVIRONMENT_SET_CORE_OPTIONS_V2: c_uint = 67;
 pub const ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL: c_uint = 68;
 pub const ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK: c_uint = 69;
 pub const ENVIRONMENT_SET_VARIABLE: c_uint = 70;
+pub const ENVIRONMENT_SET_NETPACKET_INTERFACE: c_uint = 78;
+
+pub const NETPACKET_RELIABLE: c_uint = 1 << 0;
+pub const NETPACKET_BROADCAST: u16 = 0xFFFF;
 
 pub const SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE: u64 = 1 << 2;
 
@@ -288,3 +292,19 @@ pub type AudioSampleBatch = unsafe extern "C" fn(data: *const i16, frames: usize
 pub type InputPoll = unsafe extern "C" fn();
 pub type InputState =
     unsafe extern "C" fn(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16;
+
+pub type NetpacketSend =
+    unsafe extern "C" fn(flags: c_uint, buf: *const c_void, len: usize, client_id: u16);
+pub type NetpacketPollReceive = unsafe extern "C" fn();
+
+#[repr(C)]
+pub struct NetpacketCallback {
+    pub start:
+        Option<unsafe extern "C" fn(u16, Option<NetpacketSend>, Option<NetpacketPollReceive>)>,
+    pub receive: Option<unsafe extern "C" fn(*const c_void, usize, u16)>,
+    pub stop: Option<unsafe extern "C" fn()>,
+    pub poll: Option<unsafe extern "C" fn()>,
+    pub connected: Option<unsafe extern "C" fn(u16) -> bool>,
+    pub disconnected: Option<unsafe extern "C" fn(u16)>,
+    pub protocol_version: *const c_char,
+}

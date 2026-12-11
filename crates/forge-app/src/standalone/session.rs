@@ -19,7 +19,7 @@ use forge_menu::Values;
 #[cfg(not(target_family = "wasm"))]
 use super::controls::Controls;
 use super::settings::{self, OWN, SHAPE, Settings};
-use super::start::{Asked, Now, Start};
+use super::start::{Asked, CompanionFiles, Now, Start};
 use super::{
     Console, Core, DISCS, Emulator, Input, LoadDisc, LoadPath, LoadPaths, Opens, PLAYERS, Pace,
     Waker,
@@ -47,11 +47,20 @@ impl Game {
         Self::read_named(path, emulator, opens).map(|(game, _)| game)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_named(
         path: &Path,
         emulator: &Emulator,
         opens: Opens,
     ) -> Result<(Self, String), String> {
+        Self::read_named_with_companions(path, emulator, opens).map(|(g, n, _)| (g, n))
+    }
+
+    pub(crate) fn read_named_with_companions(
+        path: &Path,
+        emulator: &Emulator,
+        opens: Opens,
+    ) -> Result<(Self, String, files::CompanionList), String> {
         let end = path.extension().unwrap_or_default();
         let fallback = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         match opens {
@@ -59,7 +68,7 @@ impl Game {
                 if DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc))
                     || Disc::is_in_zip(path) =>
             {
-                Ok((Self::Disc(path.into(), load), fallback))
+                Ok((Self::Disc(path.into(), load), fallback, Vec::new()))
             }
             Opens::Paths(_) | Opens::Loaded(_) => {
                 if !emulator.files.iter().any(|kind| end.eq_ignore_ascii_case(kind)) {
@@ -75,11 +84,13 @@ impl Game {
                         _ => unreachable!("only these two open games by their paths"),
                     },
                     fallback,
+                    Vec::new(),
                 ))
             }
             _ => {
-                let (bytes, inner_name) = files::read_game_named(path, emulator.files)?;
-                Ok((Self::File(bytes), inner_name))
+                let (bytes, inner_name, zip_companions) =
+                    files::read_game_named_with_companions(path, emulator.files)?;
+                Ok((Self::File(bytes), inner_name, zip_companions))
             }
         }
     }
@@ -288,6 +299,8 @@ pub struct Session {
     pub(crate) path: PathBuf,
     /// Filename (or inner archive entry name) passed to [`Start::game_name`].
     pub(crate) game_name: String,
+    /// Companion files available alongside the game (persisted across power-cycle resets).
+    pub(crate) companions: CompanionFiles,
     pub(crate) console: Box<dyn Console>,
     /// The game's name.
     pub(crate) name: String,
@@ -344,7 +357,12 @@ impl Session {
         // The player's files in the folders of settings of files
         let emulator = settings::find_files(core.emulator, data_dir);
         let core = Core { emulator, ..core };
-        let (game, game_name) = Game::read_named(path, emulator, core.opens)?;
+        let (game, game_name, zip_companions) =
+            Game::read_named_with_companions(path, emulator, core.opens)?;
+        let companions = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(dir) => CompanionFiles::from_dir(dir.to_path_buf()).with_memory(zip_companions),
+            None => CompanionFiles::from_memory(zip_companions),
+        };
         let text = if files {
             std::fs::read_to_string(data_dir.join("settings.txt")).unwrap_or_default()
         } else {
@@ -371,7 +389,8 @@ impl Session {
         }
         let start = Start::new(now.own(emulator.settings), data_dir, None, waker.clone())
             .with_settings(emulator.settings)
-            .with_game_name(game_name.clone());
+            .with_game_name(game_name.clone())
+            .with_companions(companions.clone());
         let mut console = game.turn_on(emulator, &start)?;
         let pace = console.pace();
         if pace == Pace::Own {
@@ -445,6 +464,7 @@ impl Session {
             game,
             path: path.to_owned(),
             game_name,
+            companions,
             name,
             #[cfg(not(target_family = "wasm"))]
             slots: Slots::new(data_dir, emulator.name, &id),
@@ -487,22 +507,41 @@ impl Session {
         name: &str,
         settings: &[(usize, i32)],
     ) -> Result<Self, String> {
+        Self::open_bytes_with_companions(core, bytes, name, settings, CompanionFiles::empty())
+    }
+
+    /// Like [`Session::open_bytes`], also attaching host-mounted [`CompanionFiles`] (such as
+    /// WebAssembly `emuforge_mount_file` mounts for MSU-1, MD+, HDNes packs, palettes, or
+    /// overlays). Any sibling entries inside a `.zip` passed as `bytes` are automatically
+    /// attached as well.
+    ///
+    /// # Errors
+    /// The game cannot be read or the console cannot be turned on, in words for the player.
+    pub fn open_bytes_with_companions(
+        core: Core,
+        bytes: &[u8],
+        name: &str,
+        settings: &[(usize, i32)],
+        companions: CompanionFiles,
+    ) -> Result<Self, String> {
         if matches!(core.opens, Opens::Loaded(_)) {
             return Err("this core opens games by path and cannot open from bytes in memory".into());
         }
         let emulator = core.emulator;
-        let (game, game_name) = if Disc::is_chd_bytes(bytes) {
+        let (game, game_name, zip_companions) = if Disc::is_chd_bytes(bytes) {
             let Opens::Discs(load) = core.opens else {
                 return Err("this core does not open disc images".into());
             };
             if bytes.len() as u64 > files::LARGEST_DISC {
                 return Err("it is too large for a disc image".into());
             }
-            (Game::DiscBytes(Arc::from(bytes), load), name.to_owned())
+            (Game::DiscBytes(Arc::from(bytes), load), name.to_owned(), Vec::new())
         } else {
             let (rom, inner_name) = files::read_game_bytes_named(bytes, emulator.files, name)?;
-            (Game::File(rom), inner_name)
+            let zip_companions = files::read_zip_companions(bytes, &inner_name);
+            (Game::File(rom), inner_name, zip_companions)
         };
+        let companions = companions.with_memory(zip_companions);
         let saved = Settings::read(emulator, "");
         let mut now = saved.clone();
         for &(setting, value) in settings {
@@ -514,7 +553,8 @@ impl Session {
         let start =
             Start::new(now.own(emulator.settings), &nowhere, Some(Now::default()), Waker::none())
                 .with_settings(emulator.settings)
-                .with_game_name(game_name.clone());
+                .with_game_name(game_name.clone())
+                .with_companions(companions.clone());
         let mut console = game.turn_on(emulator, &start)?;
         let pace = console.pace();
         let id = files::game_id(&console.data());
@@ -537,6 +577,7 @@ impl Session {
             game,
             path: PathBuf::from(name),
             game_name,
+            companions,
             name: title,
             #[cfg(not(target_family = "wasm"))]
             slots: Slots::new(&nowhere, emulator.name, &id),
@@ -810,7 +851,8 @@ impl Session {
         let own = self.settings.own(self.emulator.settings).to_vec();
         let start = Start::new(&own, &self.data_dir, Some(now.clone()), self.waker.clone())
             .with_settings(self.emulator.settings)
-            .with_game_name(self.game_name.clone());
+            .with_game_name(self.game_name.clone())
+            .with_companions(self.companions.clone());
         // A console that runs by itself can be on only once.
         let off = self.pace == Pace::Own;
         if off {

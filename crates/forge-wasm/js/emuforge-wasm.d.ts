@@ -41,6 +41,7 @@ export interface OpenOptions {
   name?: string;
   settings?: Record<string, boolean | string | number>;
   time?: number;
+  files?: Record<string, Uint8Array | ArrayBuffer>;
 }
 
 export interface PictureView {
@@ -63,6 +64,8 @@ export class Core {
   readonly hello: CoreHello;
   readonly memory: WebAssembly.Memory;
   setTime(seconds: number): void;
+  mountFile(name: string, data: Uint8Array | ArrayBuffer): void;
+  clearMounts(): void;
   open(rom: Uint8Array | ArrayBuffer, options?: OpenOptions): Session;
 }
 

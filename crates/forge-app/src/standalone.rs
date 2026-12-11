@@ -134,7 +134,7 @@ pub use controls::{Axis, Button, DEAD_ZONE, without_dead_zone};
 pub use forge_menu::{Files, Values};
 pub use mouse::Pointer;
 pub use settings::{MOST_FILES, Setting, find_files};
-pub use start::Start;
+pub use start::{CompanionFiles, Start};
 
 /// Placeholder sound feed on WebAssembly, where consoles are stepped and return sound per frame.
 #[cfg(target_family = "wasm")]
@@ -611,6 +611,26 @@ pub trait Console {
     fn card(&self, _port: usize) -> Option<&[u8]> {
         None
     }
+
+    /// Live mutable pointer to the console's primary system RAM, when contiguous in memory.
+    /// Used by `forge-libretro` for `RETRO_MEMORY_SYSTEM_RAM` (enabling RetroArch cheats and
+    /// RetroAchievements). Returns `None` by default.
+    fn system_ram(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+
+    /// Whether this console supports packet-based link-cable / wireless netplay via libretro's
+    /// `RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE` (e.g., GB/GBC/GBA/GG link cable or DS Wi-Fi).
+    fn uses_netpacket(&self) -> bool {
+        false
+    }
+
+    /// Delivers one incoming link/network packet from peer `client_id`.
+    fn netpacket_receive(&mut self, _client_id: u16, _data: &[u8]) {}
+
+    /// Drains any outgoing link/network packets `(dest_client_id, payload)` to send to peers.
+    /// `dest_client_id == 0xFFFF` broadcasts to all connected peers.
+    fn netpacket_poll(&mut self, _out: &mut Vec<(u16, Vec<u8>)>) {}
 }
 
 /// What a console that has neither form of a method does.

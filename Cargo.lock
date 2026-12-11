@@ -727,6 +727,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-extra-aa"
+version = "0.1.0"
+
+[[package]]
+name = "forge-extra-autofire"
+version = "0.1.0"
+
+[[package]]
+name = "forge-extra-lcd"
+version = "0.1.0"
+
+[[package]]
+name = "forge-extra-ntsc"
+version = "0.1.0"
+
+[[package]]
+name = "forge-extra-overscan"
+version = "0.1.0"
+
+[[package]]
+name = "forge-extra-phosphor"
+version = "0.1.0"
+
+[[package]]
+name = "forge-extra-speed"
+version = "0.1.0"
+
+[[package]]
 name = "forge-firmware"
 version = "0.1.0"
 dependencies = [
@@ -740,6 +768,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "forge-keypad"
+version = "0.1.0"
 
 [[package]]
 name = "forge-lab"

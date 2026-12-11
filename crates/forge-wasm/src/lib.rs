@@ -54,6 +54,29 @@ macro_rules! export {
             $crate::abi::set_time(seconds)
         }
 
+        /// Mounts a named companion file (such as MSU-1 `.msu`/`.pcm`, MD+, HDNes packs, `.pal`,
+        /// or `.ovr`) in memory so subsequent `emuforge_open` sessions can read it via
+        /// `Start::companion`. Replaces any previously mounted file with the same name.
+        ///
+        /// # Safety
+        /// Each `(ptr, len)` pair with `len > 0` must point to valid readable bytes in Wasm memory.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_mount_file(
+            name_ptr: *const u8,
+            name_len: usize,
+            data_ptr: *const u8,
+            data_len: usize,
+        ) {
+            // SAFETY: caller guarantees valid readable slices for all non-empty inputs.
+            unsafe { $crate::abi::mount_file(name_ptr, name_len, data_ptr, data_len) }
+        }
+
+        /// Clears all companion files previously mounted via `emuforge_mount_file`.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn emuforge_clear_mounts() {
+            $crate::abi::clear_mounts()
+        }
+
         /// Pointer to UTF-8 JSON describing the core (`hello`: name, version, commit, files,
         /// buttons, settings, calls and events). Needs no game.
         #[unsafe(no_mangle)]

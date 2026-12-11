@@ -406,8 +406,13 @@ jobs:
                 stage=$(mktemp -d)
                 cp "../libretro/${ID}_libretro_${arch}.dll" "$stage/${ID}_libretro.dll"
                 cp "../libretro/${ID}_libretro.info" "$stage/${ID}_libretro.info"
+                zip_files=("${ID}_libretro.dll" "${ID}_libretro.info")
+                if [ -f "../libretro/install-retroarch.bat" ]; then
+                  cp "../libretro/install-retroarch.bat" "$stage/install-retroarch.bat"
+                  zip_files+=("install-retroarch.bat")
+                fi
                 (cd "$stage" && python3 -m zipfile -c "$OLDPWD/$ID-$LABEL-$arch-windows-libretro.zip" \
-                  "${ID}_libretro.dll" "${ID}_libretro.info")
+                  "${zip_files[@]}")
                 rm -rf "$stage"
                 sha256sum -- "$ID-$LABEL-$arch-windows-libretro.zip" >> SHA256SUMS
               fi

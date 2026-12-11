@@ -24,6 +24,7 @@ set -euo pipefail
 # shellcheck source=release/retry.sh
 . "$(dirname "$0")/retry.sh"
 
+forge=$(cd "$(dirname "$0")/.." && pwd)
 emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
 id=${ID:-$(basename "$emulator")}
 [[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-windows: '$id' is not an emulator's id" >&2; exit 1; }
@@ -266,6 +267,7 @@ PY
       mkdir -p "$lr_stage"
       cp "$dll" "$lr_stage/${id}_libretro.dll"
       cp "$info_file" "$lr_stage/${id}_libretro.info"
+      cp "$forge/release/install-retroarch.bat" "$lr_stage/install-retroarch.bat"
       lr_zip=$out/dist/$id-$label-$arch-windows-libretro.zip
       run_python - "$(win_path "$lr_stage")" "$(win_path "$lr_zip")" <<'PY'
 import os, sys, zipfile
@@ -277,6 +279,7 @@ PY
     else
       mkdir -p "$out/libretro"
       cp "$dll" "$out/libretro/${id}_libretro_${arch}.dll"
+      cp "$forge/release/install-retroarch.bat" "$out/libretro/install-retroarch.bat"
     fi
   fi
 done

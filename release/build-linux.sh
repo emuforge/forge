@@ -88,8 +88,9 @@ rm -rf "$out/libretro-info"
 if [[ -f $out/release/lib${id}_libretro.so ]]; then
   cores=$(mktemp -d)
   "$out/release/$id" --install-libretro "$cores" >/dev/null
+  install -m755 "$forge/release/install-retroarch.sh" "$cores/install-retroarch.sh"
   (cd "$cores" && python3 -m zipfile -c "$out/dist/$id-$label-x86_64-linux-libretro.zip" \
-    "${id}_libretro.so" "${id}_libretro.info")
+    "${id}_libretro.so" "${id}_libretro.info" "install-retroarch.sh")
   mkdir -p "$out/libretro-info"
   cp "$cores/${id}_libretro.info" "$out/libretro-info/"
   rm -rf "$cores"

@@ -27,6 +27,7 @@
 set -euo pipefail
 # shellcheck source=release/retry.sh
 . "$(dirname "$0")/retry.sh"
+forge=$(cd "$(dirname "$0")/.." && pwd)
 emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
 id=${ID:-$(basename "$emulator")}
 [[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-macos: '$id' is not an emulator's id" >&2; exit 1; }
@@ -190,8 +191,9 @@ ditto -c -k --keepParent "$app" "$out/dist/$name.zip"
 if [[ -n $library ]]; then
   lr_cores=$work/libretro
   "$app/Contents/MacOS/$id" --install-libretro "$lr_cores" >/dev/null
+  install -m755 "$forge/release/install-retroarch.command" "$lr_cores/install-retroarch.command"
   (cd "$lr_cores" && python3 -m zipfile -c "$out/dist/$name-libretro.zip" \
-    "${id}_libretro.dylib" "${id}_libretro.info")
+    "${id}_libretro.dylib" "${id}_libretro.info" "install-retroarch.command")
 fi
 (cd "$out/dist" && shasum -a 256 -- "$id-$label"-* >SHA256SUMS)
 echo "build-macos: $out/dist/$name.zip (macOS $minimum and later, ${archs[*]})"

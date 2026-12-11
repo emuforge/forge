@@ -1,7 +1,6 @@
-# Builds an emulator's Linux packages, Android app, WebAssembly core and (when enabled) macOS app
-# (universal by default, or the architectures in macos_archs, optionally bundling MoltenVK), starts
-# the packages on bare systems, and, for a push to its main branch, publishes them as a pre-release
-# that is named by the commit.
+# Builds an emulator's Linux packages, Android app, WebAssembly core, and (when enabled) macOS
+# and Windows packages, starts the packages on bare systems, and, for a push to its main branch,
+# publishes them as a pre-release that is named by the commit.
 # An emulator's own ci.yml calls this after its checks:
 #
 #   release:
@@ -10,6 +9,7 @@
 #     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
 #     with:
 #       macos: true
+#       windows: true
 #     secrets: inherit
 #
 # The Android app is signed with emuforge's key for apps installed by hand (the organization's
@@ -39,6 +39,14 @@ on:
         description: Bundle Homebrew's MoltenVK in the macOS app (for emulators using Vulkan)
         type: boolean
         default: false
+      windows:
+        description: Build and publish the Windows app and libretro core
+        type: boolean
+        default: false
+      windows_archs:
+        description: Architectures for the Windows release (x86_64, arm64, or "x86_64 arm64")
+        type: string
+        default: x86_64
 permissions:
   contents: read
 jobs:
@@ -237,9 +245,90 @@ jobs:
           path: emulator/target/release-macos/dist/*.zip
           if-no-files-found: error
           retention-days: 7
+  windows:
+    name: Windows / ${{ inputs.windows_archs }}
+    if: ${{ inputs.windows }}
+    needs: label
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_NET_RETRY: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Install Rust targets
+        env:
+          ARCHS: ${{ inputs.windows_archs }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=release/retry.sh
+          . forge/release/retry.sh
+          read -r -a archs <<<"$ARCHS"
+          targets=()
+          for arch in "${archs[@]}"; do
+            case "$arch" in
+              x86_64) targets+=(x86_64-pc-windows-msvc) ;;
+              arm64) targets+=(aarch64-pc-windows-msvc) ;;
+              *) echo "emulator-release: '$arch' is not x86_64 or arm64" >&2; exit 1 ;;
+            esac
+          done
+          (cd emulator && retry rustup target add "${targets[@]}")
+      - name: Build and package
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          ARCHS: ${{ inputs.windows_archs }}
+        run: forge/release/build-windows.sh emulator "$LABEL"
+      - name: Start the packaged app
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          ARCHS: ${{ inputs.windows_archs }}
+        run: |
+          set -euo pipefail
+          read -r -a archs <<<"$ARCHS"
+          for arch in "${archs[@]}"; do
+            test -f "emulator/target/release-windows/dist/$ID-$LABEL-$arch-windows.zip"
+          done
+          zip="emulator/target/release-windows/dist/$ID-$LABEL-x86_64-windows.zip"
+          if [ -f "$zip" ]; then
+            stage=$(mktemp -d)
+            trap 'rm -rf "$stage"' EXIT
+            python -m zipfile -e "$(cygpath -w "$zip")" "$(cygpath -w "$stage")"
+            "$stage/$ID/$ID.exe" --version | tee version.txt
+            grep -qF "($LABEL)" version.txt
+            if [ -f "$stage/$ID/${ID}_libretro.dll" ]; then
+              cores="$stage/cores"
+              "$stage/$ID/$ID.exe" --install-libretro "$(cygpath -w "$cores")" >/dev/null
+              grep -q "corename = " "$cores/${ID}_libretro.info"
+              cmp "$stage/$ID/${ID}_libretro.dll" "$cores/${ID}_libretro.dll"
+              test -f "emulator/target/release-windows/dist/$ID-$LABEL-x86_64-windows-libretro.zip"
+            fi
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows
+          path: emulator/target/release-windows/dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libretro-windows
+          path: emulator/target/release-windows/libretro/*
+          if-no-files-found: ignore
+          retention-days: 7
   publish:
     name: Publish the pre-release
-    needs: [label, linux, android, wasm, macos]
+    needs: [label, linux, android, wasm, macos, windows]
     if: >-
       !cancelled() &&
       github.event_name == 'push' &&
@@ -248,7 +337,8 @@ jobs:
       needs.linux.result == 'success' &&
       needs.android.result == 'success' &&
       needs.wasm.result == 'success' &&
-      (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
+      (needs.windows.result == 'success' || needs.windows.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -285,11 +375,13 @@ jobs:
           LABEL: ${{ needs.label.outputs.label }}
           MACOS: ${{ inputs.macos }}
           MACOS_ARCHS: ${{ inputs.macos_archs }}
+          WINDOWS: ${{ inputs.windows }}
+          WINDOWS_ARCHS: ${{ inputs.windows_archs }}
         run: |
           cd dist
           ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz *-arm64-android.apk SHA256SUMS
           sha256sum --check --strict SHA256SUMS
-          # The Linux packages' sums, the Android app's, and the Wasm and macOS builds' when present.
+          # The Linux packages' sums, the Android app's, and the Wasm, macOS and Windows builds' when present.
           sha256sum -- *-arm64-android.apk >> SHA256SUMS
           if [ -f "$ID-$LABEL-wasm32.zip" ]; then
             sha256sum -- "$ID-$LABEL-wasm32.zip" >> SHA256SUMS
@@ -299,6 +391,27 @@ jobs:
             ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
             ls -- "$ID-$LABEL-$kind-macos.zip"
             sha256sum -- "$ID-$LABEL-$kind-macos.zip" >> SHA256SUMS
+            if [ -f "$ID-$LABEL-$kind-macos-libretro.zip" ]; then
+              sha256sum -- "$ID-$LABEL-$kind-macos-libretro.zip" >> SHA256SUMS
+            fi
+          fi
+          if [ "$WINDOWS" = "true" ]; then
+            read -r -a win_archs <<<"$WINDOWS_ARCHS"
+            for arch in "${win_archs[@]}"; do
+              ls -- "$ID-$LABEL-$arch-windows.zip"
+              sha256sum -- "$ID-$LABEL-$arch-windows.zip" >> SHA256SUMS
+              if [ -f "$ID-$LABEL-$arch-windows-libretro.zip" ]; then
+                sha256sum -- "$ID-$LABEL-$arch-windows-libretro.zip" >> SHA256SUMS
+              elif [ -f "../libretro/${ID}_libretro_${arch}.dll" ] && [ -f "../libretro/${ID}_libretro.info" ]; then
+                stage=$(mktemp -d)
+                cp "../libretro/${ID}_libretro_${arch}.dll" "$stage/${ID}_libretro.dll"
+                cp "../libretro/${ID}_libretro.info" "$stage/${ID}_libretro.info"
+                (cd "$stage" && python3 -m zipfile -c "$OLDPWD/$ID-$LABEL-$arch-windows-libretro.zip" \
+                  "${ID}_libretro.dll" "${ID}_libretro.info")
+                rm -rf "$stage"
+                sha256sum -- "$ID-$LABEL-$arch-windows-libretro.zip" >> SHA256SUMS
+              fi
+            done
           fi
           core="../libretro/${ID}_libretro_android.so"
           info="../libretro/${ID}_libretro.info"

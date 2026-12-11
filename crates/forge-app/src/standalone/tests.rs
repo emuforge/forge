@@ -9,6 +9,7 @@ use super::args::Command;
 use super::session::Game;
 use super::settings::OWN;
 use super::*;
+use crate::control;
 
 /// Counts what each thread allocates, so that a test can say that a frame allocates nothing.
 struct Counting;

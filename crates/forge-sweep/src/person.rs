@@ -177,16 +177,29 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let game = base.join(format!("{}.rom", crate::tests::LIST_ID));
         std::fs::write(&game, []).unwrap();
-        let app = base.join("app.sh");
-        let script = format!(
-            "#!/bin/sh\n[ \"$2\" = --play-record ] && cat > \"$3\" <<'END'\n{record}\nEND\n"
-        );
-        std::fs::write(&app, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        #[cfg(not(windows))]
+        let app = {
+            let app = base.join("app.sh");
+            let script = format!(
+                "#!/bin/sh\n[ \"$2\" = --play-record ] && cat > \"$3\" <<'END'\n{record}\nEND\n"
+            );
+            std::fs::write(&app, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            app
+        };
+        #[cfg(windows)]
+        let app = {
+            let data = base.join("record.json");
+            std::fs::write(&data, record).unwrap();
+            let app = base.join("app.cmd");
+            let script = "@echo off\r\nif \"%~2\"==\"--play-record\" copy /y \"%~dp0record.json\" \"%~3\" >nul\r\n";
+            std::fs::write(&app, script).unwrap();
+            app
+        };
         let path = |p: &Path| p.display().to_string();
         (base.clone(), path(&game), path(&app))
     }

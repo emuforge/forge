@@ -3,12 +3,17 @@
 //! its own thread.
 
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,6 +22,7 @@ use super::Event;
 use crate::standalone::Waker;
 
 /// How long an answer may wait for a program that does not read, before it is let go.
+#[cfg(unix)]
 const PATIENCE: Duration = Duration::from_secs(1);
 
 /// A connection's way out.
@@ -39,6 +45,7 @@ pub struct Server {
 }
 
 /// Where the socket is when no path is given: in a folder of the user's own.
+#[cfg(unix)]
 fn default_path(emulator: &str) -> Result<PathBuf, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|dir| !dir.is_empty())
@@ -59,6 +66,7 @@ impl Server {
     ///
     /// # Errors
     /// It cannot be made, or another program has it.
+    #[cfg(unix)]
     pub fn open(path: Option<&Path>, emulator: &str, waker: Waker) -> Result<Self, String> {
         let path = match path {
             Some(path) => path.to_owned(),
@@ -158,6 +166,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(unix)]
         if let Some(path) = &self.path {
             // The thread waits for a connection: this one lets it see that it stops.
             let _ = UnixStream::connect(path);

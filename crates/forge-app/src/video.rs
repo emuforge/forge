@@ -100,6 +100,7 @@ vec4 fetch(ivec2 at) { return texelFetch(image, at, 0); }";
 
 /// Dots from a texture buffer: `first` is the top left dot's texel, and `stride` the texels from
 /// one row to the next.
+#[cfg(unix)]
 const FROM_BUFFER: &str = "
 uniform highp samplerBuffer image;
 uniform int first;
@@ -111,7 +112,9 @@ struct PictureProgram {
     program: glow::Program,
     size: Option<glow::UniformLocation>,
     place: Option<glow::UniformLocation>,
+    #[cfg(unix)]
     first: Option<glow::UniformLocation>,
+    #[cfg(unix)]
     stride: Option<glow::UniformLocation>,
 }
 
@@ -121,6 +124,7 @@ enum Source {
     /// The texture of pixels.
     Pixels,
     /// A shared buffer, by its place in the list, with its first texel and the texels in a row.
+    #[cfg(unix)]
     Shared { at: usize, first: i32, stride: i32 },
 }
 
@@ -151,6 +155,7 @@ pub struct Video {
     overlay_program: glow::Program,
     from_texture: PictureProgram,
     /// For shared buffers, when OpenGL can import them.
+    #[cfg(unix)]
     from_buffer: Option<PictureProgram>,
     #[cfg(unix)]
     interop: Option<interop::Interop>,
@@ -299,10 +304,7 @@ impl Video {
                 None => log::info!(target: "video", "OpenGL cannot share buffers here"),
             }
             #[cfg(unix)]
-            let shares = interop.is_some();
-            #[cfg(not(unix))]
-            let shares = false;
-            let from_buffer: Option<PictureProgram> = if shares {
+            let from_buffer: Option<PictureProgram> = if interop.is_some() {
                 match picture_program(&gl, FROM_BUFFER) {
                     Ok(program) => Some(program),
                     Err(e) => {
@@ -338,6 +340,7 @@ impl Video {
                 overlay: texture(&gl)?,
                 overlay_program: program(&gl, OVERLAY)?,
                 from_texture: picture_program(&gl, FROM_TEXTURE)?,
+                #[cfg(unix)]
                 from_buffer,
                 #[cfg(unix)]
                 interop,
@@ -846,8 +849,6 @@ impl Video {
                     gl.uniform_1_i32(program.stride.as_ref(), stride);
                     program
                 }
-                #[cfg(not(unix))]
-                Source::Shared { .. } => return,
             };
             gl.viewport(x, y, w, h);
             gl.uniform_2_i32(program.size.as_ref(), width as i32, height as i32);
@@ -959,7 +960,9 @@ unsafe fn picture_program(gl: &glow::Context, fetch: &str) -> Result<PictureProg
         Ok(PictureProgram {
             size: at("size"),
             place: at("place"),
+            #[cfg(unix)]
             first: at("first"),
+            #[cfg(unix)]
             stride: at("stride"),
             program,
         })

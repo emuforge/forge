@@ -187,5 +187,11 @@ codesign --verify --deep --strict "$app"
 
 name=$id-$label-$kind-macos
 ditto -c -k --keepParent "$app" "$out/dist/$name.zip"
+if [[ -n $library ]]; then
+  lr_cores=$work/libretro
+  "$app/Contents/MacOS/$id" --install-libretro "$lr_cores" >/dev/null
+  (cd "$lr_cores" && python3 -m zipfile -c "$out/dist/$name-libretro.zip" \
+    "${id}_libretro.dylib" "${id}_libretro.info")
+fi
 (cd "$out/dist" && shasum -a 256 -- "$id-$label"-* >SHA256SUMS)
 echo "build-macos: $out/dist/$name.zip (macOS $minimum and later, ${archs[*]})"

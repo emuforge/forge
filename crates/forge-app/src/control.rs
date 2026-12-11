@@ -21,9 +21,9 @@ use serde_json::{Map, Value, json};
 use crate::session::{Owner, ResetHow, Session, SettingNow};
 use crate::standalone::{Core, Emulator, Opens};
 
-#[cfg(unix)]
+#[cfg(not(target_family = "wasm"))]
 mod server;
-#[cfg(unix)]
+#[cfg(not(target_family = "wasm"))]
 pub use server::Server;
 
 /// The version of the messages.

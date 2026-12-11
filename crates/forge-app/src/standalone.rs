@@ -91,9 +91,9 @@ use crate::audio::Audio;
 #[cfg(not(target_family = "wasm"))]
 use crate::basics::{self, Action, Clicks, Line, Rate};
 #[cfg(unix)]
-use crate::control::Server;
+use crate::control::{self, Server};
 #[cfg(not(target_family = "wasm"))]
-use crate::control::{self, Control, Event, Target};
+use crate::control::{Control, Event, Target};
 #[cfg(not(target_family = "wasm"))]
 use crate::files;
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
@@ -2195,6 +2195,8 @@ fn run(core: Core) -> ExitCode {
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn run_with(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
+    #[cfg(windows)]
+    windows_console::attach_parent();
     let (emulator, opens) = (core.emulator, core.opens);
     // An app that did not say what it is has its emulator's name, and no icon.
     crate::desktop::set(crate::desktop::App { id: emulator.name, icon: None, entry: None });
@@ -2264,6 +2266,36 @@ fn run_with(core: Core, args: impl IntoIterator<Item = std::ffi::OsString>) -> E
         Err(e) => {
             eprintln!("{}: {e}", emulator.name);
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "calls to Windows' kernel32")]
+mod windows_console {
+    use std::ffi::c_void;
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+
+    /// Re-attaches to the parent console when built with `/SUBSYSTEM:WINDOWS` and started from a
+    /// terminal without redirected stdout (leaving double-click launches with no console window
+    /// and piped invocations such as `--core` with their inherited handles intact).
+    pub(super) fn attach_parent() {
+        // SAFETY: Win32 handle query and console attach take integer constants and touch no
+        // memory of ours.
+        unsafe {
+            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
         }
     }
 }

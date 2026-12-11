@@ -19,6 +19,8 @@ pub mod desktop;
 pub mod files;
 #[cfg(target_os = "macos")]
 mod home_button;
+#[cfg(not(target_family = "wasm"))]
+pub mod hotkeys;
 pub mod library;
 #[cfg(not(target_family = "wasm"))]
 pub mod libretro;

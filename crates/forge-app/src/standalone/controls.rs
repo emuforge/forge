@@ -149,11 +149,18 @@ pub type Sticks = [f32; 4];
 /// A stick without its dead zone: the same direction, with the rest of the way stretched to all
 /// of it. Beyond the edge it is at the edge.
 pub fn without_dead_zone(x: f32, y: f32) -> (f32, f32) {
+    without_dead_zone_and_range(x, y, DEAD_ZONE, 1.0)
+}
+
+/// A stick with configurable circular `deadzone` (0.0..0.9) and outer `range` scaling (0.5..1.5).
+pub fn without_dead_zone_and_range(x: f32, y: f32, deadzone: f32, range: f32) -> (f32, f32) {
+    let dz = deadzone.clamp(0.0, 0.9);
     let length = x.hypot(y);
-    if length <= DEAD_ZONE || !length.is_finite() {
+    if length <= dz || !length.is_finite() {
         return (0.0, 0.0);
     }
-    let scale = ((length.min(1.0) - DEAD_ZONE) / (1.0 - DEAD_ZONE)) / length;
+    let scaled_len = ((length - dz) / (1.0 - dz) * range.clamp(0.5, 1.5)).min(1.0);
+    let scale = scaled_len / length;
     (x * scale, y * scale)
 }
 
@@ -173,6 +180,12 @@ pub struct Controls {
     read: [bool; 4],
     /// The buttons that say how far they are pressed, by their places ([`super::Console::analog`]).
     analog: &'static [usize],
+    /// Analog stick inner deadzone (percentage 0..=50, default 15).
+    deadzone_pct: u8,
+    /// Analog stick outer range scaling (percentage 50..=150, default 100).
+    range_pct: u8,
+    /// Analog trigger digital actuation threshold (percentage 10..=95, default 50).
+    trigger_pct: u8,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -214,6 +227,9 @@ impl Controls {
             stick_is_dpad,
             read: [false; 4],
             analog: &[],
+            deadzone_pct: 15,
+            range_pct: 100,
+            trigger_pct: 50,
         };
         controls.find_read();
         controls
@@ -269,8 +285,29 @@ impl Controls {
             }
             let wrong = |what: &str| format!("line {}: {what}", i + 1);
             let (name, values) = line.split_once('=').ok_or(wrong("there is no ="))?;
-            let (kind, name) =
-                name.trim().split_once(' ').ok_or(wrong("pad or key comes first"))?;
+            let left = name.trim();
+            match left {
+                "deadzone" => {
+                    if let Ok(v) = values.trim().parse::<u8>() {
+                        self.deadzone_pct = v.min(50);
+                    }
+                    continue;
+                }
+                "range" => {
+                    if let Ok(v) = values.trim().parse::<u8>() {
+                        self.range_pct = v.clamp(50, 150);
+                    }
+                    continue;
+                }
+                "trigger" => {
+                    if let Ok(v) = values.trim().parse::<u8>() {
+                        self.trigger_pct = v.clamp(10, 95);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let (kind, name) = left.split_once(' ').ok_or(wrong("pad or key comes first"))?;
             let control = (0..self.count()).find(|&c| self.name(c) == name.trim());
             let control = control.ok_or(wrong("the console does not have that button"))?;
             let values = values.split_whitespace();
@@ -320,7 +357,125 @@ impl Controls {
         for (control, keys) in self.keys.iter().enumerate() {
             text += &format!("key {} = {}\n", self.name(control), names(KEYS, keys));
         }
+        if self.deadzone_pct != 15 {
+            text += &format!("deadzone = {}\n", self.deadzone_pct);
+        }
+        if self.range_pct != 100 {
+            text += &format!("range = {}\n", self.range_pct);
+        }
+        if self.trigger_pct != 50 {
+            text += &format!("trigger = {}\n", self.trigger_pct);
+        }
         text
+    }
+
+    /// Names of all controls (buttons, then low/high halves of each axis) in index order.
+    #[must_use]
+    pub fn control_names(&self) -> Vec<&'static str> {
+        (0..self.count()).map(|i| self.name(i)).collect()
+    }
+
+    /// Current gamepad binding string for `control`.
+    #[must_use]
+    pub fn pad_binding(&self, control: usize) -> String {
+        self.pad.get(control).map_or_else(String::new, |p| names(&PAD, p))
+    }
+
+    /// Current keyboard binding string for `control`.
+    #[must_use]
+    pub fn key_binding(&self, control: usize) -> String {
+        self.keys.get(control).map_or_else(String::new, |k| names(KEYS, k))
+    }
+
+    /// Sets `control`'s gamepad binding from a standard pad name (e.g. `"south"`, `"left_up"`).
+    pub fn set_pad_name(&mut self, control: usize, name: &str) -> bool {
+        if control >= self.count() {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("none") || name.is_empty() {
+            self.pad[control].clear();
+            self.find_read();
+            return true;
+        }
+        let Some(&(_, src)) = PAD.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else {
+            return false;
+        };
+        self.set_pad(control, src)
+    }
+
+    /// Clears `control`'s gamepad binding.
+    pub fn clear_pad(&mut self, control: usize) {
+        if let Some(slot) = self.pad.get_mut(control) {
+            slot.clear();
+            self.find_read();
+        }
+    }
+
+    /// Sets `control`'s keyboard binding from a key name (e.g. `"KeyZ"`, `"Space"`).
+    pub fn set_key_name(&mut self, control: usize, name: &str) -> bool {
+        if control >= self.count() {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("none") || name.is_empty() {
+            self.keys[control].clear();
+            return true;
+        }
+        let Some(&(_, key)) = KEYS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else {
+            return false;
+        };
+        self.set_key(control, key)
+    }
+
+    /// Clears `control`'s keyboard binding.
+    pub fn clear_key(&mut self, control: usize) {
+        if let Some(slot) = self.keys.get_mut(control) {
+            slot.clear();
+        }
+    }
+
+    /// Analog stick deadzone percentage (0..=50, default 15).
+    #[must_use]
+    pub const fn deadzone(&self) -> u8 {
+        self.deadzone_pct
+    }
+
+    /// Sets the analog stick deadzone percentage (clamped 0..=50).
+    pub fn set_deadzone(&mut self, pct: u8) {
+        self.deadzone_pct = pct.min(50);
+    }
+
+    /// Analog stick outer range percentage (50..=150, default 100).
+    #[must_use]
+    pub const fn range(&self) -> u8 {
+        self.range_pct
+    }
+
+    /// Sets the analog stick outer range percentage (clamped 50..=150).
+    pub fn set_range(&mut self, pct: u8) {
+        self.range_pct = pct.clamp(50, 150);
+    }
+
+    /// Analog trigger actuation threshold percentage (10..=95, default 50).
+    #[must_use]
+    pub const fn trigger_threshold(&self) -> u8 {
+        self.trigger_pct
+    }
+
+    /// Sets the analog trigger actuation threshold percentage (clamped 10..=95).
+    pub fn set_trigger_threshold(&mut self, pct: u8) {
+        self.trigger_pct = pct.clamp(10, 95);
+    }
+
+    /// Canonical name of a bindable `KeyCode` (if allowed in `controls.txt`).
+    #[must_use]
+    pub fn key_code_name(key: KeyCode) -> Option<&'static str> {
+        KEYS.iter().find(|(_, k)| *k == key).map(|(name, _)| *name)
+    }
+
+    /// Canonical standard-pad name of a [`Source`].
+    #[must_use]
+    pub fn pad_source_name(source: Source) -> &'static str {
+        PAD.iter().find(|(_, s)| *s == source).map_or("none", |(name, _)| *name)
     }
 
     /// What the menu shows.
@@ -430,8 +585,10 @@ impl Controls {
         if self.axes.is_empty() {
             return input;
         }
-        let (lx, ly) = without_dead_zone(sticks[0], sticks[1]);
-        let (rx, ry) = without_dead_zone(sticks[2], sticks[3]);
+        let dz = f32::from(self.deadzone_pct) / 100.0;
+        let rng = f32::from(self.range_pct) / 100.0;
+        let (lx, ly) = without_dead_zone_and_range(sticks[0], sticks[1], dz, rng);
+        let (rx, ry) = without_dead_zone_and_range(sticks[2], sticks[3], dz, rng);
         let live = [lx, ly, rx, ry];
         // How far one way goes, from 0 to 1.
         let amount = |source: &Source| match *source {

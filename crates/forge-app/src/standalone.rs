@@ -72,7 +72,7 @@ use forge_disc::Disc;
 #[cfg(not(target_family = "wasm"))]
 use forge_menu::{Menu, Navigator, Outcome, Press};
 #[cfg(not(target_family = "wasm"))]
-use gilrs::{Button as PadButton, Gilrs};
+use gilrs::Gilrs;
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use winit::application::ApplicationHandler;
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
@@ -89,13 +89,15 @@ use winit::window::WindowId;
 #[cfg(not(target_family = "wasm"))]
 use crate::audio::Audio;
 #[cfg(not(target_family = "wasm"))]
-use crate::basics::{self, Action, Clicks, Line, Rate};
+use crate::basics::{self, Action, Clicks, Line, PadRead, Rate};
 #[cfg(unix)]
 use crate::control::{self, Server};
 #[cfg(not(target_family = "wasm"))]
 use crate::control::{Control, Event, Target};
 #[cfg(not(target_family = "wasm"))]
 use crate::files;
+#[cfg(not(target_family = "wasm"))]
+use crate::hotkeys::{HotkeyTracker, Hotkeys};
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 use crate::logger;
 #[cfg(not(target_family = "wasm"))]
@@ -108,7 +110,7 @@ use args::Command;
 #[cfg(not(target_family = "wasm"))]
 use args::{Games, Options};
 #[cfg(not(target_family = "wasm"))]
-use controls::{CHOOSE, Source};
+use controls::CHOOSE;
 #[cfg(not(target_family = "wasm"))]
 use mouse::Mouse;
 #[cfg(not(target_family = "wasm"))]
@@ -128,9 +130,9 @@ pub use android::{
     Activity, AndroidApp, Ended, Opened, documents, main as android_main,
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
 };
+pub use controls::{Axis, Button, DEAD_ZONE, without_dead_zone, without_dead_zone_and_range};
 #[cfg(not(target_family = "wasm"))]
-pub use controls::Controls;
-pub use controls::{Axis, Button, DEAD_ZONE, without_dead_zone};
+pub use controls::{Controls, Source};
 pub use forge_menu::{Files, Values};
 pub use mouse::Pointer;
 pub use settings::{MOST_FILES, Setting, find_files};
@@ -791,6 +793,11 @@ pub(crate) struct App {
     frames: u64,
     late: u64,
     fast: bool,
+    fast_toggle: bool,
+    fast_pad: bool,
+    hotkeys: Hotkeys,
+    hotkey_tracker: HotkeyTracker,
+    hotkey_block: bool,
     quit: bool,
     failed: bool,
     /// Keeps the screen awake while the game runs.
@@ -814,7 +821,9 @@ impl App {
         let mut input = [Input::default(); PLAYERS];
         input[0] = controls.keyboard(&self.keys);
         for (input, id) in input.iter_mut().zip(self.players) {
-            if let Some(pad) = id.and_then(|id| self.gamepads.with(id, |pad| controls.gamepad(pad)))
+            if !self.hotkey_block
+                && let Some(pad) =
+                    id.and_then(|id| self.gamepads.with(id, |pad| controls.gamepad(pad)))
             {
                 *input = input.with(pad);
             }
@@ -867,7 +876,7 @@ impl App {
             played.frame(&seen);
         }
         let own = self.session.pace == Pace::Own;
-        let fast = self.fast && !own;
+        let fast = (self.fast || self.fast_toggle || self.fast_pad) && !own;
         for _ in 0..if fast { FAST } else { 1 } {
             if let Err(why) = self.session.step(&seen) {
                 return self.stopped_now(why);
@@ -1121,7 +1130,6 @@ impl App {
     }
 
     fn poll_gamepads(&mut self) {
-        let mut toggle = false;
         // A button that was just made one of the console's is not a press in the menu as well.
         let mut taken = false;
         let mut held = 0;
@@ -1130,7 +1138,6 @@ impl App {
         let before = self.players;
         while let Some((id, event)) = self.gamepads.next_event() {
             match event {
-                PadEvent::Pressed(PadButton::Mode) => toggle = !toggle,
                 PadEvent::Pressed(button) if listens.is_some() => {
                     pressed = pressed.or(Some(Source::Button(button)));
                 }
@@ -1148,6 +1155,9 @@ impl App {
             }
         }
         let (nav, players) = (self.nav, &mut self.players);
+        let mut hotkey_actions = Vec::new();
+        let mut hotkey_ff = false;
+        let mut hotkey_block = false;
         self.gamepads.each(|id, pad| {
             held |= basics::gamepad_nav(pad, nav);
             if !players.contains(&Some(id))
@@ -1156,6 +1166,21 @@ impl App {
                 *free = Some(id);
             }
         });
+        if listens.is_none() && self.menu_by != MenuBy::None {
+            let mut pad_refs: Vec<&dyn PadRead> = Vec::new();
+            if let Some(gilrs) = &self.gamepads.gilrs {
+                let pads_owned: Vec<_> = gilrs.gamepads().map(|(_, p)| p).collect();
+                for p in &pads_owned {
+                    pad_refs.push(p);
+                }
+                let poll = self.hotkey_tracker.poll(&self.hotkeys, &pad_refs, Instant::now());
+                hotkey_actions = poll.triggered;
+                hotkey_ff = poll.fast_forward_held;
+                hotkey_block = poll.block_game;
+            }
+        }
+        self.fast_pad = hotkey_ff;
+        self.hotkey_block = hotkey_block;
         if self.players != before {
             self.plug(false);
         }
@@ -1170,8 +1195,12 @@ impl App {
         self.navigated = Instant::now();
         self.nav = held;
         let press = self.navigator.update(held, since);
-        if toggle {
-            self.toggle_menu();
+        if !hotkey_actions.is_empty() {
+            for act in hotkey_actions {
+                if let Some(action) = act.to_action() {
+                    self.act(action);
+                }
+            }
         } else if let Some(press) = press
             && !taken
             && self.menu_by == MenuBy::Core
@@ -1510,6 +1539,15 @@ impl App {
             Action::Reset => self.press_reset(),
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Screenshot => self.screenshot(),
+            Action::FastForwardToggle => {
+                if self.session.pace == Pace::Own {
+                    self.say("No fast forward");
+                } else {
+                    self.fast_toggle = !self.fast_toggle;
+                    self.say(if self.fast_toggle { "Fast forward on" } else { "Fast forward off" });
+                }
+            }
+            Action::Quit => self.quit = true,
         }
         self.refresh();
     }
@@ -1517,7 +1555,9 @@ impl App {
     fn key(&mut self, key: KeyCode, pressed: bool, repeat: bool) {
         let listens = self.menu.listens();
         // With `--core`, the front end is in charge, and the app has no keys.
-        let action = basics::action(key, self.modifiers)
+        let action = self
+            .hotkeys
+            .match_key(key, self.modifiers)
             .filter(|_| listens.is_none() && self.menu_by != MenuBy::None);
         // What is held is followed in the menu too, so that it can be hidden after it. The
         // game never sees a press that is the app's.
@@ -1526,7 +1566,7 @@ impl App {
             if pressed && action.is_none() {
                 self.keys.push(key);
             }
-            if key == KeyCode::Tab && self.menu_by != MenuBy::None {
+            if self.hotkeys.is_fast_forward_hold_key(key) && self.menu_by != MenuBy::None {
                 self.fast = pressed;
                 if pressed && self.session.pace == Pace::Own {
                     self.say("No fast forward");
@@ -1974,6 +2014,7 @@ pub(crate) fn open(
     #[cfg(not(unix))]
     let listened = false;
     let now = Instant::now();
+    let hotkeys = Hotkeys::load(&session.data_dir);
     let mut app = App {
         session,
         slot: 0,
@@ -2009,6 +2050,11 @@ pub(crate) fn open(
         frames: 0,
         late: 0,
         fast: false,
+        fast_toggle: false,
+        fast_pad: false,
+        hotkeys,
+        hotkey_tracker: HotkeyTracker::default(),
+        hotkey_block: false,
         quit: false,
         failed: false,
         awake: crate::awake::Awake::new(emulator.name, "Playing a game"),

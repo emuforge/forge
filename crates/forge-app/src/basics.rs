@@ -51,6 +51,10 @@ pub enum Action {
     Fullscreen,
     /// F12.
     Screenshot,
+    /// Toggle fast-forward on or off.
+    FastForwardToggle,
+    /// Quit the running game.
+    Quit,
 }
 
 /// What a key does, if it is one of the app's. The game never sees such a press.

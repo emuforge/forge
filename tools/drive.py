@@ -94,11 +94,13 @@ class Keys:
             self.send(code, 0)
         time.sleep(0.25)
 
-    def click(self, times):
-        self.test.XTestFakeMotionEvent(self.display, -1, 400, 300, 0)
+    def click(self, times, x=400, y=300, button=1):
+        self.test.XTestFakeMotionEvent(self.display, -1, int(x), int(y), 0)
+        self.x.XFlush(self.display)
+        time.sleep(0.05)
         for _ in range(times):
             for down in (1, 0):
-                self.test.XTestFakeButtonEvent(self.display, 1, down, 0)
+                self.test.XTestFakeButtonEvent(self.display, button, down, 0)
                 self.x.XFlush(self.display)
                 time.sleep(0.04)
         # Longer than a double click takes, so that the next one starts over.
@@ -181,8 +183,11 @@ def main():
                 subprocess.run(shot, env=env, check=True)
             elif name == "focus":
                 keys.focus()
-            elif name in ("click", "double-click"):
-                keys.click(1 if name == "click" else 2)
+            elif name in ("click", "double-click", "rclick"):
+                x, y = (value.split(",") if "," in value else ("400", "300"))
+                button = 3 if name == "rclick" else 1
+                times = 2 if name == "double-click" else 1
+                keys.click(times, int(x), int(y), button)
             else:
                 keys.press(name, float(value or 0.06))
         print(f"drive: {len(steps)} steps done. Look at the pictures in {out}")

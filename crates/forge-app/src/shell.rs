@@ -43,6 +43,45 @@ pub(crate) const PAD_TURN: Duration = Duration::from_millis(16);
 /// How far a finger moves before a touch is a drag and not a tap, in pixels.
 const SLOP: f64 = 24.0;
 
+/// Reads plain text from the OS clipboard, when available (Wayland, X11, macOS, Windows).
+#[cfg(not(target_os = "android"))]
+pub fn read_clipboard() -> Option<String> {
+    let run = |cmd: &str, args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new(cmd).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        let clean: String = text.chars().filter(|c| !c.is_control() || *c == ' ').collect();
+        (!clean.is_empty()).then_some(clean)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        run("pbpaste", &[])
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Some(text) = run("wl-paste", &["--no-newline"])
+        {
+            return Some(text);
+        }
+        run("xclip", &["-o", "-selection", "clipboard"])
+            .or_else(|| run("xsel", &["-ob"]))
+            .or_else(|| run("wl-paste", &["--no-newline"]))
+    }
+}
+
+/// Reads plain text from the OS clipboard (unsupported on Android native shell).
+#[cfg(target_os = "android")]
+pub fn read_clipboard() -> Option<String> {
+    None
+}
+
 /// A button of the standard pad, by position, or the key in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Button {
@@ -124,6 +163,37 @@ pub enum Point {
     Click,
     /// The second press of a double click.
     DoubleClick,
+    /// The mouse's right button was pressed there.
+    RightClick,
+}
+
+/// Extra bit flags in [`PadSnapshot::buttons`] beyond the 14 [`Button`] variants.
+pub const PAD_L3: u32 = 1 << 14;
+/// Right stick click bit in [`PadSnapshot::buttons`].
+pub const PAD_R3: u32 = 1 << 15;
+/// Guide / Home button bit in [`PadSnapshot::buttons`].
+pub const PAD_GUIDE: u32 = 1 << 16;
+
+/// Which input device class last interacted with the view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputSource {
+    /// Mouse, touch, or keyboard.
+    MouseKeyboard,
+    /// Physical gamepad.
+    Gamepad,
+}
+
+/// Live snapshot of one connected physical gamepad, for a front end's controller setup screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PadSnapshot {
+    /// The device's human-readable name.
+    pub name: String,
+    /// Held buttons: bits 0..14 in the order of [`Button`], plus [`PAD_L3`], [`PAD_R3`], [`PAD_GUIDE`].
+    pub buttons: u32,
+    /// Live stick axes: left X, left Y, right X, right Y (-1.0 to 1.0, up/right positive).
+    pub sticks: [f32; 4],
+    /// Live analog trigger pressures: left trigger (`l2`), right trigger (`r2`), from `0.0` to `1.0`.
+    pub triggers: [f32; 2],
 }
 
 /// A game that a view chose: it is played in the same window, in its core, and the view comes
@@ -308,6 +378,48 @@ pub trait View {
     fn game_menu(&mut self) -> Option<&mut dyn GameMenu> {
         None
     }
+
+    /// Whether the view wants live gamepad snapshots (for a controller setup screen).
+    fn wants_pads(&self) -> bool {
+        false
+    }
+
+    /// Connected physical gamepads and their live button/stick state, delivered when
+    /// [`View::wants_pads`] is true.
+    fn pads(&mut self, pads: &[PadSnapshot]) {
+        let _ = pads;
+    }
+
+    /// Whether gamepad UI navigation (`View::press`) should be locked out so the player can
+    /// freely press any gamepad button to test live hardware input without leaving the page.
+    /// Live [`View::pads`] snapshots and [`View::captured_pad`] still fire normally.
+    fn lock_gamepad_nav(&self) -> bool {
+        false
+    }
+
+    /// Whether the view is currently capturing raw keyboard/gamepad inputs for rebinding.
+    fn capturing_input(&self) -> bool {
+        false
+    }
+
+    /// A raw keyboard key name (e.g. `"KeyZ"`, `"Space"`, `"Escape"`) delivered while
+    /// [`View::capturing_input`] is true.
+    fn captured_key(&mut self, key_name: &str) -> Flow {
+        let _ = key_name;
+        Flow::Stay
+    }
+
+    /// A raw standard-pad input name (e.g. `"south"`, `"l1"`, `"left_up"`) delivered while
+    /// [`View::capturing_input`] is true.
+    fn captured_pad(&mut self, pad_name: &str) -> Flow {
+        let _ = pad_name;
+        Flow::Stay
+    }
+
+    /// Notifies the view when the player switches between mouse/keyboard and gamepad input.
+    fn input_source(&mut self, source: InputSource) {
+        let _ = source;
+    }
 }
 
 /// Which buttons are held, and when they repeat.
@@ -441,6 +553,53 @@ pub(crate) fn pad_held(pad: &(impl crate::basics::PadRead + ?Sized), before: u16
     held
 }
 
+/// Only physical digital buttons of one gamepad (never mixing Left Stick into D-Pad), for live
+/// controller setup visualizers and analog capture.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn pad_digital_buttons(pad: &(impl crate::basics::PadRead + ?Sized)) -> u32 {
+    let mut bits = 0u32;
+    for (button, pad_button) in [
+        (Button::Up, PadButton::DPadUp),
+        (Button::Down, PadButton::DPadDown),
+        (Button::Left, PadButton::DPadLeft),
+        (Button::Right, PadButton::DPadRight),
+        (Button::South, PadButton::South),
+        (Button::East, PadButton::East),
+        (Button::West, PadButton::West),
+        (Button::North, PadButton::North),
+        (Button::L1, PadButton::LeftTrigger),
+        (Button::R1, PadButton::RightTrigger),
+        (Button::L2, PadButton::LeftTrigger2),
+        (Button::R2, PadButton::RightTrigger2),
+        (Button::Start, PadButton::Start),
+        (Button::Select, PadButton::Select),
+    ] {
+        if pad.is_pressed(pad_button) {
+            bits |= u32::from(button.bit());
+        }
+    }
+    if pad.is_pressed(PadButton::LeftThumb) {
+        bits |= PAD_L3;
+    }
+    if pad.is_pressed(PadButton::RightThumb) {
+        bits |= PAD_R3;
+    }
+    if pad.is_pressed(PadButton::Mode) {
+        bits |= PAD_GUIDE;
+    }
+    bits
+}
+
+/// Analog trigger pressure (`0.0..=1.0`), falling back to `1.0` for digital-only trigger buttons.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn trigger_pressure(
+    pad: &(impl crate::basics::PadRead + ?Sized),
+    button: PadButton,
+) -> f32 {
+    let p = pad.pressure(button);
+    if p == 0.0 && pad.is_pressed(button) { 1.0 } else { p.clamp(0.0, 1.0) }
+}
+
 /// A touch that may become a drag.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Default)]
@@ -495,18 +654,20 @@ mod desktop {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    use gilrs::Gilrs;
+    use gilrs::{Axis, Gilrs};
     use winit::application::ApplicationHandler;
     use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
     use winit::window::WindowId;
 
-    use super::{Button, Ended, Flow, Held, MenuFlow, MenuHost, PAD_TURN, Point, View, pad_held};
+    use super::{
+        Button, Ended, Flow, Held, InputSource, MenuFlow, MenuHost, PAD_TURN, PadButton,
+        PadSnapshot, Point, View, pad_held,
+    };
     use crate::basics::{self, Action, Clicks};
-    use crate::standalone::Waker;
-    use crate::standalone::pads::Gamepads;
-    use crate::standalone::{App, MenuBy, Turn, open_for};
+    use crate::standalone::pads::{Gamepads, PadEvent};
+    use crate::standalone::{App, Controls, MenuBy, Source, Turn, Waker, open_for};
     use crate::video::Video;
 
     /// **Shows a view in a window of its own** until it leaves or the window is closed. It opens
@@ -712,6 +873,7 @@ mod desktop {
                             };
                             menu.point(at, how, app)
                         }
+                        (Some(at), MouseButton::Right) => menu.point(at, Point::RightClick, app),
                         _ => MenuFlow::Stay,
                     }
                 }
@@ -785,12 +947,49 @@ mod desktop {
             down: bool,
             repeat: bool,
         ) {
+            if down {
+                self.view.input_source(InputSource::MouseKeyboard);
+            }
+            if down && !repeat && self.view.capturing_input() {
+                let name = if key == KeyCode::Escape {
+                    Some("Escape")
+                } else {
+                    Controls::key_code_name(key)
+                };
+                if let Some(name) = name {
+                    let flow = self.view.captured_key(name);
+                    self.flow(events, flow);
+                }
+                return;
+            }
             if down && let Some(Action::Fullscreen) = basics::action(key, self.modifiers) {
                 self.toggle_fullscreen();
                 return;
             }
             let plain = !self.modifiers.control_key() && !self.modifiers.alt_key();
             if down && self.view.typing() {
+                let paste = (key == KeyCode::KeyV
+                    && (self.modifiers.control_key() || self.modifiers.super_key()))
+                    || (key == KeyCode::Insert && self.modifiers.shift_key());
+                if paste {
+                    if let Some(clip) = super::read_clipboard() {
+                        let flow = self.view.text(&clip);
+                        self.flow(events, flow);
+                    }
+                    return;
+                }
+                if (key == KeyCode::Backspace || key == KeyCode::KeyU)
+                    && self.modifiers.control_key()
+                {
+                    let flow = self.view.text("\x15");
+                    self.flow(events, flow);
+                    return;
+                }
+                if key == KeyCode::Backspace && plain {
+                    let flow = self.view.text("\x08");
+                    self.flow(events, flow);
+                    return;
+                }
                 if let Some(text) = text.filter(|t| plain && t.chars().all(|c| !c.is_control())) {
                     let flow = self.view.text(text);
                     self.flow(events, flow);
@@ -827,12 +1026,70 @@ mod desktop {
         }
 
         fn read_pads(&mut self, events: &ActiveEventLoop) {
-            while self.pads.next_event().is_some() {}
+            let capturing = self.view.capturing_input();
+            let wants_pads = self.view.wants_pads();
+            let mut captured_pad: Option<&'static str> = None;
+            while let Some((_, event)) = self.pads.next_event() {
+                if capturing
+                    && captured_pad.is_none()
+                    && let PadEvent::Pressed(button) = event
+                {
+                    // Analog triggers (L2/R2) and analog sticks are captured via the view's live
+                    // PadSnapshot hold-to-register detector so light touches never misfire.
+                    let is_analog_trigger = wants_pads
+                        && matches!(button, PadButton::LeftTrigger2 | PadButton::RightTrigger2);
+                    if !is_analog_trigger {
+                        let name = Controls::pad_source_name(Source::Button(button));
+                        if name != "none" {
+                            captured_pad = Some(name);
+                        }
+                    }
+                }
+            }
             let mut held = 0;
             let before = self.pad_held;
             self.pads.each(|_, pad| held |= pad_held(pad, before));
             self.pad_held = held;
+            if wants_pads {
+                let mut snaps = Vec::new();
+                if let Some(gilrs) = &self.pads.gilrs {
+                    for (_, pad) in gilrs.gamepads() {
+                        snaps.push(PadSnapshot {
+                            name: pad.name().to_owned(),
+                            buttons: super::pad_digital_buttons(&pad),
+                            sticks: [
+                                pad.value(Axis::LeftStickX),
+                                pad.value(Axis::LeftStickY),
+                                pad.value(Axis::RightStickX),
+                                pad.value(Axis::RightStickY),
+                            ],
+                            triggers: [
+                                super::trigger_pressure(&pad, PadButton::LeftTrigger2),
+                                super::trigger_pressure(&pad, PadButton::RightTrigger2),
+                            ],
+                        });
+                    }
+                }
+                self.view.pads(&snaps);
+            }
+            if capturing {
+                // Keep repeat tracker in sync without firing UI navigation presses.
+                let _ = self.held.update(held, Instant::now());
+                if let Some(name) = captured_pad {
+                    self.view.input_source(InputSource::Gamepad);
+                    let flow = self.view.captured_pad(name);
+                    self.flow(events, flow);
+                }
+                return;
+            }
+            if self.view.lock_gamepad_nav() {
+                // Lock out all gamepad UI navigation while testing/configuring controllers in GUI
+                // mode so pressing B, Start, LB/RB, or D-Pad never navigates off the page.
+                let _ = self.held.update(held, Instant::now());
+                return;
+            }
             for button in self.held.update(held, Instant::now()) {
+                self.view.input_source(InputSource::Gamepad);
                 let flow = self.view.press(button);
                 self.flow(events, flow);
             }
@@ -929,16 +1186,21 @@ mod desktop {
                 }
                 WindowEvent::CursorLeft { .. } => self.pointer = None,
                 WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
+                    self.view.input_source(InputSource::MouseKeyboard);
                     let Some(at) = self.pointer else { return };
-                    if button == MouseButton::Left {
-                        let how = if self.clicks.pressed(Instant::now()) {
-                            Point::DoubleClick
-                        } else {
-                            Point::Click
-                        };
-                        let flow = self.view.point(at, how);
-                        self.flow(events, flow);
-                    }
+                    let how = match button {
+                        MouseButton::Left => {
+                            if self.clicks.pressed(Instant::now()) {
+                                Point::DoubleClick
+                            } else {
+                                Point::Click
+                            }
+                        }
+                        MouseButton::Right => Point::RightClick,
+                        _ => return,
+                    };
+                    let flow = self.view.point(at, how);
+                    self.flow(events, flow);
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let by = match delta {

@@ -40,12 +40,17 @@ mod os;
 #[path = "macos.rs"]
 mod os;
 
+#[cfg(all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "windows.rs"]
+mod os;
+
 #[cfg(not(any(
     all(
         any(target_os = "linux", target_os = "android"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(target_os = "macos", target_arch = "aarch64")
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
 #[path = "none.rs"]
 mod os;

@@ -8,7 +8,8 @@ use super::CodeMemory;
         any(target_os = "linux", target_os = "android"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(target_os = "macos", target_arch = "aarch64")
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 mod supported {
     use super::CodeMemory;
@@ -16,9 +17,16 @@ mod supported {
     /// A function that gives two numbers' sum, and one that gives `value`, for this host.
     #[cfg(target_arch = "x86_64")]
     mod code {
-        /// `lea eax, [rdi + rsi]; ret` (System V: the arguments in `rdi` and `rsi`).
+        /// `lea eax, [rdi + rsi]; ret` (System V) or `lea eax, [rcx + rdx]; ret` (Win64).
         pub fn adds() -> Vec<u8> {
-            vec![0x8D, 0x04, 0x37, 0xC3]
+            #[cfg(windows)]
+            {
+                vec![0x8D, 0x04, 0x11, 0xC3]
+            }
+            #[cfg(not(windows))]
+            {
+                vec![0x8D, 0x04, 0x37, 0xC3]
+            }
         }
 
         /// `mov eax, value; ret`.
@@ -184,7 +192,8 @@ mod supported {
         any(target_os = "linux", target_os = "android"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(target_os = "macos", target_arch = "aarch64")
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64"))
 )))]
 #[test]
 fn a_host_without_a_region_says_so() {

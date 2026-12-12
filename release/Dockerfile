@@ -1,12 +1,13 @@
-# The toolchain that every emulator's Linux x86-64 release is built with, by CI and by
-# release/build-linux.sh alike. It is xbemu's.
+# The toolchain that every emulator's Linux glibc release (x86_64 and aarch64) is built with, by CI
+# and by release/build-linux.sh alike. It is xbemu's.
 #
 # The base is manylinux_2_28 (AlmaLinux 8): what is linked here needs glibc 2.28 at most, which
 # every current distribution has.
 #
 # Nothing here compiles anything: each step only fetches, so build-linux.sh runs it again when it
 # fails, and goes on from the steps that worked.
-FROM quay.io/pypa/manylinux_2_28_x86_64:latest
+ARG BASE_ARCH=x86_64
+FROM quay.io/pypa/manylinux_2_28_${BASE_ARCH}:latest
 
 # The libraries that forge-app links, what makes the AppImage, and what builds a core's C and C++
 # parts (xbemu's, which the front end builds too: cmake, ninja and python3).
@@ -25,8 +26,9 @@ RUN curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init.sh https://sh.rustu
 
 # AppImage's static type 2 runtime, the head of every AppImage built here.
 ARG APPIMAGE_RUNTIME=20251108
-RUN curl -fsSL -o /opt/appimage-runtime-x86_64 \
-      "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME}/runtime-x86_64" \
-    && chmod 644 /opt/appimage-runtime-x86_64
+RUN arch=$(uname -m) \
+    && curl -fsSL -o "/opt/appimage-runtime-${arch}" \
+      "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME}/runtime-${arch}" \
+    && chmod 644 "/opt/appimage-runtime-${arch}"
 
 WORKDIR /src

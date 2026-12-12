@@ -50,6 +50,14 @@ on:
         description: Architectures for the Windows release (x86_64, arm64, or "x86_64 arm64")
         type: string
         default: x86_64
+      linux_arm64:
+        description: Build and publish Linux ARM64 (aarch64) packages
+        type: boolean
+        default: true
+      linux_musl:
+        description: Build and publish Alpine / musl Linux packages
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -117,8 +125,10 @@ jobs:
         run: forge/release/check-linux.sh "$ID" emulator/target/release-linux/dist "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-linux
-          path: emulator/target/release-linux/dist/*
+          name: dist-linux-x86_64-glibc
+          path: |
+            emulator/target/release-linux/dist/*
+            !emulator/target/release-linux/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
       # The libretro core's .info, for its Android zip: only an emulator with apps/<id>-libretro.
@@ -127,6 +137,117 @@ jobs:
           name: libretro-info
           path: emulator/target/release-linux/libretro-info/*
           if-no-files-found: ignore
+          retention-days: 7
+  linux-arm64:
+    name: Linux / arm64, glibc
+    if: ${{ inputs.linux_arm64 }}
+    needs: label
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Build and package
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          LIBC: glibc
+        run: forge/release/build-linux.sh emulator "$LABEL"
+      - name: Start both packages on bare systems
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          LIBC: glibc
+        run: forge/release/check-linux.sh "$ID" emulator/target/release-linux/dist "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-aarch64-glibc
+          path: |
+            emulator/target/release-linux/dist/*
+            !emulator/target/release-linux/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+  linux-musl:
+    name: Linux / x86_64, musl
+    if: ${{ inputs.linux_musl }}
+    needs: label
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Build and package
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          LIBC: musl
+        run: forge/release/build-linux.sh emulator "$LABEL"
+      - name: Start both packages on bare Alpine
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          LIBC: musl
+        run: forge/release/check-linux.sh "$ID" emulator/target/release-linux-musl/dist "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-x86_64-musl
+          path: |
+            emulator/target/release-linux-musl/dist/*
+            !emulator/target/release-linux-musl/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+  linux-arm64-musl:
+    name: Linux / arm64, musl
+    if: ${{ inputs.linux_arm64 && inputs.linux_musl }}
+    needs: label
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Build and package
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          LIBC: musl
+        run: forge/release/build-linux.sh emulator "$LABEL"
+      - name: Start both packages on bare Alpine
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          LIBC: musl
+        run: forge/release/check-linux.sh "$ID" emulator/target/release-linux-musl/dist "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-aarch64-musl
+          path: |
+            emulator/target/release-linux-musl/dist/*
+            !emulator/target/release-linux-musl/dist/SHA256SUMS
+          if-no-files-found: error
           retention-days: 7
   android:
     name: Android / arm64
@@ -363,13 +484,16 @@ jobs:
           retention-days: 7
   publish:
     name: ${{ needs.label.outputs.stable == 'true' && 'Publish the release' || 'Publish the pre-release' }}
-    needs: [label, linux, android, wasm, macos, windows]
+    needs: [label, linux, linux-arm64, linux-musl, linux-arm64-musl, android, wasm, macos, windows]
     if: >-
       !cancelled() &&
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true') &&
       needs.label.result == 'success' &&
       needs.linux.result == 'success' &&
+      (needs.linux-arm64.result == 'success' || needs.linux-arm64.result == 'skipped') &&
+      (needs.linux-musl.result == 'success' || needs.linux-musl.result == 'skipped') &&
+      (needs.linux-arm64-musl.result == 'success' || needs.linux-arm64-musl.result == 'skipped') &&
       needs.android.result == 'success' &&
       needs.wasm.result == 'success' &&
       (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
@@ -409,42 +533,34 @@ jobs:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
           PREFIX: ${{ needs.label.outputs.prefix }}
+          LINUX_ARM64: ${{ inputs.linux_arm64 }}
+          LINUX_MUSL: ${{ inputs.linux_musl }}
           MACOS: ${{ inputs.macos }}
           MACOS_ARCHS: ${{ inputs.macos_archs }}
           WINDOWS: ${{ inputs.windows }}
           WINDOWS_ARCHS: ${{ inputs.windows_archs }}
         run: |
           cd dist
-          ls -- *-linux-glibc.AppImage *-linux-glibc.tar.gz *-arm64-android.apk SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
-          # The Linux packages' sums, the Android app's, and the Wasm, macOS and Windows builds' when present.
-          sha256sum -- *-arm64-android.apk >> SHA256SUMS
-          if [ -f "$PREFIX-arm64-android-core.zip" ]; then
-            sha256sum -- "$PREFIX-arm64-android-core.zip" >> SHA256SUMS
+          ls -- "$PREFIX-x86_64-linux-glibc.AppImage" "$PREFIX-x86_64-linux-glibc.tar.gz" *-arm64-android.apk
+          if [ "$LINUX_ARM64" = "true" ]; then
+            ls -- "$PREFIX-aarch64-linux-glibc.AppImage" "$PREFIX-aarch64-linux-glibc.tar.gz"
           fi
-          if [ -f "$PREFIX-wasm32.zip" ]; then
-            sha256sum -- "$PREFIX-wasm32.zip" >> SHA256SUMS
+          if [ "$LINUX_MUSL" = "true" ]; then
+            ls -- "$PREFIX-x86_64-linux-musl.AppImage" "$PREFIX-x86_64-linux-musl.tar.gz"
+            if [ "$LINUX_ARM64" = "true" ]; then
+              ls -- "$PREFIX-aarch64-linux-musl.AppImage" "$PREFIX-aarch64-linux-musl.tar.gz"
+            fi
           fi
           if [ "$MACOS" = "true" ]; then
             read -r -a archs <<<"$MACOS_ARCHS"
             ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
             ls -- "$PREFIX-$kind-macos.zip"
-            sha256sum -- "$PREFIX-$kind-macos.zip" >> SHA256SUMS
-            if [ -f "$PREFIX-$kind-macos-libretro.zip" ]; then
-              sha256sum -- "$PREFIX-$kind-macos-libretro.zip" >> SHA256SUMS
-            fi
-            if [ -f "$PREFIX-$kind-macos-core.zip" ]; then
-              sha256sum -- "$PREFIX-$kind-macos-core.zip" >> SHA256SUMS
-            fi
           fi
           if [ "$WINDOWS" = "true" ]; then
             read -r -a win_archs <<<"$WINDOWS_ARCHS"
             for arch in "${win_archs[@]}"; do
               ls -- "$PREFIX-$arch-windows.zip"
-              sha256sum -- "$PREFIX-$arch-windows.zip" >> SHA256SUMS
-              if [ -f "$PREFIX-$arch-windows-libretro.zip" ]; then
-                sha256sum -- "$PREFIX-$arch-windows-libretro.zip" >> SHA256SUMS
-              elif [ -f "../libretro/${ID}_libretro_${arch}.dll" ] && [ -f "../libretro/${ID}_libretro.info" ]; then
+              if [ ! -f "$PREFIX-$arch-windows-libretro.zip" ] && [ -f "../libretro/${ID}_libretro_${arch}.dll" ] && [ -f "../libretro/${ID}_libretro.info" ]; then
                 stage=$(mktemp -d)
                 cp "../libretro/${ID}_libretro_${arch}.dll" "$stage/${ID}_libretro.dll"
                 cp "../libretro/${ID}_libretro.info" "$stage/${ID}_libretro.info"
@@ -456,10 +572,6 @@ jobs:
                 (cd "$stage" && python3 -m zipfile -c "$OLDPWD/$PREFIX-$arch-windows-libretro.zip" \
                   "${zip_files[@]}")
                 rm -rf "$stage"
-                sha256sum -- "$PREFIX-$arch-windows-libretro.zip" >> SHA256SUMS
-              fi
-              if [ -f "$PREFIX-$arch-windows-core.zip" ]; then
-                sha256sum -- "$PREFIX-$arch-windows-core.zip" >> SHA256SUMS
               fi
             done
           fi
@@ -468,10 +580,21 @@ jobs:
           if [ -f "$core" ] || [ -f "$info" ]; then
             # Both are there, or a core would be published without its .info.
             ls -- "$core" "$info" "$PREFIX-x86_64-linux-libretro.zip"
+            if [ "$LINUX_ARM64" = "true" ]; then
+              ls -- "$PREFIX-aarch64-linux-libretro.zip"
+            fi
+            if [ "$LINUX_MUSL" = "true" ]; then
+              ls -- "$PREFIX-x86_64-linux-musl-libretro.zip"
+              if [ "$LINUX_ARM64" = "true" ]; then
+                ls -- "$PREFIX-aarch64-linux-musl-libretro.zip"
+              fi
+            fi
             (cd ../libretro && python3 -m zipfile -c "../dist/$PREFIX-arm64-android-libretro.zip" \
               "${ID}_libretro_android.so" "${ID}_libretro.info")
-            sha256sum -- "$PREFIX-arm64-android-libretro.zip" >> SHA256SUMS
           fi
+          rm -f SHA256SUMS
+          sha256sum -- * > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
       - name: Write release notes
         env:
           GH_TOKEN: ${{ github.token }}

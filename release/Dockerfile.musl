@@ -1,0 +1,52 @@
+# The toolchain that every emulator's Alpine / musl Linux release (x86_64 and aarch64) is built
+# with, by CI and by `LIBC=musl release/build-linux.sh` alike.
+#
+# Nothing here compiles anything: each step only fetches, so build-linux.sh runs it again when it
+# fails, and goes on from the steps that worked.
+FROM alpine:3.21
+
+# The libraries that forge-app links (alsa-lib, eudev), what makes the AppImage and tarballs
+# (squashfs-tools, file, GNU tar), and what builds C/C++ crates (build-base, clang, lld, cmake,
+# ninja, python3).
+RUN apk add --no-cache \
+        alsa-lib-dev \
+        bash \
+        binutils \
+        build-base \
+        ca-certificates \
+        clang \
+        cmake \
+        curl \
+        eudev-dev \
+        file \
+        git \
+        lld \
+        musl-dev \
+        ninja \
+        pkgconf \
+        python3 \
+        squashfs-tools \
+        tar \
+        zlib-dev
+
+ARG RUST_TOOLCHAIN
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+# It is not piped into sh, as a failed download would then look like one that worked.
+RUN curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init.sh https://sh.rustup.rs \
+    && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+            --default-toolchain "${RUST_TOOLCHAIN:?}" --component rustfmt,clippy \
+    && rm /tmp/rustup-init.sh \
+    && chmod -R a+rwX /opt/rustup /opt/cargo
+
+# AppImage's static type 2 runtime, the head of every AppImage built here.
+ARG APPIMAGE_RUNTIME=20251108
+RUN arch=$(uname -m) \
+    && curl -fsSL -o "/opt/appimage-runtime-${arch}" \
+      "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME}/runtime-${arch}" \
+    && chmod 644 "/opt/appimage-runtime-${arch}"
+
+# Dynamic musl linking is required so cdylib cores (libretro / forge-c) can be built and so
+# standalone apps and the frontend can dlopen OpenGL, Vulkan, X11, Wayland, and core libraries.
+ENV RUSTFLAGS="-C target-feature=-crt-static"
+
+WORKDIR /src

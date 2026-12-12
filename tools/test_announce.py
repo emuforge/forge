@@ -52,7 +52,14 @@ class Colours(unittest.TestCase):
     def test_only_main_and_tags_are_reported(self):
         self.assertEqual(announce.kind_of("main", "main", False), "pre-release")
         self.assertEqual(announce.kind_of("v1.0", "main", True), "stable")
+        self.assertEqual(announce.kind_of("0.0.1", "main", True), "stable")
         self.assertIsNone(announce.kind_of("v1.0", "main", False))
+
+    def test_version_tag_matches_bare_and_v_prefixed_semver_but_not_shas(self):
+        for tag in ("0.0.1", "0.0.2", "1.0", "v0.0.1", "v1.2.3", "0.1.0-rc.1", "v2.0.0-beta.2"):
+            self.assertIsNotNone(announce.VERSION_TAG.fullmatch(tag), tag)
+        for non_tag in ("main", "9f4520b", "1234567", "release", "v1", "feature/0.0.1"):
+            self.assertIsNone(announce.VERSION_TAG.fullmatch(non_tag), non_tag)
 
 
 class Strangers(unittest.TestCase):

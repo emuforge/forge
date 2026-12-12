@@ -1,6 +1,9 @@
 # Builds an emulator's Linux packages, Android app, WebAssembly core, and (when enabled) macOS
-# and Windows packages, starts the packages on bare systems, and, for a push to its main branch,
-# publishes them as a pre-release that is named by the commit.
+# and Windows packages, starts the packages on bare systems, and publishes:
+#   - on a push to main: a pre-release named by the short commit SHA, with <id>-<sha>-... filenames
+#   - on a version tag (e.g. 0.0.2, v1.0.0): a stable release (prerelease: false, make_latest: true)
+#     with clean filenames (<id>-<platform>..., no commit SHA) so /releases/latest/download/... stays
+#     constant; tags with a prerelease suffix (e.g. 0.1.0-rc.1) publish as a pre-release.
 # An emulator's own ci.yml calls this after its checks:
 #
 #   release:
@@ -13,8 +16,8 @@
 #     secrets: inherit
 #
 # The Android app is signed with emuforge's key for apps installed by hand (the organization's
-# EMUFORGE_KEYSTORE_BASE64 and EMUFORGE_KEYSTORE_PASSWORD) only for a push to main; another run
-# signs it with a key of its own, so it installs but does not update a pre-release's.
+# EMUFORGE_KEYSTORE_BASE64 and EMUFORGE_KEYSTORE_PASSWORD) for pushes to main and version tags;
+# another run signs it with a key of its own, so it installs but does not update a published build.
 #
 # The scripts are forge's release/, the same as on anybody's machine. What they fetch is tried again
 # when it fails (release/retry.sh). Building, checking and publishing are not.
@@ -56,11 +59,35 @@ jobs:
     outputs:
       id: ${{ steps.name.outputs.id }}
       label: ${{ steps.name.outputs.label }}
+      prefix: ${{ steps.name.outputs.prefix }}
+      release: ${{ steps.name.outputs.release }}
+      stable: ${{ steps.name.outputs.stable }}
+      title: ${{ steps.name.outputs.title }}
     steps:
       - id: name
         run: |
-          echo "label=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-          echo "id=${GITHUB_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
+          id=${GITHUB_REPOSITORY##*/}
+          sha=${GITHUB_SHA::7}
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" =~ ^refs/tags/(v?[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?)$ ]]; then
+            tag=${BASH_REMATCH[1]}
+            echo "label=$tag" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "title=$id $tag" >> "$GITHUB_OUTPUT"
+            if [[ "$tag" == *-* ]]; then
+              echo "stable=false" >> "$GITHUB_OUTPUT"
+              echo "prefix=$id-$tag" >> "$GITHUB_OUTPUT"
+            else
+              echo "stable=true" >> "$GITHUB_OUTPUT"
+              echo "prefix=$id" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "label=$sha" >> "$GITHUB_OUTPUT"
+            echo "prefix=$id-$sha" >> "$GITHUB_OUTPUT"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+            echo "title=$sha" >> "$GITHUB_OUTPUT"
+          fi
   linux:
     name: Linux / x86_64, glibc
     needs: label
@@ -80,11 +107,13 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
         run: forge/release/build-linux.sh emulator "$LABEL"
       - name: Start both packages on bare systems
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
         run: forge/release/check-linux.sh "$ID" emulator/target/release-linux/dist "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -117,8 +146,9 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
-          EMUFORGE_KEYSTORE_BASE64: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_BASE64 || '' }}
-          EMUFORGE_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.EMUFORGE_KEYSTORE_PASSWORD || '' }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          EMUFORGE_KEYSTORE_BASE64: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true') && secrets.EMUFORGE_KEYSTORE_BASE64 || '' }}
+          EMUFORGE_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true') && secrets.EMUFORGE_KEYSTORE_PASSWORD || '' }}
         run: forge/release/build-android.sh emulator "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -157,6 +187,7 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
         run: forge/release/build-wasm.sh emulator "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -210,6 +241,7 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
           ARCHS: ${{ inputs.macos_archs }}
           MOLTENVK: ${{ inputs.macos_moltenvk && 'brew' || '' }}
         run: forge/release/build-macos.sh emulator "$LABEL"
@@ -217,13 +249,14 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          PREFIX: ${{ needs.label.outputs.prefix }}
           ARCHS: ${{ inputs.macos_archs }}
           MOLTENVK: ${{ inputs.macos_moltenvk }}
         run: |
           set -euo pipefail
           read -r -a archs <<<"$ARCHS"
           ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
-          zip="emulator/target/release-macos/dist/$ID-$LABEL-$kind-macos.zip"
+          zip="emulator/target/release-macos/dist/$PREFIX-$kind-macos.zip"
           stage=$(mktemp -d)
           trap 'rm -rf "$stage"' EXIT
           ditto -x -k "$zip" "$stage"
@@ -286,20 +319,22 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
           ARCHS: ${{ inputs.windows_archs }}
         run: forge/release/build-windows.sh emulator "$LABEL"
       - name: Start the packaged app
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          PREFIX: ${{ needs.label.outputs.prefix }}
           ARCHS: ${{ inputs.windows_archs }}
         run: |
           set -euo pipefail
           read -r -a archs <<<"$ARCHS"
           for arch in "${archs[@]}"; do
-            test -f "emulator/target/release-windows/dist/$ID-$LABEL-$arch-windows.zip"
+            test -f "emulator/target/release-windows/dist/$PREFIX-$arch-windows.zip"
           done
-          zip="emulator/target/release-windows/dist/$ID-$LABEL-x86_64-windows.zip"
+          zip="emulator/target/release-windows/dist/$PREFIX-x86_64-windows.zip"
           if [ -f "$zip" ]; then
             stage=$(mktemp -d)
             trap 'rm -rf "$stage"' EXIT
@@ -311,7 +346,7 @@ jobs:
               "$stage/$ID/$ID.exe" --install-libretro "$(cygpath -w "$cores")" >/dev/null
               grep -q "corename = " "$cores/${ID}_libretro.info"
               cmp "$stage/$ID/${ID}_libretro.dll" "$cores/${ID}_libretro.dll"
-              test -f "emulator/target/release-windows/dist/$ID-$LABEL-x86_64-windows-libretro.zip"
+              test -f "emulator/target/release-windows/dist/$PREFIX-x86_64-windows-libretro.zip"
             fi
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -327,12 +362,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   publish:
-    name: Publish the pre-release
+    name: ${{ needs.label.outputs.stable == 'true' && 'Publish the release' || 'Publish the pre-release' }}
     needs: [label, linux, android, wasm, macos, windows]
     if: >-
       !cancelled() &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
+      (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true') &&
       needs.label.result == 'success' &&
       needs.linux.result == 'success' &&
       needs.android.result == 'success' &&
@@ -373,6 +408,7 @@ jobs:
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
+          PREFIX: ${{ needs.label.outputs.prefix }}
           MACOS: ${{ inputs.macos }}
           MACOS_ARCHS: ${{ inputs.macos_archs }}
           WINDOWS: ${{ inputs.windows }}
@@ -383,25 +419,31 @@ jobs:
           sha256sum --check --strict SHA256SUMS
           # The Linux packages' sums, the Android app's, and the Wasm, macOS and Windows builds' when present.
           sha256sum -- *-arm64-android.apk >> SHA256SUMS
-          if [ -f "$ID-$LABEL-wasm32.zip" ]; then
-            sha256sum -- "$ID-$LABEL-wasm32.zip" >> SHA256SUMS
+          if [ -f "$PREFIX-arm64-android-core.zip" ]; then
+            sha256sum -- "$PREFIX-arm64-android-core.zip" >> SHA256SUMS
+          fi
+          if [ -f "$PREFIX-wasm32.zip" ]; then
+            sha256sum -- "$PREFIX-wasm32.zip" >> SHA256SUMS
           fi
           if [ "$MACOS" = "true" ]; then
             read -r -a archs <<<"$MACOS_ARCHS"
             ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
-            ls -- "$ID-$LABEL-$kind-macos.zip"
-            sha256sum -- "$ID-$LABEL-$kind-macos.zip" >> SHA256SUMS
-            if [ -f "$ID-$LABEL-$kind-macos-libretro.zip" ]; then
-              sha256sum -- "$ID-$LABEL-$kind-macos-libretro.zip" >> SHA256SUMS
+            ls -- "$PREFIX-$kind-macos.zip"
+            sha256sum -- "$PREFIX-$kind-macos.zip" >> SHA256SUMS
+            if [ -f "$PREFIX-$kind-macos-libretro.zip" ]; then
+              sha256sum -- "$PREFIX-$kind-macos-libretro.zip" >> SHA256SUMS
+            fi
+            if [ -f "$PREFIX-$kind-macos-core.zip" ]; then
+              sha256sum -- "$PREFIX-$kind-macos-core.zip" >> SHA256SUMS
             fi
           fi
           if [ "$WINDOWS" = "true" ]; then
             read -r -a win_archs <<<"$WINDOWS_ARCHS"
             for arch in "${win_archs[@]}"; do
-              ls -- "$ID-$LABEL-$arch-windows.zip"
-              sha256sum -- "$ID-$LABEL-$arch-windows.zip" >> SHA256SUMS
-              if [ -f "$ID-$LABEL-$arch-windows-libretro.zip" ]; then
-                sha256sum -- "$ID-$LABEL-$arch-windows-libretro.zip" >> SHA256SUMS
+              ls -- "$PREFIX-$arch-windows.zip"
+              sha256sum -- "$PREFIX-$arch-windows.zip" >> SHA256SUMS
+              if [ -f "$PREFIX-$arch-windows-libretro.zip" ]; then
+                sha256sum -- "$PREFIX-$arch-windows-libretro.zip" >> SHA256SUMS
               elif [ -f "../libretro/${ID}_libretro_${arch}.dll" ] && [ -f "../libretro/${ID}_libretro.info" ]; then
                 stage=$(mktemp -d)
                 cp "../libretro/${ID}_libretro_${arch}.dll" "$stage/${ID}_libretro.dll"
@@ -411,10 +453,13 @@ jobs:
                   cp "../libretro/install-retroarch.bat" "$stage/install-retroarch.bat"
                   zip_files+=("install-retroarch.bat")
                 fi
-                (cd "$stage" && python3 -m zipfile -c "$OLDPWD/$ID-$LABEL-$arch-windows-libretro.zip" \
+                (cd "$stage" && python3 -m zipfile -c "$OLDPWD/$PREFIX-$arch-windows-libretro.zip" \
                   "${zip_files[@]}")
                 rm -rf "$stage"
-                sha256sum -- "$ID-$LABEL-$arch-windows-libretro.zip" >> SHA256SUMS
+                sha256sum -- "$PREFIX-$arch-windows-libretro.zip" >> SHA256SUMS
+              fi
+              if [ -f "$PREFIX-$arch-windows-core.zip" ]; then
+                sha256sum -- "$PREFIX-$arch-windows-core.zip" >> SHA256SUMS
               fi
             done
           fi
@@ -422,10 +467,33 @@ jobs:
           info="../libretro/${ID}_libretro.info"
           if [ -f "$core" ] || [ -f "$info" ]; then
             # Both are there, or a core would be published without its .info.
-            ls -- "$core" "$info" "$ID-$LABEL-x86_64-linux-libretro.zip"
-            (cd ../libretro && python3 -m zipfile -c "../dist/$ID-$LABEL-arm64-android-libretro.zip" \
+            ls -- "$core" "$info" "$PREFIX-x86_64-linux-libretro.zip"
+            (cd ../libretro && python3 -m zipfile -c "../dist/$PREFIX-arm64-android-libretro.zip" \
               "${ID}_libretro_android.so" "${ID}_libretro.info")
-            sha256sum -- "$ID-$LABEL-arm64-android-libretro.zip" >> SHA256SUMS
+            sha256sum -- "$PREFIX-arm64-android-libretro.zip" >> SHA256SUMS
+          fi
+      - name: Write release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ needs.label.outputs.label }}
+          RELEASE: ${{ needs.label.outputs.release }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          notes=""
+          if [ "$RELEASE" = "true" ]; then
+            ref_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$LABEL" 2>/dev/null || true)
+            obj_type=$(jq -r '.object.type // ""' <<<"$ref_json")
+            obj_sha=$(jq -r '.object.sha // ""' <<<"$ref_json")
+            if [ "$obj_type" = "tag" ] && [ -n "$obj_sha" ]; then
+              notes=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq '.message // ""' 2>/dev/null || true)
+            fi
+          fi
+          if [ -n "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$notes" > release-notes.md
+          elif [ -n "$(printf '%s' "$COMMIT_MSG" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$COMMIT_MSG" > release-notes.md
+          else
+            printf 'Release %s (commit `%s`).\n' "$LABEL" "${GITHUB_SHA::7}" > release-notes.md
           fi
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -433,10 +501,10 @@ jobs:
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           tag_name: ${{ needs.label.outputs.label }}
-          name: ${{ needs.label.outputs.label }}
+          name: ${{ needs.label.outputs.title }}
           # At this commit, and not where the branch is by now.
           target_commitish: ${{ github.sha }}
-          body: ${{ github.event.head_commit.message }}
-          prerelease: true
-          make_latest: false
+          body_path: release-notes.md
+          prerelease: ${{ needs.label.outputs.stable != 'true' }}
+          make_latest: ${{ needs.label.outputs.stable == 'true' }}
           files: dist/*

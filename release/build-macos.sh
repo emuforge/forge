@@ -36,6 +36,8 @@ package=${PACKAGE:-$id}
 [[ $(uname -s) == Darwin ]] || { echo "build-macos: this builds on macOS" >&2; exit 1; }
 label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
 [[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-macos: '$label' cannot name files" >&2; exit 1; }
+prefix=${FILE_PREFIX:-$id-$label}
+[[ $prefix =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "build-macos: '$prefix' cannot name files" >&2; exit 1; }
 floor=${MACOS_FLOOR:-12.0}
 read -r -a archs <<<"${ARCHS:-arm64}"
 targets=()
@@ -191,7 +193,7 @@ codesign --force --sign - --timestamp=none "$app/Contents/MacOS/$id"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 
-name=$id-$label-$kind-macos
+name=$prefix-$kind-macos
 ditto -c -k --keepParent "$app" "$out/dist/$name.zip"
 if [[ -n $library ]]; then
   lr_cores=$work/libretro
@@ -206,5 +208,5 @@ elif [[ -n $core_lib ]]; then
   codesign --force --sign - --timestamp=none "$core_stage/$core_lib"
   (cd "$core_stage" && python3 -m zipfile -c "$out/dist/$name-core.zip" "$core_lib")
 fi
-(cd "$out/dist" && shasum -a 256 -- "$id-$label"-* >SHA256SUMS)
+(cd "$out/dist" && shasum -a 256 -- "$prefix"-* >SHA256SUMS)
 echo "build-macos: $out/dist/$name.zip (macOS $minimum and later, ${archs[*]})"

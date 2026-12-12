@@ -21,6 +21,8 @@ id=${ID:-$(basename "$dir")}
 [[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-wasm: '$id' is not an emulator's id" >&2; exit 1; }
 label=${2:-$(git -C "$dir" rev-parse --short=7 HEAD)-local}
 [[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-wasm: '$label' cannot name files" >&2; exit 1; }
+prefix=${FILE_PREFIX:-$id-$label}
+[[ $prefix =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "build-wasm: '$prefix' cannot name files" >&2; exit 1; }
 
 if [[ ! -f "$dir/apps/$id-wasm/Cargo.toml" ]]; then
   echo "build-wasm: $id has no apps/$id-wasm, skipping"
@@ -124,7 +126,7 @@ cp "$forge/crates/forge-wasm/js/emuforge-wasm.d.ts" "$out/stage/"
 [[ -f "$dir/COPYING" ]] && cp "$dir/COPYING" "$out/stage/"
 [[ -f "$dir/ATTRIBUTION.md" ]] && cp "$dir/ATTRIBUTION.md" "$out/stage/"
 
-zip_path="$out/dist/$id-$label-wasm32.zip"
+zip_path="$out/dist/$prefix-wasm32.zip"
 (
   cd "$out/stage"
   files=("${id}.wasm" "${id}.json" "emuforge-wasm.mjs" "emuforge-wasm.d.ts")

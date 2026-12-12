@@ -19,6 +19,8 @@ set -euo pipefail
 dir=$(cd "${1:?emulator dir}" && pwd)
 label=${2:?label}
 id=${ID:-$(basename "$dir")}
+prefix=${FILE_PREFIX:-$id-$label}
+[[ $prefix =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "build-android: '$prefix' cannot name files" >&2; exit 1; }
 package=${3:-$id}
 app_id=${4:-org.emuforge.$id}
 name=${5:-$id}
@@ -57,7 +59,7 @@ if [ -n "${EMUFORGE_KEYSTORE_BASE64:-}" ]; then
     export EMUFORGE_KEYSTORE=$keys/emuforge.keystore
 fi
 
-out=target/release-android/dist/$id-$label-arm64-android.apk
+out=target/release-android/dist/$prefix-arm64-android.apk
 rm -rf target/release-android/dist target/release-android/libretro
 EMUFORGE_BUILD_COMMIT=$label "$forge/tools/android-apk.sh" "$package" "$app_id" "$name" "$out"
 ls -l "$out"
@@ -80,6 +82,6 @@ elif [ -f "apps/$id-core/Cargo.toml" ]; then
     "$llvm/llvm-strip" --strip-unneeded \
         -o "target/release-android/core/lib${id}_core.so" \
         "target/aarch64-linux-android/release/lib${id}_core.so"
-    (cd target/release-android/core && python3 -m zipfile -c "../dist/$id-$label-arm64-android-core.zip" "lib${id}_core.so")
+    (cd target/release-android/core && python3 -m zipfile -c "../dist/$prefix-arm64-android-core.zip" "lib${id}_core.so")
     ls -l target/release-android/dist
 fi

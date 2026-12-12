@@ -37,6 +37,8 @@ esac
 
 label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
 [[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-windows: '$label' cannot name files" >&2; exit 1; }
+prefix=${FILE_PREFIX:-$id-$label}
+[[ $prefix =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "build-windows: '$prefix' cannot name files" >&2; exit 1; }
 
 read -r -a archs <<<"${ARCHS:-x86_64}"
 for arch in "${archs[@]}"; do
@@ -274,7 +276,7 @@ for arch in "${archs[@]}"; do
   [[ ! -d licenses ]] || texts+=(licenses)
   cp -R "${texts[@]}" "$pkg/"
 
-  zip_path=$out/dist/$id-$label-$arch-windows.zip
+  zip_path=$out/dist/$prefix-$arch-windows.zip
   run_python - "$(win_path "$stage")" "$(win_path "$zip_path")" <<'PY'
 import os, sys, zipfile
 root, dest = sys.argv[1], sys.argv[2]
@@ -301,7 +303,7 @@ PY
       cp "$dll" "$lr_stage/${id}_libretro.dll"
       cp "$info_file" "$lr_stage/${id}_libretro.info"
       cp "$forge/release/install-retroarch.bat" "$lr_stage/install-retroarch.bat"
-      lr_zip=$out/dist/$id-$label-$arch-windows-libretro.zip
+      lr_zip=$out/dist/$prefix-$arch-windows-libretro.zip
       run_python - "$(win_path "$lr_stage")" "$(win_path "$lr_zip")" <<'PY'
 import os, sys, zipfile
 root, dest = sys.argv[1], sys.argv[2]
@@ -318,7 +320,7 @@ PY
     core_stage=$work/core-$arch
     mkdir -p "$core_stage"
     cp "$core_dll" "$core_stage/${id}_core.dll"
-    core_zip=$out/dist/$id-$label-$arch-windows-core.zip
+    core_zip=$out/dist/$prefix-$arch-windows-core.zip
     run_python - "$(win_path "$core_stage")" "$(win_path "$core_zip")" <<'PY'
 import os, sys, zipfile
 root, dest = sys.argv[1], sys.argv[2]
@@ -329,5 +331,5 @@ PY
   fi
 done
 
-(cd "$out/dist" && sha256sum -- "$id-$label"-* >SHA256SUMS)
+(cd "$out/dist" && sha256sum -- "$prefix"-* >SHA256SUMS)
 echo "build-windows: $out/dist (${archs[*]})"

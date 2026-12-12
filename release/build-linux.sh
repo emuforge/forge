@@ -12,6 +12,8 @@
 # the files, and --version says it. It is a commit's first 7 letters in CI. Without one, it is
 # that and "-local", so that nobody takes the build for one that CI made.
 #
+# The files are named with <prefix>-... where prefix defaults to <id>-<label> (override via
+# FILE_PREFIX, e.g. FILE_PREFIX=<id> for stable releases without a commit SHA in asset names).
 # The files are in EMULATOR/target/release-linux/dist. Nothing is sent anywhere.
 #
 # A program that is not an emulator's app, such as the front end, gives PACKAGE, its Cargo package
@@ -29,6 +31,8 @@ package=${PACKAGE:-$id}
 [[ -n ${PACKAGE:-} || -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-linux: there is no apps/$id" >&2; exit 1; }
 label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
 [[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-linux: '$label' cannot name files" >&2; exit 1; }
+prefix=${FILE_PREFIX:-$id-$label}
+[[ $prefix =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "build-linux: '$prefix' cannot name files" >&2; exit 1; }
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$emulator/rust-toolchain.toml")
 engine=${CONTAINER_ENGINE:-docker}
 image=${BUILD_IMAGE:-emuforge-build:$toolchain}
@@ -47,7 +51,7 @@ fi
 out=$emulator/target/release-linux
 mkdir -p "$out/dist" "$out/cargo-home"
 # Files of other builds are not this build's.
-find "$out/dist" -maxdepth 1 -type f -name "$id-*" -delete
+find "$out/dist" -maxdepth 1 -type f \( -name "$id-*" -o -name SHA256SUMS \) -delete
 # An emulator that uses forge by its path has it at ../forge, which is /forge in there. With
 # SIBLINGS, the checkout's folder is /work, and the checkout is /work/<its name>.
 if [[ -n ${SIBLINGS:-} ]]; then
@@ -66,7 +70,7 @@ compilers=()
   -e HOME=/tmp -e CARGO_HOME="$src/target/release-linux/cargo-home" \
   -e CARGO_TARGET_DIR="$src/target/release-linux" \
   -e CARGO_NET_RETRY=10 \
-  -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e PACKAGE="$package" -e LABEL="$label" \
+  -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e PACKAGE="$package" -e LABEL="$label" -e FILE_PREFIX="$prefix" \
   "$image" bash -euo pipefail -c '
     # The core as a libretro core (dual-exporting emuforge_* and retro_*), or a pure forge-c core.
     library= packages=(-p "$PACKAGE")
@@ -91,7 +95,7 @@ if [[ -f $out/release/lib${id}_libretro.so ]]; then
   cores=$(mktemp -d)
   "$out/release/$id" --install-libretro "$cores" >/dev/null
   install -m755 "$forge/release/install-retroarch.sh" "$cores/install-retroarch.sh"
-  (cd "$cores" && python3 -m zipfile -c "$out/dist/$id-$label-x86_64-linux-libretro.zip" \
+  (cd "$cores" && python3 -m zipfile -c "$out/dist/$prefix-x86_64-linux-libretro.zip" \
     "${id}_libretro.so" "${id}_libretro.info" "install-retroarch.sh")
   mkdir -p "$out/libretro-info"
   cp "$cores/${id}_libretro.info" "$out/libretro-info/"
@@ -101,9 +105,9 @@ fi
 if [[ -f $out/release/lib${id}_core.so ]]; then
   cores=$(mktemp -d)
   install -m755 "$out/release/lib${id}_core.so" "$cores/lib${id}_core.so"
-  (cd "$cores" && python3 -m zipfile -c "$out/dist/$id-$label-x86_64-linux-core.zip" \
+  (cd "$cores" && python3 -m zipfile -c "$out/dist/$prefix-x86_64-linux-core.zip" \
     "lib${id}_core.so")
   rm -rf "$cores"
 fi
-(cd "$out/dist" && sha256sum -- "$id-$label"-* >SHA256SUMS)
+(cd "$out/dist" && sha256sum -- "$prefix"-* >SHA256SUMS)
 echo "build-linux: $out/dist"

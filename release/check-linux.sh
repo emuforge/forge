@@ -7,7 +7,8 @@ set -euo pipefail
 # shellcheck source=release/retry.sh
 . "$(dirname "$0")/retry.sh"
 id=${1:?an id} dist=$(cd "${2:?the folder of packages}" && pwd) label=${3:?a label}
-name=$id-$label-x86_64-linux-glibc
+prefix=${FILE_PREFIX:-$id-$label}
+name=$prefix-x86_64-linux-glibc
 engine=${CONTAINER_ENGINE:-docker}
 (cd "$dist" && sha256sum --check --strict SHA256SUMS)
 for host in almalinux:8 debian:stable-slim; do
@@ -17,7 +18,7 @@ for host in almalinux:8 debian:stable-slim; do
   esac
   # Only what is fetched is tried again: the system, and what the packages need. They are started once.
   "$engine" image inspect "$host" >/dev/null 2>&1 || retry "$engine" pull -q "$host" >/dev/null
-  said=$("$engine" run --rm -v "$dist:/dist:ro" -e ID="$id" -e NAME="$name" -e LABS="$id-$label-x86_64-linux-lab" "$host" sh -euc "
+  said=$("$engine" run --rm -v "$dist:/dist:ro" -e ID="$id" -e NAME="$name" -e LABS="$prefix-x86_64-linux-lab" "$host" sh -euc "
     n=1
     until { $deps; } >/tmp/deps.log 2>&1; do
       if [ \$n = 5 ]; then tail -n 20 /tmp/deps.log >&2; exit 1; fi

@@ -12,7 +12,9 @@ library=${5:+$(readlink -f "$5")}
 lab=${LAB:+$(readlink -f "$LAB")}
 out=$(mkdir -p "${3:?a folder}" && readlink -f "$3")
 arch=$(uname -m)
-name=$id-$label-$arch-linux-glibc
+prefix=${FILE_PREFIX:-$id-$label}
+[[ $prefix =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "package-linux: '$prefix' cannot name files" >&2; exit 1; }
+name=$prefix-$arch-linux-glibc
 runtime=${APPIMAGE_RUNTIME:-/opt/appimage-runtime-$arch}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -38,7 +40,7 @@ cp -R "${texts[@]}" README.md "$work/$name/"
 tar -C "$work" --owner=0 --group=0 -czf "$out/$name.tar.gz" "$name"
 
 if [[ -n $lab ]]; then
-  labs=$id-$label-$arch-linux-lab
+  labs=$prefix-$arch-linux-lab
   mkdir "$work/$labs"
   install -m755 "$lab" "$work/$labs/$id-lab"
   cp -R "${texts[@]}" README.md "$work/$labs/"

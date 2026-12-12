@@ -49,6 +49,8 @@ FAILED = {"failure", "timed_out", "startup_failure"}
 WORDS = {"success": "passed", "failure": "failed", "timed_out": "timed out", "skipped": "not run"}
 # Backoff windows (base seconds, max jitter seconds) when GitHub fails to acquire a hosted runner.
 RETRY_BACKOFF = [(120, 90), (300, 120), (600, 180)]
+# Version tags: bare semver (0.0.1, 1.0) or v-prefixed (v0.0.1, v1.2.3-rc.1), never 7-char SHAs.
+VERSION_TAG = re.compile(r"v?[0-9]+\.[0-9]+(\.[0-9]+)*([._-][A-Za-z0-9._-]+)?")
 
 
 class Missing(Exception):
@@ -349,7 +351,7 @@ def cmd_build(repository, number, out):
     branch = run["head_branch"] or ""
     # A tag's run has the tag's name where a branch's would be.
     is_tag = branch != default and bool(
-        re.fullmatch(r"v[0-9][A-Za-z0-9._-]*", branch) and maybe(f"repos/{repository}/git/ref/tags/{branch}")
+        VERSION_TAG.fullmatch(branch) and maybe(f"repos/{repository}/git/ref/tags/{branch}")
     )
     kind = kind_of(branch, default, is_tag)
     if run["event"] != "push" or not kind:

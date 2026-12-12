@@ -195,16 +195,29 @@ pub struct Video {
 }
 
 impl Video {
-    /// Opens a window for pictures of this size.
+    /// Opens a window for pictures of this size, with standard system decorations.
     pub fn new(
         events: &ActiveEventLoop,
         title: &str,
         size: (u32, u32),
         fullscreen: bool,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::new_decorated(events, title, size, fullscreen, true)
+    }
+
+    /// Opens a window for pictures of this size, choosing whether the system draws window borders
+    /// (`decorated = true`) or the application draws its own client-side decorations (`false`).
+    pub fn new_decorated(
+        events: &ActiveEventLoop,
+        title: &str,
+        size: (u32, u32),
+        fullscreen: bool,
+        decorated: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(960, 720))
+            .with_decorations(decorated)
             .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
         // macOS shows the icon of the app's bundle, and winit's own does nothing here; it is
         // given as everywhere else.
@@ -307,6 +320,39 @@ impl Video {
     /// Sets the window's title.
     pub fn set_title(&self, title: &str) {
         self.window.set_title(title);
+    }
+
+    /// Minimizes the desktop window.
+    pub fn minimize(&self) {
+        self.window.set_minimized(true);
+    }
+
+    /// Whether the desktop window is currently maximized.
+    #[must_use]
+    pub fn is_maximized(&self) -> bool {
+        self.window.is_maximized()
+    }
+
+    /// Toggles maximized state on the desktop window and returns the new state.
+    pub fn toggle_maximize(&self) -> bool {
+        let next = !self.window.is_maximized();
+        self.window.set_maximized(next);
+        next
+    }
+
+    /// Begins an interactive window move drag (client-side decorations).
+    pub fn drag_window(&self) {
+        let _ = self.window.drag_window();
+    }
+
+    /// Begins an interactive edge resize drag (client-side decorations).
+    pub fn drag_resize_window(&self, direction: winit::window::ResizeDirection) {
+        let _ = self.window.drag_resize_window(direction);
+    }
+
+    /// Updates the desktop window cursor icon.
+    pub fn set_cursor_icon(&self, icon: winit::window::CursorIcon) {
+        self.window.set_cursor(icon);
     }
 
     /// The window's size in pixels, which a picture of its own size fills dot for dot.

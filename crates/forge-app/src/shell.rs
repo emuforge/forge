@@ -251,6 +251,19 @@ pub enum Flow {
     Leave,
 }
 
+/// Client-side window control commands requested by a [`View`] that draws its own decorations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowCommand {
+    /// Minimize the window.
+    Minimize,
+    /// Toggle maximized / restored window state.
+    ToggleMaximize,
+    /// Start dragging the window from the client-side title bar.
+    DragMove,
+    /// Close the application window.
+    Close,
+}
+
 /// What a press in a [`GameMenu`] does to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuFlow {
@@ -414,6 +427,22 @@ pub trait View {
     /// that the view can keep it.
     fn fullscreen_changed(&mut self, on: bool) {
         let _ = on;
+    }
+
+    /// Whether this view draws its own client-side window decorations (minimize, maximize, close,
+    /// titlebar drag) instead of relying on the compositor/window manager's titlebar.
+    fn custom_decorations(&self) -> bool {
+        false
+    }
+
+    /// A pending client-side window command requested by the view (polled after input events).
+    fn window_command(&mut self) -> Option<WindowCommand> {
+        None
+    }
+
+    /// Notifies the view when the window's maximized state changes.
+    fn maximized_changed(&mut self, maximized: bool) {
+        let _ = maximized;
     }
 
     /// **Whether it wants the system's folder picker now,** on Android. It is asked after
@@ -717,7 +746,7 @@ mod desktop {
 
     use super::{
         Button, Ended, Flow, Held, InputSource, MenuFlow, MenuHost, PAD_TURN, PadButton,
-        PadSnapshot, Point, View, pad_held,
+        PadSnapshot, Point, View, WindowCommand, pad_held,
     };
     use crate::basics::{self, Action, Clicks};
     use crate::standalone::pads::{Gamepads, PadEvent};
@@ -797,6 +826,34 @@ mod desktop {
             if flow == Flow::Leave {
                 events.exit();
                 return;
+            }
+            if let Some(cmd) = self.view.window_command() {
+                match cmd {
+                    WindowCommand::Minimize => {
+                        if let Some(video) = &self.video {
+                            video.minimize();
+                        }
+                    }
+                    WindowCommand::ToggleMaximize => {
+                        if let Some(video) = &self.video
+                            && !video.is_fullscreen()
+                        {
+                            let max = video.toggle_maximize();
+                            self.view.maximized_changed(max);
+                        }
+                    }
+                    WindowCommand::DragMove => {
+                        if let Some(video) = &self.video
+                            && !video.is_fullscreen()
+                        {
+                            video.drag_window();
+                        }
+                    }
+                    WindowCommand::Close => {
+                        events.exit();
+                        return;
+                    }
+                }
             }
             if let Some(on) = self.view.fullscreen()
                 && let Some(video) = &self.video
@@ -1089,6 +1146,10 @@ mod desktop {
                 }
                 return;
             }
+            if down && !repeat && key == KeyCode::Escape && self.fullscreen {
+                self.toggle_fullscreen();
+                return;
+            }
             if down && let Some(Action::Fullscreen) = basics::action(key, self.modifiers) {
                 self.toggle_fullscreen();
                 return;
@@ -1223,6 +1284,41 @@ mod desktop {
         }
     }
 
+    fn resize_edge(at: (f64, f64), size: (u32, u32)) -> Option<winit::window::ResizeDirection> {
+        use winit::window::ResizeDirection;
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        if w < 32.0 || h < 32.0 {
+            return None;
+        }
+        let border = 6.0;
+        let left = at.0 < border;
+        let right = at.0 > w - border;
+        let top = at.1 < border;
+        let bottom = at.1 > h - border;
+        Some(match (left, right, top, bottom) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, _, _, _) => ResizeDirection::West,
+            (_, true, _, _) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (_, _, _, true) => ResizeDirection::South,
+            _ => return None,
+        })
+    }
+
+    fn resize_cursor(edge: Option<winit::window::ResizeDirection>) -> winit::window::CursorIcon {
+        use winit::window::{CursorIcon, ResizeDirection};
+        match edge {
+            Some(ResizeDirection::North | ResizeDirection::South) => CursorIcon::NsResize,
+            Some(ResizeDirection::East | ResizeDirection::West) => CursorIcon::EwResize,
+            Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast) => CursorIcon::NwseResize,
+            Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
+            None => CursorIcon::Default,
+        }
+    }
+
     /// The front end's button of a key, by the standard keyboard's layout.
     fn key_button(key: KeyCode) -> Option<Button> {
         Some(match key {
@@ -1263,9 +1359,11 @@ mod desktop {
             if self.video.is_some() {
                 return;
             }
-            match Video::new(events, &self.title, (1, 1), self.fullscreen) {
+            let decorated = !self.view.custom_decorations();
+            match Video::new_decorated(events, &self.title, (1, 1), self.fullscreen, decorated) {
                 Ok(video) => {
                     video.set_vsync(true);
+                    self.view.maximized_changed(video.is_maximized());
                     self.video = Some(video);
                     self.draw(true);
                 }
@@ -1296,6 +1394,7 @@ mod desktop {
                 WindowEvent::Resized(size) => {
                     if let Some(video) = &self.video {
                         video.resize(size.width, size.height);
+                        self.view.maximized_changed(video.is_maximized());
                     }
                 }
                 WindowEvent::RedrawRequested => self.draw(true),
@@ -1310,11 +1409,29 @@ mod desktop {
                 WindowEvent::CursorMoved { position, .. } => {
                     self.clicks.moved(position.x, position.y);
                     self.pointer = Some((position.x, position.y));
+                    if self.view.custom_decorations()
+                        && let Some(video) = &self.video
+                    {
+                        let edge = (!self.fullscreen && !video.is_maximized())
+                            .then(|| resize_edge((position.x, position.y), video.window_pixels()))
+                            .flatten();
+                        video.set_cursor_icon(resize_cursor(edge));
+                    }
                 }
                 WindowEvent::CursorLeft { .. } => self.pointer = None,
                 WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
                     self.view.input_source(InputSource::MouseKeyboard);
                     let Some(at) = self.pointer else { return };
+                    if button == MouseButton::Left
+                        && self.view.custom_decorations()
+                        && let Some(video) = &self.video
+                        && !self.fullscreen
+                        && !video.is_maximized()
+                        && let Some(dir) = resize_edge(at, video.window_pixels())
+                    {
+                        video.drag_resize_window(dir);
+                        return;
+                    }
                     let how = match button {
                         MouseButton::Left => {
                             if self.clicks.pressed(Instant::now()) {

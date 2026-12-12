@@ -62,7 +62,7 @@ rm -rf target/release-android/dist target/release-android/libretro
 EMUFORGE_BUILD_COMMIT=$label "$forge/tools/android-apk.sh" "$package" "$app_id" "$name" "$out"
 ls -l "$out"
 
-# The libretro core, for libretro front ends on Android: the same API level as the app.
+# The libretro/forge-c dual-export core, or pure forge-c core, for Android: same API level as app.
 if [ -f "apps/$id-libretro/Cargo.toml" ]; then
     min_api=$(sed -n 's/^min_api=//p' "$forge/tools/android-apk.sh")
     EMUFORGE_BUILD_COMMIT=$label cargo ndk -t arm64-v8a -P "$min_api" build --release -p "$id-libretro"
@@ -72,4 +72,14 @@ if [ -f "apps/$id-libretro/Cargo.toml" ]; then
         -o "target/release-android/libretro/${id}_libretro_android.so" \
         "target/aarch64-linux-android/release/lib${id}_libretro.so"
     ls -l target/release-android/libretro
+elif [ -f "apps/$id-core/Cargo.toml" ]; then
+    min_api=$(sed -n 's/^min_api=//p' "$forge/tools/android-apk.sh")
+    EMUFORGE_BUILD_COMMIT=$label cargo ndk -t arm64-v8a -P "$min_api" build --release -p "$id-core"
+    llvm=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 2 -name bin -type d | head -1)
+    mkdir -p target/release-android/core
+    "$llvm/llvm-strip" --strip-unneeded \
+        -o "target/release-android/core/lib${id}_core.so" \
+        "target/aarch64-linux-android/release/lib${id}_core.so"
+    (cd target/release-android/core && python3 -m zipfile -c "../dist/$id-$label-arm64-android-core.zip" "lib${id}_core.so")
+    ls -l target/release-android/dist
 fi

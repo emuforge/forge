@@ -1,7 +1,8 @@
 # Building on an emuforge core: start here
 
 This is for a person or an agent who builds a front end, a tool or a test on emuforge's cores,
-and has not seen their code. The specification is
+and has not seen their code. See the full [Core Integration Guide](INTEGRATION.md) and the
+specification in
 [cores and front ends](https://github.com/emuforge/harness/blob/main/guides/frontends.md#the-session-and-its-control)
 in the harness. Nothing here needs a game: the test core takes any `.test` file.
 
@@ -9,7 +10,8 @@ in the harness. Nothing here needs a game: the test core takes any `.test` file.
 
 | You want to | Use | Start from |
 |---|---|---|
-| step a core yourself, from C or any language with a C FFI | the C API, `include/emuforge.h` | `examples/step.c` |
+| dynamically load any emuforge core with zero overhead (C or any FFI) | the C API, `include/emuforge.h` | [`INTEGRATION.md`](INTEGRATION.md), `examples/step.c` |
+| dynamically load any emuforge core in Rust | `forge_c::host::Found` | `src/host.rs`, `emuforge/frontend` |
 | step a core yourself, from Rust | forge-app's `library::Library` | `../forge-testcore/examples/step.rs` |
 | control a game that a person plays, from a script | `--control`, a Unix socket with a line of JSON for each call | `socat - UNIX-CONNECT:PATH`, then `{"call": "hello"}` |
 | launch a core as a program and drive it | `--core`, the same JSON on standard input and output | `forge-testcore --core`, then `{"call": "load", "path": "game.test"}` |
@@ -38,7 +40,4 @@ way, and compare: [lean, from the core to the screen](https://github.com/emuforg
 
 ## What it cannot do yet
 
-- A core that runs by itself (xbemu) cannot be a library: `emuforge_open` says `not_supported`.
-- No emulator's published binary exports the C API yet: that comes with the one binary. The
-  test core's library has it now.
 - Pictures and sound of a game that `--core` runs are in its own window and on its own device.

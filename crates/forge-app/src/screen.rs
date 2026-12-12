@@ -97,11 +97,48 @@ impl Shown {
     }
 }
 
+/// **Where a host outside `forge-app` receives pictures directly** (for example, `forge-c`
+/// forwarding `Console::present` straight into a dynamic host's mapped GPU buffer or Vulkan
+/// shared memory with zero extra copies).
+pub trait ScreenHost {
+    /// Returns writable RGBA8 pixel storage of `width * height * 4` bytes.
+    fn map_pixels(&mut self, width: u32, height: u32) -> &mut [u8];
+
+    /// Optional native picture viewport `(width, height)` for resolution-independent renderers.
+    fn viewport(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Which GPU the host draws with, if it can import Vulkan external memory buffers.
+    fn sharing(&self) -> Option<Sharing> {
+        None
+    }
+
+    /// Imports a new set of shared GPU buffers.
+    ///
+    /// # Errors
+    /// The host cannot import the buffers.
+    #[cfg(unix)]
+    fn share(&mut self, _buffers: Vec<SharedBuffer>) -> Result<(), String> {
+        Err("this host does not support shared GPU buffers".into())
+    }
+
+    /// Shows a picture in a previously shared GPU buffer.
+    ///
+    /// # Errors
+    /// The buffer id is unknown or too small.
+    fn shared(&mut self, _picture: SharedPicture) -> Result<(), String> {
+        Err("this host does not support shared GPU buffers".into())
+    }
+}
+
 /// Where a console puts the picture of the frame that it ran, in [`Console::present`]
 /// (crate::standalone::Console::present). It puts one there, or none for "the same as before".
 pub struct Screen<'a> {
     #[cfg(not(target_family = "wasm"))]
     video: Option<&'a mut Video>,
+    /// Optional external host (such as `forge-c`) receiving pictures directly without extra copies.
+    host: Option<&'a mut dyn ScreenHost>,
     /// The pixels when there is no window.
     memory: &'a mut Vec<u8>,
     /// What the older [`Console::draw`](crate::standalone::Console::draw) writes into.
@@ -116,7 +153,23 @@ impl<'a> Screen<'a> {
         memory: &'a mut Vec<u8>,
         scratch: &'a mut Vec<u8>,
     ) -> Self {
-        Self { video, memory, scratch, shown: None }
+        Self { video, host: None, memory, scratch, shown: None }
+    }
+
+    /// A screen backed by an external [`ScreenHost`] (zero-copy bridge for `forge-c`).
+    pub fn with_host(
+        host: &'a mut dyn ScreenHost,
+        memory: &'a mut Vec<u8>,
+        scratch: &'a mut Vec<u8>,
+    ) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self { video: None, host: Some(host), memory, scratch, shown: None }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Self { host: Some(host), memory, scratch, shown: None }
+        }
     }
 
     /// A screen without a window, which keeps the pixels in `memory`: for tests, and for whatever runs a console without one.
@@ -128,7 +181,7 @@ impl<'a> Screen<'a> {
         }
         #[cfg(target_family = "wasm")]
         {
-            Self { memory, scratch, shown: None }
+            Self { host: None, memory, scratch, shown: None }
         }
     }
 
@@ -139,6 +192,9 @@ impl<'a> Screen<'a> {
     pub fn pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
         self.shown = Some(Shown::Pixels((width, height)));
         let bytes = width as usize * height as usize * 4;
+        if let Some(host) = &mut self.host {
+            return host.map_pixels(width, height);
+        }
         #[cfg(not(target_family = "wasm"))]
         if let Some(video) = &mut self.video {
             return video.map_pixels((width, height));
@@ -153,6 +209,9 @@ impl<'a> Screen<'a> {
     /// Resolution-independent renderers (such as vector displays) can use this to render directly
     /// at native 1:1 display pixels for any arbitrary or fractional window size.
     pub fn viewport(&self) -> Option<(u32, u32)> {
+        if let Some(host) = &self.host {
+            return host.viewport().filter(|&(w, h)| w > 0 && h > 0);
+        }
         #[cfg(not(target_family = "wasm"))]
         {
             self.video
@@ -170,6 +229,9 @@ impl<'a> Screen<'a> {
     /// window, and only where its OpenGL has `GL_EXT_memory_object_fd`, `GL_EXT_semaphore_fd`
     /// and texture buffers.
     pub fn sharing(&self) -> Option<Sharing> {
+        if let Some(host) = &self.host {
+            return host.sharing();
+        }
         #[cfg(not(target_family = "wasm"))]
         {
             self.video.as_ref().and_then(|video| video.sharing())
@@ -188,6 +250,9 @@ impl<'a> Screen<'a> {
     /// core gives pixels instead.
     #[cfg(unix)]
     pub fn share(&mut self, buffers: Vec<SharedBuffer>) -> Result<(), String> {
+        if let Some(host) = &mut self.host {
+            return host.share(buffers);
+        }
         match &mut self.video {
             Some(video) => video.import(buffers),
             None => Err("there is no window to share buffers with".into()),
@@ -199,6 +264,14 @@ impl<'a> Screen<'a> {
     /// # Errors
     /// No buffer has its id, or it is too small for the picture.
     pub fn shared(&mut self, picture: SharedPicture) -> Result<(), String> {
+        if let Some(host) = &mut self.host {
+            host.shared(picture)?;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.shown = Some(Shown::Shared(picture));
+            }
+            return Ok(());
+        }
         #[cfg(not(target_family = "wasm"))]
         if let Some(video) = &mut self.video {
             video.show_shared(picture)?;
@@ -208,6 +281,12 @@ impl<'a> Screen<'a> {
         #[cfg(target_family = "wasm")]
         let _ = picture;
         Err("there is no window to share buffers with".into())
+    }
+
+    /// Whether the console presented a new picture (either pixels or a shared GPU buffer).
+    #[must_use]
+    pub fn has_picture(&self) -> bool {
+        self.shown.is_some()
     }
 
     /// **The size of the pixels that the console put here,** if it put pixels: none is "the same

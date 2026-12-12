@@ -524,13 +524,21 @@ impl Controls {
 
     /// What a gamepad gives.
     pub fn gamepad(&self, pad: &(impl PadRead + ?Sized)) -> Input {
+        let dz = f32::from(self.deadzone_pct) / 100.0;
+        let rng = f32::from(self.range_pct) / 100.0;
+        self.gamepad_tuned(pad, dz, rng)
+    }
+
+    /// What a gamepad gives, using explicit per-port stick `deadzone` (0.0..=0.9) and outer
+    /// `range` (0.5..=1.5) tuning.
+    pub fn gamepad_tuned(&self, pad: &(impl PadRead + ?Sized), deadzone: f32, range: f32) -> Input {
         let mut sticks = [0.0; 4];
         for ((stick, axis), read) in sticks.iter_mut().zip(STICK_AXES).zip(self.read) {
             if read {
                 *stick = pad.value(axis);
             }
         }
-        let mut input = self.held(|b| pad.is_pressed(b), sticks);
+        let mut input = self.held_tuned(|b| pad.is_pressed(b), sticks, deadzone, range);
         if !self.analog.is_empty() {
             let value = |b| pad.pressure(b);
             self.press(&mut input, value, sticks);
@@ -562,6 +570,19 @@ impl Controls {
 
     /// What a gamepad gives, when these of its buttons are pressed and its sticks are here.
     pub fn held(&self, pressed: impl Fn(PadButton) -> bool, sticks: Sticks) -> Input {
+        let dz = f32::from(self.deadzone_pct) / 100.0;
+        let rng = f32::from(self.range_pct) / 100.0;
+        self.held_tuned(pressed, sticks, dz, rng)
+    }
+
+    /// Like [`Controls::held`], using explicit `deadzone` and outer `range` tuning.
+    pub fn held_tuned(
+        &self,
+        pressed: impl Fn(PadButton) -> bool,
+        sticks: Sticks,
+        deadzone: f32,
+        range: f32,
+    ) -> Input {
         let at = |axis: PadAxis, up: bool, sticks: &Sticks| {
             let at = STICK_AXES.iter().position(|a| *a == axis).map_or(0.0, |i| sticks[i]);
             if up { at } else { -at }
@@ -585,10 +606,8 @@ impl Controls {
         if self.axes.is_empty() {
             return input;
         }
-        let dz = f32::from(self.deadzone_pct) / 100.0;
-        let rng = f32::from(self.range_pct) / 100.0;
-        let (lx, ly) = without_dead_zone_and_range(sticks[0], sticks[1], dz, rng);
-        let (rx, ry) = without_dead_zone_and_range(sticks[2], sticks[3], dz, rng);
+        let (lx, ly) = without_dead_zone_and_range(sticks[0], sticks[1], deadzone, range);
+        let (rx, ry) = without_dead_zone_and_range(sticks[2], sticks[3], deadzone, range);
         let live = [lx, ly, rx, ry];
         // How far one way goes, from 0 to 1.
         let amount = |source: &Source| match *source {

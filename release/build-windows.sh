@@ -28,7 +28,8 @@ forge=$(cd "$(dirname "$0")/.." && pwd)
 emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
 id=${ID:-$(basename "$emulator")}
 [[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-windows: '$id' is not an emulator's id" >&2; exit 1; }
-[[ -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-windows: there is no apps/$id" >&2; exit 1; }
+package=${PACKAGE:-$id}
+[[ -n ${PACKAGE:-} || -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-windows: there is no apps/$id" >&2; exit 1; }
 case $(uname -s) in
   MINGW*|MSYS*|CYGWIN*) ;;
   *) echo "build-windows: this builds on Windows (Git Bash / MSYS2)" >&2; exit 1 ;;
@@ -156,6 +157,26 @@ check_libretro_exports() {
   fi
 }
 
+check_core_exports() {
+  local file=$1
+  local exports
+  exports=$("$objdump_bin" -p "$(win_path "$file")" | tr -d '\r' | awk '
+    /^Export Table:/ { in_exp = 1; next }
+    in_exp && /^\[/ { in_exp = 0 }
+    in_exp && /^[[:space:]]*[0-9]+[[:space:]]+0x[0-9a-fA-F]+[[:space:]]+/ { print $3 }
+  ')
+  if ! grep -qx 'emuforge_interface' <<<"$exports" || ! grep -qx 'emuforge_open' <<<"$exports"; then
+    echo "build-windows: $(basename "$file") is missing emuforge_interface or emuforge_open exports" >&2
+    exit 1
+  fi
+  local unexpected
+  unexpected=$(grep -vxE '(retro_|emuforge_).*' <<<"$exports" || true)
+  if [[ -n $unexpected ]]; then
+    echo "build-windows: $(basename "$file") exports unexpected symbol(s): $unexpected" >&2
+    exit 1
+  fi
+}
+
 out=$emulator/target/release-windows
 mkdir -p "$out/dist"
 find "$out/dist" -maxdepth 1 -type f \( -name "$id-*" -o -name SHA256SUMS \) -delete
@@ -194,6 +215,8 @@ fi
 
 has_libretro=0
 [[ ! -f $emulator/apps/$id-libretro/Cargo.toml ]] || has_libretro=1
+has_core=0
+[[ $has_libretro -eq 1 || ! -f $emulator/apps/$id-core/Cargo.toml ]] || has_core=1
 
 cd "$emulator"
 info_file=${LIBRETRO_INFO:-}
@@ -214,13 +237,14 @@ for arch in "${archs[@]}"; do
     EMUFORGE_BUILD_COMMIT="$label" \
     CARGO_TARGET_DIR="$(win_path "$out")" \
     "$flag_var=-C target-feature=+crt-static" \
-    cargo rustc --release --locked --offline --target "$target" -p "$id" --bin "$id" -- \
+    cargo rustc --release --locked --offline --target "$target" -p "$package" --bin "$id" -- \
       -C link-arg=/SUBSYSTEM:WINDOWS -C link-arg=/ENTRY:mainCRTStartup "${res_args[@]}"
 
   exe=$out/$target/release/$id.exe
   check_imports "$exe"
 
   dll=
+  core_dll=
   if ((has_libretro)); then
     env \
       EMUFORGE_BUILD_COMMIT="$label" \
@@ -230,6 +254,15 @@ for arch in "${archs[@]}"; do
     dll=$out/$target/release/${id}_libretro.dll
     check_imports "$dll"
     check_libretro_exports "$dll"
+  elif ((has_core)); then
+    env \
+      EMUFORGE_BUILD_COMMIT="$label" \
+      CARGO_TARGET_DIR="$(win_path "$out")" \
+      "$flag_var=-C target-feature=+crt-static" \
+      cargo build --release --locked --offline --target "$target" -p "$id-core"
+    core_dll=$out/$target/release/${id}_core.dll
+    check_imports "$core_dll"
+    check_core_exports "$core_dll"
   fi
 
   stage=$work/stage-$arch
@@ -281,6 +314,18 @@ PY
       cp "$dll" "$out/libretro/${id}_libretro_${arch}.dll"
       cp "$forge/release/install-retroarch.bat" "$out/libretro/install-retroarch.bat"
     fi
+  elif ((has_core)); then
+    core_stage=$work/core-$arch
+    mkdir -p "$core_stage"
+    cp "$core_dll" "$core_stage/${id}_core.dll"
+    core_zip=$out/dist/$id-$label-$arch-windows-core.zip
+    run_python - "$(win_path "$core_stage")" "$(win_path "$core_zip")" <<'PY'
+import os, sys, zipfile
+root, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+    for name in sorted(os.listdir(root)):
+        zf.write(os.path.join(root, name), name)
+PY
   fi
 done
 

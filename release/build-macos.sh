@@ -31,7 +31,8 @@ forge=$(cd "$(dirname "$0")/.." && pwd)
 emulator=$(cd "${1:?give the checkout of an emulator}" && pwd)
 id=${ID:-$(basename "$emulator")}
 [[ $id =~ ^[a-z][a-z0-9]{1,30}$ ]] || { echo "build-macos: '$id' is not an emulator's id" >&2; exit 1; }
-[[ -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-macos: there is no apps/$id" >&2; exit 1; }
+package=${PACKAGE:-$id}
+[[ -n ${PACKAGE:-} || -f $emulator/apps/$id/Cargo.toml ]] || { echo "build-macos: there is no apps/$id" >&2; exit 1; }
 [[ $(uname -s) == Darwin ]] || { echo "build-macos: this builds on macOS" >&2; exit 1; }
 label=${2:-$(git -C "$emulator" rev-parse --short=7 HEAD)-local}
 [[ $label =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { echo "build-macos: '$label' cannot name files" >&2; exit 1; }
@@ -79,11 +80,15 @@ out=$emulator/target/release-macos
 mkdir -p "$out/dist"
 # Files of other builds are not this build's.
 find "$out/dist" -maxdepth 1 -type f \( -name "$id-*" -o -name SHA256SUMS \) -delete
-packages=(-p "$id")
+packages=(-p "$package")
 library=
+core_lib=
 if [[ -f $emulator/apps/$id-libretro/Cargo.toml ]]; then
   packages+=(-p "$id-libretro")
   library=lib${id}_libretro.dylib
+elif [[ -f $emulator/apps/$id-core/Cargo.toml ]]; then
+  packages+=(-p "$id-core")
+  core_lib=lib${id}_core.dylib
 fi
 
 cd "$emulator"
@@ -194,6 +199,12 @@ if [[ -n $library ]]; then
   install -m755 "$forge/release/install-retroarch.command" "$lr_cores/install-retroarch.command"
   (cd "$lr_cores" && python3 -m zipfile -c "$out/dist/$name-libretro.zip" \
     "${id}_libretro.dylib" "${id}_libretro.info" "install-retroarch.command")
+elif [[ -n $core_lib ]]; then
+  core_stage=$work/core
+  mkdir -p "$core_stage"
+  join "$core_lib" "$core_stage/$core_lib"
+  codesign --force --sign - --timestamp=none "$core_stage/$core_lib"
+  (cd "$core_stage" && python3 -m zipfile -c "$out/dist/$name-core.zip" "$core_lib")
 fi
 (cd "$out/dist" && shasum -a 256 -- "$id-$label"-* >SHA256SUMS)
 echo "build-macos: $out/dist/$name.zip (macOS $minimum and later, ${archs[*]})"

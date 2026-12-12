@@ -98,6 +98,17 @@ impl Gamepads {
         }
     }
 
+    /// The human-readable name of a connected gamepad, if known.
+    pub(crate) fn name(&self, id: PadId) -> Option<String> {
+        match id {
+            PadId::Gilrs(id) => {
+                let pad = self.gilrs.as_ref()?.connected_gamepad(id)?;
+                Some(pad.name().to_owned())
+            }
+            PadId::Android(_) => None,
+        }
+    }
+
     /// Whether there are gamepads to read: gilrs', or Android's once one has been heard from.
     pub(crate) fn any(&self) -> bool {
         #[cfg(target_os = "android")]

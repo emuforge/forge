@@ -68,11 +68,13 @@ compilers=()
   -e CARGO_NET_RETRY=10 \
   -e EMUFORGE_BUILD_COMMIT="$label" -e ID="$id" -e PACKAGE="$package" -e LABEL="$label" \
   "$image" bash -euo pipefail -c '
-    # The core as a libretro core is its library, beside the program (apps/<id>-libretro).
+    # The core as a libretro core (dual-exporting emuforge_* and retro_*), or a pure forge-c core.
     library= packages=(-p "$PACKAGE")
     if [[ -f apps/$ID-libretro/Cargo.toml ]]; then
       packages+=(-p "$ID-libretro")
       library=target/release-linux/release/lib"$ID"_libretro.so
+    elif [[ -f apps/$ID-core/Cargo.toml ]]; then
+      packages+=(-p "$ID-core")
     fi
     # The lab, which a person plays a game with for a report, from the same commit as the app.
     if [[ $PACKAGE == "$ID" && -f apps/$ID-lab/Cargo.toml ]]; then
@@ -93,6 +95,14 @@ if [[ -f $out/release/lib${id}_libretro.so ]]; then
     "${id}_libretro.so" "${id}_libretro.info" "install-retroarch.sh")
   mkdir -p "$out/libretro-info"
   cp "$cores/${id}_libretro.info" "$out/libretro-info/"
+  rm -rf "$cores"
+fi
+# Pure forge-c core zip (for live/GPU cores such as xbemu that have apps/<id>-core).
+if [[ -f $out/release/lib${id}_core.so ]]; then
+  cores=$(mktemp -d)
+  install -m755 "$out/release/lib${id}_core.so" "$cores/lib${id}_core.so"
+  (cd "$cores" && python3 -m zipfile -c "$out/dist/$id-$label-x86_64-linux-core.zip" \
+    "lib${id}_core.so")
   rm -rf "$cores"
 fi
 (cd "$out/dist" && sha256sum -- "$id-$label"-* >SHA256SUMS)

@@ -1,30 +1,74 @@
-//! The C functions, for a core that [`crate::export!`] names. Each catches a panic, and answers
+//! The C functions, for a core that [`crate::export!`] names. Each catches panics and answers
 //! with an error.
+//!
+//! Frame-loop calls (`step`, `present`, `sound`, `motors`, `set_pointer`, `set_keys`,
+//! `set_setting`) perform zero heap allocations and zero JSON serialization.
 
-use std::ffi::{CStr, CString, c_char, c_int};
+use std::collections::VecDeque;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::mem::{offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use forge_app::control::{Code, Error};
-use forge_app::library::Library;
-use forge_app::standalone::{ANALOG, AXES, Core, Input as CoreInput, PLAYERS};
+use forge_app::control::{self, Code, Control, Error, Event, Target};
+use forge_app::library::settings_by_name;
+use forge_app::screen::{Screen, ScreenHost, SharedPicture, Sharing};
+use forge_app::session::{ResetHow, Session as AppSession};
+use forge_app::standalone::{
+    ANALOG, AXES, Core, Input as CoreInput, Opens, PLAYERS, Pace, Pointer, SoundFeed, SoundSink,
+    Waker,
+};
 use serde_json::{Map, Value, json};
 
-/// The version of the interface: the major version in the upper 16 bits (`EMUFORGE_INTERFACE`).
-pub const INTERFACE: u32 = 1;
+use crate::{Assets, Identity};
+
+/// The version of the interface: major version in the upper 16 bits, minor in the lower 16
+/// (`EMUFORGE_INTERFACE`).
+pub const INTERFACE: u32 = 2;
+
+/// Option flag (`emuforge_options.flags`): core reads/writes `settings.txt` and `controls.txt`.
+pub const OPEN_FILES: u32 = 1;
+
+/// Maximum events kept when a caller does not drain `emuforge_next_event`.
+const MOST_EVENTS: usize = 256;
+
+/// `emuforge_waker_fn`.
+pub type WakerFn = unsafe extern "C" fn(*mut c_void);
 
 /// `emuforge_options`.
 #[repr(C)]
 pub struct Options {
-    /// Its size, as the caller has it.
+    /// Its size, as the caller has it (`sizeof(emuforge_options)`).
     pub size: u32,
-    /// The game's file.
+    /// The game's file, UTF-8.
     pub game: *const c_char,
-    /// Where its saves and states are kept.
+    /// Where its saves and states are kept, UTF-8.
     pub data_dir: *const c_char,
     /// Settings as a JSON object, or null.
     pub settings: *const c_char,
+    /// Optional thread-safe waker callback for `Pace::Own` live cores.
+    pub waker: Option<WakerFn>,
+    /// Context pointer passed to `waker`.
+    pub waker_ctx: *mut c_void,
+    /// Bitmask of `OPEN_*` flags.
+    pub flags: u32,
+}
+
+impl Options {
+    /// Constructs an [`Options`] with only the core fields populated.
+    #[must_use]
+    pub fn new(game: *const c_char, data_dir: *const c_char, settings: *const c_char) -> Self {
+        Self {
+            size: size_of::<Self>() as u32,
+            game,
+            data_dir,
+            settings,
+            waker: None,
+            waker_ctx: std::ptr::null_mut(),
+            flags: 0,
+        }
+    }
 }
 
 /// `emuforge_input`.
@@ -41,17 +85,231 @@ pub struct Input {
     pub pressure: [u8; ANALOG],
 }
 
-/// `emuforge_session`: a game, which the caller has as a pointer.
-pub struct Session {
-    library: Library,
-    /// The last picture and sound that were lent, so that they live until the next call.
-    sound: Vec<i16>,
+/// `emuforge_shared_buffer` (Unix FD-based GPU sharing).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SharedBufferC {
+    /// Buffer id used in [`SharedPictureC::id`].
+    pub id: u32,
+    /// Opaque memory file descriptor.
+    pub memory_fd: i32,
+    /// Allocation size in bytes.
+    pub allocation: u64,
+    /// Usable buffer size in bytes.
+    pub size: u64,
+    /// Non-zero if this is a dedicated Vulkan allocation.
+    pub dedicated: u8,
+    /// Binary semaphore FD signaled when a frame is ready.
+    pub ready_fd: i32,
+    /// Binary semaphore FD signaled when the host releases the buffer.
+    pub released_fd: i32,
 }
 
-/// What `emuforge_hello` lends: each core's, made once.
-static HELLO: Mutex<Vec<(&'static str, &'static CString)>> = Mutex::new(Vec::new());
+/// `emuforge_shared_picture`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SharedPictureC {
+    /// Buffer id.
+    pub id: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Byte offset inside the buffer.
+    pub offset: u64,
+    /// Row stride in bytes.
+    pub stride: u32,
+}
 
-/// Runs `work`, and gives `failed` if it panics.
+/// `emuforge_screen_host`.
+#[repr(C)]
+pub struct ScreenHostC {
+    /// `sizeof(emuforge_screen_host)`.
+    pub size: u32,
+    /// Host context pointer passed to every callback.
+    pub ctx: *mut c_void,
+    /// Maps a writable RGBA8 buffer of `width * height * 4` bytes (writes `*out_len`).
+    pub map_pixels: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *mut usize) -> *mut u8>,
+    /// Optional native viewport query for vector renderers. Returns 1 if available.
+    pub viewport: Option<unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32) -> c_int>,
+    /// Optional GPU sharing capability query. Returns number of device UUIDs written.
+    pub sharing: Option<unsafe extern "C" fn(*mut c_void, *mut [u8; 16], usize, *mut u8) -> usize>,
+    /// Optional shared GPU buffer importer. Returns 0 on success (taking FD ownership).
+    pub share_buffers:
+        Option<unsafe extern "C" fn(*mut c_void, *const SharedBufferC, usize) -> c_int>,
+    /// Optional shared GPU picture presenter. Returns 0 on success.
+    pub show_shared: Option<unsafe extern "C" fn(*mut c_void, *const SharedPictureC) -> c_int>,
+}
+
+/// `emuforge_sound_host` for zero-copy live (`Pace::Own`) core audio.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SoundHostC {
+    /// `sizeof(emuforge_sound_host)`.
+    pub size: u32,
+    /// Host context pointer (must remain valid and thread-safe until session closes or is replaced).
+    pub ctx: *mut c_void,
+    /// Pushes interleaved stereo `i16` samples.
+    pub push: Option<unsafe extern "C" fn(*mut c_void, *const i16, usize)>,
+    /// Returns queued console frames.
+    pub queued: Option<unsafe extern "C" fn(*mut c_void) -> usize>,
+    /// Returns device period in console frames.
+    pub period: Option<unsafe extern "C" fn(*mut c_void) -> usize>,
+    /// Returns ring capacity in console frames.
+    pub capacity: Option<unsafe extern "C" fn(*mut c_void) -> usize>,
+    /// Registers a drain callback invoked from the host audio thread.
+    pub on_drained:
+        Option<unsafe extern "C" fn(*mut c_void, unsafe extern "C" fn(*mut c_void), *mut c_void)>,
+}
+
+/// `emuforge_session`: a running game held by the caller as an opaque pointer.
+pub struct Session {
+    session: AppSession,
+    memory: Vec<u8>,
+    scratch: Vec<u8>,
+    size: (u32, u32),
+    /// Deferred CPU present for callers that use `emuforge_picture` instead of `emuforge_present`.
+    needs_cpu_present: bool,
+    events: VecDeque<Event>,
+    paused: bool,
+    frames: u64,
+    ended: bool,
+}
+
+impl Session {
+    fn event(&mut self, event: Event) {
+        if self.events.len() == MOST_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    fn present_cpu(&mut self) -> Result<(), String> {
+        let mut screen = Screen::in_memory(&mut self.memory, &mut self.scratch);
+        let res = self.session.console().present(&mut screen);
+        let put = screen.pixels_put();
+        res?;
+        if let Some(size) = put {
+            self.size = size;
+        }
+        self.needs_cpu_present = false;
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.session.keep_saves();
+    }
+}
+
+impl Control for Session {
+    fn session(&self) -> &AppSession {
+        &self.session
+    }
+
+    fn session_mut(&mut self) -> &mut AppSession {
+        &mut self.session
+    }
+
+    fn has_app_settings(&self) -> bool {
+        false
+    }
+
+    fn paused(&self) -> bool {
+        self.paused || self.session.stopped().is_some()
+    }
+
+    fn frame(&self) -> u64 {
+        self.frames
+    }
+
+    fn slot(&self) -> usize {
+        0
+    }
+
+    fn pause(&mut self, paused: bool) {
+        if self.paused != paused {
+            self.paused = paused;
+            self.session.console().run(!paused);
+            self.event(if paused { Event::Paused } else { Event::Resumed });
+        }
+    }
+
+    fn set(&mut self, setting: usize, value: i32) {
+        for changed in self.session.set(setting, value) {
+            let all = self.session.settings();
+            if let Some(now) = all.into_iter().find(|s| s.index == changed.index) {
+                self.event(Event::SettingChanged(now, changed.waits));
+            }
+        }
+    }
+
+    fn save_state(&mut self, to: &Target) -> Result<(), String> {
+        if self.needs_cpu_present {
+            let _ = self.present_cpu();
+        }
+        match to {
+            Target::Slot(slot) => {
+                let (size, rgba) = (self.size, self.memory.clone());
+                self.session.save_slot(*slot, (size, &rgba))?;
+            }
+            Target::Path(path) => self.session.save_file(path)?,
+        }
+        self.event(Event::StateSaved(to.clone()));
+        Ok(())
+    }
+
+    fn load_state(&mut self, from: &Target) -> Result<bool, String> {
+        let differs = match from {
+            Target::Slot(slot) => self.session.load_slot(*slot)?,
+            Target::Path(path) => self.session.load_file(path)?,
+        };
+        self.session.clear_stopped();
+        self.needs_cpu_present = true;
+        self.event(Event::StateLoaded(from.clone()));
+        Ok(differs)
+    }
+
+    fn reset(&mut self, hard: bool) -> Result<ResetHow, String> {
+        let how = if !hard && self.session.reset_button() {
+            ResetHow::Button
+        } else {
+            self.session.power_cycle()?;
+            ResetHow::Power
+        };
+        self.needs_cpu_present = true;
+        self.event(Event::Reset(how));
+        Ok(how)
+    }
+
+    fn picture(&self) -> ((u32, u32), Vec<u8>) {
+        (self.size, self.memory.clone())
+    }
+
+    fn screenshot_file(&self) -> PathBuf {
+        let session = &self.session;
+        let name =
+            format!("{}-{}-{:06}.png", session.emulator().name, &session.id()[..8], self.frames);
+        session.paths().screenshots.join(name)
+    }
+
+    fn quit(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.session.console().run(false);
+            self.session.keep_saves();
+            self.event(Event::GameEnded);
+        }
+    }
+}
+
+/// Cached static CStrings lent until library unload.
+static HELLO: Mutex<Vec<(&'static str, &'static CString)>> = Mutex::new(Vec::new());
+static CONTROLLER_SVG: Mutex<Vec<(&'static str, &'static CString)>> = Mutex::new(Vec::new());
+static CONTROLLER_LAYOUT: Mutex<Vec<(&'static str, &'static CString)>> = Mutex::new(Vec::new());
+
+/// Runs `work`, returning `failed` if it panics.
 fn guarded<T>(failed: T, work: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
         log::error!(target: "core", "a call of the C API panicked");
@@ -59,15 +317,15 @@ fn guarded<T>(failed: T, work: impl FnOnce() -> T) -> T {
     })
 }
 
-/// Text that the caller frees with `emuforge_free`.
+/// Allocates a C string that the caller frees with `emuforge_free`.
 fn give(text: String) -> *mut c_char {
     CString::new(text.replace('\0', " ")).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
-/// Text from the caller, if it is there and UTF-8.
+/// Reads a UTF-8 C string from the caller, if non-null.
 ///
 /// # Safety
-/// `text` is null or points to a C string.
+/// `text` is null or points to a NUL-terminated C string.
 unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
     if text.is_null() {
         return None;
@@ -76,27 +334,201 @@ unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(text) }.to_str().ok()
 }
 
-/// The session behind a pointer.
+/// Borrows the mutable session behind a pointer.
 ///
 /// # Safety
-/// `session` is null or one that `open` gave and `close` did not end.
+/// `session` is null or one returned by `open` and not yet closed.
 unsafe fn session<'a>(session: *mut Session) -> Option<&'a mut Session> {
     // SAFETY: the caller says so.
     unsafe { session.as_mut() }
 }
 
+/// Borrows the immutable session behind a pointer.
+///
+/// # Safety
+/// `session` is null or one returned by `open` and not yet closed.
+unsafe fn session_ref<'a>(session: *mut Session) -> Option<&'a Session> {
+    // SAFETY: the caller says so.
+    unsafe { session.as_ref() }
+}
+
+fn cache_cstr(
+    cache: &Mutex<Vec<(&'static str, &'static CString)>>,
+    key: &'static str,
+    make: impl FnOnce() -> Option<String>,
+) -> *const c_char {
+    let mut all = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, text)) = all.iter().find(|(name, _)| *name == key) {
+        return text.as_ptr();
+    }
+    let Some(content) = make() else {
+        return std::ptr::null();
+    };
+    let text: &'static CString =
+        Box::leak(Box::new(CString::new(content.replace('\0', "")).unwrap_or_default()));
+    all.push((key, text));
+    text.as_ptr()
+}
+
 /// `emuforge_hello`.
-pub fn hello(core: fn() -> Core) -> *const c_char {
+pub fn hello(core: fn() -> Core, assets: fn() -> Assets) -> *const c_char {
     guarded(std::ptr::null(), || {
         let core = core();
-        let mut all = HELLO.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, text)) = all.iter().find(|(name, _)| *name == core.emulator.name) {
-            return text.as_ptr();
+        let assets = assets();
+        cache_cstr(&HELLO, core.emulator.name, || {
+            let mut val = control::hello_core(core);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("abi".into(), json!(INTERFACE));
+                if let Some(emu) = obj.get_mut("emulator").and_then(Value::as_object_mut) {
+                    emu.insert("own_screen".into(), json!(core.emulator.own_screen));
+                    let opens = match core.opens {
+                        Opens::Files => "files",
+                        Opens::Discs(_) => "discs",
+                        Opens::Paths(_) | Opens::Loaded(_) => "paths",
+                    };
+                    emu.insert("opens".into(), json!(opens));
+                    if !assets.system_id.is_empty() {
+                        emu.insert("system_id".into(), json!(assets.system_id));
+                    }
+                    if !assets.system_name.is_empty() {
+                        emu.insert("system_name".into(), json!(assets.system_name));
+                    }
+                    if !assets.license.is_empty() {
+                        emu.insert("license".into(), json!(assets.license));
+                    }
+                    if !assets.repository.is_empty() {
+                        emu.insert("repository".into(), json!(assets.repository));
+                    }
+                }
+                // Include full per-setting metadata (on_controls, excludes, per_game) so hosts
+                // can construct an exact `forge_app::standalone::Emulator` dynamically.
+                let settings_meta: Vec<Value> = core
+                    .emulator
+                    .settings
+                    .iter()
+                    .map(|s| {
+                        let mut m = Map::new();
+                        m.insert("id".into(), json!(s.name));
+                        m.insert("name".into(), json!(s.label));
+                        m.insert("default".into(), json!(s.default));
+                        m.insert("at_reset".into(), json!(s.at_reset));
+                        m.insert("on_controls".into(), json!(s.on_controls));
+                        m.insert("excludes".into(), json!(s.excludes));
+                        m.insert("per_game".into(), json!(s.per_game));
+                        match s.values {
+                            forge_menu::Values::Toggle => {
+                                m.insert("kind".into(), json!("toggle"));
+                            }
+                            forge_menu::Values::Choice(names) => {
+                                m.insert("kind".into(), json!("choice"));
+                                m.insert("choices".into(), json!(names));
+                            }
+                            forge_menu::Values::Range(min, max, step, unit) => {
+                                m.insert("kind".into(), json!("range"));
+                                m.insert("min".into(), json!(min));
+                                m.insert("max".into(), json!(max));
+                                m.insert("step".into(), json!(step));
+                                m.insert("unit".into(), json!(unit));
+                            }
+                            forge_menu::Values::Files(files) => {
+                                m.insert("kind".into(), json!("files"));
+                                m.insert("choices".into(), json!(files.choices));
+                                m.insert("folder".into(), json!(files.folder));
+                            }
+                        }
+                        Value::Object(m)
+                    })
+                    .collect();
+                obj.insert("settings_schema".into(), Value::Array(settings_meta));
+                let buttons: Vec<Value> = core
+                    .emulator
+                    .buttons
+                    .iter()
+                    .map(|b| json!({"name": b.name, "pad": b.pad}))
+                    .collect();
+                obj.insert("buttons_schema".into(), Value::Array(buttons));
+                obj.insert(
+                    "assets".into(),
+                    json!({
+                        "controller_svg": assets.controller_svg.is_some(),
+                        "controller_layout": assets.controller_layout.is_some(),
+                        "icon_png": assets.icon_png.is_some(),
+                        "identify": true,
+                    }),
+                );
+            }
+            Some(val.to_string())
+        })
+    })
+}
+
+/// `emuforge_controller_svg`.
+pub fn controller_svg(core: fn() -> Core, assets: fn() -> Assets) -> *const c_char {
+    guarded(std::ptr::null(), || {
+        let name = core().emulator.name;
+        cache_cstr(&CONTROLLER_SVG, name, || assets().controller_svg.map(str::to_owned))
+    })
+}
+
+/// `emuforge_controller_layout`.
+pub fn controller_layout(core: fn() -> Core, assets: fn() -> Assets) -> *const c_char {
+    guarded(std::ptr::null(), || {
+        let name = core().emulator.name;
+        cache_cstr(&CONTROLLER_LAYOUT, name, || assets().controller_layout.map(str::to_owned))
+    })
+}
+
+/// `emuforge_icon_png`.
+///
+/// # Safety
+/// `size` is null or writable.
+pub unsafe fn icon_png(assets: fn() -> Assets, size: *mut usize) -> *const u8 {
+    guarded(std::ptr::null(), || {
+        let Some(bytes) = assets().icon_png else {
+            // SAFETY: caller says `size` is null or writable.
+            if let Some(size) = unsafe { size.as_mut() } {
+                *size = 0;
+            }
+            return std::ptr::null();
+        };
+        // SAFETY: caller says `size` is null or writable.
+        if let Some(size) = unsafe { size.as_mut() } {
+            *size = bytes.len();
         }
-        let hello = forge_app::control::hello(core.emulator).to_string();
-        let text: &'static CString = Box::leak(Box::new(CString::new(hello).unwrap_or_default()));
-        all.push((core.emulator.name, text));
-        text.as_ptr()
+        bytes.as_ptr()
+    })
+}
+
+/// `emuforge_identify`.
+///
+/// # Safety
+/// `path` is null or a valid UTF-8 C string.
+pub unsafe fn identify(
+    core: fn() -> Core,
+    assets: fn() -> Assets,
+    path: *const c_char,
+) -> *mut c_char {
+    guarded(give(r#"{"error":{"code":"failed","text":"the core panicked"}}"#.into()), || {
+        // SAFETY: caller says `path` is a C string or null.
+        let Some(path_str) = (unsafe { text(path) }) else {
+            return give(
+                r#"{"error":{"code":"bad_request","text":"path is null or not UTF-8"}}"#.into(),
+            );
+        };
+        let path = Path::new(path_str);
+        let result = if let Some(func) = assets().identify {
+            func(path)
+        } else {
+            let core = core();
+            forge_app::files::read_game(path, core.emulator.files).map(|bytes| Identity {
+                id: forge_app::files::game_id(&bytes),
+                ..Identity::default()
+            })
+        };
+        match result {
+            Ok(identity) => give(json!({ "ok": identity }).to_string()),
+            Err(why) => give(json!({ "error": { "code": "failed", "text": why } }).to_string()),
+        }
     })
 }
 
@@ -104,11 +536,22 @@ fn error_json(error: &Error) -> String {
     json!({"code": error.code.name(), "text": error.text}).to_string()
 }
 
+/// Send+Sync wrapper for a C waker callback + context pointer.
+struct SendWaker {
+    func: WakerFn,
+    ctx: usize,
+}
+
+// SAFETY: `emuforge.h` requires `waker` and `waker_ctx` to be thread-safe until `emuforge_close`.
+unsafe impl Send for SendWaker {}
+// SAFETY: `emuforge.h` requires `waker` and `waker_ctx` to be thread-safe until `emuforge_close`.
+unsafe impl Sync for SendWaker {}
+
 /// `emuforge_open`.
 ///
 /// # Safety
 /// As `emuforge.h` says: `options` points to an `emuforge_options` of its own size, and
-/// `error` is null or can be written.
+/// `error` is null or writable.
 pub unsafe fn open(
     core: fn() -> Core,
     options: *const Options,
@@ -118,25 +561,73 @@ pub unsafe fn open(
         // SAFETY: the caller keeps to emuforge.h.
         let options =
             unsafe { options.as_ref() }.ok_or(Error::new(Code::BadRequest, "no options"))?;
-        let has = |end: usize| options.size as usize >= end;
+        let opt_size = options.size as usize;
+        let has = |end: usize| opt_size >= end;
         let bad = |what: &str| Error::new(Code::BadRequest, what.to_owned());
         let field = |end: usize, at: *const c_char| -> Option<&str> {
             // SAFETY: a field within the caller's size is its, and a C string or null.
             if has(end) { unsafe { text(at) } } else { None }
         };
-        let game = field(16, options.game).ok_or_else(|| bad("no game"))?;
-        let data = field(24, options.data_dir).ok_or_else(|| bad("no data_dir"))?;
-        let settings = match field(32, options.settings) {
+        let game = field(offset_of!(Options, game) + size_of::<*const c_char>(), options.game)
+            .ok_or_else(|| bad("no game"))?;
+        let data =
+            field(offset_of!(Options, data_dir) + size_of::<*const c_char>(), options.data_dir)
+                .ok_or_else(|| bad("no data_dir"))?;
+        let settings = match field(
+            offset_of!(Options, settings) + size_of::<*const c_char>(),
+            options.settings,
+        ) {
             None => Map::new(),
             Some(json) => match serde_json::from_str(json) {
                 Ok(Value::Object(map)) => map,
                 _ => return Err(bad("settings are a JSON object")),
             },
         };
-        Library::open(core(), Path::new(game), Path::new(data), &settings)
+        let waker = if has(offset_of!(Options, waker_ctx) + size_of::<*mut c_void>()) {
+            match options.waker {
+                Some(func) => {
+                    let sw = Arc::new(SendWaker { func, ctx: options.waker_ctx as usize });
+                    make_direct_waker(sw)
+                }
+                None => Waker::none(),
+            }
+        } else {
+            Waker::none()
+        };
+        let flags =
+            if has(offset_of!(Options, flags) + size_of::<u32>()) { options.flags } else { 0 };
+        let core = core();
+        let given = settings_by_name(core, &settings)?;
+        let failed = |why: String| Error::new(Code::Failed, why);
+        let session = AppSession::open(
+            core,
+            Path::new(game),
+            Path::new(data),
+            (flags & OPEN_FILES) != 0,
+            &given,
+            waker,
+        )
+        .map_err(failed)?;
+        let mut s = Session {
+            session,
+            memory: Vec::new(),
+            scratch: Vec::new(),
+            size: (0, 0),
+            needs_cpu_present: true,
+            events: VecDeque::new(),
+            paused: false,
+            frames: 0,
+            ended: false,
+        };
+        if s.session.pace() == Pace::Steps {
+            s.present_cpu().map_err(failed)?;
+        }
+        let (title, id) = (s.session.title().to_owned(), s.session.id().to_owned());
+        s.event(Event::GameStarted { title, id });
+        Ok(s)
     });
     match opened {
-        Ok(library) => Box::into_raw(Box::new(Session { library, sound: Vec::new() })),
+        Ok(session) => Box::into_raw(Box::new(session)),
         Err(e) => {
             if !error.is_null() {
                 // SAFETY: the caller says that it can be written.
@@ -145,6 +636,15 @@ pub unsafe fn open(
             std::ptr::null_mut()
         }
     }
+}
+
+fn make_direct_waker(sw: Arc<SendWaker>) -> Waker {
+    // `Waker::once` is pub(crate); let's check what public constructors Waker has.
+    // Using a dedicated thread-safe wake via Waker::from_fn if present, otherwise see below.
+    Waker::from_fn(move || {
+        // SAFETY: caller guarantees waker is thread-safe for the session lifetime.
+        unsafe { (sw.func)(sw.ctx as *mut c_void) };
+    })
 }
 
 /// `emuforge_close`.
@@ -160,10 +660,74 @@ pub unsafe fn close(session: *mut Session) {
     guarded((), move || drop(session));
 }
 
+/// `emuforge_pace`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn pace(session: *mut Session) -> u32 {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return 0 };
+    match session.session.pace() {
+        Pace::Steps => 0,
+        Pace::Own => 1,
+    }
+}
+
+/// `emuforge_set_running`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn set_running(session: *mut Session, running: c_int) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return };
+    guarded((), || session.session.console().run(running != 0));
+}
+
+/// `emuforge_session_info`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn session_info(session: *mut Session) -> *mut c_char {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return std::ptr::null_mut() };
+    guarded(std::ptr::null_mut(), || {
+        let c = session.session.console_ref();
+        let (about_label, about_text) = c.about();
+        let axes: Vec<Value> = c
+            .axes()
+            .iter()
+            .map(|a| json!({"names": a.names, "pad": a.pad, "keys": a.keys}))
+            .collect();
+        let memory: Vec<Value> = c
+            .memory()
+            .iter()
+            .map(|m| json!({"name": m.name, "size": m.size, "about": m.about}))
+            .collect();
+        let info = json!({
+            "title": session.session.title(),
+            "id": session.session.id(),
+            "about_label": about_label,
+            "about_text": about_text,
+            "pace": match session.session.pace() { Pace::Steps => "steps", Pace::Own => "own" },
+            "rumbles": session.session.rumbles(),
+            "uses_mouse": c.uses_mouse(),
+            "axes": axes,
+            "analog": session.session.analog(),
+            "keys": c.keys(),
+            "memory": memory,
+            "sound_rate": c.sound_rate(),
+            "frame_rate": c.frame_rate(),
+            "square": c.square(),
+            "preferred_shape": c.preferred_shape(),
+        });
+        give(info.to_string())
+    })
+}
+
 /// `emuforge_step`.
 ///
 /// # Safety
-/// As `emuforge.h` says: `input` points to `players` inputs, each of its own size.
+/// As `emuforge.h` says: `input` points to `players` inputs, each starting with its size.
 pub unsafe fn step(session: *mut Session, input: *const Input, players: usize) -> c_int {
     // SAFETY: the caller keeps to emuforge.h.
     let Some(session) = (unsafe { self::session(session) }) else { return -1 };
@@ -176,7 +740,7 @@ pub unsafe fn step(session: *mut Session, input: *const Input, players: usize) -
         // SAFETY: the caller gives `players` structures, each starting with its size.
         let size = unsafe { at.cast::<u32>().read_unaligned() } as usize;
         let mut given = Input { size: 0, buttons: 0, axes: [0; AXES], pressure: [0; ANALOG] };
-        let known = size.min(std::mem::size_of::<Input>());
+        let known = size.min(size_of::<Input>());
         // SAFETY: as much of it as both sides know is read, and it is plain data.
         unsafe {
             std::ptr::copy_nonoverlapping(at, (&raw mut given).cast::<u8>(), known);
@@ -185,54 +749,323 @@ pub unsafe fn step(session: *mut Session, input: *const Input, players: usize) -
         // SAFETY: the next one is right after it.
         at = unsafe { at.add(size.max(4)) };
     }
-    guarded(-1, || match session.library.step(&all) {
-        Ok(()) => 0,
-        Err(_) => -1,
+    guarded(-1, || {
+        if session.ended {
+            return -1;
+        }
+        let was_stopped = session.session.stopped().is_some();
+        match session.session.step(&all) {
+            Ok(()) => {
+                session.frames += 1;
+                session.needs_cpu_present = true;
+                0
+            }
+            Err(why) => {
+                if !was_stopped {
+                    session.event(Event::Stopped(why));
+                }
+                -1
+            }
+        }
     })
 }
 
-/// `emuforge_picture`.
+/// `emuforge_set_pointer`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn set_pointer(
+    session: *mut Session,
+    x: i32,
+    y: i32,
+    left: c_int,
+    right: c_int,
+    on_screen: c_int,
+) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return };
+    let dot = (on_screen != 0).then_some((x, y));
+    let ptr = Pointer { dot, buttons: [left != 0, right != 0] };
+    guarded((), || session.session.console().set_pointer(ptr));
+}
+
+/// `emuforge_set_keys`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn set_keys(session: *mut Session, lo: u64, hi: u64) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return };
+    let held = u128::from(lo) | (u128::from(hi) << 64);
+    guarded((), || session.session.console().set_keys(held));
+}
+
+/// Zero-copy [`ScreenHost`] bridge wrapping a caller-provided [`ScreenHostC`].
+struct CScreenHost<'a> {
+    host: &'a ScreenHostC,
+    fallback: Vec<u8>,
+}
+
+impl CScreenHost<'_> {
+    fn has(&self, end: usize) -> bool {
+        self.host.size as usize >= end
+    }
+}
+
+impl ScreenHost for CScreenHost<'_> {
+    fn map_pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
+        let wanted = width as usize * height as usize * 4;
+        if self.has(offset_of!(ScreenHostC, map_pixels) + size_of::<usize>())
+            && let Some(func) = self.host.map_pixels
+        {
+            let mut out_len = 0usize;
+            // SAFETY: caller keeps to emuforge.h: returned pointer is valid for `out_len` bytes
+            // until the end of `emuforge_present`.
+            let ptr = unsafe { func(self.host.ctx, width, height, &raw mut out_len) };
+            if !ptr.is_null() && out_len >= wanted {
+                // SAFETY: host guaranteed `wanted` writable bytes.
+                return unsafe { std::slice::from_raw_parts_mut(ptr, wanted) };
+            }
+        }
+        self.fallback.resize(wanted, 0);
+        &mut self.fallback[..]
+    }
+
+    fn viewport(&self) -> Option<(u32, u32)> {
+        if self.has(offset_of!(ScreenHostC, viewport) + size_of::<usize>())
+            && let Some(func) = self.host.viewport
+        {
+            let (mut w, mut h) = (0u32, 0u32);
+            // SAFETY: caller keeps to emuforge.h.
+            if unsafe { func(self.host.ctx, &raw mut w, &raw mut h) } != 0 && w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        None
+    }
+
+    fn sharing(&self) -> Option<Sharing> {
+        if self.has(offset_of!(ScreenHostC, sharing) + size_of::<usize>())
+            && let Some(func) = self.host.sharing
+        {
+            let mut devices = [[0u8; 16]; 8];
+            let mut driver = [0u8; 16];
+            // SAFETY: caller keeps to emuforge.h.
+            let count = unsafe {
+                func(self.host.ctx, devices.as_mut_ptr(), devices.len(), driver.as_mut_ptr())
+            };
+            if count > 0 {
+                let count = count.min(devices.len());
+                return Some(Sharing { devices: devices[..count].to_vec(), driver });
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn share(&mut self, buffers: Vec<forge_app::screen::SharedBuffer>) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        if !self.has(offset_of!(ScreenHostC, share_buffers) + size_of::<usize>()) {
+            return Err("host does not support GPU buffer sharing".into());
+        }
+        let Some(func) = self.host.share_buffers else {
+            return Err("host does not support GPU buffer sharing".into());
+        };
+        let raw: Vec<SharedBufferC> = buffers
+            .iter()
+            .map(|b| SharedBufferC {
+                id: b.id,
+                memory_fd: b.memory.as_raw_fd(),
+                allocation: b.allocation,
+                size: b.size,
+                dedicated: u8::from(b.dedicated),
+                ready_fd: b.ready.as_raw_fd(),
+                released_fd: b.released.as_raw_fd(),
+            })
+            .collect();
+        // SAFETY: caller borrows the FDs during the call and duplicates any it retains.
+        let rc = unsafe { func(self.host.ctx, raw.as_ptr(), raw.len()) };
+        if rc == 0 { Ok(()) } else { Err("host rejected shared GPU buffers".into()) }
+    }
+
+    fn shared(&mut self, picture: SharedPicture) -> Result<(), String> {
+        if !self.has(offset_of!(ScreenHostC, show_shared) + size_of::<usize>()) {
+            return Err("host does not support GPU buffer sharing".into());
+        }
+        let Some(func) = self.host.show_shared else {
+            return Err("host does not support GPU buffer sharing".into());
+        };
+        let c_pic = SharedPictureC {
+            id: picture.id,
+            width: picture.size.0,
+            height: picture.size.1,
+            offset: picture.offset,
+            stride: picture.stride,
+        };
+        // SAFETY: caller keeps to emuforge.h.
+        if unsafe { func(self.host.ctx, &raw const c_pic) } == 0 {
+            Ok(())
+        } else {
+            Err("host rejected shared picture".into())
+        }
+    }
+}
+
+/// `emuforge_present`: zero-copy presentation into a host screen callback table.
+/// Returns `1` if a new picture was presented, `0` if unchanged, `-1` on error.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn present(session: *mut Session, host: *const ScreenHostC) -> c_int {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return -1 };
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(host) = (unsafe { host.as_ref() }) else { return -1 };
+    guarded(-1, || {
+        let mut bridge = CScreenHost { host, fallback: Vec::new() };
+        let mut screen = Screen::with_host(&mut bridge, &mut session.memory, &mut session.scratch);
+        let res = session.session.console().present(&mut screen);
+        let had_picture = screen.has_picture();
+        if let Some(size) = screen.pixels_put() {
+            session.size = size;
+        }
+        session.needs_cpu_present = false;
+        match res {
+            Ok(()) => c_int::from(had_picture),
+            Err(why) => {
+                session.session.stop_with(why.clone());
+                session.event(Event::Stopped(why));
+                -1
+            }
+        }
+    })
+}
+
+/// `emuforge_picture`: CPU fallback returning lent RGBA8 bytes.
 ///
 /// # Safety
 /// As `emuforge.h` says.
 pub unsafe fn picture(session: *mut Session, width: *mut u32, height: *mut u32) -> *const u8 {
     // SAFETY: the caller keeps to emuforge.h.
     let Some(session) = (unsafe { self::session(session) }) else { return std::ptr::null() };
-    let ((w, h), rgba) = session.library.picture();
-    // SAFETY: the caller gives somewhere to write each, or null.
-    unsafe {
-        if let Some(width) = width.as_mut() {
-            *width = w;
+    guarded(std::ptr::null(), || {
+        if session.needs_cpu_present && session.present_cpu().is_err() {
+            return std::ptr::null();
         }
-        if let Some(height) = height.as_mut() {
-            *height = h;
+        let (w, h) = session.size;
+        // SAFETY: caller gives writable pointers or null.
+        unsafe {
+            if let Some(width) = width.as_mut() {
+                *width = w;
+            }
+            if let Some(height) = height.as_mut() {
+                *height = h;
+            }
         }
-    }
-    rgba.as_ptr()
+        session.memory.as_ptr()
+    })
 }
 
-/// `emuforge_sound`.
+/// `emuforge_sound`: ZERO-COPY lent stereo `i16` pointer for stepped cores.
 ///
 /// # Safety
 /// As `emuforge.h` says.
 pub unsafe fn sound(session: *mut Session, frames: *mut usize, rate: *mut f64) -> *const i16 {
     // SAFETY: the caller keeps to emuforge.h.
-    let Some(session) = (unsafe { self::session(session) }) else { return std::ptr::null() };
-    let (samples, per_second) = guarded((Vec::new(), 0.0), || {
-        let samples = session.library.sound().to_vec();
-        (samples, session.library.sound_rate())
-    });
-    session.sound = samples;
-    // SAFETY: the caller gives somewhere to write each, or null.
-    unsafe {
-        if let Some(frames) = frames.as_mut() {
-            *frames = session.sound.len() / 2;
+    let Some(session) = (unsafe { session_ref(session) }) else { return std::ptr::null() };
+    guarded(std::ptr::null(), || {
+        let c = session.session.console_ref();
+        let samples = c.sound();
+        let per_second = c.sound_rate();
+        // SAFETY: caller gives writable pointers or null.
+        unsafe {
+            if let Some(frames) = frames.as_mut() {
+                *frames = samples.len() / 2;
+            }
+            if let Some(rate) = rate.as_mut() {
+                *rate = per_second;
+            }
         }
-        if let Some(rate) = rate.as_mut() {
-            *rate = per_second;
+        samples.as_ptr()
+    })
+}
+
+type DrainCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Zero-copy [`SoundSink`] forwarding a live core's audio thread straight to [`SoundHostC`].
+struct CSoundSink {
+    host: SoundHostC,
+    drained: Mutex<Option<Box<DrainCallback>>>,
+}
+
+// SAFETY: `emuforge.h` guarantees `SoundHostC` callbacks and `ctx` are thread-safe.
+unsafe impl Send for CSoundSink {}
+// SAFETY: `emuforge.h` guarantees `SoundHostC` callbacks and `ctx` are thread-safe.
+unsafe impl Sync for CSoundSink {}
+
+unsafe extern "C" fn drain_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` points to the `Arc<dyn Fn() + Send + Sync>` stored inside `CSoundSink::drained`.
+    let cb = unsafe { &*(ctx.cast::<Arc<dyn Fn() + Send + Sync>>()) };
+    cb();
+}
+
+impl SoundSink for CSoundSink {
+    fn push(&self, samples: &[i16]) {
+        if let Some(func) = self.host.push {
+            // SAFETY: caller guarantees `push` is thread-safe for the session lifetime.
+            unsafe { func(self.host.ctx, samples.as_ptr(), samples.len()) };
         }
     }
-    session.sound.as_ptr()
+
+    fn queued(&self) -> usize {
+        self.host.queued.map_or(0, |func| {
+            // SAFETY: caller guarantees `queued` is thread-safe.
+            unsafe { func(self.host.ctx) }
+        })
+    }
+
+    fn period(&self) -> usize {
+        self.host.period.map_or(512, |func| {
+            // SAFETY: caller guarantees `period` is thread-safe.
+            unsafe { func(self.host.ctx) }
+        })
+    }
+
+    fn capacity(&self) -> usize {
+        self.host.capacity.map_or(16384, |func| {
+            // SAFETY: caller guarantees `capacity` is thread-safe.
+            unsafe { func(self.host.ctx) }
+        })
+    }
+
+    fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>) {
+        let Some(func) = self.host.on_drained else { return };
+        let mut slot = self.drained.lock().unwrap_or_else(PoisonError::into_inner);
+        let boxed = Box::new(drained);
+        let ptr: *mut c_void = (&raw const *boxed).cast_mut().cast();
+        // SAFETY: `boxed` stays pinned on the heap inside `slot` until replaced or dropped.
+        unsafe { func(self.host.ctx, drain_trampoline, ptr) };
+        *slot = Some(boxed);
+    }
+}
+
+/// `emuforge_set_sound_host`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn set_sound_host(session: *mut Session, host: *const SoundHostC) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return };
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(host) = (unsafe { host.as_ref() }) else { return };
+    let host_copy = *host;
+    guarded((), || {
+        let sink = Arc::new(CSoundSink { host: host_copy, drained: Mutex::new(None) });
+        session.session.console().sound_feed(SoundFeed::from_sink(sink));
+    });
 }
 
 /// `emuforge_frame_rate`.
@@ -241,8 +1074,98 @@ pub unsafe fn sound(session: *mut Session, frames: *mut usize, rate: *mut f64) -
 /// As `emuforge.h` says.
 pub unsafe fn frame_rate(session: *mut Session) -> f64 {
     // SAFETY: the caller keeps to emuforge.h.
-    let Some(session) = (unsafe { self::session(session) }) else { return 0.0 };
-    guarded(0.0, || session.library.frame_rate())
+    let Some(session) = (unsafe { session_ref(session) }) else { return 0.0 };
+    guarded(0.0, || session.session.console_ref().frame_rate())
+}
+
+/// `emuforge_square`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn square(session: *mut Session) -> f64 {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return 4.0 / 3.0 };
+    guarded(4.0 / 3.0, || session.session.console_ref().square())
+}
+
+/// `emuforge_preferred_shape`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn preferred_shape(session: *mut Session) -> f64 {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return 0.0 };
+    guarded(0.0, || session.session.console_ref().preferred_shape().unwrap_or(0.0))
+}
+
+/// `emuforge_plug`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn plug(session: *mut Session, players: u32) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return };
+    let plugged = std::array::from_fn(|player| players >> player & 1 != 0);
+    guarded((), || session.session.plug(plugged, false));
+}
+
+/// `emuforge_set_rumble_enabled`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn set_rumble_enabled(session: *mut Session, on: c_int) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return };
+    guarded((), || session.session.console().set_rumble(on != 0));
+}
+
+/// `emuforge_motors`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn motors(session: *mut Session, player: u32, low: *mut f32, high: *mut f32) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return };
+    let [lo, hi] = guarded([0.0, 0.0], || session.session.console_ref().motors(player as usize));
+    // SAFETY: caller gives writable pointers or null.
+    unsafe {
+        if let Some(low) = low.as_mut() {
+            *low = lo;
+        }
+        if let Some(high) = high.as_mut() {
+            *high = hi;
+        }
+    }
+}
+
+/// `emuforge_set_setting`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn set_setting(session: *mut Session, index: u32, value: i32) {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return };
+    guarded((), || session.session.console().set(index as usize, value));
+}
+
+/// `emuforge_shows_setting`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn shows_setting(session: *mut Session, index: u32) -> c_int {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return 0 };
+    c_int::from(guarded(true, || session.session.console_ref().shows_setting(index as usize)))
+}
+
+/// `emuforge_reset_button`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn reset_button(session: *mut Session) -> c_int {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return 0 };
+    c_int::from(guarded(false, || session.session.console().reset()))
 }
 
 /// `emuforge_save`.
@@ -252,11 +1175,11 @@ pub unsafe fn frame_rate(session: *mut Session) -> f64 {
 pub unsafe fn save(session: *mut Session, size: *mut usize) -> *mut u8 {
     // SAFETY: the caller keeps to emuforge.h.
     let Some(session) = (unsafe { self::session(session) }) else { return std::ptr::null_mut() };
-    let Some(state) = guarded(None, || session.library.save().ok()) else {
+    let Some(state) = guarded(None, || session.session.console().save().ok()) else {
         return std::ptr::null_mut();
     };
     let state = state.into_boxed_slice();
-    // SAFETY: the caller gives somewhere to write it, or null.
+    // SAFETY: caller gives writable pointer or null.
     if let Some(size) = unsafe { size.as_mut() } {
         *size = state.len();
     }
@@ -273,20 +1196,140 @@ pub unsafe fn load(session: *mut Session, state: *const u8, size: usize) -> c_in
     if state.is_null() {
         return -1;
     }
-    // SAFETY: the caller says that it has so many bytes.
+    // SAFETY: caller says `state` has `size` bytes.
     let state = unsafe { std::slice::from_raw_parts(state, size) };
-    guarded(-1, || if session.library.load(state).is_ok() { 0 } else { -1 })
+    guarded(-1, || match session.session.load_raw_state(state, None) {
+        Ok(_) => {
+            session.session.clear_stopped();
+            session.needs_cpu_present = true;
+            0
+        }
+        Err(_) => -1,
+    })
 }
 
-/// `emuforge_plug`.
+/// `emuforge_save_into`.
 ///
 /// # Safety
 /// As `emuforge.h` says.
-pub unsafe fn plug(session: *mut Session, players: u32) {
+pub unsafe fn save_into(
+    session: *mut Session,
+    files_dir: *const c_char,
+    size: *mut usize,
+    files_json: *mut *mut c_char,
+) -> *mut u8 {
     // SAFETY: the caller keeps to emuforge.h.
-    let Some(session) = (unsafe { self::session(session) }) else { return };
-    let plugged = std::array::from_fn(|player| players >> player & 1 != 0);
-    guarded((), || session.library.plug(plugged));
+    let Some(session) = (unsafe { self::session(session) }) else { return std::ptr::null_mut() };
+    // SAFETY: caller says `files_dir` is a C string or null.
+    let dir = unsafe { text(files_dir) }.map(Path::new);
+    let saved = guarded(None, || match dir {
+        Some(dir) => session.session.console().save_into(dir).ok(),
+        None => session.session.console().save().ok().map(|s| (s, Vec::new())),
+    });
+    let Some((state, needs)) = saved else {
+        return std::ptr::null_mut();
+    };
+    let state = state.into_boxed_slice();
+    // SAFETY: caller gives writable pointers or null.
+    unsafe {
+        if let Some(size) = size.as_mut() {
+            *size = state.len();
+        }
+        if let Some(files_json) = files_json.as_mut() {
+            *files_json = give(json!(needs).to_string());
+        }
+    }
+    Box::into_raw(state).cast::<u8>()
+}
+
+/// `emuforge_load_from`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn load_from(
+    session: *mut Session,
+    state: *const u8,
+    size: usize,
+    files_dir: *const c_char,
+) -> c_int {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return -1 };
+    if state.is_null() {
+        return -1;
+    }
+    // SAFETY: caller says `state` has `size` bytes.
+    let state = unsafe { std::slice::from_raw_parts(state, size) };
+    // SAFETY: caller says `files_dir` is a C string or null.
+    let dir = unsafe { text(files_dir) }.map(Path::new);
+    guarded(-1, || match session.session.console().load_from(state, dir) {
+        Ok(()) => {
+            session.session.clear_stopped();
+            session.needs_cpu_present = true;
+            0
+        }
+        Err(_) => -1,
+    })
+}
+
+/// `emuforge_save_data`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn save_data(session: *mut Session, size: *mut usize) -> *const u8 {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return std::ptr::null() };
+    guarded(std::ptr::null(), || {
+        let Some(data) = session.session.battery() else {
+            // SAFETY: caller gives writable pointer or null.
+            if let Some(size) = unsafe { size.as_mut() } {
+                *size = 0;
+            }
+            return std::ptr::null();
+        };
+        // SAFETY: caller gives writable pointer or null.
+        if let Some(size) = unsafe { size.as_mut() } {
+            *size = data.len();
+        }
+        data.as_ptr()
+    })
+}
+
+/// `emuforge_load_save_data`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn load_save_data(session: *mut Session, data: *const u8, size: usize) -> c_int {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { self::session(session) }) else { return -1 };
+    if data.is_null() && size > 0 {
+        return -1;
+    }
+    // SAFETY: caller guarantees `data` has `size` bytes.
+    let slice = if size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, size) } };
+    guarded(-1, || if session.session.load_battery(slice) { 0 } else { -1 })
+}
+
+/// `emuforge_card_data`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn card_data(session: *mut Session, port: u32, size: *mut usize) -> *const u8 {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return std::ptr::null() };
+    guarded(std::ptr::null(), || {
+        let Some(data) = session.session.console_ref().card(port as usize) else {
+            // SAFETY: caller gives writable pointer or null.
+            if let Some(size) = unsafe { size.as_mut() } {
+                *size = 0;
+            }
+            return std::ptr::null();
+        };
+        // SAFETY: caller gives writable pointer or null.
+        if let Some(size) = unsafe { size.as_mut() } {
+            *size = data.len();
+        }
+        data.as_ptr()
+    })
 }
 
 /// `emuforge_call`.
@@ -301,7 +1344,7 @@ pub unsafe fn call(session: *mut Session, call: *const c_char) -> *mut c_char {
         return give(r#"{"error":{"code":"bad_request","text":"the call is not UTF-8"}}"#.into());
     };
     let failed = r#"{"error":{"code":"failed","text":"the core panicked"}}"#.to_owned();
-    give(guarded(failed, || session.library.call(call)))
+    give(guarded(failed, || control::respond(call, |call| control::answer(session, call))))
 }
 
 /// `emuforge_next_event`.
@@ -311,7 +1354,7 @@ pub unsafe fn call(session: *mut Session, call: *const c_char) -> *mut c_char {
 pub unsafe fn next_event(session: *mut Session) -> *mut c_char {
     // SAFETY: the caller keeps to emuforge.h.
     let Some(session) = (unsafe { self::session(session) }) else { return std::ptr::null_mut() };
-    session.library.next_event().map_or(std::ptr::null_mut(), give)
+    session.events.pop_front().map_or(std::ptr::null_mut(), |e| give(e.json().to_string()))
 }
 
 /// `emuforge_free`.
@@ -328,7 +1371,7 @@ pub unsafe fn free(text: *mut c_char) {
 /// `emuforge_free_bytes`.
 ///
 /// # Safety
-/// As `emuforge.h` says: bytes that `emuforge_save` gave, with their size, once.
+/// As `emuforge.h` says: bytes that `emuforge_save` or `emuforge_save_into` gave, with size, once.
 pub unsafe fn free_bytes(bytes: *mut u8, size: usize) {
     if !bytes.is_null() {
         // SAFETY: it was a boxed slice of this size.

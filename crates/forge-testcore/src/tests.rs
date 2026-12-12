@@ -97,13 +97,8 @@ fn the_c_api_opens_steps_saves_loads_and_answers_calls() {
     let game = CString::new(game.to_str().unwrap()).unwrap();
     let data = CString::new(folder.join("data").to_str().unwrap()).unwrap();
     let settings = CString::new(r#"{"colour": "Red"}"#).unwrap();
-    let options = forge_c::ffi::Options {
-        size: size_of::<forge_c::ffi::Options>() as u32,
-        game: game.as_ptr(),
-        data_dir: data.as_ptr(),
-        settings: settings.as_ptr(),
-    };
-    assert_eq!(emuforge_interface(), 1);
+    let options = forge_c::ffi::Options::new(game.as_ptr(), data.as_ptr(), settings.as_ptr());
+    assert_eq!(emuforge_interface(), forge_c::ffi::INTERFACE);
     // SAFETY: it lends a C string until the library is unloaded.
     let hello = unsafe { CStr::from_ptr(emuforge_hello()) }.to_str().unwrap();
     assert!(hello.contains("\"forge-testcore\""));
@@ -191,4 +186,18 @@ fn library_open_bytes_runs_without_files_and_tracks_save_data() {
     let reset = lib.call(r#"{"call":"reset","hard":true}"#);
     assert!(reset.contains("\"power\""), "{reset}");
     assert_eq!(lib.save_data(), Some(&loaded[..]));
+}
+
+/// Dynamic host (`forge_c::host::Found`) runs the core through zero-copy `emuforge_present` and
+/// passes the full `forge_app::library::check` conformance suite.
+#[test]
+fn host_runs_core_dynamically_with_zero_copy_present() {
+    let (folder, game) = folder("host");
+    let found = forge_c::host::Found::from_table(forge_c::table!()).unwrap();
+    assert_eq!(found.name, "forge-testcore");
+    let id = found.identify(&game).unwrap();
+    assert_eq!(id.id.len(), 40);
+    let core = found.core().unwrap();
+    let checked = check(core, &game, &folder.join("data")).unwrap();
+    assert!(checked.len() >= 8, "{checked:?}");
 }

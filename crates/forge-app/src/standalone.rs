@@ -124,7 +124,8 @@ use settings::Settings;
 use settings::{FULLSCREEN, INTEGER, QUIT, RESET, SHAPE, SHOW_FPS, VOLUME, VSYNC};
 
 #[cfg(not(target_family = "wasm"))]
-pub use crate::audio::SoundFeed;
+pub use crate::audio::{SoundFeed, SoundSink};
+pub use crate::screen::ScreenHost;
 #[cfg(target_os = "android")]
 pub use android::{
     Activity, AndroidApp, Ended, Opened, documents, main as android_main,
@@ -163,6 +164,37 @@ pub const AXES: usize = 4;
 
 /// The most buttons that can say how far they are pressed ([`Console::analog`]).
 pub const ANALOG: usize = 16;
+
+/// Per-port physical gamepad assignment, analog tuning, and rumble configuration passed from
+/// a front end into [`crate::shell::Game`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortTuning {
+    /// Whether this controller port is enabled/connected.
+    pub connected: bool,
+    /// Optional physical gamepad name to prefer on this port (`None` = auto-assign).
+    pub device_name: Option<String>,
+    /// Circular stick deadzone (`0.0..=0.5`, default `0.15`).
+    pub deadzone: f32,
+    /// Outer stick range scaling (`0.5..=1.5`, default `1.0`).
+    pub range: f32,
+    /// Whether rumble is enabled for this port.
+    pub rumble: bool,
+    /// Rumble motor gain multiplier (`0.0..=1.0`, default `1.0`).
+    pub rumble_strength: f32,
+}
+
+impl Default for PortTuning {
+    fn default() -> Self {
+        Self {
+            connected: true,
+            device_name: None,
+            deadzone: DEAD_ZONE,
+            range: 1.0,
+            rumble: true,
+            rumble_strength: 1.0,
+        }
+    }
+}
 
 /// What one player holds in a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -241,6 +273,12 @@ impl Waker {
     /// Wakes the app.
     pub fn wake(&self) {
         (self.0)();
+    }
+
+    /// Creates a [`Waker`] backed by any thread-safe callback.
+    #[must_use]
+    pub fn from_fn(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
     }
 
     /// One that wakes nobody: for a console without the app.
@@ -351,6 +389,12 @@ pub trait Console {
     /// The data of the game that its id is made from: all of it, without what a dumper added. For
     /// a disc, it is enough of it to tell discs apart, and the same from each kind of image.
     fn data(&self) -> Vec<u8>;
+
+    /// Canonical game id when the console already computed it (for example, a dynamically loaded
+    /// `forge-c` core). When `None`, `forge-app` computes SHA-1 over [`Console::data`].
+    fn game_id(&self) -> Option<String> {
+        None
+    }
 
     /// What the menu says about the game: a name of at most six letters, and what it is.
     fn about(&self) -> (&'static str, String);
@@ -770,6 +814,8 @@ pub(crate) struct App {
     gamepads: Gamepads,
     /// Which gamepad each player has.
     players: [Option<PadId>; PLAYERS],
+    /// Optional per-port tuning from a front end (`shell::Game::ports`).
+    ports: Option<[PortTuning; PLAYERS]>,
     rumble: Rumble,
     /// Whether the console woke the app.
     woken: bool,
@@ -815,15 +861,34 @@ pub(crate) struct App {
 
 #[cfg(not(target_family = "wasm"))]
 impl App {
+    /// Applies per-port gamepad tuning from a front end.
+    pub(crate) fn set_ports(&mut self, ports: [PortTuning; PLAYERS]) {
+        self.ports = Some(ports);
+    }
+
     /// What each player holds.
     fn input(&self) -> [Input; PLAYERS] {
         let controls = &self.session.controls;
         let mut input = [Input::default(); PLAYERS];
-        input[0] = controls.keyboard(&self.keys);
-        for (input, id) in input.iter_mut().zip(self.players) {
+        let p0_connected = self.ports.as_ref().is_none_or(|p| p[0].connected);
+        if p0_connected {
+            input[0] = controls.keyboard(&self.keys);
+        }
+        for (slot, (input, id)) in input.iter_mut().zip(self.players).enumerate() {
+            if let Some(ports) = &self.ports
+                && !ports[slot].connected
+            {
+                continue;
+            }
             if !self.hotkey_block
-                && let Some(pad) =
-                    id.and_then(|id| self.gamepads.with(id, |pad| controls.gamepad(pad)))
+                && let Some(pad) = id.and_then(|id| {
+                    self.gamepads.with(id, |pad| match &self.ports {
+                        Some(ports) => {
+                            controls.gamepad_tuned(pad, ports[slot].deadzone, ports[slot].range)
+                        }
+                        None => controls.gamepad(pad),
+                    })
+                })
             {
                 *input = input.with(pad);
             }
@@ -973,7 +1038,16 @@ impl App {
             return;
         }
         for (player, id) in self.players.into_iter().enumerate() {
-            let motors = self.session.console.motors(player);
+            let mut motors = self.session.console.motors(player);
+            if let Some(ports) = &self.ports {
+                let cfg = &ports[player];
+                if !cfg.connected || !cfg.rumble {
+                    motors = [0.0, 0.0];
+                } else {
+                    let gain = cfg.rumble_strength.clamp(0.0, 1.0);
+                    motors = [motors[0] * gain, motors[1] * gain];
+                }
+            }
             self.rumble.set(self.gamepads.gilrs(), player, id, motors);
         }
     }
@@ -1154,18 +1228,38 @@ impl App {
                 _ => {}
             }
         }
-        let (nav, players) = (self.nav, &mut self.players);
+        let (nav, players, ports) = (self.nav, &mut self.players, &self.ports);
         let mut hotkey_actions = Vec::new();
         let mut hotkey_ff = false;
         let mut hotkey_block = false;
+        let mut connected_ids = Vec::new();
         self.gamepads.each(|id, pad| {
             held |= basics::gamepad_nav(pad, nav);
-            if !players.contains(&Some(id))
-                && let Some(free) = players.iter_mut().find(|p| p.is_none())
-            {
-                *free = Some(id);
-            }
+            connected_ids.push(id);
         });
+        for id in connected_ids {
+            if players.contains(&Some(id)) {
+                continue;
+            }
+            let name = self.gamepads.name(id);
+            let preferred = ports.as_ref().and_then(|ports| {
+                ports.iter().enumerate().find_map(|(i, p)| {
+                    (p.connected
+                        && players[i].is_none()
+                        && p.device_name.is_some()
+                        && p.device_name == name)
+                        .then_some(i)
+                })
+            });
+            if let Some(slot) = preferred {
+                players[slot] = Some(id);
+            } else if let Some(slot) = (0..PLAYERS).find(|&i| {
+                players[i].is_none()
+                    && ports.as_ref().is_none_or(|p| p[i].connected && p[i].device_name.is_none())
+            }) {
+                players[slot] = Some(id);
+            }
+        }
         if listens.is_none() && self.menu_by != MenuBy::None {
             let mut pad_refs: Vec<&dyn PadRead> = Vec::new();
             if let Some(gilrs) = &self.gamepads.gilrs {
@@ -1694,6 +1788,15 @@ impl Control for App {
         self.controls_changed();
     }
 
+    fn reload_controls(&mut self) {
+        self.session.reload_controls();
+        self.controls_changed();
+    }
+
+    fn say(&mut self, text: &str) {
+        App::say(self, text);
+    }
+
     fn picture(&self) -> ((u32, u32), Vec<u8>) {
         self.shown_picture()
     }
@@ -2033,6 +2136,7 @@ pub(crate) fn open(
         modifiers: ModifiersState::empty(),
         gamepads,
         players: [None; PLAYERS],
+        ports: None,
         rumble: Rumble::default(),
         woken: false,
         pending,

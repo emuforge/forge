@@ -31,7 +31,7 @@ use forge_menu::stick_nav;
 use gilrs::{Axis, Button as PadButton};
 
 use crate::control::Control;
-use crate::standalone::{App, Core, Waker};
+use crate::standalone::{App, Core, PLAYERS, PortTuning, Waker};
 
 /// How long a button is held before it repeats, and how often it does then.
 const DELAY: Duration = Duration::from_millis(400);
@@ -204,6 +204,23 @@ pub struct Game {
     pub core: Core,
     /// The arguments of the run, as the command line has them: the game first.
     pub args: Vec<std::ffi::OsString>,
+    /// Optional 4-port gamepad assignment, deadzone, and rumble configuration.
+    pub ports: Option<[PortTuning; PLAYERS]>,
+}
+
+impl Game {
+    /// Creates a launch request with default gamepad port settings.
+    #[must_use]
+    pub fn new(core: Core, args: Vec<std::ffi::OsString>) -> Self {
+        Self { core, args, ports: None }
+    }
+
+    /// Attaches per-port controller configuration to this launch request.
+    #[must_use]
+    pub fn with_ports(mut self, ports: [PortTuning; PLAYERS]) -> Self {
+        self.ports = Some(ports);
+        self
+    }
 }
 
 /// How a game that a view chose ended.
@@ -271,6 +288,43 @@ pub trait GameMenu {
     fn scroll(&mut self, by: f64, game: &mut dyn Control) -> MenuFlow {
         let _ = (by, game);
         MenuFlow::Stay
+    }
+
+    /// Whether the menu currently wants live physical gamepad snapshots (for in-game controller setup).
+    fn wants_pads(&self) -> bool {
+        false
+    }
+
+    /// Live physical gamepad snapshots delivered when [`GameMenu::wants_pads`] is true.
+    fn pads(&mut self, pads: &[PadSnapshot]) {
+        let _ = pads;
+    }
+
+    /// Whether gamepad UI navigation should be locked out while testing or binding buttons in-game.
+    fn lock_gamepad_nav(&self) -> bool {
+        false
+    }
+
+    /// Whether the in-game menu is currently capturing a raw key or gamepad input to bind a control.
+    fn capturing_input(&self) -> bool {
+        false
+    }
+
+    /// Raw keyboard key name delivered while [`GameMenu::capturing_input`] is true.
+    fn captured_key(&mut self, key_name: &str, game: &mut dyn Control) -> MenuFlow {
+        let _ = (key_name, game);
+        MenuFlow::Stay
+    }
+
+    /// Raw standard-pad input name delivered while [`GameMenu::capturing_input`] is true.
+    fn captured_pad(&mut self, pad_name: &str, game: &mut dyn Control) -> MenuFlow {
+        let _ = (pad_name, game);
+        MenuFlow::Stay
+    }
+
+    /// Notifies the in-game menu when the player switches between mouse/keyboard and gamepad input.
+    fn input_source(&mut self, source: InputSource) {
+        let _ = source;
     }
 }
 
@@ -771,6 +825,9 @@ mod desktop {
             let menu_by = if self.view.game_menu().is_some() { MenuBy::Host } else { MenuBy::Core };
             match open_for(game.core, game.args, waker, menu_by) {
                 Ok(mut app) => {
+                    if let Some(ports) = game.ports {
+                        app.set_ports(ports);
+                    }
                     app.take_window(video);
                     self.playing = Some(app);
                 }
@@ -787,7 +844,24 @@ mod desktop {
             let (Some(app), Some(menu)) = (&mut self.playing, self.view.game_menu()) else {
                 return;
             };
-            while self.pads.next_event().is_some() {}
+            let capturing = menu.capturing_input();
+            let wants_pads = menu.wants_pads();
+            let mut captured_pad: Option<&'static str> = None;
+            while let Some((_, event)) = self.pads.next_event() {
+                if capturing
+                    && captured_pad.is_none()
+                    && let PadEvent::Pressed(button) = event
+                {
+                    let is_analog_trigger = wants_pads
+                        && matches!(button, PadButton::LeftTrigger2 | PadButton::RightTrigger2);
+                    if !is_analog_trigger {
+                        let name = Controls::pad_source_name(Source::Button(button));
+                        if name != "none" {
+                            captured_pad = Some(name);
+                        }
+                    }
+                }
+            }
             let mut held = 0;
             let before = self.pad_held;
             self.pads.each(|_, pad| held |= pad_held(pad, before));
@@ -796,8 +870,44 @@ mod desktop {
             if !self.menu.follow(app, menu, held) {
                 return;
             }
+            if wants_pads {
+                let mut snaps = Vec::new();
+                if let Some(gilrs) = &self.pads.gilrs {
+                    for (_, pad) in gilrs.gamepads() {
+                        snaps.push(PadSnapshot {
+                            name: pad.name().to_owned(),
+                            buttons: super::pad_digital_buttons(&pad),
+                            sticks: [
+                                pad.value(Axis::LeftStickX),
+                                pad.value(Axis::LeftStickY),
+                                pad.value(Axis::RightStickX),
+                                pad.value(Axis::RightStickY),
+                            ],
+                            triggers: [
+                                super::trigger_pressure(&pad, PadButton::LeftTrigger2),
+                                super::trigger_pressure(&pad, PadButton::RightTrigger2),
+                            ],
+                        });
+                    }
+                }
+                menu.pads(&snaps);
+            }
             if was_open {
-                self.menu.pads(app, menu, held);
+                if capturing {
+                    let _ = self.menu.held.update(held, Instant::now());
+                    if let Some(name) = captured_pad {
+                        menu.input_source(InputSource::Gamepad);
+                        let flow = menu.captured_pad(name, app);
+                        self.menu.flow(app, flow);
+                    }
+                } else if menu.lock_gamepad_nav() {
+                    let _ = self.menu.held.update(held, Instant::now());
+                } else {
+                    if held != 0 {
+                        menu.input_source(InputSource::Gamepad);
+                    }
+                    self.menu.pads(app, menu, held);
+                }
             }
             self.menu.draw(app, menu);
         }
@@ -816,37 +926,53 @@ mod desktop {
                 WindowEvent::KeyboardInput { event: key, .. } => {
                     let PhysicalKey::Code(code) = key.physical_key else { return };
                     let down = key.state == ElementState::Pressed;
-                    match basics::action(code, self.modifiers) {
-                        // F1 and Escape close it, as they open it.
-                        Some(Action::Menu) if down && !key.repeat => {
-                            app.toggle_menu();
+                    if down {
+                        menu.input_source(InputSource::MouseKeyboard);
+                    }
+                    if down && !key.repeat && menu.capturing_input() {
+                        let name = if code == KeyCode::Escape {
+                            Some("Escape")
+                        } else {
+                            Controls::key_code_name(code)
+                        };
+                        if let Some(name) = name {
+                            menu.captured_key(name, app)
+                        } else {
                             MenuFlow::Stay
                         }
-                        Some(Action::Menu) => MenuFlow::Stay,
-                        // The app's own keys work while it is open, too.
-                        Some(_) => {
-                            app.on_window(WindowEvent::KeyboardInput {
-                                device_id: winit::event::DeviceId::dummy(),
-                                event: key,
-                                is_synthetic: false,
-                            });
-                            MenuFlow::Stay
-                        }
-                        // The app sees what is let go, so that nothing stays held in the game.
-                        None if !down => {
-                            app.on_window(WindowEvent::KeyboardInput {
-                                device_id: winit::event::DeviceId::dummy(),
-                                event: key,
-                                is_synthetic: false,
-                            });
-                            MenuFlow::Stay
-                        }
-                        None => match key_button(code) {
-                            Some(button) if !key.repeat || button.repeats() => {
-                                menu.press(button, app)
+                    } else {
+                        match basics::action(code, self.modifiers) {
+                            // F1 and Escape close it, as they open it.
+                            Some(Action::Menu) if down && !key.repeat => {
+                                app.toggle_menu();
+                                MenuFlow::Stay
                             }
-                            _ => MenuFlow::Stay,
-                        },
+                            Some(Action::Menu) => MenuFlow::Stay,
+                            // The app's own keys work while it is open, too.
+                            Some(_) => {
+                                app.on_window(WindowEvent::KeyboardInput {
+                                    device_id: winit::event::DeviceId::dummy(),
+                                    event: key,
+                                    is_synthetic: false,
+                                });
+                                MenuFlow::Stay
+                            }
+                            // The app sees what is let go, so that nothing stays held in the game.
+                            None if !down => {
+                                app.on_window(WindowEvent::KeyboardInput {
+                                    device_id: winit::event::DeviceId::dummy(),
+                                    event: key,
+                                    is_synthetic: false,
+                                });
+                                MenuFlow::Stay
+                            }
+                            None => match key_button(code) {
+                                Some(button) if !key.repeat || button.repeats() => {
+                                    menu.press(button, app)
+                                }
+                                _ => MenuFlow::Stay,
+                            },
+                        }
                     }
                 }
                 WindowEvent::ModifiersChanged(new) => {
@@ -864,6 +990,7 @@ mod desktop {
                     MenuFlow::Stay
                 }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
+                    menu.input_source(InputSource::MouseKeyboard);
                     match (self.pointer, button) {
                         (Some(at), MouseButton::Left) => {
                             let how = if self.clicks.pressed(Instant::now()) {

@@ -36,7 +36,12 @@ int main(int argc, char **argv) {
     fputs("any bytes are a game", file);
     fclose(file);
 
-    emuforge_options options = {sizeof options, game, data, "{\"speed\": 2}"};
+    emuforge_options options = {
+        .size = sizeof options,
+        .game = game,
+        .data_dir = data,
+        .settings = "{\"speed\": 2}",
+    };
     char *error = NULL;
     emuforge_session *session = emuforge_open(&options, &error);
     if (!session) {

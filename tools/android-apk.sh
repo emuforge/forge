@@ -73,8 +73,28 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/lib/arm64-v8a" "$work/classes" "$(dirname "$out")"
 llvm="$ndk"/toolchains/llvm/prebuilt/linux-x86_64/bin
 "$llvm/llvm-strip" --strip-unneeded -o "$work/lib/arm64-v8a/lib$lib_name.so" "$lib"
-# The C++ runtime, when a library needs it.
-if "$ndk"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -d "$lib" | grep -q 'libc++_shared.so'; then
+# Optional pre-built core shared libraries to bundle into the APK (used by emuforge frontend so
+# mobile packages ship every core in nativeLibraryDir without compiling all emulators from source).
+need_cpp=0
+if "$llvm/llvm-readelf" -d "$lib" | grep -q 'libc++_shared.so'; then
+    need_cpp=1
+fi
+if [ -n "${ANDROID_EXTRA_LIBS_DIR:-}" ] && [ -d "$ANDROID_EXTRA_LIBS_DIR" ]; then
+    for extra in "$ANDROID_EXTRA_LIBS_DIR"/*.so; do
+        [ -f "$extra" ] || continue
+        base=$(basename "$extra")
+        case "$base" in
+            lib*) dest="$base" ;;
+            *) dest="lib$base" ;;
+        esac
+        cp "$extra" "$work/lib/arm64-v8a/$dest"
+        if "$llvm/llvm-readelf" -d "$extra" | grep -q 'libc++_shared.so'; then
+            need_cpp=1
+        fi
+    done
+fi
+# The C++ runtime, when any bundled library needs it.
+if [ "$need_cpp" = 1 ]; then
     cp "$ndk"/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
         "$work/lib/arm64-v8a/"
 fi

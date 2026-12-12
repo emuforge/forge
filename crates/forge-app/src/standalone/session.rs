@@ -405,7 +405,7 @@ impl Session {
                 now.0[SHAPE] = settings::CONSOLE_SHAPE;
             }
         }
-        let id = files::game_id(&console.data());
+        let id = console.game_id().unwrap_or_else(|| files::game_id(&console.data()));
         if files && pre_id.as_deref() != Some(id.as_str()) {
             let game_text =
                 std::fs::read_to_string(data_dir.join("games").join(format!("{id}.txt")))
@@ -557,7 +557,7 @@ impl Session {
                 .with_companions(companions.clone());
         let mut console = game.turn_on(emulator, &start)?;
         let pace = console.pace();
-        let id = files::game_id(&console.data());
+        let id = console.game_id().unwrap_or_else(|| files::game_id(&console.data()));
         let analog = console.analog();
         #[cfg(not(target_family = "wasm"))]
         let controls =
@@ -665,6 +665,59 @@ impl Session {
     /// The console, for what the session does not do itself, such as its picture and sound.
     pub fn console(&mut self) -> &mut dyn Console {
         &mut *self.console
+    }
+
+    /// Immutable reference to the running console (for zero-copy reads such as sound, rumble,
+    /// and save RAM).
+    #[must_use]
+    pub fn console_ref(&self) -> &dyn Console {
+        &*self.console
+    }
+
+    /// Re-runs the console's hardware reset button (if it has one) without power-cycling.
+    pub fn reset_button(&mut self) -> bool {
+        self.press_reset()
+    }
+
+    /// Turns the console off and on again (power cycle), preserving saves and applying reset settings.
+    ///
+    /// # Errors
+    /// Why the console could not be restarted.
+    pub fn power_cycle(&mut self) -> Result<(), String> {
+        match self.turn_on_again() {
+            Ok(()) => Ok(()),
+            Err(NotOn::Still(why) | NotOn::Gone(why)) => Err(why),
+        }
+    }
+
+    /// Loads a raw savestate with optional sidecar files directory, preserving battery backups.
+    ///
+    /// # Errors
+    /// Why the savestate could not be loaded.
+    pub fn load_raw_state(&mut self, state: &[u8], files: Option<&Path>) -> Result<bool, String> {
+        self.go_on_from(state, files)
+    }
+
+    /// Marks the game as stopped with an error.
+    pub fn stop_with(&mut self, why: String) {
+        self.stop(why);
+    }
+
+    /// Clears the stopped error state after a successful state load or reset.
+    pub fn clear_stopped(&mut self) {
+        self.stopped = None;
+    }
+
+    /// The console's buttons that report analog pressure (indices into `Emulator::buttons`).
+    #[must_use]
+    pub fn analog(&self) -> &'static [usize] {
+        self.analog
+    }
+
+    /// Whether the console's controllers support rumble.
+    #[must_use]
+    pub fn rumbles(&self) -> bool {
+        self.rumbles
     }
 
     /// How the console keeps time.
@@ -823,6 +876,47 @@ impl Session {
                 .with_analog(self.analog);
             self.keep_controls();
         }
+    }
+
+    /// Re-reads `controls.txt` from the session's data folder and applies it live.
+    pub fn reload_controls(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let emulator = self.emulator;
+            let defaults = Controls::new(emulator.name, emulator.buttons, self.console.axes())
+                .with_analog(self.analog);
+            let path = self.data_dir.join("controls.txt");
+            self.controls = match std::fs::read_to_string(&path) {
+                Ok(text) => defaults.clone().read(&text).unwrap_or(defaults),
+                Err(_) => defaults,
+            };
+        }
+    }
+
+    /// Deletes a savestate slot (state, picture, and orphaned sidecar files).
+    ///
+    /// # Errors
+    /// The slot number is out of range or a file could not be removed.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn delete_slot(&mut self, slot: usize) -> Result<(), String> {
+        if slot >= SLOTS {
+            return Err(format!("there is no slot {slot}"));
+        }
+        self.slots.delete(slot).map_err(|e| e.to_string())
+    }
+
+    /// Replaces the running console's battery-backed save RAM with `data` and persists it.
+    ///
+    /// # Errors
+    /// The console rejected the save data (for example, wrong size or no battery RAM).
+    pub fn import_save_data(&mut self, data: &[u8]) -> Result<(), String> {
+        if !self.load_battery(data) {
+            return Err(
+                "this console did not accept the save data (check size or save format)".into()
+            );
+        }
+        self.keep_saves();
+        Ok(())
     }
 
     /// Whether a setting that the console cannot change while it runs has another value now.

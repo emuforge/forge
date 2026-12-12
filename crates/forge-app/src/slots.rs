@@ -54,6 +54,21 @@ impl Slots {
         self.path(slot, "state").is_file()
     }
 
+    /// Deletes a slot's state, picture, and sidecar reference list, cleaning up orphaned files.
+    ///
+    /// # Errors
+    /// A file that exists could not be removed.
+    pub fn delete(&self, slot: usize) -> io::Result<()> {
+        for ext in ["state", "bmp", "needs"] {
+            let p = self.path(slot, ext);
+            if p.exists() {
+                fs::remove_file(&p)?;
+            }
+        }
+        self.forget_unneeded();
+        Ok(())
+    }
+
     /// Saves a state, and the game's picture, which has four bytes for each dot.
     ///
     /// # Errors

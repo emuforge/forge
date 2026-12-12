@@ -220,10 +220,12 @@ impl Audio {
     #[must_use]
     pub fn feed(&self) -> SoundFeed {
         SoundFeed {
-            ring: self.ring.clone(),
-            step: self.from / self.rate,
-            stereo: self.stereo,
-            resampler: Arc::new(Mutex::new(Resampler { last: [0.0; 2], at: 0.0 })),
+            inner: FeedInner::Ring {
+                ring: self.ring.clone(),
+                step: self.from / self.rate,
+                stereo: self.stereo,
+                resampler: Arc::new(Mutex::new(Resampler { last: [0.0; 2], at: 0.0 })),
+            },
         }
     }
 
@@ -320,6 +322,27 @@ fn filler<T: SizedSample + FromSample<i16>>(
     }
 }
 
+/// **External sound sink** for bridging a live (`Pace::Own`) core across FFI (`forge-c`) directly
+/// into a host's [`SoundFeed`] without intermediate buffering.
+pub trait SoundSink: Send + Sync {
+    /// Pushes interleaved stereo `i16` samples into the host's audio ring.
+    fn push(&self, samples: &[i16]);
+    /// How many console frames are currently queued.
+    fn queued(&self) -> usize;
+    /// How many console frames the host audio device consumes per period.
+    fn period(&self) -> usize;
+    /// Total queue capacity in console frames.
+    fn capacity(&self) -> usize;
+    /// Registers a drain callback invoked when the audio device consumes samples.
+    fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>);
+}
+
+#[derive(Clone)]
+enum FeedInner {
+    Ring { ring: Arc<Ring>, step: f64, stereo: bool, resampler: Arc<Mutex<Resampler>> },
+    Sink(Arc<dyn SoundSink>),
+}
+
 /// **Where a console that runs by itself pushes its sound** ([`Audio::feed`]): stereo frames,
 /// left and right in turn, at the console's rate of sound. It is changed to the device's rate at
 /// a fixed ratio, so the console keeps to the device's clock: it pushes while [`SoundFeed::queued`]
@@ -330,49 +353,71 @@ fn filler<T: SizedSample + FromSample<i16>>(
 /// console's other threads to ask how full it is.
 #[derive(Clone)]
 pub struct SoundFeed {
-    ring: Arc<Ring>,
-    /// How many of the console's samples there are for each of the device's.
-    step: f64,
-    stereo: bool,
-    resampler: Arc<Mutex<Resampler>>,
+    inner: FeedInner,
 }
 
 impl SoundFeed {
+    /// Creates a [`SoundFeed`] backed by an external [`SoundSink`] (used by `forge-c` for live cores).
+    #[must_use]
+    pub fn from_sink(sink: Arc<dyn SoundSink>) -> Self {
+        Self { inner: FeedInner::Sink(sink) }
+    }
+
     /// Puts samples in: left and right in turn (or one channel, for a feed of [`Audio::open`]).
     pub fn push(&self, samples: &[i16]) {
-        let volume = f64::from(f32::from_bits(self.ring.volume.load(Relaxed)));
-        let ring = &self.ring;
-        let put = |sample: [f64; 2]| ring.put(sample.map(|side| (side * volume) as i16));
-        let mut resampler = self.resampler.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.stereo {
-            resampler.run(samples.as_chunks::<2>().0.iter().copied(), self.step, put);
-        } else {
-            resampler.run(samples.iter().map(|&sample| [sample; 2]), self.step, put);
+        match &self.inner {
+            FeedInner::Ring { ring, step, stereo, resampler } => {
+                let volume = f64::from(f32::from_bits(ring.volume.load(Relaxed)));
+                let put = |sample: [f64; 2]| ring.put(sample.map(|side| (side * volume) as i16));
+                let mut resampler = resampler.lock().unwrap_or_else(PoisonError::into_inner);
+                if *stereo {
+                    resampler.run(samples.as_chunks::<2>().0.iter().copied(), *step, put);
+                } else {
+                    resampler.run(samples.iter().map(|&sample| [sample; 2]), *step, put);
+                }
+            }
+            FeedInner::Sink(sink) => sink.push(samples),
         }
     }
 
     /// How many of the console's frames of sound are pushed and not yet taken by the device.
     #[must_use]
     pub fn queued(&self) -> usize {
-        (self.ring.len() as f64 * self.step).round() as usize
+        match &self.inner {
+            FeedInner::Ring { ring, step, .. } => (ring.len() as f64 * step).round() as usize,
+            FeedInner::Sink(sink) => sink.queued(),
+        }
     }
 
     /// How many of the console's frames of sound the device takes at once.
     #[must_use]
     pub fn period(&self) -> usize {
-        (self.ring.period.load(Relaxed) as f64 * self.step).round() as usize
+        match &self.inner {
+            FeedInner::Ring { ring, step, .. } => {
+                (ring.period.load(Relaxed) as f64 * step).round() as usize
+            }
+            FeedInner::Sink(sink) => sink.period(),
+        }
     }
 
     /// The most of the console's frames of sound that fit.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        (self.ring.samples.len() as f64 * self.step) as usize
+        match &self.inner {
+            FeedInner::Ring { ring, step, .. } => (ring.samples.len() as f64 * step) as usize,
+            FeedInner::Sink(sink) => sink.capacity(),
+        }
     }
 
     /// What the device's thread calls each time it has taken samples. It must return at once.
     /// It replaces what was told before.
     pub fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>) {
-        *self.ring.drained.write().unwrap_or_else(PoisonError::into_inner) = Some(drained);
+        match &self.inner {
+            FeedInner::Ring { ring, .. } => {
+                *ring.drained.write().unwrap_or_else(PoisonError::into_inner) = Some(drained);
+            }
+            FeedInner::Sink(sink) => sink.on_drained(drained),
+        }
     }
 }
 
@@ -422,10 +467,12 @@ mod tests {
     fn a_feed_keeps_the_rate_and_says_how_full_it_is() {
         let ring = Arc::new(Ring::new());
         let feed = SoundFeed {
-            ring: ring.clone(),
-            step: 1.0,
-            stereo: true,
-            resampler: Arc::new(Mutex::new(Resampler { last: [0.0; 2], at: 0.0 })),
+            inner: FeedInner::Ring {
+                ring: ring.clone(),
+                step: 1.0,
+                stereo: true,
+                resampler: Arc::new(Mutex::new(Resampler { last: [0.0; 2], at: 0.0 })),
+            },
         };
         feed.push(&[100, -100].repeat(256));
         assert_eq!((feed.queued(), feed.period(), feed.capacity()), (256, 512, 16384));

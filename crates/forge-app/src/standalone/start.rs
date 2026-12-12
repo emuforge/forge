@@ -312,6 +312,12 @@ impl Start {
         Ok(path)
     }
 
+    /// The emulator's data directory (where saves, cards, states, and per-core data live).
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// The values of the console's own settings, by their places in its list.
     #[must_use]
     pub fn settings(&self) -> &[i32] {

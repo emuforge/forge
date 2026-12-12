@@ -695,10 +695,13 @@ dependencies = [
 
 [[package]]
 name = "forge-c"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "forge-app",
+ "forge-menu",
+ "libloading",
  "log",
+ "serde",
  "serde_json",
 ]
 

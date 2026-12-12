@@ -273,6 +273,43 @@ pub trait Control {
         self.session_mut().default_controls();
     }
 
+    /// Re-reads `controls.txt` from disk and applies updated mappings live.
+    fn reload_controls(&mut self) {
+        self.session_mut().reload_controls();
+    }
+
+    /// Deletes a savestate slot and its thumbnail.
+    ///
+    /// # Errors
+    /// Why it could not be deleted.
+    fn delete_slot(&mut self, slot: usize) -> Result<(), String> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.session_mut().delete_slot(slot)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = slot;
+            Err("slots are not on disk here".into())
+        }
+    }
+
+    /// Current battery/SRM save bytes for the running game, if it has battery save RAM.
+    fn save_data(&self) -> Option<&[u8]> {
+        self.session().battery()
+    }
+
+    /// Imports battery/SRM save bytes into the running game and persists them.
+    ///
+    /// # Errors
+    /// The console rejected the save bytes.
+    fn load_save_data(&mut self, data: &[u8]) -> Result<(), String> {
+        self.session_mut().import_save_data(data)
+    }
+
+    /// Shows a short status toast (OSD) over the game when supported by the host.
+    fn say(&mut self, _text: &str) {}
+
     /// The game's picture alone, as it is shown: its size, and four bytes for each dot.
     fn picture(&self) -> ((u32, u32), Vec<u8>);
 

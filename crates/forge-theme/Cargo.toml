@@ -1,0 +1,17 @@
+[package]
+name = "forge-theme"
+description = "Shared logo-to-palette parser and Dark/Light theme generator for emuforge's website and front ends."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]

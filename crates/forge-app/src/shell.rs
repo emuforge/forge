@@ -76,10 +76,10 @@ pub fn read_clipboard() -> Option<String> {
     }
 }
 
-/// Reads plain text from the OS clipboard (unsupported on Android native shell).
+/// Reads plain text from Android's clipboard via `ForgeActivity.readClipboard()`.
 #[cfg(target_os = "android")]
 pub fn read_clipboard() -> Option<String> {
-    None
+    crate::standalone::documents::read_clipboard()
 }
 
 /// A button of the standard pad, by position, or the key in its place.
@@ -154,6 +154,24 @@ impl Button {
     }
 }
 
+/// Display density, safe-area insets, and primary touch mode of the host window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayMetrics {
+    /// Physical pixels per logical density-independent pixel (dp) / scale factor.
+    pub scale: f32,
+    /// Safe-area insets `[left, top, right, bottom]` in physical pixels (status bar, notches,
+    /// display cutouts, and bottom gesture bar).
+    pub insets: [f32; 4],
+    /// Whether touch is the primary interaction mode (Android, or touch-device preview).
+    pub touch: bool,
+}
+
+impl Default for DisplayMetrics {
+    fn default() -> Self {
+        Self { scale: 1.0, insets: [0.0; 4], touch: false }
+    }
+}
+
 /// How a point of the window was chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Point {
@@ -165,6 +183,17 @@ pub enum Point {
     DoubleClick,
     /// The mouse's right button was pressed there.
     RightClick,
+}
+
+/// Phase of a direct pointer drag (e.g. repositioning a touch controller element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPhase {
+    /// Pointer pressed down.
+    Start,
+    /// Pointer moved while held.
+    Move,
+    /// Pointer released.
+    End,
 }
 
 /// Extra bit flags in [`PadSnapshot::buttons`] beyond the 14 [`Button`] variants.
@@ -303,6 +332,34 @@ pub trait GameMenu {
         MenuFlow::Stay
     }
 
+    /// A finger dragged horizontally starting at `origin`, by `by` pixels: more is further right.
+    fn scroll_x(&mut self, origin: (f64, f64), by: f64, game: &mut dyn Control) -> MenuFlow {
+        let _ = (origin, by, game);
+        MenuFlow::Stay
+    }
+
+    /// Called when a touch scroll gesture finishes (finger lifted), so elastic overscroll can
+    /// spring back smoothly.
+    fn scroll_end(&mut self) {}
+
+    /// Direct pointer drag hook (returns `true` on [`DragPhase::Start`] to capture the pointer
+    /// for 1:1 dragging inside the in-game menu, e.g. repositioning touch controls).
+    fn drag(&mut self, phase: DragPhase, at: (f64, f64), game: &mut dyn Control) -> bool {
+        let _ = (phase, at, game);
+        false
+    }
+
+    /// When this menu wants to be woken next for an active animation (e.g. overscroll bounce).
+    fn next(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Advances time-based menu animations (e.g. overscroll spring-back); returns `true` if a
+    /// redraw is needed.
+    fn tick(&mut self) -> bool {
+        false
+    }
+
     /// Whether the menu currently wants live physical gamepad snapshots (for in-game controller setup).
     fn wants_pads(&self) -> bool {
         false
@@ -339,6 +396,11 @@ pub trait GameMenu {
     fn input_source(&mut self, source: InputSource) {
         let _ = source;
     }
+
+    /// Updates the in-game menu with host display scale, safe-area insets, and touch mode.
+    fn display_metrics(&mut self, metrics: DisplayMetrics) {
+        let _ = metrics;
+    }
 }
 
 /// A screen of a front end's own.
@@ -369,6 +431,23 @@ pub trait View {
     fn scroll(&mut self, by: f64) -> Flow {
         let _ = by;
         Flow::Stay
+    }
+
+    /// A finger dragged horizontally starting at `origin`, by `by` pixels: more is further right.
+    fn scroll_x(&mut self, origin: (f64, f64), by: f64) -> Flow {
+        let _ = (origin, by);
+        Flow::Stay
+    }
+
+    /// Called when a touch scroll gesture finishes (finger lifted), so elastic overscroll can
+    /// spring back smoothly.
+    fn scroll_end(&mut self) {}
+
+    /// Direct pointer drag hook (returns `true` on [`DragPhase::Start`] to capture the pointer
+    /// for 1:1 dragging instead of scrolling or tapping).
+    fn drag(&mut self, phase: DragPhase, at: (f64, f64)) -> bool {
+        let _ = (phase, at);
+        false
     }
 
     /// Work of its own woke the app, or time passed.
@@ -414,6 +493,11 @@ pub trait View {
     /// The game that it chose ended, and the view is shown again.
     fn ended(&mut self, ended: Ended) {
         let _ = ended;
+    }
+
+    /// Updates the view with host display scale, safe-area insets, and primary touch mode.
+    fn display_metrics(&mut self, metrics: DisplayMetrics) {
+        let _ = metrics;
     }
 
     /// **Whether the window should be in fullscreen now,** or back in a window: a setting of the
@@ -683,13 +767,22 @@ pub(crate) fn trigger_pressure(
     if p == 0.0 && pad.is_pressed(button) { 1.0 } else { p.clamp(0.0, 1.0) }
 }
 
-/// A touch that may become a drag.
+/// Which axis a touch drag locked onto once past slop.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// A touch that may become a vertical or horizontal drag.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct Touch {
     down: Option<(f64, f64)>,
-    last: f64,
-    dragged: bool,
+    last: (f64, f64),
+    axis: Option<DragAxis>,
+    slop: f64,
 }
 
 /// What a touch did.
@@ -697,34 +790,69 @@ pub(crate) struct Touch {
 pub(crate) enum Touched {
     Nothing,
     Scroll(f64),
+    ScrollX((f64, f64), f64),
+    ScrollEnd,
     Tap((f64, f64)),
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl Touch {
+    pub(crate) fn set_scale(&mut self, scale: f32) {
+        self.slop = (f64::from(scale.max(1.0)) * 12.0).max(SLOP);
+    }
+
     pub(crate) fn down(&mut self, at: (f64, f64)) {
-        *self = Self { down: Some(at), last: at.1, dragged: false };
+        let slop = if self.slop > 0.0 { self.slop } else { SLOP };
+        *self = Self { down: Some(at), last: at, axis: None, slop };
     }
 
     pub(crate) fn moved(&mut self, at: (f64, f64)) -> Touched {
         let Some(down) = self.down else { return Touched::Nothing };
-        if !self.dragged && ((at.0 - down.0).hypot(at.1 - down.1)) < SLOP {
-            return Touched::Nothing;
+        let slop = if self.slop > 0.0 { self.slop } else { SLOP };
+        if self.axis.is_none() {
+            let dx = at.0 - down.0;
+            let dy = at.1 - down.1;
+            if dx.hypot(dy) < slop {
+                return Touched::Nothing;
+            }
+            self.axis = Some(if dx.abs() > dy.abs() * 1.2 {
+                DragAxis::Horizontal
+            } else {
+                DragAxis::Vertical
+            });
+            self.last = at;
+            return match self.axis {
+                Some(DragAxis::Horizontal) => Touched::ScrollX(down, down.0 - at.0),
+                Some(DragAxis::Vertical) => Touched::Scroll(down.1 - at.1),
+                None => Touched::Nothing,
+            };
         }
-        self.dragged = true;
-        let by = self.last - at.1;
-        self.last = at.1;
-        Touched::Scroll(by)
+        let prev = self.last;
+        self.last = at;
+        match self.axis {
+            Some(DragAxis::Horizontal) => Touched::ScrollX(down, prev.0 - at.0),
+            Some(DragAxis::Vertical) => Touched::Scroll(prev.1 - at.1),
+            None => Touched::Nothing,
+        }
     }
 
     pub(crate) fn up(&mut self, at: (f64, f64)) -> Touched {
-        let touched = match self.moved(at) {
-            Touched::Scroll(by) if by != 0.0 => Touched::Scroll(by),
-            _ if self.dragged => Touched::Nothing,
-            _ => Touched::Tap(at),
-        };
+        if self.down.is_none() {
+            self.axis = None;
+            return Touched::Nothing;
+        }
+        let _ = self.moved(at);
+        let was_scrolling = self.axis.is_some();
         self.down = None;
-        touched
+        self.axis = None;
+        if was_scrolling { Touched::ScrollEnd } else { Touched::Tap(at) }
+    }
+
+    pub(crate) fn cancel(&mut self) -> bool {
+        let was_scrolling = self.axis.is_some();
+        self.down = None;
+        self.axis = None;
+        was_scrolling
     }
 }
 
@@ -783,6 +911,7 @@ mod desktop {
             held: Held::default(),
             clicks: Clicks::default(),
             pointer: None,
+            dragging: false,
             modifiers: ModifiersState::empty(),
             pending,
             proxy: game_proxy,
@@ -790,6 +919,7 @@ mod desktop {
             woken_meanwhile: false,
             failed: None,
             menu: MenuHost::default(),
+            chrome: GameChrome::default(),
         };
         events.run_app(&mut shell).map_err(|e| e.to_string())?;
         shell.failed.map_or(Ok(()), Err)
@@ -808,6 +938,7 @@ mod desktop {
         held: Held,
         clicks: Clicks,
         pointer: Option<(f64, f64)>,
+        dragging: bool,
         modifiers: ModifiersState,
         pending: Arc<AtomicBool>,
         /// What a game's console wakes the app with.
@@ -819,6 +950,141 @@ mod desktop {
         failed: Option<String>,
         /// The view's own menu over the game.
         menu: MenuHost,
+        /// Hover top titlebar overlay for borderless CSD windows while a game runs.
+        chrome: GameChrome,
+    }
+
+    /// Top sliver height that triggers the floating in-game CSD titlebar on mouse hover.
+    const CHROME_TRIGGER_H: f64 = 24.0;
+    /// Rendered height of the floating in-game CSD titlebar once hovered.
+    const CHROME_BAR_H: u32 = 34;
+
+    #[derive(Default)]
+    struct GameChrome {
+        visible: bool,
+        hovered: Option<u8>,
+        drawn: (u32, u32, bool, Option<u8>),
+        pixels: Vec<u8>,
+    }
+
+    /// Returns which top-right window button (`0` = Min, `1` = Max, `2` = Close) is under `at`.
+    fn chrome_button_at(at: (f64, f64), width: u32) -> Option<u8> {
+        let w = f64::from(width);
+        let btn_w = 36.0;
+        let btn_h = 26.0;
+        let gap = 4.0;
+        let top = 4.0;
+        let right_pad = 6.0;
+        if at.1 < top || at.1 > top + btn_h {
+            return None;
+        }
+        let close_x = w - right_pad - btn_w;
+        let max_x = close_x - gap - btn_w;
+        let min_x = max_x - gap - btn_w;
+        if at.0 >= close_x && at.0 <= close_x + btn_w {
+            Some(2)
+        } else if at.0 >= max_x && at.0 <= max_x + btn_w {
+            Some(1)
+        } else if at.0 >= min_x && at.0 <= min_x + btn_w {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Renders a sleek translucent top hover bar with a center drag pill and Min/Max/Close icons
+    /// into a full-window RGBA buffer (only the top `CHROME_BAR_H` rows are non-transparent).
+    fn draw_game_chrome_bar(buf: &mut Vec<u8>, size: (u32, u32), maximized: bool, hovered: Option<u8>) {
+        let (w, h) = size;
+        let len = w as usize * h as usize * 4;
+        if buf.len() != len {
+            buf.resize(len, 0);
+        } else {
+            buf.fill(0);
+        }
+        let bar_h = CHROME_BAR_H.min(h);
+        if w < 120 || bar_h < 16 {
+            return;
+        }
+        let put = |buf: &mut [u8], x: i32, y: i32, rgba: [u8; 4]| {
+            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                return;
+            }
+            let at = (y as usize * w as usize + x as usize) * 4;
+            buf[at..at + 4].copy_from_slice(&rgba);
+        };
+        let fill_rect = |buf: &mut [u8], x0: i32, y0: i32, rw: i32, rh: i32, rgba: [u8; 4]| {
+            let x1 = (x0 + rw).min(w as i32);
+            let y1 = (y0 + rh).min(h as i32);
+            for y in y0.max(0)..y1 {
+                for x in x0.max(0)..x1 {
+                    let at = (y as usize * w as usize + x as usize) * 4;
+                    buf[at..at + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+
+        // Translucent dark bar + subtle bottom hairline.
+        fill_rect(buf, 0, 0, w as i32, bar_h as i32, [16, 20, 28, 212]);
+        fill_rect(buf, 0, bar_h as i32 - 1, w as i32, 1, [255, 255, 255, 42]);
+
+        // Centered grab-handle pill to signal drag / double-click safe zone.
+        let pill_w = 46;
+        let pill_x = (w as i32 - pill_w) / 2;
+        fill_rect(buf, pill_x, (bar_h as i32 - 4) / 2, pill_w, 4, [255, 255, 255, 72]);
+
+        // Top-right Minimize (0), Maximize/Restore (1), Close (2) pills.
+        let btn_w = 36;
+        let btn_h = 26;
+        let gap = 4;
+        let top = 4;
+        let close_x = w as i32 - 6 - btn_w;
+        let max_x = close_x - gap - btn_w;
+        let min_x = max_x - gap - btn_w;
+        let xs = [min_x, max_x, close_x];
+        for (idx, &bx) in xs.iter().enumerate() {
+            let is_hov = hovered == Some(idx as u8);
+            let bg = if idx == 2 && is_hov {
+                [214, 58, 72, 238]
+            } else if is_hov {
+                [255, 255, 255, 46]
+            } else {
+                [255, 255, 255, 18]
+            };
+            fill_rect(buf, bx, top, btn_w, btn_h, bg);
+            let fg = if is_hov { [255, 255, 255, 255] } else { [224, 230, 240, 235] };
+            let cx = bx + btn_w / 2;
+            let cy = top + btn_h / 2;
+            match idx {
+                // Minimize: crisp horizontal dash
+                0 => fill_rect(buf, cx - 5, cy + 2, 11, 2, fg),
+                // Maximize / Restore: crisp square (or layered double square when maximized)
+                1 => {
+                    if maximized {
+                        fill_rect(buf, cx - 3, cy - 5, 9, 1, fg);
+                        fill_rect(buf, cx + 5, cy - 5, 1, 8, fg);
+                        fill_rect(buf, cx - 5, cy - 3, 9, 1, fg);
+                        fill_rect(buf, cx - 5, cy + 4, 9, 1, fg);
+                        fill_rect(buf, cx - 5, cy - 3, 1, 8, fg);
+                        fill_rect(buf, cx + 3, cy - 3, 1, 8, fg);
+                    } else {
+                        fill_rect(buf, cx - 5, cy - 4, 11, 1, fg);
+                        fill_rect(buf, cx - 5, cy + 4, 11, 1, fg);
+                        fill_rect(buf, cx - 5, cy - 4, 1, 9, fg);
+                        fill_rect(buf, cx + 5, cy - 4, 1, 9, fg);
+                    }
+                }
+                // Close: crisp 2px-thick diagonal X
+                _ => {
+                    for d in -4..=4 {
+                        put(buf, cx + d, cy + d, fg);
+                        put(buf, cx + d + 1, cy + d, fg);
+                        put(buf, cx + d, cy - d, fg);
+                        put(buf, cx + d + 1, cy - d, fg);
+                    }
+                }
+            }
+        }
     }
 
     impl Shell<'_> {
@@ -1077,9 +1343,51 @@ mod desktop {
             self.game_menu();
         }
 
+        /// Updates or hides the desktop floating hover titlebar overlay over a running game.
+        fn sync_game_chrome(&mut self) {
+            let Some(app) = &mut self.playing else { return };
+            if !self.view.custom_decorations() || app.host_menu_open() || app.is_fullscreen() {
+                if self.chrome.visible {
+                    self.chrome.visible = false;
+                    self.chrome.hovered = None;
+                    app.set_host_chrome(None);
+                }
+                return;
+            }
+            let size = app.window_pixels();
+            let maximized = app.is_maximized();
+            let show = self.pointer.is_some_and(|at| {
+                at.1 >= 0.0
+                    && if self.chrome.visible {
+                        at.1 <= f64::from(CHROME_BAR_H) + 4.0
+                    } else {
+                        at.1 <= CHROME_TRIGGER_H
+                    }
+            });
+            if !show {
+                if self.chrome.visible {
+                    self.chrome.visible = false;
+                    self.chrome.hovered = None;
+                    app.set_host_chrome(None);
+                }
+                return;
+            }
+            let hovered = self.pointer.and_then(|at| chrome_button_at(at, size.0));
+            let key = (size.0, size.1, maximized, hovered);
+            if !self.chrome.visible || self.chrome.drawn != key {
+                self.chrome.visible = true;
+                self.chrome.hovered = hovered;
+                self.chrome.drawn = key;
+                draw_game_chrome_bar(&mut self.chrome.pixels, size, maximized, hovered);
+                app.set_host_chrome(Some((&self.chrome.pixels, size)));
+            }
+        }
+
         /// The game ended: the window is the view's again.
         fn game_ended(&mut self) {
             self.menu.open = false;
+            self.chrome.visible = false;
+            self.chrome.hovered = None;
             let Some(app) = self.playing.take() else { return };
             let (video, stopped) = app.give_back();
             if let Some(video) = video {
@@ -1375,14 +1683,148 @@ mod desktop {
         }
 
         fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-            if let Some(app) = &mut self.playing {
-                if app.host_menu_open() {
+            if self.playing.is_some() {
+                let csd = self.view.custom_decorations();
+                let menu_open = self.playing.as_ref().is_some_and(App::host_menu_open);
+                if menu_open {
+                    if csd {
+                        match &event {
+                            WindowEvent::CursorMoved { position, .. } => {
+                                if let Some(app) = &self.playing {
+                                    let edge = (!app.is_fullscreen() && !app.is_maximized())
+                                        .then(|| resize_edge((position.x, position.y), app.window_pixels()))
+                                        .flatten();
+                                    app.set_cursor_icon(resize_cursor(edge));
+                                }
+                            }
+                            WindowEvent::MouseInput {
+                                state: ElementState::Pressed,
+                                button: MouseButton::Left,
+                                ..
+                            } => {
+                                if let (Some(app), Some(at)) = (&self.playing, self.pointer)
+                                    && !app.is_fullscreen()
+                                {
+                                    if !app.is_maximized()
+                                        && let Some(dir) = resize_edge(at, app.window_pixels())
+                                    {
+                                        app.drag_resize_window(dir);
+                                        return;
+                                    }
+                                    if at.1 <= 24.0 {
+                                        if self.clicks.pressed(Instant::now()) {
+                                            let max = app.toggle_maximize();
+                                            self.view.maximized_changed(max);
+                                        } else {
+                                            app.drag_window();
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     return self.menu_event(events, event);
                 }
+
+                // Borderless CSD window chrome while playing a game: edge resize + top-sliver
+                // hover overlay (drag, double-click maximize, Minimize / Maximize / Close).
+                if csd {
+                    match &event {
+                        WindowEvent::CursorMoved { position, .. } => {
+                            self.clicks.moved(position.x, position.y);
+                            self.pointer = Some((position.x, position.y));
+                            if let Some(app) = &self.playing {
+                                let edge = (!app.is_fullscreen() && !app.is_maximized())
+                                    .then(|| resize_edge((position.x, position.y), app.window_pixels()))
+                                    .flatten();
+                                app.set_cursor_icon(resize_cursor(edge));
+                            }
+                            self.sync_game_chrome();
+                        }
+                        WindowEvent::CursorLeft { .. } => {
+                            self.pointer = None;
+                            self.sync_game_chrome();
+                        }
+                        WindowEvent::Resized(_) => {
+                            if let Some(app) = &mut self.playing {
+                                let _ = app.on_window(event);
+                                self.view.maximized_changed(app.is_maximized());
+                            }
+                            self.sync_game_chrome();
+                            return;
+                        }
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            if let Some(at) = self.pointer {
+                                let (full, max, size) = self
+                                    .playing
+                                    .as_ref()
+                                    .map_or((true, false, (0, 0)), |a| {
+                                        (a.is_fullscreen(), a.is_maximized(), a.window_pixels())
+                                    });
+                                if !full {
+                                    if !max
+                                        && let Some(dir) = resize_edge(at, size)
+                                    {
+                                        if let Some(app) = &self.playing {
+                                            app.drag_resize_window(dir);
+                                        }
+                                        return;
+                                    }
+                                    if self.chrome.visible && at.1 <= f64::from(CHROME_BAR_H) + 4.0 {
+                                        match chrome_button_at(at, size.0) {
+                                            Some(0) => {
+                                                self.pointer = None;
+                                                self.sync_game_chrome();
+                                                if let Some(app) = &self.playing {
+                                                    app.minimize();
+                                                }
+                                            }
+                                            Some(1) => {
+                                                if let Some(app) = &self.playing {
+                                                    let m = app.toggle_maximize();
+                                                    self.view.maximized_changed(m);
+                                                }
+                                                self.sync_game_chrome();
+                                            }
+                                            Some(2) => {
+                                                self.game_ended();
+                                                events.exit();
+                                            }
+                                            _ => {
+                                                if self.clicks.pressed(Instant::now()) {
+                                                    if let Some(app) = &self.playing {
+                                                        let m = app.toggle_maximize();
+                                                        self.view.maximized_changed(m);
+                                                    }
+                                                    self.sync_game_chrome();
+                                                } else if let Some(app) = &self.playing {
+                                                    app.drag_window();
+                                                }
+                                            }
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 // The window's close button ends the game, and then the app.
-                if !app.on_window(event) {
+                let keep_going = self.playing.as_mut().is_some_and(|app| app.on_window(event));
+                if !keep_going {
                     self.game_ended();
                     events.exit();
+                } else if csd {
+                    // Refresh chrome state if a hotkey toggled fullscreen or opened the host menu.
+                    self.sync_game_chrome();
                 }
                 return;
             }
@@ -1409,6 +1851,10 @@ mod desktop {
                 WindowEvent::CursorMoved { position, .. } => {
                     self.clicks.moved(position.x, position.y);
                     self.pointer = Some((position.x, position.y));
+                    if self.dragging {
+                        let _ = self.view.drag(super::DragPhase::Move, (position.x, position.y));
+                        return;
+                    }
                     if self.view.custom_decorations()
                         && let Some(video) = &self.video
                     {
@@ -1418,7 +1864,23 @@ mod desktop {
                         video.set_cursor_icon(resize_cursor(edge));
                     }
                 }
-                WindowEvent::CursorLeft { .. } => self.pointer = None,
+                WindowEvent::CursorLeft { .. } => {
+                    if self.dragging {
+                        if let Some(at) = self.pointer {
+                            let _ = self.view.drag(super::DragPhase::End, at);
+                        }
+                        self.dragging = false;
+                    }
+                    self.pointer = None;
+                }
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                    if self.dragging {
+                        if let Some(at) = self.pointer {
+                            let _ = self.view.drag(super::DragPhase::End, at);
+                        }
+                        self.dragging = false;
+                    }
+                }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
                     self.view.input_source(InputSource::MouseKeyboard);
                     let Some(at) = self.pointer else { return };
@@ -1430,6 +1892,10 @@ mod desktop {
                         && let Some(dir) = resize_edge(at, video.window_pixels())
                     {
                         video.drag_resize_window(dir);
+                        return;
+                    }
+                    if button == MouseButton::Left && self.view.drag(super::DragPhase::Start, at) {
+                        self.dragging = true;
                         return;
                     }
                     let how = match button {
@@ -1513,6 +1979,6 @@ mod tests {
         touch.down((100.0, 300.0));
         assert!(matches!(touch.moved((100.0, 250.0)), Touched::Scroll(by) if by == 50.0));
         assert!(matches!(touch.moved((100.0, 240.0)), Touched::Scroll(by) if by == 10.0));
-        assert!(matches!(touch.up((100.0, 240.0)), Touched::Nothing));
+        assert!(matches!(touch.up((100.0, 240.0)), Touched::ScrollEnd));
     }
 }

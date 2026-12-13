@@ -399,7 +399,8 @@ impl Found {
             .table
             .identify
             .ok_or_else(|| format!("{} does not export emuforge_identify", self.name))?;
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
+        let bridged = forge_app::files::BridgedPath::open(path, None)?;
+        let c_path = CString::new(bridged.path().to_string_lossy().as_bytes())
             .map_err(|_| "path contains NUL byte".to_owned())?;
         // SAFETY: `c_path` is a valid C string; returned string must be freed with `emuforge_free`.
         let raw = unsafe { func(c_path.as_ptr()) };
@@ -552,7 +553,8 @@ unsafe extern "C" fn waker_trampoline(ctx: *mut c_void) {
 
 impl LoadPaths for DynamicLoader {
     fn load(&self, path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
-        let c_game = CString::new(path.to_string_lossy().as_bytes())
+        let bridged = forge_app::files::BridgedPath::open(path, Some(start.data_dir()))?;
+        let c_game = CString::new(bridged.path().to_string_lossy().as_bytes())
             .map_err(|_| "game path contains NUL byte".to_owned())?;
         let c_data = CString::new(start.data_dir().to_string_lossy().as_bytes())
             .map_err(|_| "data_dir contains NUL byte".to_owned())?;
@@ -601,7 +603,12 @@ impl LoadPaths for DynamicLoader {
             };
             return Err(msg);
         }
-        Ok(Box::new(DynamicConsole::new(Arc::clone(&self.loaded), session, boxed_waker)))
+        Ok(Box::new(DynamicConsole::new(
+            Arc::clone(&self.loaded),
+            session,
+            boxed_waker,
+            bridged,
+        )))
     }
 }
 
@@ -627,11 +634,17 @@ struct DynamicConsole {
     meta: SessionMeta,
     plugged_mask: u32,
     _waker: Box<Waker>,
+    _bridge: forge_app::files::BridgedPath,
     sound_feed: Option<Box<SoundFeed>>,
 }
 
 impl DynamicConsole {
-    fn new(loaded: Arc<LoadedLib>, session: *mut Session, waker: Box<Waker>) -> Self {
+    fn new(
+        loaded: Arc<LoadedLib>,
+        session: *mut Session,
+        waker: Box<Waker>,
+        bridge: forge_app::files::BridgedPath,
+    ) -> Self {
         let t = loaded.table;
         let info_val = t.session_info.and_then(|f| {
             // SAFETY: `session` is live; returned C string freed with `emuforge_free`.
@@ -736,6 +749,7 @@ impl DynamicConsole {
             },
             plugged_mask: 1,
             _waker: waker,
+            _bridge: bridge,
             sound_feed: None,
         }
     }

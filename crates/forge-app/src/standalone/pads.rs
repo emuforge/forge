@@ -136,6 +136,17 @@ pub(crate) struct Android {
 
 #[cfg(target_os = "android")]
 impl Android {
+    /// Synchronizes the known gamepad list with Android's live `InputDevice` list so plugged-in
+    /// controllers appear immediately (before any button press) and unplugged ones disappear.
+    pub(crate) fn sync_devices(&mut self, live: &[(i32, String)]) {
+        self.pads.retain(|(id, _)| live.iter().any(|(lid, _)| lid == id));
+        for &(id, _) in live {
+            if !self.pads.iter().any(|(pid, _)| *pid == id) {
+                self.pads.push((id, Pad::default()));
+            }
+        }
+    }
+
     fn pad(&mut self, device: i32) -> &mut Pad {
         let at = match self.pads.iter().position(|(id, _)| *id == device) {
             Some(at) => at,

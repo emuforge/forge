@@ -162,6 +162,49 @@ pub fn release(tree: &str) {
     }
 }
 
+/// Plain text from Android's clipboard via `ForgeActivity.readClipboard()`, when available.
+pub(crate) fn read_clipboard() -> Option<String> {
+    call("clipboard", |env, activity| {
+        let val = env.call_method(activity, "readClipboard", "()Ljava/lang/String;", &[])?.l()?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let text: String = env.get_string(&JString::from(val))?.into();
+        let clean: String = text.chars().filter(|c| !c.is_control() || *c == ' ').collect();
+        Ok((!clean.is_empty()).then_some(clean))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Currently connected physical Android gamepads as `(device_id, name)` via `InputDevice`.
+pub(crate) fn connected_gamepads() -> Vec<(i32, String)> {
+    call("connected gamepads", |env, activity| {
+        let arr =
+            env.call_method(activity, "connectedGamepads", "()[Ljava/lang/String;", &[])?.l()?;
+        if arr.is_null() {
+            return Ok(Vec::new());
+        }
+        let arr = JObjectArray::from(arr);
+        let len = env.get_array_length(&arr)?;
+        let mut out = Vec::new();
+        for i in 0..len {
+            let item = env.get_object_array_element(&arr, i)?;
+            if item.is_null() {
+                continue;
+            }
+            let s: String = env.get_string(&JString::from(item))?.into();
+            if let Some((id_s, name)) = s.split_once(SEPARATOR)
+                && let Ok(id) = id_s.parse::<i32>()
+            {
+                out.push((id, name.to_owned()));
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

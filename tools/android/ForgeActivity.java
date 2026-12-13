@@ -4,13 +4,28 @@
 package org.emuforge.app;
 
 import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class ForgeActivity extends NativeActivity {
     private static final int PICK = 0x6f70;
@@ -29,6 +44,148 @@ public class ForgeActivity extends NativeActivity {
 
     /** The file that was picked last. */
     private volatile Uri pickedUri;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Window window = getWindow();
+        if (window != null) {
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(params);
+            window.setDecorFitsSystemWindows(false);
+        }
+    }
+
+    /** Prevent Android's PhoneFallbackEventHandler from turning gamepad B into system Back. */
+    private static boolean isGamepadKey(int keyCode, KeyEvent event) {
+        if (KeyEvent.isGamepadButton(keyCode)) {
+            return true;
+        }
+        int src = event.getSource();
+        return (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (isGamepadKey(keyCode, event)) {
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (isGamepadKey(keyCode, event)) {
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
+    }
+
+    /** Physical pixels per Android dp (e.g. 2.625 at 420 dpi, 1.0 at 160 dpi). */
+    public float displayScale() {
+        try {
+            float density = getResources().getDisplayMetrics().density;
+            return density > 0.0f ? density : 1.0f;
+        } catch (Exception e) {
+            return 1.0f;
+        }
+    }
+
+    /** Safe-area insets [left, top, right, bottom] in physical pixels (system bars + cutouts). */
+    public int[] safeInsets() {
+        try {
+            Window window = getWindow();
+            if (window == null) {
+                return new int[] {0, 0, 0, 0};
+            }
+            View decor = window.getDecorView();
+            if (decor == null) {
+                return new int[] {0, 0, 0, 0};
+            }
+            WindowInsets wi = decor.getRootWindowInsets();
+            if (wi == null) {
+                return new int[] {0, 0, 0, 0};
+            }
+            Insets insets = wi.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            return new int[] {insets.left, insets.top, insets.right, insets.bottom};
+        } catch (Exception e) {
+            return new int[] {0, 0, 0, 0};
+        }
+    }
+
+    /** Plain text from Android's clipboard, or empty string when unavailable. */
+    public String readClipboard() {
+        final AtomicReference<String> out = new AtomicReference<>("");
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ClipboardManager cm =
+                            (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null && cm.hasPrimaryClip()) {
+                        ClipData clip = cm.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            CharSequence text = clip.getItemAt(0).coerceToText(ForgeActivity.this);
+                            if (text != null) {
+                                out.set(text.toString());
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    // Clipboard may be restricted in background.
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+            return out.get();
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    task.run();
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return out.get();
+    }
+
+    /** Connected physical gamepads as "<deviceId>\u001f<name>" lines. */
+    public String[] connectedGamepads() {
+        try {
+            int[] ids = InputDevice.getDeviceIds();
+            ArrayList<String> out = new ArrayList<>();
+            for (int id : ids) {
+                InputDevice dev = InputDevice.getDevice(id);
+                if (dev == null || dev.isVirtual()) {
+                    continue;
+                }
+                int src = dev.getSources();
+                boolean isPad = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+                boolean isJoy = (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+                if (isPad || isJoy) {
+                    String name = dev.getName();
+                    out.add(id + SEPARATOR + (name == null ? "Gamepad" : name));
+                }
+            }
+            return out.toArray(new String[0]);
+        } catch (Exception e) {
+            return new String[0];
+        }
+    }
 
     /** Opens the system's file picker. The app reads what it gave with takePicked(), and opens
      *  the file with reopen(), read only, as often as it needs. */

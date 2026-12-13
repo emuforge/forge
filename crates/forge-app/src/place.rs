@@ -20,6 +20,25 @@ pub(crate) fn place(width: u32, height: u32, shape: Option<f64>) -> Place {
     [(w - pw) / 2.0, (h - ph) / 2.0, pw, ph].map(|v| v.round() as i32)
 }
 
+/// Fits a picture inside a sub-rectangle `[bx, by, bw, bh]` (counted from top-left of a window
+/// of `window_height`) and returns an OpenGL bottom-left [`Place`].
+pub(crate) fn place_in_bounds(
+    window_height: u32,
+    bounds: [i32; 4],
+    shape: Option<f64>,
+    integer: bool,
+    size: (u32, u32),
+) -> Place {
+    let bw = bounds[2].max(1) as u32;
+    let bh = bounds[3].max(1) as u32;
+    let [lx, ly, pw, ph] =
+        if integer { place_integer(bw, bh, shape, size) } else { place(bw, bh, shape) };
+    // Convert top-left sub-bounds into OpenGL bottom-left window coordinates.
+    let top_y = bounds[1] + (bh as i32 - ly - ph);
+    let bottom_y = window_height as i32 - top_y - ph;
+    [bounds[0] + lx, bottom_y, pw, ph]
+}
+
 /// Where the picture is with integer scaling: as `place`, with its height the largest whole
 /// multiple of the picture's lines that fits, so that every line is as many pixels high as the
 /// others. Its width follows the shape, or is a whole multiple of the picture's width too when the

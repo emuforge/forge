@@ -797,6 +797,11 @@ pub(crate) struct App {
     menu_by: MenuBy,
     /// Whether the host's own menu is open ([`MenuBy::Host`]).
     host_menu: bool,
+    /// Whether the desktop shell is currently showing its hover titlebar overlay.
+    host_chrome: bool,
+    /// Whether the Android touch controller overlay owns the video overlay texture.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) touch_overlay: bool,
     /// Whether a call paused the game.
     paused: bool,
     /// Whether the console was last told that it runs.
@@ -816,6 +821,9 @@ pub(crate) struct App {
     players: [Option<PadId>; PLAYERS],
     /// Optional per-port tuning from a front end (`shell::Game::ports`).
     ports: Option<[PortTuning; PLAYERS]>,
+    /// Live on-screen multi-touch controller state (Android).
+    #[cfg(target_os = "android")]
+    touch_pad: crate::touch_controls::TouchPadState,
     rumble: Rumble,
     /// Whether the console woke the app.
     woken: bool,
@@ -873,6 +881,10 @@ impl App {
         let p0_connected = self.ports.as_ref().is_none_or(|p| p[0].connected);
         if p0_connected {
             input[0] = controls.keyboard(&self.keys);
+            #[cfg(target_os = "android")]
+            {
+                input[0] = input[0].with(controls.gamepad(&self.touch_pad));
+            }
         }
         for (slot, (input, id)) in input.iter_mut().zip(self.players).enumerate() {
             if let Some(ports) = &self.ports
@@ -1163,7 +1175,7 @@ impl App {
     /// Brings what is over the picture up to date, and says whether it changed. The host's own
     /// menu is the host's to draw.
     fn update_overlay(&mut self) -> bool {
-        if self.host_menu {
+        if self.host_menu || self.host_chrome || self.touch_overlay {
             return false;
         }
         let Some(video) = &mut self.video else { return false };
@@ -1312,6 +1324,7 @@ impl App {
                     return self.close_host_menu();
                 }
                 self.host_menu = true;
+                self.host_chrome = false;
                 self.session.keep_saves();
                 self.sync_running();
                 return;
@@ -1365,6 +1378,74 @@ impl App {
     /// The window's size in pixels, or nothing without a window.
     pub(crate) fn window_pixels(&self) -> (u32, u32) {
         self.video.as_ref().map_or((0, 0), Video::window_pixels)
+    }
+
+    /// Shows or clears the desktop shell's floating in-game hover titlebar overlay.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn set_host_chrome(&mut self, overlay: Option<(&[u8], (u32, u32))>) {
+        match overlay {
+            Some((rgba, size)) => {
+                self.host_chrome = true;
+                if let Some(video) = &mut self.video {
+                    video.set_overlay_whole(true);
+                    video.set_overlay(Some((rgba, size)));
+                    video.show();
+                }
+            }
+            None => {
+                if std::mem::take(&mut self.host_chrome) {
+                    if let Some(video) = &mut self.video {
+                        video.set_overlay_whole(false);
+                        video.set_overlay(None);
+                    }
+                    self.overlay = Overlay::default();
+                    self.redraw();
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn is_fullscreen(&self) -> bool {
+        self.video.as_ref().is_some_and(Video::is_fullscreen)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn is_maximized(&self) -> bool {
+        self.video.as_ref().is_some_and(Video::is_maximized)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn minimize(&self) {
+        if let Some(video) = &self.video {
+            video.minimize();
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn toggle_maximize(&self) -> bool {
+        self.video.as_ref().is_some_and(Video::toggle_maximize)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn drag_window(&self) {
+        if let Some(video) = &self.video {
+            video.drag_window();
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn drag_resize_window(&self, dir: winit::window::ResizeDirection) {
+        if let Some(video) = &self.video {
+            video.drag_resize_window(dir);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn set_cursor_icon(&self, icon: winit::window::CursorIcon) {
+        if let Some(video) = &self.video {
+            video.set_cursor_icon(icon);
+        }
     }
 
     fn show_slots(&mut self) {
@@ -2124,6 +2205,8 @@ pub(crate) fn open(
         menu,
         menu_by,
         host_menu: false,
+        host_chrome: false,
+        touch_overlay: false,
         paused: false,
         running: true,
         navigator: Navigator::default(),
@@ -2137,6 +2220,8 @@ pub(crate) fn open(
         gamepads,
         players: [None; PLAYERS],
         ports: None,
+        #[cfg(target_os = "android")]
+        touch_pad: crate::touch_controls::TouchPadState::default(),
         rumble: Rumble::default(),
         woken: false,
         pending,

@@ -1,0 +1,1992 @@
+//! **Shared per-system touch controller layouts, adaptive Overlay/Bezel viewport solver,
+//! multi-touch input state, coordinate map persistence, and RGBA renderer.**
+//!
+//! Used directly by both:
+//! - Android in-game runtime (`standalone::android`) to position the game viewport in Bezel mode,
+//!   draw live touch controls via `Video::set_overlay`, and feed multi-touch inputs into
+//!   `Controls::gamepad_tuned` via [`PadRead`]; and
+//! - `frontend`'s mobile Controller Setup menu to preview and drag-reposition controls per system
+//!   and per orientation with 100% WYSIWYG parity.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use gilrs::{Axis as PadAxis, Button as PadButton};
+
+use crate::basics::PadRead;
+
+/// Visual presentation mode for on-screen touch controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchMode {
+    /// Translucent controls painted directly over the full-size game screen (no solid backdrop).
+    #[default]
+    Overlay,
+    /// Solid console-themed controller bezel: bottom deck in portrait, left/right rails in
+    /// landscape, adapting the game viewport cleanly to avoid overlapping controls.
+    Bezel,
+}
+
+impl TouchMode {
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overlay => "Overlay",
+            Self::Bezel => "Bezel",
+        }
+    }
+
+    /// Key written to coordinate map files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Overlay => "overlay",
+            Self::Bezel => "bezel",
+        }
+    }
+
+    /// Parses `"overlay"` or `"bezel"`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "overlay" => Some(Self::Overlay),
+            "bezel" | "solid" | "framed" => Some(Self::Bezel),
+            _ => None,
+        }
+    }
+}
+
+/// Screen orientation for per-orientation coordinate maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchOrientation {
+    /// Taller than wide (`height >= width`).
+    Portrait,
+    /// Wider than tall (`width > height`).
+    Landscape,
+}
+
+impl TouchOrientation {
+    /// Human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Portrait => "Portrait",
+            Self::Landscape => "Landscape",
+        }
+    }
+
+    /// Prefix used in coordinate map files.
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Portrait => "portrait",
+            Self::Landscape => "landscape",
+        }
+    }
+}
+
+/// Which standard analog stick a virtual touch stick drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickId {
+    /// Standard left stick (`left_x` / `left_y`).
+    Left,
+    /// Standard right stick (`right_x` / `right_y`).
+    Right,
+}
+
+/// Visual shape and logical input target of one touch control element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlKind {
+    /// 8-way directional cross emitting `DPadUp`/`Down`/`Left`/`Right`.
+    Dpad,
+    /// Draggable analog stick emitting `LeftStickX/Y` or `RightStickX/Y`.
+    Stick {
+        /// Which standard pad stick it drives.
+        stick: StickId,
+        /// Octagonal gate (N64) vs circular gate.
+        octagonal: bool,
+    },
+    /// Round face button (e.g. A, B, X, Y, C-buttons).
+    Circle {
+        /// Short label drawn inside the cap.
+        label: &'static str,
+        /// Standard pad button emitted while pressed.
+        button: PadButton,
+        /// Optional directional stick axis emitted instead of a digital button (e.g. N64 C-buttons).
+        stick_dir: Option<(PadAxis, bool)>,
+        /// RGB accent color of the button cap.
+        color: [u8; 3],
+    },
+    /// Small stadium pill (Start, Select, Mode, Back, Pause).
+    Pill {
+        /// Short label drawn inside the pill.
+        label: &'static str,
+        /// Standard pad button emitted while pressed.
+        button: PadButton,
+        /// RGB accent color.
+        color: [u8; 3],
+    },
+    /// Wide curved shoulder bumper or trigger (L, R, L2, R2, Z).
+    Shoulder {
+        /// Short label drawn inside the bumper.
+        label: &'static str,
+        /// Standard pad button emitted while pressed.
+        button: PadButton,
+        /// RGB accent color.
+        color: [u8; 3],
+    },
+    /// Compact in-game pause/menu button.
+    Menu,
+}
+
+/// Position and scale of one touch control element in normalized safe-area coordinates (`0..=1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlPlacement {
+    /// Stable identifier within the system layout (e.g. `"dpad"`, `"a"`, `"stick_l"`).
+    pub id: String,
+    /// Shape and input target.
+    pub kind: ControlKind,
+    /// Normalized center X within the safe area (`0.0..=1.0`).
+    pub x: f32,
+    /// Normalized center Y within the safe area (`0.0..=1.0`).
+    pub y: f32,
+    /// User-adjustable size multiplier (`0.55..=1.75`, default `1.0`).
+    pub scale: f32,
+}
+
+/// Console-authentic color palette and default screen aspect for Bezel and preview rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct ConsoleTheme {
+    /// Main bezel housing background color.
+    pub shell: [u8; 3],
+    /// Secondary darker bezel panel / recessed trim.
+    pub panel: [u8; 3],
+    /// Console trim stripe / highlight accent.
+    pub accent: [u8; 3],
+    /// Default display aspect ratio (`width / height`) for preview & fallback.
+    pub aspect: f32,
+}
+
+/// User-customized position and size scale of the game screen inside the safe area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenPlacement {
+    /// Normalized center X within the safe area (`0.0..=1.0`).
+    pub x: f32,
+    /// Normalized center Y within the safe area (`0.0..=1.0`).
+    pub y: f32,
+    /// Size scale multiplier relative to the default fitted size (`0.35..=1.00`).
+    pub scale: f32,
+}
+
+/// Complete per-system touch controller configuration and coordinate maps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TouchLayout {
+    /// Canonical system folder id (`"nes"`, `"snes"`, `"md"`, `"n64"`, `"xbox"`, ...).
+    pub system: String,
+    /// Hard per-system toggle for on-screen touch controls (`false` disables them completely,
+    /// e.g. for Nintendo DS touch gameplay or physical-gamepad-only setups).
+    pub enabled: bool,
+    /// Active visual mode (`Overlay` or `Bezel`).
+    pub mode: TouchMode,
+    /// Opacity multiplier in `Overlay` mode (`0.25..=0.95`).
+    pub opacity: f32,
+    /// Control placements for portrait orientation.
+    pub portrait: Vec<ControlPlacement>,
+    /// Control placements for landscape orientation.
+    pub landscape: Vec<ControlPlacement>,
+    /// Optional user-relocated/resized game screen placement in portrait.
+    pub portrait_screen: Option<ScreenPlacement>,
+    /// Optional user-relocated/resized game screen placement in landscape.
+    pub landscape_screen: Option<ScreenPlacement>,
+    /// Optional user-resized bottom bezel deck fraction in portrait (`0.16..=0.64`).
+    pub portrait_bezel: Option<f32>,
+    /// Optional user-resized side bezel rail fraction (per side) in landscape (`0.08..=0.34`).
+    pub landscape_bezel: Option<f32>,
+}
+
+/// Computed screen geometry for rendering both the game viewport and touch controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportLayout {
+    /// Active orientation (`Portrait` or `Landscape`).
+    pub orientation: TouchOrientation,
+    /// Total window dimensions `(width, height)` in pixels.
+    pub window: (u32, u32),
+    /// Safe-area rectangle `[x, y, w, h]` in top-left pixels.
+    pub safe: [f32; 4],
+    /// Optional sub-bounds `[x, y, w, h]` (top-left pixels) passed to `Video::set_picture_bounds`.
+    pub game_bounds: Option<[i32; 4]>,
+    /// Fitted game screen rectangle `[x, y, w, h]` in top-left pixels.
+    pub game_rect: [f32; 4],
+    /// Bezel surface divider coordinates in window pixels:
+    /// - Portrait: `[0.0, deck_top_y, w, h - deck_top_y]` (bottom deck rectangle)
+    /// - Landscape: `[left_rail_right_x, 0.0, right_rail_left_x, h]`
+    pub bezel_split: [f32; 4],
+    /// Reference unit in physical pixels for scaling controls consistently across screens.
+    pub unit: f32,
+}
+
+/// Maps an official emuforge emulator id (`"nesemu"`, `"xbemu"`, ...) or system folder id
+/// (`"nes"`, `"xbox"`, ...) to its canonical system folder id.
+#[must_use]
+pub fn canonical_system(id: &str) -> &'static str {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "nes" | "nesemu" | "famicom" => "nes",
+        "snes" | "snesemu" | "sfc" => "snes",
+        "md" | "mdemu" | "genesis" | "megadrive" => "md",
+        "n64" | "n64emu" => "n64",
+        "xbox" | "xbemu" => "xbox",
+        "gb" | "gbc" | "gbemu" => "gb",
+        "gba" | "gbaemu" => "gba",
+        "nds" | "ds" | "dsemu" => "nds",
+        "sms" | "gg" | "msemu" | "mastersystem" => "sms",
+        "sg1000" | "sgemu" => "sg1000",
+        "pcengine" | "pce" | "pcemu" | "tg16" => "pcengine",
+        "neogeo" | "ng" | "ngemu" => "neogeo",
+        "ngp" | "ngpc" | "ngpemu" => "ngp",
+        "wonderswan" | "ws" | "wsc" | "wsemu" => "wonderswan",
+        "lynx" | "lynxemu" => "lynx",
+        "atari2600" | "atari" | "a2600" | "at00emu" => "atari2600",
+        "colecovision" | "cv" | "cvemu" => "colecovision",
+        "intellivision" | "iv" | "ivemu" => "intellivision",
+        "odyssey2" | "od" | "odemu" => "odyssey2",
+        "vectrex" | "vex" | "vexemu" => "vectrex",
+        _ => "snes",
+    }
+}
+
+/// Console-authentic bezel palette and default aspect ratio for any system.
+#[must_use]
+pub fn console_theme(system: &str) -> ConsoleTheme {
+    match canonical_system(system) {
+        "nes" => ConsoleTheme {
+            shell: [34, 36, 40],
+            panel: [52, 55, 62],
+            accent: [212, 46, 52],
+            aspect: 4.0 / 3.0,
+        },
+        "snes" => ConsoleTheme {
+            shell: [46, 44, 56],
+            panel: [64, 62, 78],
+            accent: [126, 98, 214],
+            aspect: 4.0 / 3.0,
+        },
+        "md" => ConsoleTheme {
+            shell: [22, 24, 30],
+            panel: [34, 38, 46],
+            accent: [56, 132, 232],
+            aspect: 4.0 / 3.0,
+        },
+        "n64" => ConsoleTheme {
+            shell: [34, 37, 44],
+            panel: [48, 52, 62],
+            accent: [46, 128, 230],
+            aspect: 4.0 / 3.0,
+        },
+        "xbox" => ConsoleTheme {
+            shell: [18, 24, 22],
+            panel: [28, 38, 34],
+            accent: [72, 186, 62],
+            aspect: 4.0 / 3.0,
+        },
+        "gb" => ConsoleTheme {
+            shell: [58, 60, 56],
+            panel: [76, 78, 72],
+            accent: [168, 42, 92],
+            aspect: 10.0 / 9.0,
+        },
+        "gba" => ConsoleTheme {
+            shell: [44, 42, 76],
+            panel: [60, 58, 98],
+            accent: [118, 114, 214],
+            aspect: 3.0 / 2.0,
+        },
+        "nds" => ConsoleTheme {
+            shell: [30, 34, 42],
+            panel: [44, 50, 62],
+            accent: [76, 146, 224],
+            aspect: 2.0 / 3.0,
+        },
+        "sms" => ConsoleTheme {
+            shell: [24, 26, 30],
+            panel: [38, 40, 46],
+            accent: [214, 58, 52],
+            aspect: 4.0 / 3.0,
+        },
+        "sg1000" => ConsoleTheme {
+            shell: [26, 34, 42],
+            panel: [40, 50, 62],
+            accent: [56, 172, 188],
+            aspect: 4.0 / 3.0,
+        },
+        "pcengine" => ConsoleTheme {
+            shell: [46, 48, 52],
+            panel: [64, 66, 72],
+            accent: [224, 92, 48],
+            aspect: 4.0 / 3.0,
+        },
+        "neogeo" => ConsoleTheme {
+            shell: [22, 22, 26],
+            panel: [36, 36, 42],
+            accent: [218, 168, 44],
+            aspect: 4.0 / 3.0,
+        },
+        "ngp" => ConsoleTheme {
+            shell: [34, 38, 46],
+            panel: [50, 56, 66],
+            accent: [64, 152, 224],
+            aspect: 20.0 / 19.0,
+        },
+        "wonderswan" => ConsoleTheme {
+            shell: [34, 42, 54],
+            panel: [48, 60, 76],
+            accent: [84, 164, 214],
+            aspect: 14.0 / 9.0,
+        },
+        "lynx" => ConsoleTheme {
+            shell: [32, 34, 38],
+            panel: [46, 48, 54],
+            accent: [216, 114, 42],
+            aspect: 160.0 / 102.0,
+        },
+        "atari2600" => ConsoleTheme {
+            shell: [36, 30, 26],
+            panel: [54, 44, 36],
+            accent: [220, 110, 38],
+            aspect: 4.0 / 3.0,
+        },
+        "colecovision" => ConsoleTheme {
+            shell: [28, 30, 36],
+            panel: [42, 46, 54],
+            accent: [214, 150, 44],
+            aspect: 4.0 / 3.0,
+        },
+        "intellivision" => ConsoleTheme {
+            shell: [38, 32, 28],
+            panel: [56, 48, 42],
+            accent: [198, 156, 66],
+            aspect: 4.0 / 3.0,
+        },
+        "odyssey2" => ConsoleTheme {
+            shell: [34, 36, 42],
+            panel: [50, 52, 60],
+            accent: [194, 72, 64],
+            aspect: 4.0 / 3.0,
+        },
+        "vectrex" => ConsoleTheme {
+            shell: [24, 28, 34],
+            panel: [36, 42, 52],
+            accent: [96, 206, 232],
+            aspect: 3.0 / 4.0,
+        },
+        _ => ConsoleTheme {
+            shell: [34, 38, 48],
+            panel: [48, 54, 68],
+            accent: [86, 144, 236],
+            aspect: 4.0 / 3.0,
+        },
+    }
+}
+
+/// Computes the adaptive screen & bezel geometry for any window size, safe-area insets,
+/// emulator aspect ratio, and touch layout (honoring user screen relocation & bezel sizing).
+#[must_use]
+pub fn compute_viewport_for(
+    window: (u32, u32),
+    insets: [f32; 4],
+    game_aspect: f32,
+    layout: &TouchLayout,
+) -> ViewportLayout {
+    let orientation =
+        if window.1 >= window.0 { TouchOrientation::Portrait } else { TouchOrientation::Landscape };
+    compute_viewport_inner(
+        window,
+        insets,
+        game_aspect,
+        layout.mode,
+        layout.screen(orientation),
+        layout.bezel_ratio(orientation),
+    )
+}
+
+/// Computes the adaptive screen & bezel geometry using default screen & bezel proportions.
+#[must_use]
+pub fn compute_viewport(
+    window: (u32, u32),
+    insets: [f32; 4],
+    game_aspect: f32,
+    mode: TouchMode,
+) -> ViewportLayout {
+    compute_viewport_inner(window, insets, game_aspect, mode, None, None)
+}
+
+fn compute_viewport_inner(
+    window: (u32, u32),
+    insets: [f32; 4],
+    game_aspect: f32,
+    mode: TouchMode,
+    screen_override: Option<ScreenPlacement>,
+    bezel_override: Option<f32>,
+) -> ViewportLayout {
+    let w = window.0.max(1) as f32;
+    let h = window.1.max(1) as f32;
+    let orientation =
+        if window.1 >= window.0 { TouchOrientation::Portrait } else { TouchOrientation::Landscape };
+    let aspect = if game_aspect.is_finite() && game_aspect > 0.2 && game_aspect < 5.0 {
+        game_aspect
+    } else {
+        4.0 / 3.0
+    };
+    let [il, it, ir, ib] = insets;
+    let sx = il.clamp(0.0, w * 0.25);
+    let sy = it.clamp(0.0, h * 0.25);
+    let sw = (w - sx - ir.clamp(0.0, w * 0.25)).max(64.0);
+    let sh = (h - sy - ib.clamp(0.0, h * 0.25)).max(64.0);
+    let safe = [sx, sy, sw, sh];
+    let short_side = sw.min(sh);
+    let unit = (short_side / 400.0).clamp(0.45, 4.0);
+
+    let fit_in = |bx: f32, by: f32, bw: f32, bh: f32| -> [f32; 4] {
+        let (gw, gh) = if bw / bh > aspect { (bh * aspect, bh) } else { (bw, bw / aspect) };
+        [bx + (bw - gw) * 0.5, by + (bh - gh) * 0.5, gw, gh]
+    };
+
+    let apply_screen = |base: [f32; 4], container: [f32; 4], sc: ScreenPlacement| -> [f32; 4] {
+        let scale = sc.scale.clamp(0.35, 1.0);
+        let gw = (base[2] * scale).max(32.0).min(container[2]);
+        let gh = (base[3] * scale).max(32.0).min(container[3]);
+        let cx = sx + sc.x.clamp(0.0, 1.0) * sw;
+        let cy = sy + sc.y.clamp(0.0, 1.0) * sh;
+        let min_x = container[0];
+        let max_x = (container[0] + container[2] - gw).max(min_x);
+        let min_y = container[1];
+        let max_y = (container[1] + container[3] - gh).max(min_y);
+        [(cx - gw * 0.5).clamp(min_x, max_x), (cy - gh * 0.5).clamp(min_y, max_y), gw, gh]
+    };
+
+    let to_bounds = |r: [f32; 4]| -> [i32; 4] {
+        [
+            r[0].round() as i32,
+            r[1].round() as i32,
+            r[2].round().max(1.0) as i32,
+            r[3].round().max(1.0) as i32,
+        ]
+    };
+
+    match mode {
+        TouchMode::Overlay => {
+            let base = fit_in(sx, sy, sw, sh);
+            let (game_rect, game_bounds) = match screen_override {
+                Some(sc) => {
+                    let r = apply_screen(base, safe, sc);
+                    (r, Some(to_bounds(r)))
+                }
+                None => (fit_in(0.0, 0.0, w, h), None),
+            };
+            ViewportLayout {
+                orientation,
+                window,
+                safe,
+                game_bounds,
+                game_rect,
+                bezel_split: [0.0; 4],
+                unit,
+            }
+        }
+        TouchMode::Bezel => match orientation {
+            TouchOrientation::Portrait => {
+                let pad = (6.0 * unit).round();
+                let deck_frac = bezel_override.unwrap_or(0.45).clamp(0.16, 0.64);
+                let deck_y = (sy + sh * (1.0 - deck_frac)).clamp(sy + 72.0, sy + sh - 48.0);
+                let avail_h = (deck_y - sy - pad * 2.0).max(48.0);
+                let avail_w = (sw - pad * 2.0).max(48.0);
+                let container = [sx + pad, sy + pad, avail_w, avail_h];
+                let fitted = fit_in(container[0], container[1], container[2], container[3]);
+                let default_rect = [
+                    fitted[0],
+                    container[1] + ((container[3] - fitted[3]) * 0.45),
+                    fitted[2],
+                    fitted[3],
+                ];
+                let game_rect = match screen_override {
+                    Some(sc) => apply_screen(fitted, container, sc),
+                    None => default_rect,
+                };
+                ViewportLayout {
+                    orientation,
+                    window,
+                    safe,
+                    game_bounds: Some(to_bounds(game_rect)),
+                    game_rect,
+                    bezel_split: [0.0, deck_y, w, (h - deck_y).max(0.0)],
+                    unit,
+                }
+            }
+            TouchOrientation::Landscape => {
+                let pad_y = (4.0 * unit).round();
+                let rail_frac = bezel_override.unwrap_or(0.215).clamp(0.08, 0.34);
+                let rail_w = (sw * rail_frac).clamp(24.0, sw * 0.38);
+                let left_edge = sx + rail_w;
+                let right_edge = (sx + sw - rail_w).max(left_edge + 64.0);
+                let container = [
+                    left_edge + 4.0 * unit,
+                    sy + pad_y,
+                    (right_edge - left_edge - 8.0 * unit).max(48.0),
+                    (sh - pad_y * 2.0).max(48.0),
+                ];
+                let fitted = fit_in(container[0], container[1], container[2], container[3]);
+                let game_rect = match screen_override {
+                    Some(sc) => apply_screen(fitted, container, sc),
+                    None => fitted,
+                };
+                ViewportLayout {
+                    orientation,
+                    window,
+                    safe,
+                    game_bounds: Some(to_bounds(game_rect)),
+                    game_rect,
+                    bezel_split: [left_edge, 0.0, right_edge, h],
+                    unit,
+                }
+            }
+        },
+    }
+}
+
+fn c_dpad(x: f32, y: f32) -> ControlPlacement {
+    ControlPlacement { id: "dpad".into(), kind: ControlKind::Dpad, x, y, scale: 1.0 }
+}
+
+fn c_stick(id: &str, stick: StickId, octagonal: bool, x: f32, y: f32) -> ControlPlacement {
+    ControlPlacement {
+        id: id.into(),
+        kind: ControlKind::Stick { stick, octagonal },
+        x,
+        y,
+        scale: 1.0,
+    }
+}
+
+fn c_btn(
+    id: &str,
+    label: &'static str,
+    button: PadButton,
+    color: [u8; 3],
+    x: f32,
+    y: f32,
+    scale: f32,
+) -> ControlPlacement {
+    ControlPlacement {
+        id: id.into(),
+        kind: ControlKind::Circle { label, button, stick_dir: None, color },
+        x,
+        y,
+        scale,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn c_stick_btn(
+    id: &str,
+    label: &'static str,
+    axis: PadAxis,
+    pos: bool,
+    color: [u8; 3],
+    x: f32,
+    y: f32,
+    scale: f32,
+) -> ControlPlacement {
+    ControlPlacement {
+        id: id.into(),
+        kind: ControlKind::Circle {
+            label,
+            button: PadButton::Unknown,
+            stick_dir: Some((axis, pos)),
+            color,
+        },
+        x,
+        y,
+        scale,
+    }
+}
+
+fn c_pill(
+    id: &str,
+    label: &'static str,
+    button: PadButton,
+    color: [u8; 3],
+    x: f32,
+    y: f32,
+) -> ControlPlacement {
+    ControlPlacement { id: id.into(), kind: ControlKind::Pill { label, button, color }, x, y, scale: 1.0 }
+}
+
+fn c_sh(
+    id: &str,
+    label: &'static str,
+    button: PadButton,
+    color: [u8; 3],
+    x: f32,
+    y: f32,
+) -> ControlPlacement {
+    ControlPlacement {
+        id: id.into(),
+        kind: ControlKind::Shoulder { label, button, color },
+        x,
+        y,
+        scale: 1.0,
+    }
+}
+
+fn c_menu(x: f32, y: f32) -> ControlPlacement {
+    ControlPlacement { id: "menu".into(), kind: ControlKind::Menu, x, y, scale: 1.0 }
+}
+
+impl TouchLayout {
+    /// Curated real-controller default layout for any of the 20 emuforge systems.
+    #[must_use]
+    pub fn default_for(system: &str) -> Self {
+        let sys = canonical_system(system);
+        let (portrait, landscape) = match sys {
+            "nes" => (
+                vec![
+                    c_dpad(0.22, 0.74),
+                    c_btn("b", "B", PadButton::South, [206, 46, 52], 0.67, 0.76, 1.05),
+                    c_btn("a", "A", PadButton::East, [206, 46, 52], 0.86, 0.72, 1.05),
+                    c_pill("select", "SEL", PadButton::Select, [88, 92, 102], 0.39, 0.91),
+                    c_pill("start", "START", PadButton::Start, [88, 92, 102], 0.61, 0.91),
+                    c_menu(0.50, 0.60),
+                ],
+                vec![
+                    c_dpad(0.11, 0.58),
+                    c_btn("b", "B", PadButton::South, [206, 46, 52], 0.83, 0.63, 1.05),
+                    c_btn("a", "A", PadButton::East, [206, 46, 52], 0.93, 0.53, 1.05),
+                    c_pill("select", "SEL", PadButton::Select, [88, 92, 102], 0.08, 0.87),
+                    c_pill("start", "START", PadButton::Start, [88, 92, 102], 0.92, 0.87),
+                    c_menu(0.08, 0.14),
+                ],
+            ),
+            "snes" => (
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [118, 114, 134], 0.16, 0.59),
+                    c_sh("r", "R", PadButton::RightTrigger, [118, 114, 134], 0.84, 0.59),
+                    c_dpad(0.21, 0.76),
+                    c_btn("y", "Y", PadButton::West, [154, 136, 224], 0.64, 0.75, 0.95),
+                    c_btn("x", "X", PadButton::North, [154, 136, 224], 0.77, 0.67, 0.95),
+                    c_btn("b", "B", PadButton::South, [112, 82, 198], 0.77, 0.83, 0.95),
+                    c_btn("a", "A", PadButton::East, [112, 82, 198], 0.90, 0.75, 0.95),
+                    c_pill("select", "SEL", PadButton::Select, [94, 92, 112], 0.39, 0.93),
+                    c_pill("start", "START", PadButton::Start, [94, 92, 112], 0.61, 0.93),
+                    c_menu(0.50, 0.59),
+                ],
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [118, 114, 134], 0.10, 0.18),
+                    c_sh("r", "R", PadButton::RightTrigger, [118, 114, 134], 0.90, 0.18),
+                    c_dpad(0.105, 0.58),
+                    c_btn("y", "Y", PadButton::West, [154, 136, 224], 0.835, 0.58, 0.92),
+                    c_btn("x", "X", PadButton::North, [154, 136, 224], 0.895, 0.44, 0.92),
+                    c_btn("b", "B", PadButton::South, [112, 82, 198], 0.895, 0.72, 0.92),
+                    c_btn("a", "A", PadButton::East, [112, 82, 198], 0.955, 0.58, 0.92),
+                    c_pill("select", "SEL", PadButton::Select, [94, 92, 112], 0.10, 0.88),
+                    c_pill("start", "START", PadButton::Start, [94, 92, 112], 0.90, 0.88),
+                    c_menu(0.50, 0.08),
+                ],
+            ),
+            "md" => (
+                vec![
+                    c_dpad(0.20, 0.76),
+                    // 6-button Mega Drive / Genesis curved arcade arc
+                    c_btn("x", "X", PadButton::LeftTrigger, [74, 82, 98], 0.59, 0.68, 0.80),
+                    c_btn("y", "Y", PadButton::North, [74, 82, 98], 0.74, 0.64, 0.80),
+                    c_btn("z", "Z", PadButton::RightTrigger, [74, 82, 98], 0.89, 0.62, 0.80),
+                    c_btn("a", "A", PadButton::West, [58, 128, 224], 0.58, 0.82, 0.96),
+                    c_btn("b", "B", PadButton::South, [58, 128, 224], 0.74, 0.78, 0.96),
+                    c_btn("c", "C", PadButton::East, [58, 128, 224], 0.90, 0.75, 0.96),
+                    c_pill("mode", "MODE", PadButton::Select, [82, 86, 98], 0.38, 0.93),
+                    c_pill("start", "START", PadButton::Start, [82, 86, 98], 0.62, 0.93),
+                    c_menu(0.50, 0.59),
+                ],
+                vec![
+                    c_dpad(0.105, 0.58),
+                    c_btn("x", "X", PadButton::LeftTrigger, [74, 82, 98], 0.83, 0.43, 0.74),
+                    c_btn("y", "Y", PadButton::North, [74, 82, 98], 0.895, 0.37, 0.74),
+                    c_btn("z", "Z", PadButton::RightTrigger, [74, 82, 98], 0.955, 0.33, 0.74),
+                    c_btn("a", "A", PadButton::West, [58, 128, 224], 0.83, 0.65, 0.88),
+                    c_btn("b", "B", PadButton::South, [58, 128, 224], 0.895, 0.59, 0.88),
+                    c_btn("c", "C", PadButton::East, [58, 128, 224], 0.955, 0.54, 0.88),
+                    c_pill("mode", "MODE", PadButton::Select, [82, 86, 98], 0.10, 0.88),
+                    c_pill("start", "START", PadButton::Start, [82, 86, 98], 0.90, 0.88),
+                    c_menu(0.08, 0.14),
+                ],
+            ),
+            "n64" => (
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [110, 114, 126], 0.14, 0.58),
+                    c_sh("z", "Z", PadButton::LeftTrigger2, [96, 102, 118], 0.36, 0.58),
+                    c_sh("r", "R", PadButton::RightTrigger, [110, 114, 126], 0.86, 0.58),
+                    c_stick("stick_l", StickId::Left, true, 0.21, 0.74),
+                    c_dpad(0.21, 0.90),
+                    // N64 yellow C-buttons diamond
+                    c_stick_btn("c_up", "C^", PadAxis::RightStickY, true, [226, 184, 42], 0.80, 0.67, 0.72),
+                    c_stick_btn("c_left", "C<", PadAxis::RightStickX, false, [226, 184, 42], 0.71, 0.72, 0.72),
+                    c_stick_btn("c_right", "C>", PadAxis::RightStickX, true, [226, 184, 42], 0.89, 0.72, 0.72),
+                    c_stick_btn("c_down", "Cv", PadAxis::RightStickY, false, [226, 184, 42], 0.80, 0.77, 0.72),
+                    // N64 green B & blue A
+                    c_btn("b", "B", PadButton::West, [48, 168, 88], 0.65, 0.85, 0.95),
+                    c_btn("a", "A", PadButton::South, [46, 120, 224], 0.79, 0.89, 1.00),
+                    c_pill("start", "START", PadButton::Start, [214, 52, 56], 0.49, 0.91),
+                    c_menu(0.56, 0.58),
+                ],
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [110, 114, 126], 0.08, 0.14),
+                    c_sh("z", "Z", PadButton::LeftTrigger2, [96, 102, 118], 0.08, 0.30),
+                    c_sh("r", "R", PadButton::RightTrigger, [110, 114, 126], 0.92, 0.14),
+                    c_stick("stick_l", StickId::Left, true, 0.105, 0.62),
+                    c_dpad(0.105, 0.86),
+                    c_stick_btn("c_up", "C^", PadAxis::RightStickY, true, [226, 184, 42], 0.90, 0.30, 0.68),
+                    c_stick_btn("c_left", "C<", PadAxis::RightStickX, false, [226, 184, 42], 0.85, 0.40, 0.68),
+                    c_stick_btn("c_right", "C>", PadAxis::RightStickX, true, [226, 184, 42], 0.95, 0.40, 0.68),
+                    c_stick_btn("c_down", "Cv", PadAxis::RightStickY, false, [226, 184, 42], 0.90, 0.50, 0.68),
+                    c_btn("b", "B", PadButton::West, [48, 168, 88], 0.835, 0.68, 0.90),
+                    c_btn("a", "A", PadButton::South, [46, 120, 224], 0.92, 0.76, 0.96),
+                    c_pill("start", "START", PadButton::Start, [214, 52, 56], 0.88, 0.92),
+                    c_menu(0.50, 0.07),
+                ],
+            ),
+            "xbox" => (
+                vec![
+                    c_sh("lt", "LT", PadButton::LeftTrigger2, [76, 86, 82], 0.14, 0.58),
+                    c_sh("rt", "RT", PadButton::RightTrigger2, [76, 86, 82], 0.86, 0.58),
+                    c_stick("stick_l", StickId::Left, false, 0.19, 0.72),
+                    c_dpad(0.28, 0.88),
+                    c_stick("stick_r", StickId::Right, false, 0.68, 0.88),
+                    c_btn("x", "X", PadButton::West, [48, 118, 226], 0.69, 0.73, 0.86),
+                    c_btn("y", "Y", PadButton::North, [228, 184, 44], 0.80, 0.66, 0.86),
+                    c_btn("a", "A", PadButton::South, [56, 178, 72], 0.80, 0.80, 0.86),
+                    c_btn("b", "B", PadButton::East, [216, 54, 54], 0.91, 0.73, 0.86),
+                    c_pill("white", "WHT", PadButton::LeftTrigger, [196, 202, 208], 0.36, 0.58),
+                    c_pill("black", "BLK", PadButton::RightTrigger, [48, 52, 58], 0.64, 0.58),
+                    c_pill("back", "BACK", PadButton::Select, [76, 86, 82], 0.44, 0.95),
+                    c_pill("start", "START", PadButton::Start, [76, 86, 82], 0.56, 0.95),
+                    c_menu(0.50, 0.58),
+                ],
+                vec![
+                    c_sh("lt", "LT", PadButton::LeftTrigger2, [76, 86, 82], 0.08, 0.13),
+                    c_sh("white", "W", PadButton::LeftTrigger, [190, 196, 204], 0.08, 0.27),
+                    c_sh("rt", "RT", PadButton::RightTrigger2, [76, 86, 82], 0.92, 0.13),
+                    c_sh("black", "B", PadButton::RightTrigger, [52, 56, 62], 0.92, 0.27),
+                    c_stick("stick_l", StickId::Left, false, 0.10, 0.52),
+                    c_dpad(0.11, 0.80),
+                    c_btn("x", "X", PadButton::West, [48, 118, 226], 0.84, 0.52, 0.82),
+                    c_btn("y", "Y", PadButton::North, [228, 184, 44], 0.895, 0.40, 0.82),
+                    c_btn("a", "A", PadButton::South, [56, 178, 72], 0.895, 0.64, 0.82),
+                    c_btn("b", "B", PadButton::East, [216, 54, 54], 0.95, 0.52, 0.82),
+                    c_stick("stick_r", StickId::Right, false, 0.88, 0.82),
+                    c_pill("back", "BACK", PadButton::Select, [76, 86, 82], 0.17, 0.93),
+                    c_pill("start", "START", PadButton::Start, [76, 86, 82], 0.83, 0.93),
+                    c_menu(0.50, 0.07),
+                ],
+            ),
+            "gb" | "ngp" | "pcengine" => {
+                let (b_lbl, a_lbl, col) = match sys {
+                    "gb" => ("B", "A", [168, 42, 92]),
+                    "pcengine" => ("II", "I", [224, 92, 48]),
+                    _ => ("B", "A", [64, 152, 224]),
+                };
+                let start_lbl = if sys == "pcengine" { "RUN" } else { "START" };
+                (
+                    vec![
+                        c_dpad(0.22, 0.74),
+                        c_btn("b", b_lbl, PadButton::South, col, 0.67, 0.77, 1.05),
+                        c_btn("a", a_lbl, PadButton::East, col, 0.86, 0.71, 1.05),
+                        c_pill("select", "SEL", PadButton::Select, [96, 98, 106], 0.39, 0.91),
+                        c_pill("start", start_lbl, PadButton::Start, [96, 98, 106], 0.61, 0.91),
+                        c_menu(0.50, 0.60),
+                    ],
+                    vec![
+                        c_dpad(0.11, 0.58),
+                        c_btn("b", b_lbl, PadButton::South, col, 0.83, 0.64, 1.05),
+                        c_btn("a", a_lbl, PadButton::East, col, 0.93, 0.52, 1.05),
+                        c_pill("select", "SEL", PadButton::Select, [96, 98, 106], 0.09, 0.87),
+                        c_pill("start", start_lbl, PadButton::Start, [96, 98, 106], 0.91, 0.87),
+                        c_menu(0.08, 0.14),
+                    ],
+                )
+            }
+            "gba" => (
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [118, 114, 178], 0.16, 0.59),
+                    c_sh("r", "R", PadButton::RightTrigger, [118, 114, 178], 0.84, 0.59),
+                    c_dpad(0.22, 0.76),
+                    c_btn("b", "B", PadButton::South, [132, 128, 214], 0.67, 0.78, 1.05),
+                    c_btn("a", "A", PadButton::East, [132, 128, 214], 0.86, 0.72, 1.05),
+                    c_pill("select", "SEL", PadButton::Select, [98, 96, 134], 0.39, 0.92),
+                    c_pill("start", "START", PadButton::Start, [98, 96, 134], 0.61, 0.92),
+                    c_menu(0.50, 0.59),
+                ],
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [118, 114, 178], 0.10, 0.18),
+                    c_sh("r", "R", PadButton::RightTrigger, [118, 114, 178], 0.90, 0.18),
+                    c_dpad(0.11, 0.58),
+                    c_btn("b", "B", PadButton::South, [132, 128, 214], 0.83, 0.64, 1.02),
+                    c_btn("a", "A", PadButton::East, [132, 128, 214], 0.93, 0.52, 1.02),
+                    c_pill("select", "SEL", PadButton::Select, [98, 96, 134], 0.09, 0.88),
+                    c_pill("start", "START", PadButton::Start, [98, 96, 134], 0.91, 0.88),
+                    c_menu(0.50, 0.08),
+                ],
+            ),
+            "nds" => (
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [104, 112, 128], 0.16, 0.59),
+                    c_sh("r", "R", PadButton::RightTrigger, [104, 112, 128], 0.84, 0.59),
+                    c_dpad(0.21, 0.76),
+                    c_btn("y", "Y", PadButton::West, [84, 146, 224], 0.64, 0.75, 0.94),
+                    c_btn("x", "X", PadButton::North, [84, 146, 224], 0.77, 0.67, 0.94),
+                    c_btn("b", "B", PadButton::South, [84, 146, 224], 0.77, 0.83, 0.94),
+                    c_btn("a", "A", PadButton::East, [84, 146, 224], 0.90, 0.75, 0.94),
+                    c_pill("select", "SEL", PadButton::Select, [90, 96, 110], 0.39, 0.93),
+                    c_pill("start", "START", PadButton::Start, [90, 96, 110], 0.61, 0.93),
+                    c_menu(0.50, 0.59),
+                ],
+                vec![
+                    c_sh("l", "L", PadButton::LeftTrigger, [104, 112, 128], 0.10, 0.18),
+                    c_sh("r", "R", PadButton::RightTrigger, [104, 112, 128], 0.90, 0.18),
+                    c_dpad(0.105, 0.58),
+                    c_btn("y", "Y", PadButton::West, [84, 146, 224], 0.835, 0.58, 0.90),
+                    c_btn("x", "X", PadButton::North, [84, 146, 224], 0.895, 0.44, 0.90),
+                    c_btn("b", "B", PadButton::South, [84, 146, 224], 0.895, 0.72, 0.90),
+                    c_btn("a", "A", PadButton::East, [84, 146, 224], 0.955, 0.58, 0.90),
+                    c_pill("select", "SEL", PadButton::Select, [90, 96, 110], 0.10, 0.88),
+                    c_pill("start", "START", PadButton::Start, [90, 96, 110], 0.90, 0.88),
+                    c_menu(0.50, 0.08),
+                ],
+            ),
+            "neogeo" => (
+                vec![
+                    c_dpad(0.20, 0.76),
+                    // Iconic SNK 4-button Neo Geo rainbow arc
+                    c_btn("a", "A", PadButton::South, [218, 52, 56], 0.56, 0.82, 0.92),
+                    c_btn("b", "B", PadButton::East, [228, 186, 44], 0.68, 0.75, 0.92),
+                    c_btn("c", "C", PadButton::West, [56, 178, 86], 0.80, 0.70, 0.92),
+                    c_btn("d", "D", PadButton::North, [54, 124, 228], 0.92, 0.67, 0.92),
+                    c_pill("select", "COIN", PadButton::Select, [96, 92, 82], 0.39, 0.92),
+                    c_pill("start", "START", PadButton::Start, [96, 92, 82], 0.61, 0.92),
+                    c_menu(0.50, 0.59),
+                ],
+                vec![
+                    c_dpad(0.105, 0.58),
+                    c_btn("a", "A", PadButton::South, [218, 52, 56], 0.82, 0.68, 0.88),
+                    c_btn("b", "B", PadButton::East, [228, 186, 44], 0.87, 0.54, 0.88),
+                    c_btn("c", "C", PadButton::West, [56, 178, 86], 0.92, 0.42, 0.88),
+                    c_btn("d", "D", PadButton::North, [54, 124, 228], 0.96, 0.30, 0.88),
+                    c_pill("select", "COIN", PadButton::Select, [96, 92, 82], 0.09, 0.88),
+                    c_pill("start", "START", PadButton::Start, [96, 92, 82], 0.91, 0.88),
+                    c_menu(0.08, 0.14),
+                ],
+            ),
+            "sms" | "sg1000" | "lynx" | "atari2600" | "colecovision" | "odyssey2" => {
+                let (b1, b2, col) = match sys {
+                    "sms" => ("1", "2", [214, 58, 52]),
+                    "sg1000" => ("1", "2", [56, 172, 188]),
+                    "lynx" => ("B", "A", [216, 114, 42]),
+                    "atari2600" => ("FIRE", "B", [220, 110, 38]),
+                    "colecovision" => ("L", "R", [214, 150, 44]),
+                    _ => ("ACT", "B", [194, 72, 64]),
+                };
+                (
+                    vec![
+                        c_dpad(0.22, 0.74),
+                        c_btn("b1", b1, PadButton::South, col, 0.67, 0.76, 1.05),
+                        c_btn("b2", b2, PadButton::East, col, 0.86, 0.72, 1.05),
+                        c_pill("select", "SEL", PadButton::Select, [90, 94, 104], 0.39, 0.91),
+                        c_pill("start", "START", PadButton::Start, [90, 94, 104], 0.61, 0.91),
+                        c_menu(0.50, 0.60),
+                    ],
+                    vec![
+                        c_dpad(0.11, 0.58),
+                        c_btn("b1", b1, PadButton::South, col, 0.83, 0.63, 1.05),
+                        c_btn("b2", b2, PadButton::East, col, 0.93, 0.53, 1.05),
+                        c_pill("select", "SEL", PadButton::Select, [90, 94, 104], 0.09, 0.87),
+                        c_pill("start", "START", PadButton::Start, [90, 94, 104], 0.91, 0.87),
+                        c_menu(0.08, 0.14),
+                    ],
+                )
+            }
+            "vectrex" => (
+                vec![
+                    c_stick("stick_l", StickId::Left, false, 0.21, 0.75),
+                    c_btn("b1", "1", PadButton::West, [96, 198, 224], 0.57, 0.77, 0.88),
+                    c_btn("b2", "2", PadButton::South, [96, 198, 224], 0.69, 0.77, 0.88),
+                    c_btn("b3", "3", PadButton::East, [96, 198, 224], 0.81, 0.77, 0.88),
+                    c_btn("b4", "4", PadButton::North, [96, 198, 224], 0.93, 0.77, 0.88),
+                    c_pill("start", "START", PadButton::Start, [84, 92, 104], 0.50, 0.92),
+                    c_menu(0.50, 0.59),
+                ],
+                vec![
+                    c_stick("stick_l", StickId::Left, false, 0.105, 0.58),
+                    c_btn("b1", "1", PadButton::West, [96, 198, 224], 0.83, 0.44, 0.86),
+                    c_btn("b2", "2", PadButton::South, [96, 198, 224], 0.93, 0.44, 0.86),
+                    c_btn("b3", "3", PadButton::East, [96, 198, 224], 0.83, 0.66, 0.86),
+                    c_btn("b4", "4", PadButton::North, [96, 198, 224], 0.93, 0.66, 0.86),
+                    c_pill("start", "START", PadButton::Start, [84, 92, 104], 0.90, 0.88),
+                    c_menu(0.08, 0.14),
+                ],
+            ),
+            // WonderSwan, Intellivision, and any fallback console
+            _ => (
+                vec![
+                    c_dpad(0.21, 0.76),
+                    c_btn("y", "Y", PadButton::West, [84, 164, 214], 0.64, 0.75, 0.94),
+                    c_btn("x", "X", PadButton::North, [84, 164, 214], 0.77, 0.67, 0.94),
+                    c_btn("b", "B", PadButton::South, [84, 164, 214], 0.77, 0.83, 0.94),
+                    c_btn("a", "A", PadButton::East, [84, 164, 214], 0.90, 0.75, 0.94),
+                    c_pill("select", "SEL", PadButton::Select, [88, 96, 108], 0.39, 0.92),
+                    c_pill("start", "START", PadButton::Start, [88, 96, 108], 0.61, 0.92),
+                    c_menu(0.50, 0.59),
+                ],
+                vec![
+                    c_dpad(0.105, 0.58),
+                    c_btn("y", "Y", PadButton::West, [84, 164, 214], 0.835, 0.58, 0.90),
+                    c_btn("x", "X", PadButton::North, [84, 164, 214], 0.895, 0.44, 0.90),
+                    c_btn("b", "B", PadButton::South, [84, 164, 214], 0.895, 0.72, 0.90),
+                    c_btn("a", "A", PadButton::East, [84, 164, 214], 0.955, 0.58, 0.90),
+                    c_pill("select", "SEL", PadButton::Select, [88, 96, 108], 0.10, 0.88),
+                    c_pill("start", "START", PadButton::Start, [88, 96, 108], 0.90, 0.88),
+                    c_menu(0.08, 0.14),
+                ],
+            ),
+        };
+        Self {
+            system: sys.to_owned(),
+            enabled: true,
+            mode: TouchMode::Overlay,
+            opacity: 0.64,
+            portrait,
+            landscape,
+            portrait_screen: None,
+            landscape_screen: None,
+            portrait_bezel: None,
+            landscape_bezel: None,
+        }
+    }
+
+    /// Coordinate map file path inside `<data_dir>/touch/<system>.txt`.
+    #[must_use]
+    pub fn path(data_dir: &Path, system: &str) -> PathBuf {
+        data_dir.join("touch").join(format!("{}.txt", canonical_system(system)))
+    }
+
+    /// Active control list for `orientation`.
+    #[must_use]
+    pub fn controls(&self, orientation: TouchOrientation) -> &[ControlPlacement] {
+        match orientation {
+            TouchOrientation::Portrait => &self.portrait,
+            TouchOrientation::Landscape => &self.landscape,
+        }
+    }
+
+    /// Mutable active control list for `orientation`.
+    pub fn controls_mut(&mut self, orientation: TouchOrientation) -> &mut Vec<ControlPlacement> {
+        match orientation {
+            TouchOrientation::Portrait => &mut self.portrait,
+            TouchOrientation::Landscape => &mut self.landscape,
+        }
+    }
+
+    /// Optional custom screen placement for `orientation`.
+    #[must_use]
+    pub fn screen(&self, orientation: TouchOrientation) -> Option<ScreenPlacement> {
+        match orientation {
+            TouchOrientation::Portrait => self.portrait_screen,
+            TouchOrientation::Landscape => self.landscape_screen,
+        }
+    }
+
+    /// Sets custom screen placement for `orientation`.
+    pub fn set_screen(&mut self, orientation: TouchOrientation, screen: Option<ScreenPlacement>) {
+        match orientation {
+            TouchOrientation::Portrait => self.portrait_screen = screen,
+            TouchOrientation::Landscape => self.landscape_screen = screen,
+        }
+    }
+
+    /// Optional custom bezel surface size fraction for `orientation`.
+    #[must_use]
+    pub fn bezel_ratio(&self, orientation: TouchOrientation) -> Option<f32> {
+        match orientation {
+            TouchOrientation::Portrait => self.portrait_bezel,
+            TouchOrientation::Landscape => self.landscape_bezel,
+        }
+    }
+
+    /// Sets custom bezel surface size fraction for `orientation`.
+    pub fn set_bezel_ratio(&mut self, orientation: TouchOrientation, ratio: Option<f32>) {
+        let clamped = ratio.map(|r| match orientation {
+            TouchOrientation::Portrait => r.clamp(0.16, 0.64),
+            TouchOrientation::Landscape => r.clamp(0.08, 0.34),
+        });
+        match orientation {
+            TouchOrientation::Portrait => self.portrait_bezel = clamped,
+            TouchOrientation::Landscape => self.landscape_bezel = clamped,
+        }
+    }
+
+    /// Resets placements, screen position, and bezel size for `orientation` back to default.
+    pub fn reset_orientation(&mut self, orientation: TouchOrientation) {
+        let def = Self::default_for(&self.system);
+        match orientation {
+            TouchOrientation::Portrait => {
+                self.portrait = def.portrait;
+                self.portrait_screen = None;
+                self.portrait_bezel = None;
+            }
+            TouchOrientation::Landscape => {
+                self.landscape = def.landscape;
+                self.landscape_screen = None;
+                self.landscape_bezel = None;
+            }
+        }
+    }
+
+    /// Reads `<data_dir>/touch/<system>.txt` overlaid onto the system default.
+    #[must_use]
+    pub fn read(data_dir: &Path, system: &str) -> Self {
+        let mut layout = Self::default_for(system);
+        let Ok(raw) = std::fs::read_to_string(Self::path(data_dir, system)) else {
+            return layout;
+        };
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "enabled" => {
+                    layout.enabled = !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no");
+                }
+                "mode" => {
+                    if let Some(m) = TouchMode::parse(v) {
+                        layout.mode = m;
+                    }
+                }
+                "opacity" => {
+                    if let Ok(op) = v.parse::<f32>()
+                        && op.is_finite()
+                    {
+                        layout.opacity = op.clamp(0.25, 0.95);
+                    }
+                }
+                _ => {
+                    let (orient, id) = if let Some(id) = k.strip_prefix("portrait.") {
+                        (TouchOrientation::Portrait, id)
+                    } else if let Some(id) = k.strip_prefix("landscape.") {
+                        (TouchOrientation::Landscape, id)
+                    } else {
+                        continue;
+                    };
+                    let parts: Vec<f32> =
+                        v.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+                    if id == "screen" && parts.len() >= 2 && parts.iter().all(|n| n.is_finite()) {
+                        let scale = parts.get(2).copied().unwrap_or(1.0).clamp(0.35, 1.0);
+                        layout.set_screen(
+                            orient,
+                            Some(ScreenPlacement {
+                                x: parts[0].clamp(0.0, 1.0),
+                                y: parts[1].clamp(0.0, 1.0),
+                                scale,
+                            }),
+                        );
+                    } else if id == "bezel"
+                        && let Some(&ratio) = parts.first()
+                        && ratio.is_finite()
+                    {
+                        layout.set_bezel_ratio(orient, Some(ratio));
+                    } else if parts.len() >= 2
+                        && parts.iter().all(|n| n.is_finite())
+                        && let Some(ctrl) =
+                            layout.controls_mut(orient).iter_mut().find(|c| c.id == id)
+                    {
+                        ctrl.x = parts[0].clamp(0.03, 0.97);
+                        ctrl.y = parts[1].clamp(0.03, 0.97);
+                        if let Some(&sc) = parts.get(2) {
+                            ctrl.scale = sc.clamp(0.55, 1.75);
+                        }
+                    }
+                }
+            }
+        }
+        layout
+    }
+
+    /// Saves the coordinate map cleanly to `<data_dir>/touch/<system>.txt`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the directory or file cannot be written.
+    pub fn write(&self, data_dir: &Path) -> std::io::Result<()> {
+        let path = Self::path(data_dir, &self.system);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "# emuforge touch controller coordinate map ({})", self.system);
+        let _ = writeln!(out, "enabled = {}", if self.enabled { "true" } else { "false" });
+        let _ = writeln!(out, "mode = {}", self.mode.as_str());
+        let _ = writeln!(out, "opacity = {:.2}", self.opacity.clamp(0.25, 0.95));
+        for orient in [TouchOrientation::Portrait, TouchOrientation::Landscape] {
+            if let Some(sc) = self.screen(orient) {
+                let _ = writeln!(
+                    out,
+                    "{}.screen = {:.4}, {:.4}, {:.2}",
+                    orient.prefix(),
+                    sc.x,
+                    sc.y,
+                    sc.scale
+                );
+            }
+            if let Some(ratio) = self.bezel_ratio(orient) {
+                let _ = writeln!(out, "{}.bezel = {:.4}", orient.prefix(), ratio);
+            }
+            for ctrl in self.controls(orient) {
+                let _ = writeln!(
+                    out,
+                    "{}.{} = {:.4}, {:.4}, {:.2}",
+                    orient.prefix(),
+                    ctrl.id,
+                    ctrl.x,
+                    ctrl.y,
+                    ctrl.scale
+                );
+            }
+        }
+        std::fs::write(path, out)
+    }
+
+    /// Pixel center `(cx, cy)` and half-extents `(rx, ry)` of `ctrl` inside `vp`.
+    #[must_use]
+    pub fn control_bounds(ctrl: &ControlPlacement, vp: &ViewportLayout) -> (f32, f32, f32, f32) {
+        let cx = vp.safe[0] + ctrl.x * vp.safe[2];
+        let cy = vp.safe[1] + ctrl.y * vp.safe[3];
+        let s = vp.unit * ctrl.scale;
+        let (rx, ry) = match ctrl.kind {
+            ControlKind::Dpad => (52.0 * s, 52.0 * s),
+            ControlKind::Stick { .. } => (48.0 * s, 48.0 * s),
+            ControlKind::Circle { .. } => (27.0 * s, 27.0 * s),
+            ControlKind::Pill { .. } => (30.0 * s, 14.0 * s),
+            ControlKind::Shoulder { .. } => (38.0 * s, 17.0 * s),
+            ControlKind::Menu => (19.0 * s, 15.0 * s),
+        };
+        (cx, cy, rx, ry)
+    }
+
+    /// Finds the topmost control hit at window pixel `pos` (with generous touch slop).
+    #[must_use]
+    pub fn hit_test(&self, pos: (f32, f32), vp: &ViewportLayout, slop: f32) -> Option<usize> {
+        let controls = self.controls(vp.orientation);
+        controls.iter().enumerate().rev().find_map(|(idx, ctrl)| {
+            let (cx, cy, rx, ry) = Self::control_bounds(ctrl, vp);
+            let dx = (pos.0 - cx).abs();
+            let dy = (pos.1 - cy).abs();
+            let hit = match ctrl.kind {
+                ControlKind::Circle { .. } | ControlKind::Stick { .. } => {
+                    let r = rx.max(ry) + slop;
+                    dx * dx + dy * dy <= r * r
+                }
+                _ => dx <= rx + slop && dy <= ry + slop,
+            };
+            hit.then_some(idx)
+        })
+    }
+}
+
+/// Live multi-touch virtual gamepad state driven by simultaneous Android fingers.
+#[derive(Clone, Debug, Default)]
+pub struct TouchPadState {
+    /// Active pointers keyed by Android pointer ID -> `(control_id, current_pos)`.
+    fingers: HashMap<i32, (String, (f32, f32))>,
+    /// Currently held digital pad buttons.
+    buttons: HashSet<PadButton>,
+    /// Currently pressed control IDs (for live press glow rendering).
+    pressed_ids: HashSet<String>,
+    /// Live stick deflections `(x, y)` in `-1.0..=1.0` (up and right positive).
+    sticks: [[f32; 2]; 2],
+    /// Whether the state visually changed since the last render.
+    dirty: bool,
+}
+
+impl TouchPadState {
+    /// Clears all active fingers and inputs (e.g. when pausing or losing focus).
+    pub fn clear(&mut self) {
+        if !self.fingers.is_empty() || !self.pressed_ids.is_empty() {
+            self.fingers.clear();
+            self.buttons.clear();
+            self.pressed_ids.clear();
+            self.sticks = [[0.0; 2]; 2];
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the visual overlay should be redrawn.
+    #[must_use]
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    /// Marks the overlay dirty (e.g. after resize or rotation).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Registers a new finger down; returns `true` if the in-game Menu button was tapped.
+    pub fn pointer_down(
+        &mut self,
+        pointer_id: i32,
+        pos: (f32, f32),
+        layout: &TouchLayout,
+        vp: &ViewportLayout,
+    ) -> bool {
+        let slop = 10.0 * vp.unit;
+        let Some(idx) = layout.hit_test(pos, vp, slop) else {
+            return false;
+        };
+        let ctrl = &layout.controls(vp.orientation)[idx];
+        if matches!(ctrl.kind, ControlKind::Menu) {
+            return true;
+        }
+        self.fingers.insert(pointer_id, (ctrl.id.clone(), pos));
+        self.recompute(layout, vp);
+        false
+    }
+
+    /// Updates a moving finger (supports 8-way D-pad sliding, smooth analog stick drag, and
+    /// thumb-rolling across adjacent face buttons).
+    pub fn pointer_move(
+        &mut self,
+        pointer_id: i32,
+        pos: (f32, f32),
+        layout: &TouchLayout,
+        vp: &ViewportLayout,
+    ) {
+        let Some((id, _)) = self.fingers.get(&pointer_id).cloned() else {
+            return;
+        };
+        let controls = layout.controls(vp.orientation);
+        let is_locked = controls.iter().any(|c| {
+            c.id == id && matches!(c.kind, ControlKind::Dpad | ControlKind::Stick { .. })
+        });
+        if is_locked {
+            self.fingers.insert(pointer_id, (id, pos));
+        } else if let Some(idx) = layout.hit_test(pos, vp, 8.0 * vp.unit) {
+            let next = &controls[idx];
+            if !matches!(next.kind, ControlKind::Menu) {
+                self.fingers.insert(pointer_id, (next.id.clone(), pos));
+            }
+        } else {
+            self.fingers.insert(pointer_id, (id, pos));
+        }
+        self.recompute(layout, vp);
+    }
+
+    /// Releases a lifted finger.
+    pub fn pointer_up(&mut self, pointer_id: i32, layout: &TouchLayout, vp: &ViewportLayout) {
+        if self.fingers.remove(&pointer_id).is_some() {
+            self.recompute(layout, vp);
+        }
+    }
+
+    fn recompute(&mut self, layout: &TouchLayout, vp: &ViewportLayout) {
+        let prev_ids = self.pressed_ids.clone();
+        let prev_sticks = self.sticks;
+        self.buttons.clear();
+        self.pressed_ids.clear();
+        self.sticks = [[0.0; 2]; 2];
+
+        let controls = layout.controls(vp.orientation);
+        for (id, pos) in self.fingers.values() {
+            let Some(ctrl) = controls.iter().find(|c| c.id == *id) else { continue };
+            let (cx, cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
+            match ctrl.kind {
+                ControlKind::Dpad => {
+                    self.pressed_ids.insert(ctrl.id.clone());
+                    let dx = pos.0 - cx;
+                    let dy = pos.1 - cy;
+                    let dead = rx * 0.18;
+                    if dx.hypot(dy) >= dead {
+                        let angle = dy.atan2(dx).to_degrees();
+                        // 8-way sectors (67.5-degree overlap per cardinal for effortless diagonals).
+                        if (-67.5..=67.5).contains(&angle) {
+                            self.buttons.insert(PadButton::DPadRight);
+                        }
+                        if angle >= 112.5 || angle <= -112.5 {
+                            self.buttons.insert(PadButton::DPadLeft);
+                        }
+                        if (22.5..=157.5).contains(&angle) {
+                            self.buttons.insert(PadButton::DPadDown);
+                        }
+                        if (-157.5..=-22.5).contains(&angle) {
+                            self.buttons.insert(PadButton::DPadUp);
+                        }
+                    }
+                }
+                ControlKind::Stick { stick, .. } => {
+                    self.pressed_ids.insert(ctrl.id.clone());
+                    let r = rx.max(ry).max(1.0);
+                    let mut nx = (pos.0 - cx) / r;
+                    let mut ny = -(pos.1 - cy) / r; // up is positive in PadRead
+                    let mag = nx.hypot(ny);
+                    if mag > 1.0 {
+                        nx /= mag;
+                        ny /= mag;
+                    }
+                    let slot = usize::from(stick == StickId::Right);
+                    self.sticks[slot] = [nx, ny];
+                }
+                ControlKind::Circle { button, stick_dir, .. } => {
+                    let r = rx.max(ry) + 14.0 * vp.unit;
+                    if (pos.0 - cx).hypot(pos.1 - cy) <= r {
+                        self.pressed_ids.insert(ctrl.id.clone());
+                        if let Some((axis, positive)) = stick_dir {
+                            let v = if positive { 1.0 } else { -1.0 };
+                            match axis {
+                                PadAxis::LeftStickX => self.sticks[0][0] = v,
+                                PadAxis::LeftStickY => self.sticks[0][1] = v,
+                                PadAxis::RightStickX => self.sticks[1][0] = v,
+                                PadAxis::RightStickY => self.sticks[1][1] = v,
+                                _ => {}
+                            }
+                        } else if button != PadButton::Unknown {
+                            self.buttons.insert(button);
+                        }
+                    }
+                }
+                ControlKind::Pill { button, .. } | ControlKind::Shoulder { button, .. } => {
+                    if (pos.0 - cx).abs() <= rx + 12.0 * vp.unit
+                        && (pos.1 - cy).abs() <= ry + 12.0 * vp.unit
+                    {
+                        self.pressed_ids.insert(ctrl.id.clone());
+                        if button != PadButton::Unknown {
+                            self.buttons.insert(button);
+                        }
+                    }
+                }
+                ControlKind::Menu => {}
+            }
+        }
+        if self.pressed_ids != prev_ids || self.sticks != prev_sticks {
+            self.dirty = true;
+        }
+    }
+}
+
+impl PadRead for TouchPadState {
+    fn is_pressed(&self, button: PadButton) -> bool {
+        self.buttons.contains(&button)
+    }
+
+    fn value(&self, axis: PadAxis) -> f32 {
+        match axis {
+            PadAxis::LeftStickX => self.sticks[0][0],
+            PadAxis::LeftStickY => self.sticks[0][1],
+            PadAxis::RightStickX => self.sticks[1][0],
+            PadAxis::RightStickY => self.sticks[1][1],
+            _ => 0.0,
+        }
+    }
+
+    fn pressure(&self, button: PadButton) -> f32 {
+        if self.buttons.contains(&button) { 1.0 } else { 0.0 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Software RGBA Renderer (shared between Android in-game overlay and
+// frontend Settings WYSIWYG touch editor!)
+// ---------------------------------------------------------------------------
+
+struct Painter<'a> {
+    rgba: &'a mut [u8],
+    w: i32,
+    h: i32,
+}
+
+impl<'a> Painter<'a> {
+    fn blend_px(&mut self, x: i32, y: i32, col: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || col[3] == 0 {
+            return;
+        }
+        let i = ((y * self.w + x) * 4) as usize;
+        if col[3] == 255 {
+            self.rgba[i..i + 4].copy_from_slice(&col);
+            return;
+        }
+        let sa = u32::from(col[3]);
+        let da = u32::from(self.rgba[i + 3]);
+        let inv = 255 - sa;
+        let out_a = sa + (da * inv + 127) / 255;
+        if out_a == 0 {
+            return;
+        }
+        for c in 0..3 {
+            let s = u32::from(col[c]) * sa;
+            let d = u32::from(self.rgba[i + c]) * da * inv / 255;
+            self.rgba[i + c] = ((s + d) / out_a).min(255) as u8;
+        }
+        self.rgba[i + 3] = out_a.min(255) as u8;
+    }
+
+    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+        let x0 = x0.max(0);
+        let y0 = y0.max(0);
+        let x1 = x1.min(self.w);
+        let y1 = y1.min(self.h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_px(x, y, col);
+            }
+        }
+    }
+
+    fn clear_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let x0 = x0.max(0);
+        let y0 = y0.max(0);
+        let x1 = x1.min(self.w);
+        let y1 = y1.min(self.h);
+        for y in y0..y1 {
+            let row = (y * self.w * 4) as usize;
+            let a = row + (x0 * 4) as usize;
+            let b = row + (x1 * 4) as usize;
+            self.rgba[a..b].fill(0);
+        }
+    }
+
+    fn rounded_rect(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, rad: f32, col: [u8; 4]) {
+        let rad = rad.min(rx).min(ry).max(1.0);
+        let x0 = (cx - rx - 1.0).floor() as i32;
+        let x1 = (cx + rx + 1.0).ceil() as i32;
+        let y0 = (cy - ry - 1.0).floor() as i32;
+        let y1 = (cy + ry + 1.0).ceil() as i32;
+        let ix = (rx - rad).max(0.0);
+        let iy = (ry - rad).max(0.0);
+        for y in y0.max(0)..y1.min(self.h) {
+            let dy = ((y as f32 + 0.5 - cy).abs() - iy).max(0.0);
+            for x in x0.max(0)..x1.min(self.w) {
+                let dx = ((x as f32 + 0.5 - cx).abs() - ix).max(0.0);
+                let dist = dx.hypot(dy) - rad;
+                if dist < 0.7 {
+                    let cov = (0.7 - dist).clamp(0.0, 1.0);
+                    let a = (f32::from(col[3]) * cov).round() as u8;
+                    self.blend_px(x, y, [col[0], col[1], col[2], a]);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rounded_outline(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        rad: f32,
+        thick: f32,
+        col: [u8; 4],
+    ) {
+        let rad = rad.min(rx).min(ry).max(1.0);
+        let x0 = (cx - rx - thick - 1.0).floor() as i32;
+        let x1 = (cx + rx + thick + 1.0).ceil() as i32;
+        let y0 = (cy - ry - thick - 1.0).floor() as i32;
+        let y1 = (cy + ry + thick + 1.0).ceil() as i32;
+        let ix = (rx - rad).max(0.0);
+        let iy = (ry - rad).max(0.0);
+        for y in y0.max(0)..y1.min(self.h) {
+            let dy = ((y as f32 + 0.5 - cy).abs() - iy).max(0.0);
+            for x in x0.max(0)..x1.min(self.w) {
+                let dx = ((x as f32 + 0.5 - cx).abs() - ix).max(0.0);
+                let d = (dx.hypot(dy) - rad).abs();
+                let half = thick * 0.5;
+                if d < half + 0.7 {
+                    let cov = (half + 0.7 - d).clamp(0.0, 1.0);
+                    let a = (f32::from(col[3]) * cov).round() as u8;
+                    self.blend_px(x, y, [col[0], col[1], col[2], a]);
+                }
+            }
+        }
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+        self.rounded_rect(cx, cy, r, r, r, col);
+    }
+
+    fn ring(&mut self, cx: f32, cy: f32, r: f32, thick: f32, col: [u8; 4]) {
+        self.rounded_outline(cx, cy, r, r, r, thick, col);
+    }
+
+    fn draw_label(&mut self, cx: f32, cy: f32, text: &str, scale: f32, col: [u8; 4]) {
+        let px = scale.max(1.0).round() as i32;
+        let chars: Vec<char> = text.chars().collect();
+        let glyph_w = 5 * px;
+        let gap = px;
+        let total_w = chars.len() as i32 * glyph_w + (chars.len().saturating_sub(1) as i32) * gap;
+        let total_h = 7 * px;
+        let mut x = (cx - total_w as f32 * 0.5).round() as i32;
+        let y0 = (cy - total_h as f32 * 0.5).round() as i32;
+        for ch in chars {
+            let rows = glyph_5x7(ch);
+            for (ry, &bits) in rows.iter().enumerate() {
+                for rx in 0..5 {
+                    if (bits >> (4 - rx)) & 1 != 0 {
+                        self.fill_rect(
+                            x + rx * px,
+                            y0 + ry as i32 * px,
+                            x + (rx + 1) * px,
+                            y0 + (ry as i32 + 1) * px,
+                            col,
+                        );
+                    }
+                }
+            }
+            x += glyph_w + gap;
+        }
+    }
+}
+
+/// Renders the complete touch controller (solid console Bezel or translucent Overlay) into `rgba`.
+///
+/// - `state`: optional live [`TouchPadState`] for pressed glow and thumbstick deflection.
+/// - `selected`: optional control ID highlighted with an editing selection ring (for the layout editor).
+pub fn render_rgba(
+    rgba: &mut [u8],
+    layout: &TouchLayout,
+    vp: &ViewportLayout,
+    state: Option<&TouchPadState>,
+    selected: Option<&str>,
+) {
+    let (w, h) = vp.window;
+    if w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
+        return;
+    }
+    rgba.fill(0);
+    let mut p = Painter { rgba, w: w as i32, h: h as i32 };
+    let theme = console_theme(&layout.system);
+    let u = vp.unit;
+
+    // 1. Solid console bezel background (with transparent cutout over the game viewport).
+    if layout.mode == TouchMode::Bezel {
+        let shell = [theme.shell[0], theme.shell[1], theme.shell[2], 255];
+        let panel = [theme.panel[0], theme.panel[1], theme.panel[2], 255];
+        let accent = [theme.accent[0], theme.accent[1], theme.accent[2], 210];
+        p.fill_rect(0, 0, w as i32, h as i32, shell);
+
+        // Subtle console-styled recessed control deck zone driven by `vp.bezel_split`.
+        let [gx, gy, gw, gh] = vp.game_rect;
+        let gx0 = gx.round() as i32;
+        let gy0 = gy.round() as i32;
+        let gx1 = (gx + gw).round() as i32;
+        let gy1 = (gy + gh).round() as i32;
+        let bezel_selected = selected == Some("bezel");
+        let trim_col = if bezel_selected { [92, 178, 255, 255] } else { accent };
+        match vp.orientation {
+            TouchOrientation::Portrait => {
+                let deck_y = (vp.bezel_split[1].round() as i32).clamp(0, h as i32);
+                p.fill_rect(0, deck_y, w as i32, h as i32, panel);
+                let bar = (3.0 * u).max(2.0) as i32;
+                p.fill_rect(0, deck_y, w as i32, (deck_y + bar).min(h as i32), trim_col);
+                // Subtle drag handle pill on the bezel divider when editing (`state.is_none()`).
+                if state.is_none() {
+                    let pill_col = if bezel_selected {
+                        [92, 178, 255, 255]
+                    } else {
+                        [210, 220, 236, 175]
+                    };
+                    p.rounded_rect(
+                        w as f32 * 0.5,
+                        deck_y as f32 + (7.0 * u),
+                        24.0 * u,
+                        3.0 * u,
+                        3.0 * u,
+                        pill_col,
+                    );
+                }
+            }
+            TouchOrientation::Landscape => {
+                let left_edge = (vp.bezel_split[0].round() as i32).clamp(0, w as i32);
+                let right_edge = (vp.bezel_split[2].round() as i32).clamp(0, w as i32);
+                p.fill_rect(0, 0, left_edge, h as i32, panel);
+                p.fill_rect(right_edge, 0, w as i32, h as i32, panel);
+                let bar = (3.0 * u).max(2.0) as i32;
+                p.fill_rect((left_edge - bar).max(0), 0, left_edge, h as i32, trim_col);
+                p.fill_rect(right_edge, 0, (right_edge + bar).min(w as i32), h as i32, trim_col);
+                if state.is_none() {
+                    let pill_col = if bezel_selected {
+                        [92, 178, 255, 255]
+                    } else {
+                        [210, 220, 236, 175]
+                    };
+                    p.rounded_rect(
+                        left_edge as f32 - (7.0 * u),
+                        h as f32 * 0.5,
+                        3.0 * u,
+                        24.0 * u,
+                        3.0 * u,
+                        pill_col,
+                    );
+                    p.rounded_rect(
+                        right_edge as f32 + (7.0 * u),
+                        h as f32 * 0.5,
+                        3.0 * u,
+                        24.0 * u,
+                        3.0 * u,
+                        pill_col,
+                    );
+                }
+            }
+        }
+        // Subtle bezel screen frame around the game viewport cutout.
+        let frame = (3.0 * u).max(2.0) as i32;
+        let frame_col = if selected == Some("screen") {
+            [92, 178, 255, 255]
+        } else {
+            [12, 14, 18, 255]
+        };
+        p.fill_rect(gx0 - frame, gy0 - frame, gx1 + frame, gy1 + frame, frame_col);
+        // Cut transparent window so the GPU-rendered game shines through cleanly.
+        p.clear_rect(gx0, gy0, gx1, gy1);
+    } else if selected == Some("screen") {
+        // Selection outline around the relocated game screen in Overlay mode.
+        let [gx, gy, gw, gh] = vp.game_rect;
+        p.rounded_outline(
+            gx + gw * 0.5,
+            gy + gh * 0.5,
+            gw * 0.5,
+            gh * 0.5,
+            4.0 * u,
+            (2.8 * u).max(2.0),
+            [92, 178, 255, 255],
+        );
+    }
+
+    // 2. Unified control elements (same shapes & palette in both Overlay and Bezel modes!).
+    let alpha_mul = match layout.mode {
+        TouchMode::Overlay => layout.opacity.clamp(0.25, 0.95),
+        TouchMode::Bezel => 0.96,
+    };
+    let a = |base: u8| -> u8 { (f32::from(base) * alpha_mul).round().clamp(0.0, 255.0) as u8 };
+
+    for ctrl in layout.controls(vp.orientation) {
+        let (cx, cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
+        let pressed = state.is_some_and(|st| st.pressed_ids.contains(&ctrl.id));
+        let is_selected = selected.is_some_and(|sel| sel == ctrl.id);
+        let s = u * ctrl.scale;
+
+        match ctrl.kind {
+            ControlKind::Dpad => {
+                // Soft circular well behind cross.
+                p.circle(cx, cy, rx * 1.04, [14, 16, 22, a(115)]);
+                p.ring(cx, cy, rx * 1.04, (1.8 * s).max(1.0), [255, 255, 255, a(52)]);
+                let arm_half = rx * 0.33;
+                let base_col = if pressed { [74, 82, 98, a(240)] } else { [46, 50, 60, a(225)] };
+                p.rounded_rect(cx, cy, rx * 0.92, arm_half, 6.0 * s, base_col);
+                p.rounded_rect(cx, cy, arm_half, ry * 0.92, 6.0 * s, base_col);
+                // Active cardinal direction highlights.
+                let hi = [theme.accent[0], theme.accent[1], theme.accent[2], a(235)];
+                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadUp)) {
+                    p.rounded_rect(cx, cy - ry * 0.56, arm_half * 0.78, ry * 0.30, 4.0 * s, hi);
+                }
+                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadDown)) {
+                    p.rounded_rect(cx, cy + ry * 0.56, arm_half * 0.78, ry * 0.30, 4.0 * s, hi);
+                }
+                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadLeft)) {
+                    p.rounded_rect(cx - rx * 0.56, cy, rx * 0.30, arm_half * 0.78, 4.0 * s, hi);
+                }
+                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadRight)) {
+                    p.rounded_rect(cx + rx * 0.56, cy, rx * 0.30, arm_half * 0.78, 4.0 * s, hi);
+                }
+                // Center pivot dimple.
+                p.circle(cx, cy, arm_half * 0.55, [28, 32, 38, a(210)]);
+            }
+            ControlKind::Stick { stick, octagonal } => {
+                let r = rx.max(ry);
+                p.circle(cx, cy, r, [16, 18, 26, a(125)]);
+                p.ring(
+                    cx,
+                    cy,
+                    r,
+                    (2.2 * s).max(1.2),
+                    if octagonal { [180, 188, 204, a(130)] } else { [255, 255, 255, a(78)] },
+                );
+                let slot = usize::from(stick == StickId::Right);
+                let defl = state.map_or([0.0, 0.0], |st| st.sticks[slot]);
+                let kx = cx + defl[0] * r * 0.48;
+                let ky = cy - defl[1] * r * 0.48;
+                let cap_col = if pressed {
+                    [theme.accent[0], theme.accent[1], theme.accent[2], a(240)]
+                } else {
+                    [78, 84, 98, a(230)]
+                };
+                p.circle(kx, ky, r * 0.46, cap_col);
+                p.ring(kx, ky, r * 0.46, (1.8 * s).max(1.0), [255, 255, 255, a(110)]);
+                p.circle(kx, ky, r * 0.28, [38, 42, 52, a(150)]);
+            }
+            ControlKind::Circle { label, color, .. } => {
+                let r = rx.max(ry);
+                let fill = if pressed {
+                    [
+                        color[0].saturating_add(42),
+                        color[1].saturating_add(42),
+                        color[2].saturating_add(42),
+                        a(248),
+                    ]
+                } else {
+                    [color[0], color[1], color[2], a(215)]
+                };
+                p.circle(cx, cy, r, fill);
+                p.ring(cx, cy, r, (2.0 * s).max(1.0), [255, 255, 255, a(if pressed { 210 } else { 95 })]);
+                let luma = 0.299 * f32::from(color[0])
+                    + 0.587 * f32::from(color[1])
+                    + 0.114 * f32::from(color[2]);
+                let ink = if luma > 165.0 { [20, 22, 28, a(245)] } else { [250, 252, 255, a(245)] };
+                let gscale = if label.len() > 2 { 1.45 * s } else if label.len() == 2 { 1.85 * s } else { 2.35 * s };
+                p.draw_label(cx, cy, label, gscale, ink);
+            }
+            ControlKind::Pill { label, color, .. } => {
+                let fill = if pressed {
+                    [
+                        color[0].saturating_add(46),
+                        color[1].saturating_add(46),
+                        color[2].saturating_add(46),
+                        a(245),
+                    ]
+                } else {
+                    [color[0], color[1], color[2], a(210)]
+                };
+                p.rounded_rect(cx, cy, rx, ry, ry, fill);
+                p.rounded_outline(
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    ry,
+                    (1.6 * s).max(1.0),
+                    [255, 255, 255, a(85)],
+                );
+                p.draw_label(cx, cy, label, 1.35 * s, [248, 250, 255, a(240)]);
+            }
+            ControlKind::Shoulder { label, color, .. } => {
+                let fill = if pressed {
+                    [
+                        color[0].saturating_add(46),
+                        color[1].saturating_add(46),
+                        color[2].saturating_add(46),
+                        a(245),
+                    ]
+                } else {
+                    [color[0], color[1], color[2], a(210)]
+                };
+                p.rounded_rect(cx, cy, rx, ry, 10.0 * s, fill);
+                p.rounded_outline(
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    10.0 * s,
+                    (1.8 * s).max(1.0),
+                    [255, 255, 255, a(95)],
+                );
+                p.draw_label(cx, cy, label, 1.7 * s, [248, 250, 255, a(245)]);
+            }
+            ControlKind::Menu => {
+                p.rounded_rect(cx, cy, rx, ry, 8.0 * s, [32, 36, 46, a(200)]);
+                p.rounded_outline(
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    8.0 * s,
+                    (1.5 * s).max(1.0),
+                    [255, 255, 255, a(90)],
+                );
+                // Three crisp menu bars.
+                let bw = rx * 0.52;
+                let bh = (1.5 * s).max(1.0);
+                let ink = [240, 244, 252, a(235)];
+                for dy in [-5.0 * s, 0.0, 5.0 * s] {
+                    p.rounded_rect(cx, cy + dy, bw, bh, bh, ink);
+                }
+            }
+        }
+
+        // Selection halo when editing in Settings -> Controllers -> Touch Controls.
+        if is_selected {
+            let pad = 5.0 * u;
+            p.rounded_outline(
+                cx,
+                cy,
+                rx + pad,
+                ry + pad,
+                (rx + pad).min(ry + pad),
+                (2.6 * u).max(2.0),
+                [92, 178, 255, 255],
+            );
+        }
+    }
+}
+
+/// Minimal crisp 5x7 bitmap font for touch button labels (no external font dependency).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '^' => [0b00100, 0b01010, 0b10001, 0b00000, 0b00000, 0b00000, 0b00000],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+        _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinate_map_round_trips_per_system_and_orientation() {
+        let dir = std::env::temp_dir().join(format!(
+            "emuforge_touch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut layout = TouchLayout::default_for("snes");
+        layout.mode = TouchMode::Bezel;
+        layout.opacity = 0.48;
+        layout.portrait[0].x = 0.25;
+        layout.portrait[0].y = 0.72;
+        layout.portrait[0].scale = 1.25;
+        layout.landscape[0].x = 0.14;
+        layout.write(&dir).expect("write coordinate map");
+
+        let read = TouchLayout::read(&dir, "snes");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.mode, TouchMode::Bezel);
+        assert!((read.opacity - 0.48).abs() < 0.02);
+        assert!((read.portrait[0].x - 0.25).abs() < 0.001);
+        assert!((read.portrait[0].y - 0.72).abs() < 0.001);
+        assert!((read.portrait[0].scale - 1.25).abs() < 0.02);
+        assert!((read.landscape[0].x - 0.14).abs() < 0.001);
+    }
+
+    #[test]
+    fn screen_relocation_and_bezel_resize_round_trip_and_adapt_viewport() {
+        let dir = std::env::temp_dir().join(format!(
+            "emuforge_touch_screen_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut layout = TouchLayout::default_for("nes");
+        layout.mode = TouchMode::Bezel;
+        layout.set_bezel_ratio(TouchOrientation::Portrait, Some(0.28));
+        layout.set_screen(
+            TouchOrientation::Portrait,
+            Some(ScreenPlacement { x: 0.50, y: 0.20, scale: 0.80 }),
+        );
+        layout.set_bezel_ratio(TouchOrientation::Landscape, Some(0.14));
+        layout.write(&dir).expect("write");
+
+        let read = TouchLayout::read(&dir, "nes");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!((read.bezel_ratio(TouchOrientation::Portrait).unwrap() - 0.28).abs() < 0.001);
+        assert!((read.bezel_ratio(TouchOrientation::Landscape).unwrap() - 0.14).abs() < 0.001);
+        let sc = read.screen(TouchOrientation::Portrait).unwrap();
+        assert!((sc.y - 0.20).abs() < 0.001);
+        assert!((sc.scale - 0.80).abs() < 0.01);
+
+        let vp = compute_viewport_for((1080, 2400), [0.0; 4], 4.0 / 3.0, &read);
+        // Smaller bezel deck (0.28) starts lower on screen than default (0.45).
+        assert!(vp.bezel_split[1] > 2400.0 * 0.70);
+        // Landscape smaller bezel rails (0.14) leave wider center area.
+        let vpl = compute_viewport_for((2400, 1080), [0.0; 4], 4.0 / 3.0, &read);
+        assert!((vpl.bezel_split[0] - 2400.0 * 0.14).abs() < 2.0);
+    }
+
+    #[test]
+    fn bezel_viewport_adapts_portrait_landscape_4_3_and_16_9() {
+        // Portrait 4:3 leaves >= 44% height below for controller deck.
+        let p = compute_viewport((1080, 2400), [0.0, 96.0, 0.0, 64.0], 4.0 / 3.0, TouchMode::Bezel);
+        assert_eq!(p.orientation, TouchOrientation::Portrait);
+        assert!(p.game_bounds.is_some());
+        assert!(p.game_rect[1] + p.game_rect[3] < p.safe[1] + p.safe[3] * 0.56);
+
+        // Landscape 16:9 still carves comfortable left and right bezel rails.
+        let l16 =
+            compute_viewport((2400, 1080), [96.0, 0.0, 48.0, 48.0], 16.0 / 9.0, TouchMode::Bezel);
+        assert_eq!(l16.orientation, TouchOrientation::Landscape);
+        assert!(l16.game_rect[0] - l16.safe[0] >= l16.safe[2] * 0.17);
+        assert!((l16.safe[0] + l16.safe[2]) - (l16.game_rect[0] + l16.game_rect[2]) >= l16.safe[2] * 0.17);
+
+        // Overlay mode does not shrink or bound the game viewport.
+        let ov =
+            compute_viewport((2400, 1080), [96.0, 0.0, 48.0, 48.0], 4.0 / 3.0, TouchMode::Overlay);
+        assert!(ov.game_bounds.is_none());
+    }
+
+    #[test]
+    fn multitouch_dpad_diagonals_and_simultaneous_buttons_work() {
+        let layout = TouchLayout::default_for("nes");
+        let vp = compute_viewport((1080, 2400), [0.0; 4], 4.0 / 3.0, TouchMode::Overlay);
+        let mut pad = TouchPadState::default();
+
+        let (dx, dy, drx, dry) = TouchLayout::control_bounds(&layout.portrait[0], &vp);
+        let (ax, ay, _, _) = TouchLayout::control_bounds(&layout.portrait[2], &vp);
+
+        // Finger 0 pushes D-pad up-right diagonal; Finger 1 presses A simultaneously.
+        assert!(!pad.pointer_down(0, (dx + drx * 0.5, dy - dry * 0.5), &layout, &vp));
+        assert!(!pad.pointer_down(1, (ax, ay), &layout, &vp));
+        assert!(pad.is_pressed(PadButton::DPadUp));
+        assert!(pad.is_pressed(PadButton::DPadRight));
+        assert!(pad.is_pressed(PadButton::East));
+
+        // Lifting finger 0 leaves A still pressed.
+        pad.pointer_up(0, &layout, &vp);
+        assert!(!pad.is_pressed(PadButton::DPadUp));
+        assert!(pad.is_pressed(PadButton::East));
+    }
+
+    #[test]
+    fn bezel_mode_leaves_transparent_cutout_for_game_screen() {
+        let mut layout = TouchLayout::default_for("snes");
+        layout.mode = TouchMode::Bezel;
+        let vp = compute_viewport((320, 640), [0.0; 4], 4.0 / 3.0, TouchMode::Bezel);
+        let mut rgba = vec![0u8; 320 * 640 * 4];
+        render_rgba(&mut rgba, &layout, &vp, None, None);
+        // Center of game screen cutout must be transparent (alpha == 0).
+        let gx = (vp.game_rect[0] + vp.game_rect[2] * 0.5) as usize;
+        let gy = (vp.game_rect[1] + vp.game_rect[3] * 0.5) as usize;
+        assert_eq!(rgba[(gy * 320 + gx) * 4 + 3], 0, "game cutout must be transparent");
+        // Bottom bezel area must be opaque (alpha == 255).
+        assert_eq!(rgba[(600 * 320 + 160) * 4 + 3], 255, "bezel deck must be opaque");
+    }
+}

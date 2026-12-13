@@ -39,6 +39,8 @@ pub mod shell;
 pub mod slots;
 pub mod standalone;
 pub use standalone::session;
+#[cfg(not(target_family = "wasm"))]
+pub mod touch_controls;
 #[cfg(not(any(target_os = "macos", target_family = "wasm")))]
 pub mod video;
 #[cfg(target_os = "macos")]

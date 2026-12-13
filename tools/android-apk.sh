@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds an emulator's Android app: its standalone mode (forge-app) as a NativeActivity, in one
-# APK for arm64. Run it in the emulator's repository:
+# APK (arm64-v8a by default; set ANDROID_ABI=x86_64 for local Android Emulator dev builds, and
+# ANDROID_DEBUG=1 for faster unstripped debug-profile rebuilds). Run it in the emulator's repository:
 #
 #   tools/android-apk.sh <package> <app id> <label> [out.apk]
 #
@@ -61,18 +62,38 @@ if [ "${ANDROID_PROFILEABLE:-0}" = 1 ]; then
     profileable='
     <profileable android:shell="true" />'
 fi
+abi=${ANDROID_ABI:-arm64-v8a}
+case "$abi" in
+    arm64-v8a)
+        rust_target=aarch64-linux-android
+        ndk_triple=aarch64-linux-android
+        ;;
+    x86_64)
+        rust_target=x86_64-linux-android
+        ndk_triple=x86_64-linux-android
+        ;;
+    *)
+        echo "error: unsupported ANDROID_ABI '$abi' (expected arm64-v8a or x86_64)" >&2
+        exit 2
+        ;;
+esac
 export ANDROID_NDK_HOME=$ndk ANDROID_NDK_ROOT=$ndk CMAKE_GENERATOR=${CMAKE_GENERATOR:-Ninja}
 
 # The app as a shared library: the package's lib, made a cdylib for this build only.
-cargo ndk -t arm64-v8a -P "$min_api" rustc --release -p "$package" --lib --crate-type cdylib
 lib_name=${package//-/_}
-lib=${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/lib$lib_name.so
+if [ "${ANDROID_DEBUG:-0}" = 1 ]; then
+    cargo ndk -t "$abi" -P "$min_api" rustc -p "$package" --lib --crate-type cdylib
+    lib=${CARGO_TARGET_DIR:-target}/$rust_target/debug/lib$lib_name.so
+else
+    cargo ndk -t "$abi" -P "$min_api" rustc --release -p "$package" --lib --crate-type cdylib
+    lib=${CARGO_TARGET_DIR:-target}/$rust_target/release/lib$lib_name.so
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/lib/arm64-v8a" "$work/classes" "$(dirname "$out")"
+mkdir -p "$work/lib/$abi" "$work/classes" "$(dirname "$out")"
 llvm="$ndk"/toolchains/llvm/prebuilt/linux-x86_64/bin
-"$llvm/llvm-strip" --strip-unneeded -o "$work/lib/arm64-v8a/lib$lib_name.so" "$lib"
+"$llvm/llvm-strip" --strip-unneeded -o "$work/lib/$abi/lib$lib_name.so" "$lib"
 # Optional pre-built core shared libraries to bundle into the APK (used by emuforge frontend so
 # mobile packages ship every core in nativeLibraryDir without compiling all emulators from source).
 need_cpp=0
@@ -87,7 +108,7 @@ if [ -n "${ANDROID_EXTRA_LIBS_DIR:-}" ] && [ -d "$ANDROID_EXTRA_LIBS_DIR" ]; the
             lib*) dest="$base" ;;
             *) dest="lib$base" ;;
         esac
-        cp "$extra" "$work/lib/arm64-v8a/$dest"
+        cp "$extra" "$work/lib/$abi/$dest"
         if "$llvm/llvm-readelf" -d "$extra" | grep -q 'libc++_shared.so'; then
             need_cpp=1
         fi
@@ -95,8 +116,8 @@ if [ -n "${ANDROID_EXTRA_LIBS_DIR:-}" ] && [ -d "$ANDROID_EXTRA_LIBS_DIR" ]; the
 fi
 # The C++ runtime, when any bundled library needs it.
 if [ "$need_cpp" = 1 ]; then
-    cp "$ndk"/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
-        "$work/lib/arm64-v8a/"
+    cp "$ndk"/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/"$ndk_triple"/libc++_shared.so \
+        "$work/lib/$abi/"
 fi
 
 # The activity, in Java: NativeActivity and the file picker.
@@ -140,9 +161,10 @@ cat > "$work/AndroidManifest.xml" <<EOF
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <application android:label="$label" android:hasCode="true" android:isGame="true"$icon_attr
       android:appCategory="game" android:extractNativeLibs="false"
+      android:enableOnBackInvokedCallback="false"
       android:theme="@android:style/Theme.NoTitleBar.Fullscreen">$profileable
     <activity android:name="org.emuforge.app.ForgeActivity" android:exported="true"
-        android:screenOrientation="sensorLandscape" android:launchMode="singleTask"
+        android:screenOrientation="fullUser" android:launchMode="singleTask"
         android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize">
       <meta-data android:name="android.app.lib_name" android:value="$lib_name" />
       <intent-filter>
@@ -173,7 +195,7 @@ if [ -n "$keystore" ]; then
         --ks-pass env:EMUFORGE_PASSWORD --key-pass env:EMUFORGE_PASSWORD \
         --out "$out" "$work/aligned.apk"
 else
-    keystore=$HOME/.android/debug.keystore
+    keystore=${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}
     if [ ! -f "$keystore" ]; then
         mkdir -p "$(dirname "$keystore")"
         keytool -genkeypair -keystore "$keystore" -storepass android -keypass android -alias androiddebugkey \

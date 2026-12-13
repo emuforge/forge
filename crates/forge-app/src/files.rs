@@ -3,9 +3,104 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use sha1::{Digest, Sha1};
+
+static BRIDGE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static BRIDGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Sets the private runtime directory used by [`BridgedPath`] when bridging virtual paths
+/// (such as Android SAF `/picked/...` handles) across dynamic core library boundaries.
+pub fn set_bridge_dir(dir: PathBuf) {
+    let _ = fs::remove_dir_all(&dir);
+    let _ = BRIDGE_DIR.set(dir);
+}
+
+/// Bridges a virtual game path (such as Android SAF `/picked/...`) into a real OS path that a
+/// dynamically loaded core library can open directly, preserving the filename and extension.
+///
+/// For real filesystem paths, this is a zero-cost wrapper. Any ephemeral runtime handle or
+/// symlink is cleaned up automatically when dropped.
+pub struct BridgedPath {
+    path: PathBuf,
+    cleanup_dir: Option<PathBuf>,
+    _backing: Option<File>,
+}
+
+impl BridgedPath {
+    /// Ensures `path` is openable by an external dynamic library via standard OS file calls.
+    ///
+    /// # Errors
+    /// The virtual path could not be opened or bridged.
+    pub fn open(path: &Path, fallback_dir: Option<&Path>) -> Result<Self, String> {
+        if path.exists() {
+            return Ok(Self { path: path.to_path_buf(), cleanup_dir: None, _backing: None });
+        }
+        let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+        let mut src = forge_disc::opened::open(path).map_err(|e| wrong(&e))?;
+        let base = BRIDGE_DIR
+            .get()
+            .cloned()
+            .or_else(|| fallback_dir.map(|d| d.join(".bridge")))
+            .unwrap_or_else(|| std::env::temp_dir().join("emuforge-bridge"));
+        let seq = BRIDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_dir = base.join(format!("{}-{seq}", std::process::id()));
+        fs::create_dir_all(&run_dir).map_err(|e| wrong(&e))?;
+
+        let raw_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("game.bin");
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+            .collect();
+        let dest = run_dir.join(if safe_name.is_empty() { "game.bin" } else { &safe_name });
+
+        // Prefer zero-copy `/proc/self/fd/<fd>` symlink when the OS allows reopening the handle.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let proc_fd = PathBuf::from(format!("/proc/self/fd/{}", src.as_raw_fd()));
+            if std::os::unix::fs::symlink(&proc_fd, &dest).is_ok() {
+                if File::open(&dest).is_ok() {
+                    return Ok(Self {
+                        path: dest,
+                        cleanup_dir: Some(run_dir),
+                        _backing: Some(src),
+                    });
+                }
+                let _ = fs::remove_file(&dest);
+            }
+        }
+
+        // Fall back to an ephemeral app-private copy deleted immediately on Drop (never modifies
+        // the player's ROM storage).
+        let mut out = File::create(&dest).map_err(|e| {
+            let _ = fs::remove_dir_all(&run_dir);
+            wrong(&e)
+        })?;
+        if let Err(e) = io::copy(&mut src, &mut out) {
+            drop(out);
+            let _ = fs::remove_dir_all(&run_dir);
+            return Err(wrong(&e));
+        }
+        Ok(Self { path: dest, cleanup_dir: Some(run_dir), _backing: None })
+    }
+
+    /// The OS-openable path to pass into a dynamic core.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for BridgedPath {
+    fn drop(&mut self) {
+        if let Some(dir) = self.cleanup_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
 
 /// More than any cartridge has: the largest of the Nintendo 64's are 64 MiB. It only keeps a file that is not a game from filling memory.
 const LARGEST: u64 = 256 << 20;

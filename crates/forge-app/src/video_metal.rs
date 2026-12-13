@@ -44,7 +44,9 @@ use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window};
 
-use crate::place::{Place, bytes, dot_at, place, place_integer, place_overlay, top};
+use crate::place::{
+    Place, bytes, dot_at, place, place_in_bounds, place_integer, place_overlay, top,
+};
 use crate::screen::{SharedBuffer, SharedPicture, Sharing};
 
 /// How many pictures can be on their way at once: one that the console writes, one that the GPU
@@ -186,6 +188,8 @@ pub struct Video {
     shape: Option<f64>,
     /// Integer scaling ([`place_integer`]).
     integer: bool,
+    /// Optional top-left pixel bounds for the game picture (used by mobile Bezel touch mode).
+    picture_bounds: Option<[i32; 4]>,
     /// The size that the layer's drawables have.
     drawable: Cell<(u32, u32)>,
     /// The last commands that were sent, for [`Video::error`].
@@ -287,6 +291,7 @@ impl Video {
             overlay_whole: false,
             shape: None,
             integer: false,
+            picture_bounds: None,
             drawable: Cell::new((0, 0)),
             last: RefCell::new(None),
             window,
@@ -382,8 +387,17 @@ impl Video {
         self.integer = on;
     }
 
+    /// Constrains where the game picture is fitted inside the window (top-left `[x, y, w, h]`),
+    /// or `None` to fit the full window.
+    pub fn set_picture_bounds(&mut self, bounds: Option<[i32; 4]>) {
+        self.picture_bounds = bounds;
+    }
+
     /// Where the picture is in a window of this size.
     fn picture_place(&self, width: u32, height: u32) -> Place {
+        if let Some(bounds) = self.picture_bounds {
+            return place_in_bounds(height, bounds, self.shape, self.integer, self.size);
+        }
         if self.integer {
             place_integer(width, height, self.shape, self.size)
         } else {

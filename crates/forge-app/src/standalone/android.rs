@@ -38,8 +38,12 @@ use super::pads::Gamepads;
 use super::settings::{SHAPE, VSYNC};
 use super::{App, Core, Devices, Emulator, LoadDisc, LoadPath, MenuBy, Opens, Waker, open};
 use crate::shell::{
-    Ended as ShellEnded, Flow, GameMenu, Held, MenuHost, PAD_TURN, PickedFolder, Point, Touch,
-    Touched, View, pad_held as pad_held_bits,
+    DisplayMetrics, DragPhase, Ended as ShellEnded, Flow, GameMenu, Held, InputSource, MenuFlow,
+    MenuHost, PAD_TURN, PadSnapshot, PickedFolder, Point, Touch, Touched, View,
+    pad_digital_buttons, pad_held as pad_held_bits, trigger_pressure,
+};
+use crate::touch_controls::{
+    TouchLayout, ViewportLayout, compute_viewport_for, console_theme, render_rgba,
 };
 use crate::video::Video;
 use crate::{basics, logger};
@@ -49,6 +53,7 @@ pub mod documents;
 /// The bits of an input source that say it is a gamepad, and a joystick (Android's
 /// `SOURCE_GAMEPAD` and `SOURCE_JOYSTICK`).
 const GAMEPAD: u32 = 0x0000_0401;
+const DPAD: u32 = 0x0000_0201;
 const JOYSTICK: u32 = 0x0100_0010;
 const TOUCHSCREEN: u32 = 0x0000_1002;
 
@@ -168,6 +173,9 @@ impl Activity {
         });
         let home = app.external_data_path()?;
         let _ = std::fs::create_dir_all(&home);
+        if let Some(internal) = app.internal_data_path() {
+            crate::files::set_bridge_dir(internal.join(".bridge"));
+        }
         if let Ok(log) = File::create(home.join("log.txt")) {
             logger::init_file(level, log);
         }
@@ -243,17 +251,57 @@ impl Activity {
         let mut destroyed = false;
         let mut going = true;
         let (mut host, mut touch) = (MenuHost::default(), Touch::default());
+        let mut metrics = query_display_metrics(&app);
+        touch.set_scale(metrics.scale);
+        if let Some(menu) = menu.as_deref_mut() {
+            menu.display_metrics(metrics);
+        }
+        let mut touch_layout = TouchLayout::read(&self.home, core.emulator.name);
+        let mut touch_vp: Option<ViewportLayout> = None;
+        let mut touch_rgba: Vec<u8> = Vec::new();
+        let mut touch_overlay_on = false;
+        let mut using_touch = true;
+        let mut menu_dragging = false;
+        let mut pad_names: Vec<(i32, String)> = Vec::new();
+        let mut last_pad_scan = Instant::now() - Duration::from_secs(10);
+        let mut last_win = (0u32, 0u32);
+        let mut last_metrics_check = Instant::now();
+        state.touch_pad.mark_dirty();
         while going && !destroyed {
-            // Without a window, nothing is due.
-            let wait =
-                state.video.as_ref().map(|_| state.next.saturating_duration_since(Instant::now()));
+            // Without a window, nothing is due. While the pause menu is open, poll at 60 fps
+            // (`PAD_TURN`) so touch drag repositioning and elastic overscroll stay instant.
+            let menu_wait = if host.open {
+                let anim = menu
+                    .as_deref()
+                    .and_then(|m| m.next())
+                    .map(|at| at.saturating_duration_since(Instant::now()));
+                Some(anim.map_or(PAD_TURN, |a| a.min(PAD_TURN)))
+            } else {
+                None
+            };
+            let wait = state.video.as_ref().map(|_| {
+                let base = state.next.saturating_duration_since(Instant::now());
+                menu_wait.map_or(base, |mw| base.min(mw))
+            });
             app.poll_events(wait, |event| match event {
                 PollEvent::Wake => {
                     state.pending.store(false, Ordering::Release);
                     state.woken = true;
                 }
-                PollEvent::Main(MainEvent::InitWindow { .. }) => state.window_came(&app),
-                PollEvent::Main(MainEvent::TerminateWindow { .. }) => state.window_went(),
+                PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                    state.window_came(&app);
+                    metrics = query_display_metrics(&app);
+                    touch.set_scale(metrics.scale);
+                    if let Some(menu) = menu.as_deref_mut() {
+                        menu.display_metrics(metrics);
+                    }
+                    touch_vp = None;
+                    state.touch_pad.mark_dirty();
+                }
+                PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    state.window_went();
+                    touch_vp = None;
+                }
                 PollEvent::Main(
                     MainEvent::WindowResized { .. }
                     | MainEvent::ContentRectChanged { .. }
@@ -262,15 +310,112 @@ impl Activity {
                     if let (Some(video), Some(window)) = (&state.video, app.native_window()) {
                         video.resize(window.width() as u32, window.height() as u32);
                     }
+                    metrics = query_display_metrics(&app);
+                    touch.set_scale(metrics.scale);
+                    if let Some(menu) = menu.as_deref_mut() {
+                        menu.display_metrics(metrics);
+                    }
+                    touch_vp = None;
+                    state.touch_pad.mark_dirty();
                     state.redraw();
                 }
                 PollEvent::Main(MainEvent::RedrawNeeded { .. }) => state.redraw(),
                 PollEvent::Main(MainEvent::Destroy) => destroyed = true,
                 _ => {}
             });
-            let gestures = state.read_input(&app, &mut touch);
+            let touches =
+                state.read_input(&app, &touch_layout, touch_vp.as_ref(), &mut using_touch);
+            // Catch async Android WindowInsets updates after rotation during gameplay / pause menu.
+            let cur_win = state.window_pixels();
+            if cur_win != last_win || last_metrics_check.elapsed() >= Duration::from_millis(250) {
+                last_win = cur_win;
+                last_metrics_check = Instant::now();
+                let m = query_display_metrics(&app);
+                if m != metrics {
+                    metrics = m;
+                    touch.set_scale(m.scale);
+                    if let Some(menu) = menu.as_deref_mut() {
+                        menu.display_metrics(m);
+                    }
+                    touch_vp = None;
+                    state.touch_pad.mark_dirty();
+                }
+            }
+            let was_open = host.open;
             if let Some(menu) = menu.as_deref_mut() {
-                state.game_menu(&mut host, menu, gestures);
+                state.game_menu(
+                    &mut host,
+                    menu,
+                    &mut touch,
+                    &mut menu_dragging,
+                    touches,
+                    &mut pad_names,
+                    &mut last_pad_scan,
+                );
+            }
+            if was_open && !host.open {
+                // Reload per-system touch layout in case the player edited Overlay/Bezel,
+                // button positions, opacity, or size inside the in-game Controls page.
+                touch_layout = TouchLayout::read(&self.home, core.emulator.name);
+                touch_vp = None;
+                touch_overlay_on = false;
+                state.touch_pad.mark_dirty();
+            }
+            // Hide touch controls only when the player actively uses a physical gamepad during
+            // gameplay; tapping the screen brings them right back.
+            if !state.host_menu && using_touch {
+                let mut active_pad = 0;
+                state.gamepads.each(|_, pad| active_pad |= pad_held_bits(pad, 0));
+                if active_pad != 0 {
+                    using_touch = false;
+                }
+            }
+            let show_touch = !state.host_menu && touch_layout.enabled && using_touch;
+            if show_touch {
+                if let Some(video) = &mut state.video {
+                    let win = video.window_pixels();
+                    if win.0 > 0 && win.1 > 0 {
+                        let aspect = if state.size.0 > 0 && state.size.1 > 0 {
+                            (state.size.0 as f32 / state.size.1 as f32)
+                                .clamp(0.4, 3.0)
+                        } else {
+                            console_theme(&touch_layout.system).aspect
+                        };
+                        let vp = compute_viewport_for(win, metrics.insets, aspect, &touch_layout);
+                        let vp_changed = touch_vp != Some(vp);
+                        if vp_changed || !touch_overlay_on || state.touch_pad.take_dirty() {
+                            video.set_picture_bounds(vp.game_bounds);
+                            let len = win.0 as usize * win.1 as usize * 4;
+                            if touch_rgba.len() != len {
+                                touch_rgba.resize(len, 0);
+                            }
+                            render_rgba(
+                                &mut touch_rgba,
+                                &touch_layout,
+                                &vp,
+                                Some(&state.touch_pad),
+                                None,
+                            );
+                            video.set_overlay_whole(true);
+                            video.set_overlay(Some((&touch_rgba, win)));
+                            touch_vp = Some(vp);
+                            touch_overlay_on = true;
+                            state.touch_overlay = true;
+                            state.redraw();
+                        }
+                    }
+                }
+            } else if touch_overlay_on {
+                state.touch_pad.clear();
+                state.touch_overlay = false;
+                if let Some(video) = &mut state.video {
+                    video.set_picture_bounds(None);
+                    if !state.host_menu {
+                        video.set_overlay(None);
+                    }
+                }
+                touch_overlay_on = false;
+                state.touch_pad.mark_dirty();
             }
             // Without a window, `tick` goes on; a window that could not be drawn in ends it.
             going = state.tick() && !state.quit;
@@ -490,7 +635,7 @@ impl Activity {
                         finish(&app);
                         InputStatus::Handled
                     }
-                    Heard::Touch(..) => InputStatus::Handled,
+                    Heard::Touch(..) | Heard::TouchCancel | Heard::Text(_) => InputStatus::Handled,
                     Heard::Pad(status) => status,
                 }) {}
             }
@@ -527,6 +672,12 @@ impl Activity {
         let mut pads = Gamepads::default();
         let (mut held, mut pad_held) = (Held::default(), 0);
         let mut touch = Touch::default();
+        let mut dragging = false;
+        let mut pad_names: Vec<(i32, String)> = Vec::new();
+        let mut last_pad_scan = Instant::now() - Duration::from_secs(10);
+        let mut last_metrics = query_display_metrics(&app);
+        touch.set_scale(last_metrics.scale);
+        view.display_metrics(last_metrics);
         let came = |video: &mut Option<Video>| {
             let Some(window) = app.native_window() else { return };
             *video = None;
@@ -536,19 +687,39 @@ impl Activity {
             }
         };
         came(&mut video);
+        let mut force_draw = true;
+        let mut metrics_refresh_until: Option<Instant> = None;
         loop {
             let mut flows = Vec::new();
-            let mut redraw = false;
-            let moves = view.next().map(|at| at.saturating_duration_since(Instant::now()));
-            // Without a gamepad or anything that moves, it sleeps until an event comes.
-            let wait = [pads.any().then_some(PAD_TURN), moves].into_iter().flatten().min();
+            let mut redraw = force_draw;
+            let next_at = view.next();
+            let moves = next_at.map(|at| at.saturating_duration_since(Instant::now()));
+            let settle_poll = metrics_refresh_until
+                .filter(|&until| Instant::now() < until)
+                .map(|_| Duration::from_millis(40));
+            // Without a gamepad or anything that moves, it sleeps until an event comes — unless
+            // a redraw is immediately needed (after startup, game exit, or folder picker) or a
+            // background worker already signalled a wake.
+            let wait = if force_draw || pending.load(Ordering::Acquire) {
+                Some(Duration::ZERO)
+            } else {
+                let pad_poll = (pads.any() || view.wants_pads()).then_some(PAD_TURN);
+                [pad_poll, moves, settle_poll].into_iter().flatten().min()
+            };
+            let mut woke_event = false;
             app.poll_events(wait, |event| match event {
                 PollEvent::Wake => {
                     pending.store(false, Ordering::Release);
-                    flows.push(view.woken());
+                    woke_event = true;
                 }
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     came(&mut video);
+                    let m = query_display_metrics(&app);
+                    if m != last_metrics {
+                        last_metrics = m;
+                        touch.set_scale(m.scale);
+                        view.display_metrics(m);
+                    }
                     redraw = true;
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => video = None,
@@ -561,31 +732,71 @@ impl Activity {
                     if let (Some(video), Some(window)) = (&video, app.native_window()) {
                         video.resize(window.width() as u32, window.height() as u32);
                     }
+                    let m = query_display_metrics(&app);
+                    if m != last_metrics {
+                        last_metrics = m;
+                        touch.set_scale(m.scale);
+                        view.display_metrics(m);
+                    }
                     redraw = true;
                 }
                 PollEvent::Main(MainEvent::Destroy) => self.destroyed = true,
                 _ => {}
             });
+            let timer_due = next_at.is_some_and(|at| at <= Instant::now());
+            if woke_event || timer_due || pending.swap(false, Ordering::AcqRel) {
+                flows.push(view.woken());
+            }
             if self.destroyed {
                 return false;
             }
             if let Ok(mut events) = app.input_events_iter() {
                 while events.next(|event| match activity_input(&mut pads, event) {
                     Heard::Touch(true, at) => {
-                        touch.down(at);
+                        if view.drag(DragPhase::Start, at) {
+                            dragging = true;
+                        } else {
+                            touch.down(at);
+                        }
                         InputStatus::Handled
                     }
                     Heard::Touch(false, at) => {
-                        if let Touched::Scroll(by) = touch.moved(at) {
-                            flows.push(view.scroll(by));
+                        if dragging {
+                            let _ = view.drag(DragPhase::Move, at);
+                        } else {
+                            match touch.moved(at) {
+                                Touched::Scroll(by) => flows.push(view.scroll(by)),
+                                Touched::ScrollX(origin, by) => {
+                                    flows.push(view.scroll_x(origin, by))
+                                }
+                                _ => {}
+                            }
                         }
                         InputStatus::Handled
                     }
                     Heard::Tap(at) => {
-                        match touch.up(at) {
-                            Touched::Scroll(by) => flows.push(view.scroll(by)),
-                            Touched::Tap(at) => flows.push(view.point(at, Point::Touch)),
-                            Touched::Nothing => {}
+                        if dragging {
+                            dragging = false;
+                            let _ = view.drag(DragPhase::End, at);
+                        } else {
+                            match touch.up(at) {
+                                Touched::Scroll(by) => flows.push(view.scroll(by)),
+                                Touched::ScrollX(origin, by) => {
+                                    flows.push(view.scroll_x(origin, by))
+                                }
+                                Touched::ScrollEnd => view.scroll_end(),
+                                Touched::Tap(at) => flows.push(view.point(at, Point::Touch)),
+                                Touched::Nothing => {}
+                            }
+                        }
+                        InputStatus::Handled
+                    }
+                    Heard::TouchCancel => {
+                        if dragging {
+                            dragging = false;
+                            let _ = view.drag(DragPhase::End, (0.0, 0.0));
+                        } else if touch.cancel() {
+                            view.scroll_end();
                         }
                         InputStatus::Handled
                     }
@@ -593,20 +804,105 @@ impl Activity {
                         flows.push(view.close());
                         InputStatus::Handled
                     }
+                    Heard::Text(typed) => {
+                        if view.typing() {
+                            flows.push(view.text(&typed));
+                            InputStatus::Handled
+                        } else {
+                            InputStatus::Unhandled
+                        }
+                    }
                     Heard::Pad(status) => status,
                 }) {}
             }
-            while pads.next_event().is_some() {}
+            let capturing = view.capturing_input();
+            let wants_pads = view.wants_pads();
+            if wants_pads && last_pad_scan.elapsed() >= Duration::from_millis(500) {
+                pad_names = documents::connected_gamepads();
+                pads.android.sync_devices(&pad_names);
+                last_pad_scan = Instant::now();
+            }
+            let mut captured_pad: Option<&'static str> = None;
+            while let Some((_, ev)) = pads.next_event() {
+                if capturing
+                    && captured_pad.is_none()
+                    && let super::pads::PadEvent::Pressed(button) = ev
+                {
+                    let is_analog_trigger = wants_pads
+                        && matches!(button, PadButton::LeftTrigger2 | PadButton::RightTrigger2);
+                    if !is_analog_trigger {
+                        let name = super::controls::Controls::pad_source_name(
+                            super::controls::Source::Button(button),
+                        );
+                        if name != "none" {
+                            captured_pad = Some(name);
+                        }
+                    }
+                }
+            }
             let mut now_held = 0;
             pads.each(|_, pad| now_held |= pad_held_bits(pad, pad_held));
             pad_held = now_held;
-            for button in held.update(now_held, Instant::now()) {
-                flows.push(view.press(button));
+            if wants_pads {
+                let mut snaps = Vec::new();
+                pads.each(|id, pad| {
+                    let n = snaps.len() + 1;
+                    let name = match id {
+                        super::pads::PadId::Android(dev_id) => pad_names
+                            .iter()
+                            .find(|(d, _)| *d == dev_id)
+                            .map(|(_, nm)| nm.clone())
+                            .unwrap_or_else(|| format!("Gamepad {n}")),
+                        _ => format!("Gamepad {n}"),
+                    };
+                    snaps.push(PadSnapshot {
+                        name,
+                        buttons: pad_digital_buttons(pad),
+                        sticks: [
+                            pad.value(PadAxis::LeftStickX),
+                            pad.value(PadAxis::LeftStickY),
+                            pad.value(PadAxis::RightStickX),
+                            pad.value(PadAxis::RightStickY),
+                        ],
+                        triggers: [
+                            trigger_pressure(pad, PadButton::LeftTrigger2),
+                            trigger_pressure(pad, PadButton::RightTrigger2),
+                        ],
+                    });
+                });
+                view.pads(&snaps);
+            }
+            if let Some(name) = captured_pad {
+                flows.push(view.captured_pad(name));
+            } else if !capturing && !view.lock_gamepad_nav() {
+                for button in held.update(now_held, Instant::now()) {
+                    view.input_source(InputSource::Gamepad);
+                    flows.push(view.press(button));
+                }
             }
             if let Some(video) = &mut video {
                 let size = video.window_pixels();
+                let settling = metrics_refresh_until.is_some_and(|until| Instant::now() < until);
+                if size != drawn {
+                    metrics_refresh_until = Some(Instant::now() + Duration::from_millis(300));
+                }
+                // Always refresh display metrics on resize/rotation, while insets settle on the
+                // Android UI thread, or if insets haven't arrived yet.
+                if size != drawn || settling || last_metrics.insets == [0.0; 4] {
+                    let m = query_display_metrics(&app);
+                    if m != last_metrics {
+                        last_metrics = m;
+                        touch.set_scale(m.scale);
+                        view.display_metrics(m);
+                        redraw = true;
+                    }
+                }
+                if !settling {
+                    metrics_refresh_until = None;
+                }
                 if size.0 > 0 && size.1 > 0 && (redraw || size != drawn || view.changed()) {
                     drawn = size;
+                    force_draw = false;
                     let pixels = video.map_pixels(size);
                     view.draw(pixels, size);
                     video.upload_pixels();
@@ -624,9 +920,17 @@ impl Activity {
                     return false;
                 }
                 view.picked_folder(picked);
-                // The window was the picker's meanwhile.
+                // The window was the picker's meanwhile (and may have rotated).
                 came(&mut video);
+                let m = query_display_metrics(&app);
+                if m != last_metrics {
+                    last_metrics = m;
+                    touch.set_scale(m.scale);
+                    view.display_metrics(m);
+                }
                 drawn = (0, 0);
+                force_draw = true;
+                metrics_refresh_until = Some(Instant::now() + Duration::from_millis(300));
             }
             if let Some(game) = view.game() {
                 // The window has one drawer at a time: the game's, and then the view's again.
@@ -639,9 +943,19 @@ impl Activity {
                 // What is held when the game ends is no press.
                 while pads.next_event().is_some() {}
                 let _ = held.update(pad_held, Instant::now());
+                touch.cancel();
+                dragging = false;
                 view.ended(ended);
                 came(&mut video);
+                let m = query_display_metrics(&app);
+                if m != last_metrics {
+                    last_metrics = m;
+                    touch.set_scale(m.scale);
+                    view.display_metrics(m);
+                }
                 drawn = (0, 0);
+                force_draw = true;
+                metrics_refresh_until = Some(Instant::now() + Duration::from_millis(300));
             }
         }
     }
@@ -674,6 +988,46 @@ fn reopen(app: &AndroidApp) -> std::io::Result<File> {
     // SAFETY: the descriptor was detached from Java's ParcelFileDescriptor for this call, and
     // nothing else owns it.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Queries Android display density and safe-area insets (system bars + display cutout) from
+/// `ForgeActivity`.
+fn query_display_metrics(app: &AndroidApp) -> DisplayMetrics {
+    use jni::objects::{JIntArray, JObject};
+    let mut metrics = DisplayMetrics { scale: 1.0, insets: [0.0; 4], touch: true };
+    let Some(vm) = VM.get() else { return metrics };
+    let Ok(mut env) = vm.attach_current_thread() else { return metrics };
+    // SAFETY: the reference is the activity's own global one, which lives as long as `app`.
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    if let Ok(scale) = env.call_method(&activity, "displayScale", "()F", &[]).and_then(|v| v.f())
+        && scale.is_finite()
+        && scale > 0.0
+    {
+        metrics.scale = scale;
+    }
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    if let Ok(obj) = env.call_method(&activity, "safeInsets", "()[I", &[]).and_then(|v| v.l())
+        && !obj.is_null()
+    {
+        let arr = JIntArray::from(obj);
+        let mut raw = [0i32; 4];
+        if env.get_array_length(&arr).ok() == Some(4)
+            && env.get_int_array_region(&arr, 0, &mut raw).is_ok()
+        {
+            metrics.insets = [
+                raw[0].max(0) as f32,
+                raw[1].max(0) as f32,
+                raw[2].max(0) as f32,
+                raw[3].max(0) as f32,
+            ];
+        }
+    }
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    metrics
 }
 
 /// Ends the activity (`Activity.finish()`).
@@ -858,60 +1212,260 @@ impl App {
         self.awake.set(false);
     }
 
-    /// Reads what the activity was given: the gamepads' buttons and axes, Back, and taps. What a
-    /// finger did is given back while a front end's own menu is open, for it.
-    fn read_input(&mut self, app: &AndroidApp, touch: &mut Touch) -> Vec<Touched> {
-        let mut gestures = Vec::new();
-        let Ok(mut events) = app.input_events_iter() else { return gestures };
+    /// Reads what the activity was given: the gamepads' buttons and axes, Back, multi-touch
+    /// controls during gameplay, and raw touch points while a front end's own menu is open.
+    fn read_input(
+        &mut self,
+        app: &AndroidApp,
+        touch_layout: &TouchLayout,
+        touch_vp: Option<&ViewportLayout>,
+        using_touch: &mut bool,
+    ) -> Vec<MenuTouch> {
+        let mut touches = Vec::new();
+        let Ok(mut events) = app.input_events_iter() else { return touches };
         let menu = self.host_menu;
-        while events.next(|event| match activity_input(&mut self.gamepads, event) {
-            Heard::Back => {
-                self.toggle_menu();
-                InputStatus::Handled
+        while events.next(|event| {
+            // During active gameplay (menu closed), process full multi-touch pointers directly
+            // for the per-system on-screen controller.
+            if !menu
+                && touch_layout.enabled
+                && let InputEvent::MotionEvent(motion) = event
+                && u32::from(motion.source()) & TOUCHSCREEN == TOUCHSCREEN
+            {
+                let action = motion.action();
+                if !*using_touch {
+                    if matches!(action, MotionAction::Down | MotionAction::PointerDown) {
+                        *using_touch = true;
+                        self.touch_pad.mark_dirty();
+                    }
+                    return InputStatus::Handled;
+                }
+                if let Some(vp) = touch_vp {
+                    match action {
+                        MotionAction::Down | MotionAction::PointerDown => {
+                            let ptr = motion.pointer_at_index(motion.pointer_index());
+                            if self.touch_pad.pointer_down(
+                                ptr.pointer_id(),
+                                (ptr.x(), ptr.y()),
+                                touch_layout,
+                                vp,
+                            ) {
+                                self.touch_pad.clear();
+                                self.toggle_menu();
+                            }
+                        }
+                        MotionAction::Move => {
+                            for ptr in motion.pointers() {
+                                self.touch_pad.pointer_move(
+                                    ptr.pointer_id(),
+                                    (ptr.x(), ptr.y()),
+                                    touch_layout,
+                                    vp,
+                                );
+                            }
+                        }
+                        MotionAction::Up | MotionAction::PointerUp => {
+                            let ptr = motion.pointer_at_index(motion.pointer_index());
+                            self.touch_pad.pointer_up(ptr.pointer_id(), touch_layout, vp);
+                        }
+                        MotionAction::Cancel => self.touch_pad.clear(),
+                        _ => {}
+                    }
+                }
+                return InputStatus::Handled;
             }
-            Heard::Touch(true, at) if menu => {
-                touch.down(at);
-                InputStatus::Handled
+            match activity_input(&mut self.gamepads, event) {
+                Heard::Back => {
+                    self.toggle_menu();
+                    InputStatus::Handled
+                }
+                Heard::Touch(true, at) if menu => {
+                    touches.push(MenuTouch::Down(at));
+                    InputStatus::Handled
+                }
+                Heard::Touch(false, at) if menu => {
+                    touches.push(MenuTouch::Move(at));
+                    InputStatus::Handled
+                }
+                Heard::Tap(at) if menu => {
+                    touches.push(MenuTouch::Up(at));
+                    InputStatus::Handled
+                }
+                Heard::TouchCancel if menu => {
+                    touches.push(MenuTouch::Cancel);
+                    InputStatus::Handled
+                }
+                Heard::Tap(_) | Heard::Touch(..) | Heard::TouchCancel | Heard::Text(_) => {
+                    InputStatus::Handled
+                }
+                Heard::Pad(status) => status,
             }
-            Heard::Touch(false, at) if menu => {
-                gestures.push(touch.moved(at));
-                InputStatus::Handled
-            }
-            Heard::Tap(at) if menu => {
-                gestures.push(touch.up(at));
-                InputStatus::Handled
-            }
-            // A tap does nothing in a game, until there are touch controls.
-            Heard::Tap(_) | Heard::Touch(..) => InputStatus::Handled,
-            Heard::Pad(status) => status,
         }) {}
-        gestures
+        touches
     }
 
     /// A front end's own menu over the game: it follows the app, is told what the gamepads and
     /// fingers do, and is drawn when it changed.
-    fn game_menu(&mut self, host: &mut MenuHost, menu: &mut dyn GameMenu, gestures: Vec<Touched>) {
+    #[allow(clippy::too_many_arguments)]
+    fn game_menu(
+        &mut self,
+        host: &mut MenuHost,
+        menu: &mut dyn GameMenu,
+        touch: &mut Touch,
+        dragging: &mut bool,
+        touches: Vec<MenuTouch>,
+        pad_names: &mut Vec<(i32, String)>,
+        last_pad_scan: &mut Instant,
+    ) {
         let mut held = 0;
         self.gamepads.each(|_, pad| held |= pad_held_bits(pad, 0));
         let was_open = host.open;
         if !host.follow(self, menu, held) {
+            if was_open {
+                touch.cancel();
+                *dragging = false;
+            }
             return;
         }
-        if was_open {
-            host.pads(self, menu, held);
-            for gesture in gestures {
-                let flow = match gesture {
-                    Touched::Tap(at) => menu.point(at, Point::Touch, self),
-                    Touched::Scroll(by) => menu.scroll(by, self),
-                    Touched::Nothing => continue,
+        if !was_open {
+            // Reset any in-flight touch gesture from gameplay (e.g. the finger that tapped the
+            // on-screen MENU button) so lifting it never clicks inside the newly opened menu.
+            touch.cancel();
+            *dragging = false;
+        } else {
+            let capturing = menu.capturing_input();
+            let wants_pads = menu.wants_pads();
+            if wants_pads && last_pad_scan.elapsed() >= Duration::from_millis(500) {
+                *pad_names = documents::connected_gamepads();
+                self.gamepads.android.sync_devices(pad_names);
+                *last_pad_scan = Instant::now();
+            }
+            let mut captured_pad: Option<&'static str> = None;
+            if capturing || wants_pads {
+                while let Some((_, ev)) = self.gamepads.next_event() {
+                    if capturing
+                        && captured_pad.is_none()
+                        && let super::pads::PadEvent::Pressed(button) = ev
+                    {
+                        let is_analog_trigger = wants_pads
+                            && matches!(button, PadButton::LeftTrigger2 | PadButton::RightTrigger2);
+                        if !is_analog_trigger {
+                            let name = super::controls::Controls::pad_source_name(
+                                super::controls::Source::Button(button),
+                            );
+                            if name != "none" {
+                                captured_pad = Some(name);
+                            }
+                        }
+                    }
+                }
+            }
+            if wants_pads {
+                let mut snaps = Vec::new();
+                self.gamepads.each(|id, pad| {
+                    let n = snaps.len() + 1;
+                    let name = match id {
+                        super::pads::PadId::Android(dev_id) => pad_names
+                            .iter()
+                            .find(|(d, _)| *d == dev_id)
+                            .map(|(_, nm)| nm.clone())
+                            .unwrap_or_else(|| format!("Gamepad {n}")),
+                        _ => format!("Gamepad {n}"),
+                    };
+                    snaps.push(PadSnapshot {
+                        name,
+                        buttons: pad_digital_buttons(pad),
+                        sticks: [
+                            pad.value(PadAxis::LeftStickX),
+                            pad.value(PadAxis::LeftStickY),
+                            pad.value(PadAxis::RightStickX),
+                            pad.value(PadAxis::RightStickY),
+                        ],
+                        triggers: [
+                            trigger_pressure(pad, PadButton::LeftTrigger2),
+                            trigger_pressure(pad, PadButton::RightTrigger2),
+                        ],
+                    });
+                });
+                menu.pads(&snaps);
+            }
+            if let Some(name) = captured_pad {
+                let flow = menu.captured_pad(name, self);
+                if host.flow(self, flow) {
+                    return;
+                }
+            } else if !capturing && !menu.lock_gamepad_nav() {
+                host.pads(self, menu, held);
+                if !host.open {
+                    return;
+                }
+            }
+            for ev in touches {
+                let flow = match ev {
+                    MenuTouch::Down(at) => {
+                        if menu.drag(DragPhase::Start, at, self) {
+                            *dragging = true;
+                        } else {
+                            touch.down(at);
+                        }
+                        MenuFlow::Stay
+                    }
+                    MenuTouch::Move(at) => {
+                        if *dragging {
+                            let _ = menu.drag(DragPhase::Move, at, self);
+                            MenuFlow::Stay
+                        } else {
+                            match touch.moved(at) {
+                                Touched::Scroll(by) => menu.scroll(by, self),
+                                Touched::ScrollX(origin, by) => menu.scroll_x(origin, by, self),
+                                _ => MenuFlow::Stay,
+                            }
+                        }
+                    }
+                    MenuTouch::Up(at) => {
+                        if *dragging {
+                            *dragging = false;
+                            let _ = menu.drag(DragPhase::End, at, self);
+                            MenuFlow::Stay
+                        } else {
+                            match touch.up(at) {
+                                Touched::Tap(at) => menu.point(at, Point::Touch, self),
+                                Touched::Scroll(by) => menu.scroll(by, self),
+                                Touched::ScrollX(origin, by) => menu.scroll_x(origin, by, self),
+                                Touched::ScrollEnd => {
+                                    menu.scroll_end();
+                                    MenuFlow::Stay
+                                }
+                                Touched::Nothing => MenuFlow::Stay,
+                            }
+                        }
+                    }
+                    MenuTouch::Cancel => {
+                        if *dragging {
+                            *dragging = false;
+                            let _ = menu.drag(DragPhase::End, (0.0, 0.0), self);
+                        } else if touch.cancel() {
+                            menu.scroll_end();
+                        }
+                        MenuFlow::Stay
+                    }
                 };
                 if host.flow(self, flow) {
                     return;
                 }
             }
+            let _ = menu.tick();
         }
         host.draw(self, menu);
     }
+}
+
+/// Raw touchscreen events queued for the in-game pause menu.
+enum MenuTouch {
+    Down((f64, f64)),
+    Move((f64, f64)),
+    Up((f64, f64)),
+    Cancel,
 }
 
 /// What an input event of the activity was, besides a gamepad's.
@@ -922,8 +1476,72 @@ enum Heard {
     Tap((f64, f64)),
     /// A finger touched the screen here (`true`), or moved to here (`false`).
     Touch(bool, (f64, f64)),
+    /// An active touch gesture was cancelled by the system.
+    TouchCancel,
+    /// Printable text, backspace (`\x08`), or pasted clipboard text from a keyboard.
+    Text(String),
     /// A gamepad's, which the pads were told; or nothing that the app reads.
     Pad(InputStatus),
+}
+
+/// Translates an Android hardware/emulator key press into text for [`View::text`].
+fn key_text(code: Keycode, meta: android_activity::input::MetaState) -> Option<String> {
+    if meta.ctrl_on() {
+        if code == Keycode::V {
+            return documents::read_clipboard();
+        }
+        return None;
+    }
+    let shift = meta.shift_on();
+    let ch = match code {
+        Keycode::Del => return Some("\x08".into()),
+        Keycode::Space => ' ',
+        Keycode::A => if shift { 'A' } else { 'a' },
+        Keycode::B => if shift { 'B' } else { 'b' },
+        Keycode::C => if shift { 'C' } else { 'c' },
+        Keycode::D => if shift { 'D' } else { 'd' },
+        Keycode::E => if shift { 'E' } else { 'e' },
+        Keycode::F => if shift { 'F' } else { 'f' },
+        Keycode::G => if shift { 'G' } else { 'g' },
+        Keycode::H => if shift { 'H' } else { 'h' },
+        Keycode::I => if shift { 'I' } else { 'i' },
+        Keycode::J => if shift { 'J' } else { 'j' },
+        Keycode::K => if shift { 'K' } else { 'k' },
+        Keycode::L => if shift { 'L' } else { 'l' },
+        Keycode::M => if shift { 'M' } else { 'm' },
+        Keycode::N => if shift { 'N' } else { 'n' },
+        Keycode::O => if shift { 'O' } else { 'o' },
+        Keycode::P => if shift { 'P' } else { 'p' },
+        Keycode::Q => if shift { 'Q' } else { 'q' },
+        Keycode::R => if shift { 'R' } else { 'r' },
+        Keycode::S => if shift { 'S' } else { 's' },
+        Keycode::T => if shift { 'T' } else { 't' },
+        Keycode::U => if shift { 'U' } else { 'u' },
+        Keycode::V => if shift { 'V' } else { 'v' },
+        Keycode::W => if shift { 'W' } else { 'w' },
+        Keycode::X => if shift { 'X' } else { 'x' },
+        Keycode::Y => if shift { 'Y' } else { 'y' },
+        Keycode::Z => if shift { 'Z' } else { 'z' },
+        Keycode::Keycode0 => if shift { ')' } else { '0' },
+        Keycode::Keycode1 => if shift { '!' } else { '1' },
+        Keycode::Keycode2 => if shift { '@' } else { '2' },
+        Keycode::Keycode3 => if shift { '#' } else { '3' },
+        Keycode::Keycode4 => if shift { '$' } else { '4' },
+        Keycode::Keycode5 => if shift { '%' } else { '5' },
+        Keycode::Keycode6 => if shift { '^' } else { '6' },
+        Keycode::Keycode7 => if shift { '&' } else { '7' },
+        Keycode::Keycode8 => if shift { '*' } else { '8' },
+        Keycode::Keycode9 => if shift { '(' } else { '9' },
+        Keycode::Minus => if shift { '_' } else { '-' },
+        Keycode::Equals => if shift { '+' } else { '=' },
+        Keycode::Period => if shift { '>' } else { '.' },
+        Keycode::Comma => if shift { '<' } else { ',' },
+        Keycode::Slash => if shift { '?' } else { '/' },
+        Keycode::Semicolon => if shift { ':' } else { ';' },
+        Keycode::Apostrophe => if shift { '"' } else { '\'' },
+        _ => return None,
+    };
+    Some(ch.to_string())
 }
 
 /// Tells the gamepads what an event of the activity says, or says what else it was.
@@ -936,18 +1554,29 @@ fn activity_input(pads: &mut Gamepads, event: &InputEvent<'_>) -> Heard {
                 _ => return Heard::Pad(InputStatus::Unhandled),
             };
             let code = key.key_code();
+            let source = u32::from(key.source());
             if code == Keycode::Back {
+                // Ignore gamepad fallback BACK (from Android's Generic.kcm `key BUTTON_B { fallback BACK }`)
+                // so a controller's B button is never hijacked as system Back.
+                if source & GAMEPAD == GAMEPAD {
+                    return Heard::Pad(InputStatus::Handled);
+                }
                 if down && key.repeat_count() == 0 {
                     return Heard::Back;
                 }
                 return Heard::Pad(InputStatus::Handled);
             }
-            let source = u32::from(key.source());
             match pad_button(code) {
-                Some(button) if source & GAMEPAD == GAMEPAD || is_pad_only(code) => {
+                Some(button)
+                    if source & GAMEPAD == GAMEPAD
+                        || source & DPAD == DPAD
+                        || is_pad_only(code) =>
+                {
                     pads.android.button(key.device_id(), button, down);
                     Heard::Pad(InputStatus::Handled)
                 }
+                _ if down => key_text(code, key.meta_state())
+                    .map_or(Heard::Pad(InputStatus::Unhandled), Heard::Text),
                 _ => Heard::Pad(InputStatus::Unhandled),
             }
         }
@@ -980,6 +1609,7 @@ fn activity_input(pads: &mut Gamepads, event: &InputEvent<'_>) -> Heard {
                 let at = (f64::from(pointer.x()), f64::from(pointer.y()));
                 match motion.action() {
                     MotionAction::Up => return Heard::Tap(at),
+                    MotionAction::Cancel => return Heard::TouchCancel,
                     MotionAction::Down => return Heard::Touch(true, at),
                     MotionAction::Move => return Heard::Touch(false, at),
                     _ => {}

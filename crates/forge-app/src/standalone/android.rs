@@ -376,8 +376,7 @@ impl Activity {
                     let win = video.window_pixels();
                     if win.0 > 0 && win.1 > 0 {
                         let aspect = if state.size.0 > 0 && state.size.1 > 0 {
-                            (state.size.0 as f32 / state.size.1 as f32)
-                                .clamp(0.4, 3.0)
+                            (state.size.0 as f32 / state.size.1 as f32).clamp(0.4, 3.0)
                         } else {
                             console_theme(&touch_layout.system).aspect
                         };
@@ -1496,49 +1495,307 @@ fn key_text(code: Keycode, meta: android_activity::input::MetaState) -> Option<S
     let ch = match code {
         Keycode::Del => return Some("\x08".into()),
         Keycode::Space => ' ',
-        Keycode::A => if shift { 'A' } else { 'a' },
-        Keycode::B => if shift { 'B' } else { 'b' },
-        Keycode::C => if shift { 'C' } else { 'c' },
-        Keycode::D => if shift { 'D' } else { 'd' },
-        Keycode::E => if shift { 'E' } else { 'e' },
-        Keycode::F => if shift { 'F' } else { 'f' },
-        Keycode::G => if shift { 'G' } else { 'g' },
-        Keycode::H => if shift { 'H' } else { 'h' },
-        Keycode::I => if shift { 'I' } else { 'i' },
-        Keycode::J => if shift { 'J' } else { 'j' },
-        Keycode::K => if shift { 'K' } else { 'k' },
-        Keycode::L => if shift { 'L' } else { 'l' },
-        Keycode::M => if shift { 'M' } else { 'm' },
-        Keycode::N => if shift { 'N' } else { 'n' },
-        Keycode::O => if shift { 'O' } else { 'o' },
-        Keycode::P => if shift { 'P' } else { 'p' },
-        Keycode::Q => if shift { 'Q' } else { 'q' },
-        Keycode::R => if shift { 'R' } else { 'r' },
-        Keycode::S => if shift { 'S' } else { 's' },
-        Keycode::T => if shift { 'T' } else { 't' },
-        Keycode::U => if shift { 'U' } else { 'u' },
-        Keycode::V => if shift { 'V' } else { 'v' },
-        Keycode::W => if shift { 'W' } else { 'w' },
-        Keycode::X => if shift { 'X' } else { 'x' },
-        Keycode::Y => if shift { 'Y' } else { 'y' },
-        Keycode::Z => if shift { 'Z' } else { 'z' },
-        Keycode::Keycode0 => if shift { ')' } else { '0' },
-        Keycode::Keycode1 => if shift { '!' } else { '1' },
-        Keycode::Keycode2 => if shift { '@' } else { '2' },
-        Keycode::Keycode3 => if shift { '#' } else { '3' },
-        Keycode::Keycode4 => if shift { '$' } else { '4' },
-        Keycode::Keycode5 => if shift { '%' } else { '5' },
-        Keycode::Keycode6 => if shift { '^' } else { '6' },
-        Keycode::Keycode7 => if shift { '&' } else { '7' },
-        Keycode::Keycode8 => if shift { '*' } else { '8' },
-        Keycode::Keycode9 => if shift { '(' } else { '9' },
-        Keycode::Minus => if shift { '_' } else { '-' },
-        Keycode::Equals => if shift { '+' } else { '=' },
-        Keycode::Period => if shift { '>' } else { '.' },
-        Keycode::Comma => if shift { '<' } else { ',' },
-        Keycode::Slash => if shift { '?' } else { '/' },
-        Keycode::Semicolon => if shift { ':' } else { ';' },
-        Keycode::Apostrophe => if shift { '"' } else { '\'' },
+        Keycode::A => {
+            if shift {
+                'A'
+            } else {
+                'a'
+            }
+        }
+        Keycode::B => {
+            if shift {
+                'B'
+            } else {
+                'b'
+            }
+        }
+        Keycode::C => {
+            if shift {
+                'C'
+            } else {
+                'c'
+            }
+        }
+        Keycode::D => {
+            if shift {
+                'D'
+            } else {
+                'd'
+            }
+        }
+        Keycode::E => {
+            if shift {
+                'E'
+            } else {
+                'e'
+            }
+        }
+        Keycode::F => {
+            if shift {
+                'F'
+            } else {
+                'f'
+            }
+        }
+        Keycode::G => {
+            if shift {
+                'G'
+            } else {
+                'g'
+            }
+        }
+        Keycode::H => {
+            if shift {
+                'H'
+            } else {
+                'h'
+            }
+        }
+        Keycode::I => {
+            if shift {
+                'I'
+            } else {
+                'i'
+            }
+        }
+        Keycode::J => {
+            if shift {
+                'J'
+            } else {
+                'j'
+            }
+        }
+        Keycode::K => {
+            if shift {
+                'K'
+            } else {
+                'k'
+            }
+        }
+        Keycode::L => {
+            if shift {
+                'L'
+            } else {
+                'l'
+            }
+        }
+        Keycode::M => {
+            if shift {
+                'M'
+            } else {
+                'm'
+            }
+        }
+        Keycode::N => {
+            if shift {
+                'N'
+            } else {
+                'n'
+            }
+        }
+        Keycode::O => {
+            if shift {
+                'O'
+            } else {
+                'o'
+            }
+        }
+        Keycode::P => {
+            if shift {
+                'P'
+            } else {
+                'p'
+            }
+        }
+        Keycode::Q => {
+            if shift {
+                'Q'
+            } else {
+                'q'
+            }
+        }
+        Keycode::R => {
+            if shift {
+                'R'
+            } else {
+                'r'
+            }
+        }
+        Keycode::S => {
+            if shift {
+                'S'
+            } else {
+                's'
+            }
+        }
+        Keycode::T => {
+            if shift {
+                'T'
+            } else {
+                't'
+            }
+        }
+        Keycode::U => {
+            if shift {
+                'U'
+            } else {
+                'u'
+            }
+        }
+        Keycode::V => {
+            if shift {
+                'V'
+            } else {
+                'v'
+            }
+        }
+        Keycode::W => {
+            if shift {
+                'W'
+            } else {
+                'w'
+            }
+        }
+        Keycode::X => {
+            if shift {
+                'X'
+            } else {
+                'x'
+            }
+        }
+        Keycode::Y => {
+            if shift {
+                'Y'
+            } else {
+                'y'
+            }
+        }
+        Keycode::Z => {
+            if shift {
+                'Z'
+            } else {
+                'z'
+            }
+        }
+        Keycode::Keycode0 => {
+            if shift {
+                ')'
+            } else {
+                '0'
+            }
+        }
+        Keycode::Keycode1 => {
+            if shift {
+                '!'
+            } else {
+                '1'
+            }
+        }
+        Keycode::Keycode2 => {
+            if shift {
+                '@'
+            } else {
+                '2'
+            }
+        }
+        Keycode::Keycode3 => {
+            if shift {
+                '#'
+            } else {
+                '3'
+            }
+        }
+        Keycode::Keycode4 => {
+            if shift {
+                '$'
+            } else {
+                '4'
+            }
+        }
+        Keycode::Keycode5 => {
+            if shift {
+                '%'
+            } else {
+                '5'
+            }
+        }
+        Keycode::Keycode6 => {
+            if shift {
+                '^'
+            } else {
+                '6'
+            }
+        }
+        Keycode::Keycode7 => {
+            if shift {
+                '&'
+            } else {
+                '7'
+            }
+        }
+        Keycode::Keycode8 => {
+            if shift {
+                '*'
+            } else {
+                '8'
+            }
+        }
+        Keycode::Keycode9 => {
+            if shift {
+                '('
+            } else {
+                '9'
+            }
+        }
+        Keycode::Minus => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        Keycode::Equals => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
+        Keycode::Period => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        Keycode::Comma => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        Keycode::Slash => {
+            if shift {
+                '?'
+            } else {
+                '/'
+            }
+        }
+        Keycode::Semicolon => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        Keycode::Apostrophe => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
         _ => return None,
     };
     Some(ch.to_string())

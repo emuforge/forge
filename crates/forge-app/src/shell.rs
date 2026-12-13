@@ -994,7 +994,12 @@ mod desktop {
 
     /// Renders a sleek translucent top hover bar with a center drag pill and Min/Max/Close icons
     /// into a full-window RGBA buffer (only the top `CHROME_BAR_H` rows are non-transparent).
-    fn draw_game_chrome_bar(buf: &mut Vec<u8>, size: (u32, u32), maximized: bool, hovered: Option<u8>) {
+    fn draw_game_chrome_bar(
+        buf: &mut Vec<u8>,
+        size: (u32, u32),
+        maximized: bool,
+        hovered: Option<u8>,
+    ) {
         let (w, h) = size;
         let len = w as usize * h as usize * 4;
         if buf.len() != len {
@@ -1692,7 +1697,12 @@ mod desktop {
                             WindowEvent::CursorMoved { position, .. } => {
                                 if let Some(app) = &self.playing {
                                     let edge = (!app.is_fullscreen() && !app.is_maximized())
-                                        .then(|| resize_edge((position.x, position.y), app.window_pixels()))
+                                        .then(|| {
+                                            resize_edge(
+                                                (position.x, position.y),
+                                                app.window_pixels(),
+                                            )
+                                        })
                                         .flatten();
                                     app.set_cursor_icon(resize_cursor(edge));
                                 }
@@ -1737,7 +1747,9 @@ mod desktop {
                             self.pointer = Some((position.x, position.y));
                             if let Some(app) = &self.playing {
                                 let edge = (!app.is_fullscreen() && !app.is_maximized())
-                                    .then(|| resize_edge((position.x, position.y), app.window_pixels()))
+                                    .then(|| {
+                                        resize_edge((position.x, position.y), app.window_pixels())
+                                    })
                                     .flatten();
                                 app.set_cursor_icon(resize_cursor(edge));
                             }
@@ -1761,22 +1773,19 @@ mod desktop {
                             ..
                         } => {
                             if let Some(at) = self.pointer {
-                                let (full, max, size) = self
-                                    .playing
-                                    .as_ref()
-                                    .map_or((true, false, (0, 0)), |a| {
+                                let (full, max, size) =
+                                    self.playing.as_ref().map_or((true, false, (0, 0)), |a| {
                                         (a.is_fullscreen(), a.is_maximized(), a.window_pixels())
                                     });
                                 if !full {
-                                    if !max
-                                        && let Some(dir) = resize_edge(at, size)
-                                    {
+                                    if !max && let Some(dir) = resize_edge(at, size) {
                                         if let Some(app) = &self.playing {
                                             app.drag_resize_window(dir);
                                         }
                                         return;
                                     }
-                                    if self.chrome.visible && at.1 <= f64::from(CHROME_BAR_H) + 4.0 {
+                                    if self.chrome.visible && at.1 <= f64::from(CHROME_BAR_H) + 4.0
+                                    {
                                         match chrome_button_at(at, size.0) {
                                             Some(0) => {
                                                 self.pointer = None;
@@ -1873,7 +1882,11 @@ mod desktop {
                     }
                     self.pointer = None;
                 }
-                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } => {
                     if self.dragging {
                         if let Some(at) = self.pointer {
                             let _ = self.view.drag(super::DragPhase::End, at);

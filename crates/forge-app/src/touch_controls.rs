@@ -618,7 +618,13 @@ fn c_pill(
     x: f32,
     y: f32,
 ) -> ControlPlacement {
-    ControlPlacement { id: id.into(), kind: ControlKind::Pill { label, button, color }, x, y, scale: 1.0 }
+    ControlPlacement {
+        id: id.into(),
+        kind: ControlKind::Pill { label, button, color },
+        x,
+        y,
+        scale: 1.0,
+    }
 }
 
 fn c_sh(
@@ -727,10 +733,46 @@ impl TouchLayout {
                     c_stick("stick_l", StickId::Left, true, 0.21, 0.74),
                     c_dpad(0.21, 0.90),
                     // N64 yellow C-buttons diamond
-                    c_stick_btn("c_up", "C^", PadAxis::RightStickY, true, [226, 184, 42], 0.80, 0.67, 0.72),
-                    c_stick_btn("c_left", "C<", PadAxis::RightStickX, false, [226, 184, 42], 0.71, 0.72, 0.72),
-                    c_stick_btn("c_right", "C>", PadAxis::RightStickX, true, [226, 184, 42], 0.89, 0.72, 0.72),
-                    c_stick_btn("c_down", "Cv", PadAxis::RightStickY, false, [226, 184, 42], 0.80, 0.77, 0.72),
+                    c_stick_btn(
+                        "c_up",
+                        "C^",
+                        PadAxis::RightStickY,
+                        true,
+                        [226, 184, 42],
+                        0.80,
+                        0.67,
+                        0.72,
+                    ),
+                    c_stick_btn(
+                        "c_left",
+                        "C<",
+                        PadAxis::RightStickX,
+                        false,
+                        [226, 184, 42],
+                        0.71,
+                        0.72,
+                        0.72,
+                    ),
+                    c_stick_btn(
+                        "c_right",
+                        "C>",
+                        PadAxis::RightStickX,
+                        true,
+                        [226, 184, 42],
+                        0.89,
+                        0.72,
+                        0.72,
+                    ),
+                    c_stick_btn(
+                        "c_down",
+                        "Cv",
+                        PadAxis::RightStickY,
+                        false,
+                        [226, 184, 42],
+                        0.80,
+                        0.77,
+                        0.72,
+                    ),
                     // N64 green B & blue A
                     c_btn("b", "B", PadButton::West, [48, 168, 88], 0.65, 0.85, 0.95),
                     c_btn("a", "A", PadButton::South, [46, 120, 224], 0.79, 0.89, 1.00),
@@ -743,10 +785,46 @@ impl TouchLayout {
                     c_sh("r", "R", PadButton::RightTrigger, [110, 114, 126], 0.92, 0.14),
                     c_stick("stick_l", StickId::Left, true, 0.105, 0.62),
                     c_dpad(0.105, 0.86),
-                    c_stick_btn("c_up", "C^", PadAxis::RightStickY, true, [226, 184, 42], 0.90, 0.30, 0.68),
-                    c_stick_btn("c_left", "C<", PadAxis::RightStickX, false, [226, 184, 42], 0.85, 0.40, 0.68),
-                    c_stick_btn("c_right", "C>", PadAxis::RightStickX, true, [226, 184, 42], 0.95, 0.40, 0.68),
-                    c_stick_btn("c_down", "Cv", PadAxis::RightStickY, false, [226, 184, 42], 0.90, 0.50, 0.68),
+                    c_stick_btn(
+                        "c_up",
+                        "C^",
+                        PadAxis::RightStickY,
+                        true,
+                        [226, 184, 42],
+                        0.90,
+                        0.30,
+                        0.68,
+                    ),
+                    c_stick_btn(
+                        "c_left",
+                        "C<",
+                        PadAxis::RightStickX,
+                        false,
+                        [226, 184, 42],
+                        0.85,
+                        0.40,
+                        0.68,
+                    ),
+                    c_stick_btn(
+                        "c_right",
+                        "C>",
+                        PadAxis::RightStickX,
+                        true,
+                        [226, 184, 42],
+                        0.95,
+                        0.40,
+                        0.68,
+                    ),
+                    c_stick_btn(
+                        "c_down",
+                        "Cv",
+                        PadAxis::RightStickY,
+                        false,
+                        [226, 184, 42],
+                        0.90,
+                        0.50,
+                        0.68,
+                    ),
                     c_btn("b", "B", PadButton::West, [48, 168, 88], 0.835, 0.68, 0.90),
                     c_btn("a", "A", PadButton::South, [46, 120, 224], 0.92, 0.76, 0.96),
                     c_pill("start", "START", PadButton::Start, [214, 52, 56], 0.88, 0.92),
@@ -1064,7 +1142,8 @@ impl TouchLayout {
             let (k, v) = (k.trim(), v.trim());
             match k {
                 "enabled" => {
-                    layout.enabled = !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no");
+                    layout.enabled =
+                        !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no");
                 }
                 "mode" => {
                     if let Some(m) = TouchMode::parse(v) {
@@ -1272,9 +1351,9 @@ impl TouchPadState {
             return;
         };
         let controls = layout.controls(vp.orientation);
-        let is_locked = controls.iter().any(|c| {
-            c.id == id && matches!(c.kind, ControlKind::Dpad | ControlKind::Stick { .. })
-        });
+        let is_locked = controls
+            .iter()
+            .any(|c| c.id == id && matches!(c.kind, ControlKind::Dpad | ControlKind::Stick { .. }));
         if is_locked {
             self.fingers.insert(pointer_id, (id, pos));
         } else if let Some(idx) = layout.hit_test(pos, vp, 8.0 * vp.unit) {
@@ -1595,11 +1674,8 @@ pub fn render_rgba(
                 p.fill_rect(0, deck_y, w as i32, (deck_y + bar).min(h as i32), trim_col);
                 // Subtle drag handle pill on the bezel divider when editing (`state.is_none()`).
                 if state.is_none() {
-                    let pill_col = if bezel_selected {
-                        [92, 178, 255, 255]
-                    } else {
-                        [210, 220, 236, 175]
-                    };
+                    let pill_col =
+                        if bezel_selected { [92, 178, 255, 255] } else { [210, 220, 236, 175] };
                     p.rounded_rect(
                         w as f32 * 0.5,
                         deck_y as f32 + (7.0 * u),
@@ -1619,11 +1695,8 @@ pub fn render_rgba(
                 p.fill_rect((left_edge - bar).max(0), 0, left_edge, h as i32, trim_col);
                 p.fill_rect(right_edge, 0, (right_edge + bar).min(w as i32), h as i32, trim_col);
                 if state.is_none() {
-                    let pill_col = if bezel_selected {
-                        [92, 178, 255, 255]
-                    } else {
-                        [210, 220, 236, 175]
-                    };
+                    let pill_col =
+                        if bezel_selected { [92, 178, 255, 255] } else { [210, 220, 236, 175] };
                     p.rounded_rect(
                         left_edge as f32 - (7.0 * u),
                         h as f32 * 0.5,
@@ -1645,11 +1718,8 @@ pub fn render_rgba(
         }
         // Subtle bezel screen frame around the game viewport cutout.
         let frame = (3.0 * u).max(2.0) as i32;
-        let frame_col = if selected == Some("screen") {
-            [92, 178, 255, 255]
-        } else {
-            [12, 14, 18, 255]
-        };
+        let frame_col =
+            if selected == Some("screen") { [92, 178, 255, 255] } else { [12, 14, 18, 255] };
         p.fill_rect(gx0 - frame, gy0 - frame, gx1 + frame, gy1 + frame, frame_col);
         // Cut transparent window so the GPU-rendered game shines through cleanly.
         p.clear_rect(gx0, gy0, gx1, gy1);
@@ -1742,12 +1812,24 @@ pub fn render_rgba(
                     [color[0], color[1], color[2], a(215)]
                 };
                 p.circle(cx, cy, r, fill);
-                p.ring(cx, cy, r, (2.0 * s).max(1.0), [255, 255, 255, a(if pressed { 210 } else { 95 })]);
+                p.ring(
+                    cx,
+                    cy,
+                    r,
+                    (2.0 * s).max(1.0),
+                    [255, 255, 255, a(if pressed { 210 } else { 95 })],
+                );
                 let luma = 0.299 * f32::from(color[0])
                     + 0.587 * f32::from(color[1])
                     + 0.114 * f32::from(color[2]);
                 let ink = if luma > 165.0 { [20, 22, 28, a(245)] } else { [250, 252, 255, a(245)] };
-                let gscale = if label.len() > 2 { 1.45 * s } else if label.len() == 2 { 1.85 * s } else { 2.35 * s };
+                let gscale = if label.len() > 2 {
+                    1.45 * s
+                } else if label.len() == 2 {
+                    1.85 * s
+                } else {
+                    2.35 * s
+                };
                 p.draw_label(cx, cy, label, gscale, ink);
             }
             ControlKind::Pill { label, color, .. } => {
@@ -1762,15 +1844,7 @@ pub fn render_rgba(
                     [color[0], color[1], color[2], a(210)]
                 };
                 p.rounded_rect(cx, cy, rx, ry, ry, fill);
-                p.rounded_outline(
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    ry,
-                    (1.6 * s).max(1.0),
-                    [255, 255, 255, a(85)],
-                );
+                p.rounded_outline(cx, cy, rx, ry, ry, (1.6 * s).max(1.0), [255, 255, 255, a(85)]);
                 p.draw_label(cx, cy, label, 1.35 * s, [248, 250, 255, a(240)]);
             }
             ControlKind::Shoulder { label, color, .. } => {
@@ -1875,10 +1949,7 @@ mod tests {
 
     #[test]
     fn coordinate_map_round_trips_per_system_and_orientation() {
-        let dir = std::env::temp_dir().join(format!(
-            "emuforge_touch_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("emuforge_touch_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut layout = TouchLayout::default_for("snes");
         layout.mode = TouchMode::Bezel;
@@ -1901,10 +1972,8 @@ mod tests {
 
     #[test]
     fn screen_relocation_and_bezel_resize_round_trip_and_adapt_viewport() {
-        let dir = std::env::temp_dir().join(format!(
-            "emuforge_touch_screen_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("emuforge_touch_screen_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut layout = TouchLayout::default_for("nes");
         layout.mode = TouchMode::Bezel;
@@ -1945,7 +2014,10 @@ mod tests {
             compute_viewport((2400, 1080), [96.0, 0.0, 48.0, 48.0], 16.0 / 9.0, TouchMode::Bezel);
         assert_eq!(l16.orientation, TouchOrientation::Landscape);
         assert!(l16.game_rect[0] - l16.safe[0] >= l16.safe[2] * 0.17);
-        assert!((l16.safe[0] + l16.safe[2]) - (l16.game_rect[0] + l16.game_rect[2]) >= l16.safe[2] * 0.17);
+        assert!(
+            (l16.safe[0] + l16.safe[2]) - (l16.game_rect[0] + l16.game_rect[2])
+                >= l16.safe[2] * 0.17
+        );
 
         // Overlay mode does not shrink or bound the game viewport.
         let ov =

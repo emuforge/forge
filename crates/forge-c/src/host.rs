@@ -603,12 +603,7 @@ impl LoadPaths for DynamicLoader {
             };
             return Err(msg);
         }
-        Ok(Box::new(DynamicConsole::new(
-            Arc::clone(&self.loaded),
-            session,
-            boxed_waker,
-            bridged,
-        )))
+        Ok(Box::new(DynamicConsole::new(Arc::clone(&self.loaded), session, boxed_waker, bridged)))
     }
 }
 

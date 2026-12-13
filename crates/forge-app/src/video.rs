@@ -153,6 +153,7 @@ pub struct Video {
     spare: Vec<u8>,
     overlay: glow::Texture,
     overlay_tex_size: (u32, u32),
+    overlay_upload: glow::Buffer,
     overlay_program: glow::Program,
     from_texture: PictureProgram,
     /// For shared buffers, when OpenGL can import them.
@@ -356,6 +357,7 @@ impl Video {
                 spare: Vec::new(),
                 overlay: texture(&gl)?,
                 overlay_tex_size: (0, 0),
+                overlay_upload: gl.create_buffer()?,
                 overlay_program: program(&gl, OVERLAY)?,
                 from_texture: picture_program(&gl, FROM_TEXTURE)?,
                 #[cfg(unix)]
@@ -447,6 +449,13 @@ impl Video {
     #[cfg(not(target_os = "android"))]
     pub fn set_cursor_icon(&self, icon: winit::window::CursorIcon) {
         self.window.set_cursor(icon);
+    }
+
+    /// OS dark/light theme preference reported by the windowing system, when available.
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub fn is_dark_mode(&self) -> Option<bool> {
+        self.window.theme().map(|t| t == winit::window::Theme::Dark)
     }
 
     /// The window's size in pixels, which a picture of its own size fills dot for dot.
@@ -568,12 +577,46 @@ impl Video {
             self.overlay_is_on = false;
             return;
         }
-        // SAFETY: the context is current, the texture was made with it, and the image has as
-        // many bytes as OpenGL reads.
+        let len = rgba.len();
+        // SAFETY: the context is current, the texture and PBO were made with it, and `rgba` has
+        // exact tightly packed RGBA8 bytes for `width * height`.
         unsafe {
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
-            if self.overlay_tex_size == (width, height) {
-                self.gl.tex_sub_image_2d(
+            let gl = &self.gl;
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
+            if self.overlay_tex_size != (width, height) {
+                allocate(gl, width as i32, height as i32, None);
+                self.overlay_tex_size = (width, height);
+            }
+            // Stream full-screen overlays through an orphaned PBO (matching `set_pixels`) so
+            // `glTexSubImage2D` never stalls waiting for the GPU's previous frame read.
+            let mut uploaded_pbo = false;
+            if let Ok(len_i32) = i32::try_from(len)
+                && len_i32 > 0
+            {
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.overlay_upload));
+                gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, len_i32, glow::STREAM_DRAW);
+                let access = glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_BUFFER_BIT;
+                let ptr = gl.map_buffer_range(glow::PIXEL_UNPACK_BUFFER, 0, len_i32, access);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(rgba.as_ptr(), ptr, len);
+                    gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::BufferOffset(0),
+                    );
+                    uploaded_pbo = true;
+                }
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            }
+            if !uploaded_pbo {
+                gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
                     0,
                     0,
@@ -584,9 +627,6 @@ impl Video {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(Some(rgba)),
                 );
-            } else {
-                allocate(&self.gl, width as i32, height as i32, Some(rgba));
-                self.overlay_tex_size = (width, height);
             }
         }
     }

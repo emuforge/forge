@@ -94,6 +94,17 @@ public class ForgeActivity extends NativeActivity {
         }
     }
 
+    /** Whether Android's system night/dark theme is currently enabled. */
+    public boolean isDarkMode() {
+        try {
+            int uiMode = getResources().getConfiguration().uiMode;
+            return (uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                    == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
     /** Safe-area insets [left, top, right, bottom] in physical pixels (system bars + cutouts). */
     public int[] safeInsets() {
         try {

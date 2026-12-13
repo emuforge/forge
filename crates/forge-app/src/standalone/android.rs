@@ -328,9 +328,12 @@ impl Activity {
             });
             let touches =
                 state.read_input(&app, &touch_layout, touch_vp.as_ref(), &mut using_touch);
-            // Catch async Android WindowInsets updates after rotation during gameplay / pause menu.
+            // Catch async Android WindowInsets updates on window resize or while insets are still
+            // settling (avoids continuous JNI polling during gameplay and touch dragging).
             let cur_win = state.window_pixels();
-            if cur_win != last_win || last_metrics_check.elapsed() >= Duration::from_millis(250) {
+            let poll_zero_insets = metrics.insets == [0.0; 4]
+                && last_metrics_check.elapsed() >= Duration::from_millis(500);
+            if cur_win != last_win || poll_zero_insets {
                 last_win = cur_win;
                 last_metrics_check = Instant::now();
                 let m = query_display_metrics(&app);
@@ -430,11 +433,11 @@ impl Activity {
                 state.touch_pad.clear();
                 state.touch_overlay = false;
                 touch_renderer.invalidate();
-                if let Some(video) = &mut state.video {
+                if let Some(video) = &mut state.video
+                    && !state.host_menu
+                {
                     video.set_picture_bounds(None);
-                    if !state.host_menu {
-                        video.set_overlay(None);
-                    }
+                    video.set_overlay(None);
                 }
                 touch_overlay_on = false;
                 state.touch_pad.mark_dirty();
@@ -1027,7 +1030,7 @@ fn reopen(app: &AndroidApp) -> std::io::Result<File> {
 /// `ForgeActivity`.
 fn query_display_metrics(app: &AndroidApp) -> DisplayMetrics {
     use jni::objects::{JIntArray, JObject};
-    let mut metrics = DisplayMetrics { scale: 1.0, insets: [0.0; 4], touch: true };
+    let mut metrics = DisplayMetrics { scale: 1.0, insets: [0.0; 4], touch: true, dark_mode: None };
     let Some(vm) = VM.get() else { return metrics };
     let Ok(mut env) = vm.attach_current_thread() else { return metrics };
     // SAFETY: the reference is the activity's own global one, which lives as long as `app`.
@@ -1037,6 +1040,12 @@ fn query_display_metrics(app: &AndroidApp) -> DisplayMetrics {
         && scale > 0.0
     {
         metrics.scale = scale;
+    }
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    if let Ok(dark) = env.call_method(&activity, "isDarkMode", "()Z", &[]).and_then(|v| v.z()) {
+        metrics.dark_mode = Some(dark);
     }
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
@@ -1368,7 +1377,7 @@ impl App {
         } else {
             let capturing = menu.capturing_input();
             let wants_pads = menu.wants_pads();
-            if wants_pads && last_pad_scan.elapsed() >= Duration::from_millis(500) {
+            if wants_pads && !*dragging && last_pad_scan.elapsed() >= Duration::from_millis(1000) {
                 *pad_names = documents::connected_gamepads();
                 self.gamepads.android.sync_devices(pad_names);
                 *last_pad_scan = Instant::now();

@@ -154,7 +154,7 @@ impl Button {
     }
 }
 
-/// Display density, safe-area insets, and primary touch mode of the host window.
+/// Display density, safe-area insets, primary touch mode, and OS dark/light preference of the host window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayMetrics {
     /// Physical pixels per logical density-independent pixel (dp) / scale factor.
@@ -164,11 +164,13 @@ pub struct DisplayMetrics {
     pub insets: [f32; 4],
     /// Whether touch is the primary interaction mode (Android, or touch-device preview).
     pub touch: bool,
+    /// OS dark/light preference (`Some(true)` = dark, `Some(false)` = light, `None` = unknown).
+    pub dark_mode: Option<bool>,
 }
 
 impl Default for DisplayMetrics {
     fn default() -> Self {
-        Self { scale: 1.0, insets: [0.0; 4], touch: false }
+        Self { scale: 1.0, insets: [0.0; 4], touch: false, dark_mode: None }
     }
 }
 
@@ -683,8 +685,12 @@ impl MenuHost {
             return;
         }
         self.drawn = size;
-        self.pixels.clear();
-        self.pixels.resize(size.0 as usize * size.1 as usize * 4, 0);
+        let len = size.0 as usize * size.1 as usize * 4;
+        if self.pixels.len() != len {
+            self.pixels.resize(len, 0);
+        } else {
+            self.pixels.fill(0);
+        }
         menu.draw(&mut self.pixels, size, app);
         app.show_host_menu(&self.pixels, size);
     }
@@ -1683,6 +1689,10 @@ mod desktop {
                 Ok(video) => {
                     video.set_vsync(true);
                     self.view.maximized_changed(video.is_maximized());
+                    self.view.display_metrics(super::DisplayMetrics {
+                        dark_mode: video.is_dark_mode(),
+                        ..super::DisplayMetrics::default()
+                    });
                     self.video = Some(video);
                     self.draw(true);
                 }
@@ -1853,6 +1863,12 @@ mod desktop {
                         video.resize(size.width, size.height);
                         self.view.maximized_changed(video.is_maximized());
                     }
+                }
+                WindowEvent::ThemeChanged(theme) => {
+                    self.view.display_metrics(super::DisplayMetrics {
+                        dark_mode: Some(theme == winit::window::Theme::Dark),
+                        ..super::DisplayMetrics::default()
+                    });
                 }
                 WindowEvent::RedrawRequested => self.draw(true),
                 WindowEvent::ModifiersChanged(new) => self.modifiers = new.state(),

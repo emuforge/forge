@@ -360,6 +360,12 @@ impl Video {
         self.window.set_cursor(icon);
     }
 
+    /// OS dark/light theme preference reported by the windowing system, when available.
+    #[must_use]
+    pub fn is_dark_mode(&self) -> Option<bool> {
+        self.window.theme().map(|t| t == winit::window::Theme::Dark)
+    }
+
     /// The window's size in pixels, which a picture of its own size fills dot for dot.
     pub fn window_pixels(&self) -> (u32, u32) {
         let size = self.window_size();

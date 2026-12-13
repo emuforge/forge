@@ -592,6 +592,26 @@ jobs:
             (cd ../libretro && python3 -m zipfile -c "../dist/$PREFIX-arm64-android-libretro.zip" \
               "${ID}_libretro_android.so" "${ID}_libretro.info")
           fi
+          if compgen -G "*-core.zip" >/dev/null; then
+            ls -- "$PREFIX-x86_64-linux-core.zip" "$PREFIX-arm64-android-core.zip"
+            if [ "$LINUX_ARM64" = "true" ]; then
+              ls -- "$PREFIX-aarch64-linux-core.zip"
+            fi
+            if [ "$LINUX_MUSL" = "true" ]; then
+              ls -- "$PREFIX-x86_64-linux-musl-core.zip"
+              if [ "$LINUX_ARM64" = "true" ]; then
+                ls -- "$PREFIX-aarch64-linux-musl-core.zip"
+              fi
+            fi
+            if [ "$MACOS" = "true" ]; then
+              ls -- "$PREFIX-$kind-macos-core.zip"
+            fi
+            if [ "$WINDOWS" = "true" ]; then
+              for arch in "${win_archs[@]}"; do
+                ls -- "$PREFIX-$arch-windows-core.zip"
+              done
+            fi
+          fi
           rm -f SHA256SUMS
           sha256sum -- * > SHA256SUMS
           sha256sum --check --strict SHA256SUMS

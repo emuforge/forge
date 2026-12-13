@@ -1,6 +1,8 @@
 //! Cue sheets, as disc images have them.
 
-use crate::{Disc, Format, Layout, Place, SECTORS_PER_SECOND, Source, Track, TrackKind};
+use crate::{
+    Disc, Format, Layout, Place, SECTORS_PER_SECOND, Source, Subchannel, Track, TrackKind,
+};
 use std::io::{self, SeekFrom};
 
 /// A track as the sheet says it. Its times are from the start of its file.
@@ -145,8 +147,13 @@ pub fn read(
         let pause = layout.next;
         layout.add(entry.pregap, Place::Silence)?;
         let start = layout.next.saturating_add(index_1 - first);
-        let place =
-            Place::File { file: entry.file, offset, stride: entry.size, format: entry.format };
+        let place = Place::File {
+            file: entry.file,
+            offset,
+            stride: entry.size,
+            format: entry.format,
+            subchannel: Subchannel::None,
+        };
         layout.add(length, place)?;
         layout.add(entry.postgap, Place::Silence)?;
         layout.tracks.push(Track {

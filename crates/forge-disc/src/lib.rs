@@ -13,11 +13,16 @@
 mod chd;
 mod cue;
 pub mod opened;
+mod subq;
 #[cfg(not(target_family = "wasm"))]
 mod zip;
 
 #[cfg(test)]
 mod tests;
+
+pub use subq::{
+    SUBCODE, SUBQ, encode_subq_interleaved, extract_subq_interleaved, subq_crc, subq_crc_valid,
+};
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -83,12 +88,25 @@ struct Part {
     place: Place,
 }
 
+/// How a file stores per-sector P-W subcode data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subchannel {
+    /// No subcode data stored for these sectors.
+    None,
+    /// 96 bytes of interleaved P-W subcode immediately following each 2,352-byte sector.
+    ///
+    /// When `raw` is `true` (CHD `SUBTYPE:RW_RAW`), every sector's Q channel is used directly;
+    /// when `false` (CHD `SUBTYPE:RW`), an all-zero Q frame falls back to synthesized Q so
+    /// R-W-only rips without Q data remain valid.
+    Pw { raw: bool },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     /// In no file: a pause.
     Silence,
     /// In a file, with this many bytes from one sector to the next.
-    File { file: usize, offset: u64, stride: u64, format: Format },
+    File { file: usize, offset: u64, stride: u64, format: Format, subchannel: Subchannel },
 }
 
 /// What has the bytes of all files.
@@ -109,6 +127,7 @@ pub struct Disc {
     tracks: Vec<Track>,
     parts: Vec<Part>,
     files: Box<dyn Files>,
+    sbi: Option<subq::Sbi>,
 }
 
 impl std::fmt::Debug for Disc {
@@ -168,7 +187,14 @@ impl Disc {
         } else {
             Err("it is not a .cue, a .chd or a .zip".into())
         };
-        disc.map_err(|e| says(&e))
+        let mut disc = disc.map_err(|e| says(&e))?;
+        if whole
+            && disc.sbi.is_none()
+            && let Some(sbi_bytes) = read_sidecar_sbi(path).map_err(|e| says(&e))?
+        {
+            disc = disc.with_sbi_bytes(&sbi_bytes).map_err(|e| says(&e))?;
+        }
+        Ok(disc)
     }
 
     /// Whether this is a zip with a disc. It only looks at the names in it.
@@ -265,6 +291,64 @@ impl Disc {
         self.tracks.iter().find(|track| (track.pause..track.end).contains(&sector))
     }
 
+    /// Attach `.sbi` subchannel patch bytes to this disc.
+    ///
+    /// # Errors
+    ///
+    /// When `bytes` is not a valid `.sbi` file.
+    pub fn with_sbi_bytes(mut self, bytes: &[u8]) -> Result<Self, String> {
+        self.sbi = Some(subq::Sbi::parse(bytes)?);
+        Ok(self)
+    }
+
+    /// Whether this disc has embedded subchannel data (such as CHD `SUBTYPE:RW` / `RW_RAW`) or
+    /// an attached `.sbi` subchannel patch.
+    #[must_use]
+    pub fn has_subchannel(&self) -> bool {
+        self.sbi.is_some()
+            || self.parts.iter().any(|part| {
+                matches!(part.place, Place::File { subchannel: Subchannel::Pw { .. }, .. })
+            })
+    }
+
+    /// Reads the 12-byte Subchannel Q frame for `sector`.
+    ///
+    /// Precedence:
+    /// 1. Attached `.sbi` entry for `sector` (returns the patched payload with an invalid CRC).
+    /// 2. Embedded 96-byte P-W subcode from the disc image (e.g. CHD `SUBTYPE:RW_RAW` / `RW`).
+    /// 3. Synthesized Mode-1 position Subchannel Q from the disc TOC with a valid ECMA-130 CRC.
+    ///
+    /// # Errors
+    ///
+    /// When reading embedded subcode bytes from the underlying image fails.
+    pub fn read_subq(&mut self, sector: u32) -> io::Result<[u8; SUBQ]> {
+        let total = self.sectors();
+        if let Some(sbi) = &self.sbi
+            && let Some(q) =
+                sbi.apply(sector, subq::synthesize_payload(&self.tracks, total, sector))
+        {
+            return Ok(q);
+        }
+
+        let after = self.parts.partition_point(|part| part.first <= sector);
+        let part = after.checked_sub(1).map(|i| self.parts[i]);
+        if let Some(part) = part.filter(|part| sector - part.first < part.sectors)
+            && let Place::File { file, offset, stride, subchannel: Subchannel::Pw { raw }, .. } =
+                part.place
+            && stride >= (SECTOR + SUBCODE) as u64
+        {
+            let sub_offset = offset + u64::from(sector - part.first) * stride + SECTOR as u64;
+            let mut subcode = [0u8; SUBCODE];
+            self.files.read(file, sub_offset, &mut subcode)?;
+            let q = subq::extract_subq_interleaved(&subcode);
+            if raw || q != [0; SUBQ] {
+                return Ok(q);
+            }
+        }
+
+        Ok(subq::synthesize(&self.tracks, total, sector))
+    }
+
     /// Reads a raw sector.
     ///
     /// # Errors
@@ -276,7 +360,7 @@ impl Disc {
         let Some(part) = part.filter(|part| sector - part.first < part.sectors) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the disc has no such sector"));
         };
-        let Place::File { file, offset, stride, format } = part.place else {
+        let Place::File { file, offset, stride, format, .. } = part.place else {
             bytes.fill(0);
             return Ok(());
         };
@@ -333,6 +417,30 @@ impl Layout {
     }
 
     fn disc(self, files: Box<dyn Files>) -> Disc {
-        Disc { tracks: self.tracks, parts: self.parts, files }
+        Disc { tracks: self.tracks, parts: self.parts, files, sbi: None }
     }
+}
+
+/// Look for an optional `.sbi` sidecar matching `path`'s stem (`.sbi` or `.SBI`).
+fn read_sidecar_sbi(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    for ext in ["sbi", "SBI"] {
+        let candidate = path.with_extension(ext);
+        if candidate == path {
+            continue;
+        }
+        match opened::open(&candidate) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(subq::MAX_SBI_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| format!("{}: {e}", candidate.display()))?;
+                if bytes.len() as u64 > subq::MAX_SBI_BYTES {
+                    return Err(format!("{}: the .sbi file is too long", candidate.display()));
+                }
+                return Ok(Some(bytes));
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(None)
 }

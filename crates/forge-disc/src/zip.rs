@@ -7,7 +7,7 @@
 //! What only looks at a disc's start ([`Disc::open_start`]) does not need that, and only unpacks what
 //! it reads.
 
-use crate::{Disc, MAX_SECTORS, SECTOR, Source};
+use crate::{Disc, MAX_SECTORS, SECTOR, Source, subq};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
@@ -110,37 +110,65 @@ pub fn has_disc(path: &Path) -> bool {
     Zip::open(path).is_ok_and(|zip| zip.disc.is_some())
 }
 
+/// Find an optional `.sbi` entry alongside `disc` inside the zip archive.
+fn find_sbi<'a>(zip: &'a Zip, disc: &Entry) -> Option<&'a Entry> {
+    let folder = disc.name.rfind('/').map_or("", |at| &disc.name[..=at]);
+    let stem = disc.name.rsplit_once('.').map_or(disc.name.as_str(), |(s, _)| s);
+    let exact = format!("{stem}.sbi");
+    if let Some(entry) = zip.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&exact)) {
+        return Some(entry);
+    }
+    let mut in_folder = zip.entries.iter().filter(|e| {
+        let e_folder = e.name.rfind('/').map_or("", |at| &e.name[..=at]);
+        e_folder == folder && ends_with(&e.name, "sbi")
+    });
+    let first = in_folder.next()?;
+    in_folder.next().is_none().then_some(first)
+}
+
 /// With `whole`, the disc's files are checked. Without it, only its start is to be read.
 pub fn read(path: &Path, whole: bool) -> Result<Disc, String> {
     let zip = Zip::open(path).map_err(|e| e.to_string())?;
-    let disc = &zip.entries[zip.disc.ok_or("there is no .cue or .chd in it")?];
-    if ends_with(&disc.name, "chd") {
+    let disc_entry = &zip.entries[zip.disc.ok_or("there is no .cue or .chd in it")?];
+    let mut disc = if ends_with(&disc_entry.name, "chd") {
         // Its index can be at its end, and a packed file has to be unpacked to get there
-        let whole = whole || disc.method != CompressionMethod::Stored;
-        return Disc::from_chd(zip.source(disc, whole).map_err(|e| e.to_string())?);
-    }
-
-    let mut sheet = Vec::new();
-    if disc.size > LONGEST_SHEET {
-        return Err("its cue sheet is too long".into());
-    }
-    zip.source(disc, true)
-        .and_then(|source| source.take(LONGEST_SHEET).read_to_end(&mut sheet))
-        .map_err(|e| e.to_string())?;
-    // Its files are beside it, and their names can have other capital letters
-    let folder = disc.name.rfind('/').map_or("", |at| &disc.name[..=at]);
-    let mut left = LARGEST;
-    Disc::from_cue(&String::from_utf8_lossy(&sheet), |name| {
-        let name = format!("{folder}{name}");
-        let same = |entry: &&Entry| entry.name == name;
-        let entry =
-            zip.entries.iter().find(same).or_else(|| {
+        let whole = whole || disc_entry.method != CompressionMethod::Stored;
+        Disc::from_chd(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
+    } else {
+        let mut sheet = Vec::new();
+        if disc_entry.size > LONGEST_SHEET {
+            return Err("its cue sheet is too long".into());
+        }
+        zip.source(disc_entry, true)
+            .and_then(|source| source.take(LONGEST_SHEET).read_to_end(&mut sheet))
+            .map_err(|e| e.to_string())?;
+        // Its files are beside it, and their names can have other capital letters
+        let folder = disc_entry.name.rfind('/').map_or("", |at| &disc_entry.name[..=at]);
+        let mut left = LARGEST;
+        Disc::from_cue(&String::from_utf8_lossy(&sheet), |name| {
+            let name = format!("{folder}{name}");
+            let same = |entry: &&Entry| entry.name == name;
+            let entry = zip.entries.iter().find(same).or_else(|| {
                 zip.entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(&name))
             });
-        let entry = entry.ok_or(io::ErrorKind::NotFound)?;
-        left = left.checked_sub(entry.size).ok_or_else(|| wrong("it is larger than a disc"))?;
-        zip.source(entry, whole)
-    })
+            let entry = entry.ok_or(io::ErrorKind::NotFound)?;
+            left = left.checked_sub(entry.size).ok_or_else(|| wrong("it is larger than a disc"))?;
+            zip.source(entry, whole)
+        })?
+    };
+
+    if whole && let Some(sbi_entry) = find_sbi(&zip, disc_entry) {
+        if sbi_entry.size > subq::MAX_SBI_BYTES {
+            return Err("its .sbi file is too long".into());
+        }
+        let mut sbi_bytes = Vec::new();
+        zip.source(sbi_entry, true)
+            .and_then(|source| source.take(subq::MAX_SBI_BYTES + 1).read_to_end(&mut sbi_bytes))
+            .map_err(|e| e.to_string())?;
+        disc = disc.with_sbi_bytes(&sbi_bytes)?;
+    }
+
+    Ok(disc)
 }
 
 /// Where a seek goes to.
@@ -593,5 +621,34 @@ mod tests {
             std::fs::write(&path, &whole[..length]).unwrap();
             assert!(Disc::open(&path).is_err(), "{length}");
         }
+    }
+
+    #[test]
+    fn a_zip_loads_an_sbi_inside_the_archive_or_as_a_sidecar() {
+        let folder = Folder::new("zip-sbi");
+        let sheet = b"FILE \"g.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
+        let bytes = made(16 * SECTOR, 11);
+        let mut sbi = Vec::from(&b"SBI\0"[..]);
+        sbi.extend([0x00, 0x02, 0x07, 1]);
+        sbi.extend([0x41, 0x01, 0x01, 0x00, 0x00, 0x07, 0x00, 0x00, 0x02, 0x07]);
+
+        // Bundled .sbi inside the zip.
+        let bundled = folder.zip(
+            "bundled.zip",
+            &[("g.cue", sheet, PACKED), ("g.bin", &bytes, PACKED), ("g.sbi", &sbi, PACKED)],
+        );
+        let mut disc = Disc::open(&bundled).unwrap();
+        assert!(disc.has_subchannel());
+        assert!(crate::subq_crc_valid(&disc.read_subq(6).unwrap()));
+        assert!(!crate::subq_crc_valid(&disc.read_subq(7).unwrap()));
+
+        // External .sbi sidecar beside the zip.
+        let sidecar_zip =
+            folder.zip("sidecar.zip", &[("g.cue", sheet, PACKED), ("g.bin", &bytes, PACKED)]);
+        std::fs::write(folder.0.join("sidecar.sbi"), &sbi).unwrap();
+        let mut disc2 = Disc::open(&sidecar_zip).unwrap();
+        assert!(disc2.has_subchannel());
+        assert!(crate::subq_crc_valid(&disc2.read_subq(6).unwrap()));
+        assert!(!crate::subq_crc_valid(&disc2.read_subq(7).unwrap()));
     }
 }

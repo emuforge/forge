@@ -1,8 +1,10 @@
 //! CDs in MAME's CHD format, which the `chd` crate reads. It has the sectors of all tracks, each
-//! with 96 bytes of subcode after it, which are not used. Each track is filled up to a whole number
-//! of four sectors. Its sound has the highest byte first.
+//! with 96 bytes of subcode after it (used when a track carries `SUBTYPE:RW` or `SUBTYPE:RW_RAW`).
+//! Each track is filled up to a whole number of four sectors. Its sound has the highest byte first.
 
-use crate::{Disc, Files, Format, Layout, MAX_SECTORS, Place, SECTOR, Source, Track, TrackKind};
+use crate::{
+    Disc, Files, Format, Layout, MAX_SECTORS, Place, SECTOR, Source, Subchannel, Track, TrackKind,
+};
 use ::chd::Chd;
 use ::chd::metadata::{KnownMetadata, Metadata};
 use std::io::{self, SeekFrom};
@@ -129,8 +131,13 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
             layout.add(track.pregap, Place::Silence)?;
         }
         let start = pause.saturating_add(track.pregap);
-        let place =
-            Place::File { file: 0, offset: sector * STRIDE, stride: STRIDE, format: track.format };
+        let place = Place::File {
+            file: 0,
+            offset: sector * STRIDE,
+            stride: STRIDE,
+            format: track.format,
+            subchannel: track.subchannel,
+        };
         layout.add(track.frames, place)?;
         layout.add(track.postgap, Place::Silence)?;
         layout.tracks.push(Track {
@@ -174,6 +181,7 @@ struct Entry {
     number: u8,
     kind: TrackKind,
     format: Format,
+    subchannel: Subchannel,
     frames: u32,
     pregap: u32,
     /// Whether the pause is among the frames.
@@ -197,10 +205,16 @@ impl Entry {
             "MODE1" | "MODE1/2048" => (TrackKind::Data, Format::Data),
             _ => return None,
         };
+        let subchannel = match value("SUBTYPE").unwrap_or("NONE") {
+            "RW_RAW" => Subchannel::Pw { raw: true },
+            "RW" => Subchannel::Pw { raw: false },
+            _ => Subchannel::None,
+        };
         Some(Self {
             number: value("TRACK")?.parse().ok()?,
             kind,
             format,
+            subchannel,
             frames: value("FRAMES")?.parse().ok()?,
             pregap: number("PREGAP")?,
             pregap_is_there: value("PGTYPE").is_some_and(|kind| kind.starts_with('V')),

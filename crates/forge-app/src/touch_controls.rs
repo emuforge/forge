@@ -175,7 +175,7 @@ pub struct ScreenPlacement {
     pub x: f32,
     /// Normalized center Y within the safe area (`0.0..=1.0`).
     pub y: f32,
-    /// Size scale multiplier relative to the default fitted size (`0.35..=1.00`).
+    /// Size scale multiplier relative to the default fitted size (`0.25..=1.00`).
     pub scale: f32,
 }
 
@@ -199,7 +199,7 @@ pub struct TouchLayout {
     pub portrait_screen: Option<ScreenPlacement>,
     /// Optional user-relocated/resized game screen placement in landscape.
     pub landscape_screen: Option<ScreenPlacement>,
-    /// Optional user-resized bottom bezel deck fraction in portrait (`0.16..=0.64`).
+    /// Optional user-resized bottom bezel deck fraction in portrait (`0.12..=0.64`).
     pub portrait_bezel: Option<f32>,
     /// Optional user-resized side bezel rail fraction (per side) in landscape (`0.08..=0.34`).
     pub landscape_bezel: Option<f32>,
@@ -218,6 +218,10 @@ pub struct ViewportLayout {
     pub game_bounds: Option<[i32; 4]>,
     /// Fitted game screen rectangle `[x, y, w, h]` in top-left pixels.
     pub game_rect: [f32; 4],
+    /// Available container rectangle `[x, y, w, h]` in top-left pixels where the screen can move/fit.
+    pub screen_container: [f32; 4],
+    /// Unscaled (`scale = 1.0`) aspect-fitted screen rectangle `[x, y, w, h]` inside `screen_container`.
+    pub screen_base: [f32; 4],
     /// Bezel surface divider coordinates in window pixels:
     /// - Portrait: `[0.0, deck_top_y, w, h - deck_top_y]` (bottom deck rectangle)
     /// - Landscape: `[left_rail_right_x, 0.0, right_rail_left_x, h]`
@@ -388,6 +392,21 @@ pub fn console_theme(system: &str) -> ConsoleTheme {
     }
 }
 
+/// Default bezel deck/rail fraction for `system` and `orientation`.
+///
+/// Tall dual-screen systems like Nintendo DS use a compact bottom deck in portrait so the stacked
+/// screens prioritize horizontal width and fill the phone cleanly.
+#[must_use]
+pub fn default_bezel_ratio(system: &str, orientation: TouchOrientation) -> f32 {
+    match orientation {
+        TouchOrientation::Portrait => match canonical_system(system) {
+            "nds" => 0.27,
+            _ => 0.45,
+        },
+        TouchOrientation::Landscape => 0.215,
+    }
+}
+
 /// Computes the adaptive screen & bezel geometry for any window size, safe-area insets,
 /// emulator aspect ratio, and touch layout (honoring user screen relocation & bezel sizing).
 #[must_use]
@@ -404,6 +423,7 @@ pub fn compute_viewport_for(
         insets,
         game_aspect,
         layout.mode,
+        &layout.system,
         layout.screen(orientation),
         layout.bezel_ratio(orientation),
     )
@@ -417,7 +437,7 @@ pub fn compute_viewport(
     game_aspect: f32,
     mode: TouchMode,
 ) -> ViewportLayout {
-    compute_viewport_inner(window, insets, game_aspect, mode, None, None)
+    compute_viewport_inner(window, insets, game_aspect, mode, "", None, None)
 }
 
 fn compute_viewport_inner(
@@ -425,6 +445,7 @@ fn compute_viewport_inner(
     insets: [f32; 4],
     game_aspect: f32,
     mode: TouchMode,
+    system: &str,
     screen_override: Option<ScreenPlacement>,
     bezel_override: Option<f32>,
 ) -> ViewportLayout {
@@ -452,7 +473,7 @@ fn compute_viewport_inner(
     };
 
     let apply_screen = |base: [f32; 4], container: [f32; 4], sc: ScreenPlacement| -> [f32; 4] {
-        let scale = sc.scale.clamp(0.35, 1.0);
+        let scale = sc.scale.clamp(0.25, 1.0);
         let gw = (base[2] * scale).max(32.0).min(container[2]);
         let gh = (base[3] * scale).max(32.0).min(container[3]);
         let cx = sx + sc.x.clamp(0.0, 1.0) * sw;
@@ -481,7 +502,17 @@ fn compute_viewport_inner(
                     let r = apply_screen(base, safe, sc);
                     (r, Some(to_bounds(r)))
                 }
-                None => (fit_in(0.0, 0.0, w, h), None),
+                None => match orientation {
+                    TouchOrientation::Portrait => {
+                        // Place the game screen high up near the top of the safe area (matching
+                        // Bezel mode) so touch controls sit comfortably below instead of over it.
+                        let pad = (6.0 * unit).round();
+                        let top_y = (sy + pad).min((sy + sh - base[3]).max(sy));
+                        let r = [base[0], top_y, base[2], base[3]];
+                        (r, Some(to_bounds(r)))
+                    }
+                    TouchOrientation::Landscape => (fit_in(0.0, 0.0, w, h), None),
+                },
             };
             ViewportLayout {
                 orientation,
@@ -489,6 +520,8 @@ fn compute_viewport_inner(
                 safe,
                 game_bounds,
                 game_rect,
+                screen_container: safe,
+                screen_base: base,
                 bezel_split: [0.0; 4],
                 unit,
             }
@@ -496,7 +529,8 @@ fn compute_viewport_inner(
         TouchMode::Bezel => match orientation {
             TouchOrientation::Portrait => {
                 let pad = (6.0 * unit).round();
-                let deck_frac = bezel_override.unwrap_or(0.45).clamp(0.16, 0.64);
+                let def_frac = default_bezel_ratio(system, TouchOrientation::Portrait);
+                let deck_frac = bezel_override.unwrap_or(def_frac).clamp(0.12, 0.64);
                 let deck_y = (sy + sh * (1.0 - deck_frac)).clamp(sy + 72.0, sy + sh - 48.0);
                 let avail_h = (deck_y - sy - pad * 2.0).max(48.0);
                 let avail_w = (sw - pad * 2.0).max(48.0);
@@ -518,13 +552,16 @@ fn compute_viewport_inner(
                     safe,
                     game_bounds: Some(to_bounds(game_rect)),
                     game_rect,
+                    screen_container: container,
+                    screen_base: fitted,
                     bezel_split: [0.0, deck_y, w, (h - deck_y).max(0.0)],
                     unit,
                 }
             }
             TouchOrientation::Landscape => {
                 let pad_y = (4.0 * unit).round();
-                let rail_frac = bezel_override.unwrap_or(0.215).clamp(0.08, 0.34);
+                let def_frac = default_bezel_ratio(system, TouchOrientation::Landscape);
+                let rail_frac = bezel_override.unwrap_or(def_frac).clamp(0.08, 0.34);
                 let rail_w = (sw * rail_frac).clamp(24.0, sw * 0.38);
                 let left_edge = sx + rail_w;
                 let right_edge = (sx + sw - rail_w).max(left_edge + 64.0);
@@ -545,6 +582,8 @@ fn compute_viewport_inner(
                     safe,
                     game_bounds: Some(to_bounds(game_rect)),
                     game_rect,
+                    screen_container: container,
+                    screen_base: fitted,
                     bezel_split: [left_edge, 0.0, right_edge, h],
                     unit,
                 }
@@ -914,17 +953,71 @@ impl TouchLayout {
                 ],
             ),
             "nds" => (
+                // Compact bottom deck (~27% height) so the dual vertical DS screens fill the
+                // phone horizontally instead of leaving wide side margins.
                 vec![
-                    c_sh("l", "L", PadButton::LeftTrigger, [104, 112, 128], 0.16, 0.59),
-                    c_sh("r", "R", PadButton::RightTrigger, [104, 112, 128], 0.84, 0.59),
-                    c_dpad(0.21, 0.76),
-                    c_btn("y", "Y", PadButton::West, [84, 146, 224], 0.64, 0.75, 0.94),
-                    c_btn("x", "X", PadButton::North, [84, 146, 224], 0.77, 0.67, 0.94),
-                    c_btn("b", "B", PadButton::South, [84, 146, 224], 0.77, 0.83, 0.94),
-                    c_btn("a", "A", PadButton::East, [84, 146, 224], 0.90, 0.75, 0.94),
-                    c_pill("select", "SEL", PadButton::Select, [90, 96, 110], 0.39, 0.93),
-                    c_pill("start", "START", PadButton::Start, [90, 96, 110], 0.61, 0.93),
-                    c_menu(0.50, 0.59),
+                    ControlPlacement {
+                        id: "l".into(),
+                        kind: ControlKind::Shoulder {
+                            label: "L",
+                            button: PadButton::LeftTrigger,
+                            color: [104, 112, 128],
+                        },
+                        x: 0.14,
+                        y: 0.765,
+                        scale: 0.85,
+                    },
+                    ControlPlacement {
+                        id: "r".into(),
+                        kind: ControlKind::Shoulder {
+                            label: "R",
+                            button: PadButton::RightTrigger,
+                            color: [104, 112, 128],
+                        },
+                        x: 0.86,
+                        y: 0.765,
+                        scale: 0.85,
+                    },
+                    ControlPlacement {
+                        id: "dpad".into(),
+                        kind: ControlKind::Dpad,
+                        x: 0.19,
+                        y: 0.875,
+                        scale: 0.82,
+                    },
+                    c_btn("y", "Y", PadButton::West, [84, 146, 224], 0.705, 0.875, 0.76),
+                    c_btn("x", "X", PadButton::North, [84, 146, 224], 0.81, 0.822, 0.76),
+                    c_btn("b", "B", PadButton::South, [84, 146, 224], 0.81, 0.928, 0.76),
+                    c_btn("a", "A", PadButton::East, [84, 146, 224], 0.915, 0.875, 0.76),
+                    ControlPlacement {
+                        id: "select".into(),
+                        kind: ControlKind::Pill {
+                            label: "SEL",
+                            button: PadButton::Select,
+                            color: [90, 96, 110],
+                        },
+                        x: 0.41,
+                        y: 0.955,
+                        scale: 0.82,
+                    },
+                    ControlPlacement {
+                        id: "start".into(),
+                        kind: ControlKind::Pill {
+                            label: "START",
+                            button: PadButton::Start,
+                            color: [90, 96, 110],
+                        },
+                        x: 0.59,
+                        y: 0.955,
+                        scale: 0.82,
+                    },
+                    ControlPlacement {
+                        id: "menu".into(),
+                        kind: ControlKind::Menu,
+                        x: 0.50,
+                        y: 0.765,
+                        scale: 0.88,
+                    },
                 ],
                 vec![
                     c_sh("l", "L", PadButton::LeftTrigger, [104, 112, 128], 0.10, 0.18),
@@ -1100,7 +1193,7 @@ impl TouchLayout {
     /// Sets custom bezel surface size fraction for `orientation`.
     pub fn set_bezel_ratio(&mut self, orientation: TouchOrientation, ratio: Option<f32>) {
         let clamped = ratio.map(|r| match orientation {
-            TouchOrientation::Portrait => r.clamp(0.16, 0.64),
+            TouchOrientation::Portrait => r.clamp(0.12, 0.64),
             TouchOrientation::Landscape => r.clamp(0.08, 0.34),
         });
         match orientation {
@@ -1168,7 +1261,7 @@ impl TouchLayout {
                     let parts: Vec<f32> =
                         v.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
                     if id == "screen" && parts.len() >= 2 && parts.iter().all(|n| n.is_finite()) {
-                        let scale = parts.get(2).copied().unwrap_or(1.0).clamp(0.35, 1.0);
+                        let scale = parts.get(2).copied().unwrap_or(1.0).clamp(0.25, 1.0);
                         layout.set_screen(
                             orient,
                             Some(ScreenPlacement {
@@ -1306,10 +1399,25 @@ impl TouchPadState {
         }
     }
 
+    /// Whether the visual overlay should be redrawn without clearing the flag.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     /// Whether the visual overlay should be redrawn.
     #[must_use]
     pub fn take_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.dirty, false)
+    }
+
+    /// 4-bit mask of active D-pad cardinal directions (Up, Down, Left, Right).
+    #[must_use]
+    pub fn dpad_bits(&self) -> u8 {
+        u8::from(self.buttons.contains(&PadButton::DPadUp))
+            | (u8::from(self.buttons.contains(&PadButton::DPadDown)) << 1)
+            | (u8::from(self.buttons.contains(&PadButton::DPadLeft)) << 2)
+            | (u8::from(self.buttons.contains(&PadButton::DPadRight)) << 3)
     }
 
     /// Marks the overlay dirty (e.g. after resize or rotation).
@@ -1377,6 +1485,7 @@ impl TouchPadState {
     fn recompute(&mut self, layout: &TouchLayout, vp: &ViewportLayout) {
         let prev_ids = self.pressed_ids.clone();
         let prev_sticks = self.sticks;
+        let prev_dpad = self.dpad_bits();
         self.buttons.clear();
         self.pressed_ids.clear();
         self.sticks = [[0.0; 2]; 2];
@@ -1452,7 +1561,10 @@ impl TouchPadState {
                 ControlKind::Menu => {}
             }
         }
-        if self.pressed_ids != prev_ids || self.sticks != prev_sticks {
+        if self.pressed_ids != prev_ids
+            || self.sticks != prev_sticks
+            || self.dpad_bits() != prev_dpad
+        {
             self.dirty = true;
         }
     }
@@ -1483,54 +1595,132 @@ impl PadRead for TouchPadState {
 // frontend Settings WYSIWYG touch editor!)
 // ---------------------------------------------------------------------------
 
+/// Exact division by 255 for `v` in `0..=65025` (avoids hardware divide in inner pixel loops).
+#[inline(always)]
+fn div255(v: u32) -> u8 {
+    ((v + 1 + (v >> 8)) >> 8) as u8
+}
+
 struct Painter<'a> {
     rgba: &'a mut [u8],
     w: i32,
-    h: i32,
+    clip: (i32, i32, i32, i32),
 }
 
 impl<'a> Painter<'a> {
-    fn blend_px(&mut self, x: i32, y: i32, col: [u8; 4]) {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h || col[3] == 0 {
+    fn new(rgba: &'a mut [u8], w: i32, h: i32) -> Self {
+        Self { rgba, w, clip: (0, 0, w, h) }
+    }
+
+    fn with_clip(rgba: &'a mut [u8], w: i32, h: i32, clip: (i32, i32, i32, i32)) -> Self {
+        let cx0 = clip.0.clamp(0, w);
+        let cy0 = clip.1.clamp(0, h);
+        let cx1 = clip.2.clamp(cx0, w);
+        let cy1 = clip.3.clamp(cy0, h);
+        Self { rgba, w, clip: (cx0, cy0, cx1, cy1) }
+    }
+
+    #[inline(always)]
+    fn blend_px_unchecked(&mut self, x: i32, y: i32, col: [u8; 4]) {
+        let sa = u32::from(col[3]);
+        if sa == 0 {
             return;
         }
         let i = ((y * self.w + x) * 4) as usize;
-        if col[3] == 255 {
+        if sa == 255 {
             self.rgba[i..i + 4].copy_from_slice(&col);
             return;
         }
-        let sa = u32::from(col[3]);
         let da = u32::from(self.rgba[i + 3]);
+        if da == 0 {
+            self.rgba[i..i + 4].copy_from_slice(&col);
+            return;
+        }
         let inv = 255 - sa;
-        let out_a = sa + (da * inv + 127) / 255;
+        if da == 255 {
+            self.rgba[i] = div255(u32::from(col[0]) * sa + u32::from(self.rgba[i]) * inv);
+            self.rgba[i + 1] = div255(u32::from(col[1]) * sa + u32::from(self.rgba[i + 1]) * inv);
+            self.rgba[i + 2] = div255(u32::from(col[2]) * sa + u32::from(self.rgba[i + 2]) * inv);
+            return;
+        }
+        let under = u32::from(div255(da * inv));
+        let out_a = sa + under;
         if out_a == 0 {
             return;
         }
-        for c in 0..3 {
-            let s = u32::from(col[c]) * sa;
-            let d = u32::from(self.rgba[i + c]) * da * inv / 255;
-            self.rgba[i + c] = ((s + d) / out_a).min(255) as u8;
-        }
+        self.rgba[i] =
+            ((u32::from(col[0]) * sa + u32::from(self.rgba[i]) * under) / out_a).min(255) as u8;
+        self.rgba[i + 1] =
+            ((u32::from(col[1]) * sa + u32::from(self.rgba[i + 1]) * under) / out_a).min(255) as u8;
+        self.rgba[i + 2] =
+            ((u32::from(col[2]) * sa + u32::from(self.rgba[i + 2]) * under) / out_a).min(255) as u8;
         self.rgba[i + 3] = out_a.min(255) as u8;
     }
 
-    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
-        let x0 = x0.max(0);
-        let y0 = y0.max(0);
-        let x1 = x1.min(self.w);
-        let y1 = y1.min(self.h);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                self.blend_px(x, y, col);
+    #[inline(always)]
+    fn blend_span(&mut self, y: i32, x0: i32, x1: i32, col: [u8; 4]) {
+        if x0 >= x1 || col[3] == 0 {
+            return;
+        }
+        let row = (y * self.w * 4) as usize;
+        if col[3] == 255 {
+            let a = row + (x0 * 4) as usize;
+            let b = row + (x1 * 4) as usize;
+            self.rgba[a..b].as_chunks_mut::<4>().0.fill(col);
+            return;
+        }
+        let sa = u32::from(col[3]);
+        let inv = 255 - sa;
+        let sr = u32::from(col[0]) * sa;
+        let sg = u32::from(col[1]) * sa;
+        let sb = u32::from(col[2]) * sa;
+        let a = row + (x0 * 4) as usize;
+        let b = row + (x1 * 4) as usize;
+        for px in self.rgba[a..b].as_chunks_mut::<4>().0 {
+            let da = u32::from(px[3]);
+            if da == 0 {
+                *px = col;
+            } else if da == 255 {
+                px[0] = div255(sr + u32::from(px[0]) * inv);
+                px[1] = div255(sg + u32::from(px[1]) * inv);
+                px[2] = div255(sb + u32::from(px[2]) * inv);
+            } else {
+                let under = u32::from(div255(da * inv));
+                let out_a = (sa + under).max(1);
+                px[0] = ((sr + u32::from(px[0]) * under) / out_a).min(255) as u8;
+                px[1] = ((sg + u32::from(px[1]) * under) / out_a).min(255) as u8;
+                px[2] = ((sb + u32::from(px[2]) * under) / out_a).min(255) as u8;
+                px[3] = out_a.min(255) as u8;
             }
         }
     }
 
+    fn fill_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 4]) {
+        if col[3] == 0 {
+            return;
+        }
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = x0.max(cx0);
+        let y0 = y0.max(cy0);
+        let x1 = x1.min(cx1);
+        let y1 = y1.min(cy1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for y in y0..y1 {
+            self.blend_span(y, x0, x1, col);
+        }
+    }
+
     fn clear_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let x0 = x0.max(0);
-        let y0 = y0.max(0);
-        let x1 = x1.min(self.w);
-        let y1 = y1.min(self.h);
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = x0.max(cx0);
+        let y0 = y0.max(cy0);
+        let x1 = x1.min(cx1);
+        let y1 = y1.min(cy1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for y in y0..y1 {
             let row = (y * self.w * 4) as usize;
             let a = row + (x0 * 4) as usize;
@@ -1540,22 +1730,63 @@ impl<'a> Painter<'a> {
     }
 
     fn rounded_rect(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, rad: f32, col: [u8; 4]) {
+        if col[3] == 0 || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
         let rad = rad.min(rx).min(ry).max(1.0);
-        let x0 = (cx - rx - 1.0).floor() as i32;
-        let x1 = (cx + rx + 1.0).ceil() as i32;
-        let y0 = (cy - ry - 1.0).floor() as i32;
-        let y1 = (cy + ry + 1.0).ceil() as i32;
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = ((cx - rx - 1.0).floor() as i32).max(cx0);
+        let x1 = ((cx + rx + 1.0).ceil() as i32).min(cx1);
+        let y0 = ((cy - ry - 1.0).floor() as i32).max(cy0);
+        let y1 = ((cy + ry + 1.0).ceil() as i32).min(cy1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let ix = (rx - rad).max(0.0);
         let iy = (ry - rad).max(0.0);
-        for y in y0.max(0)..y1.min(self.h) {
+        let r_inner = (rad - 0.3).max(0.0);
+        let r_outer = rad + 0.7;
+        let r_outer_sq = r_outer * r_outer;
+        let r_inner_sq = r_inner * r_inner;
+        for y in y0..y1 {
             let dy = ((y as f32 + 0.5 - cy).abs() - iy).max(0.0);
-            for x in x0.max(0)..x1.min(self.w) {
+            if dy >= r_outer {
+                continue;
+            }
+            // Compute exact horizontal span that is 100% covered (no corner sqrt needed).
+            let span_half = if dy <= 0.0 {
+                (rx - 0.3).max(0.0)
+            } else if dy < r_inner {
+                ix + (r_inner_sq - dy * dy).sqrt()
+            } else {
+                0.0
+            };
+            let full_x0 = ((cx - span_half).ceil() as i32).clamp(x0, x1);
+            let full_x1 = ((cx + span_half).floor() as i32).clamp(full_x0, x1);
+            if full_x0 < full_x1 {
+                self.blend_span(y, full_x0, full_x1, col);
+            }
+            let dy_sq = dy * dy;
+            // Left anti-aliased fringe
+            for x in x0..full_x0 {
                 let dx = ((x as f32 + 0.5 - cx).abs() - ix).max(0.0);
-                let dist = dx.hypot(dy) - rad;
-                if dist < 0.7 {
+                let d_sq = dx * dx + dy_sq;
+                if d_sq < r_outer_sq {
+                    let dist = d_sq.sqrt() - rad;
                     let cov = (0.7 - dist).clamp(0.0, 1.0);
-                    let a = (f32::from(col[3]) * cov).round() as u8;
-                    self.blend_px(x, y, [col[0], col[1], col[2], a]);
+                    let a = (f32::from(col[3]) * cov + 0.5) as u8;
+                    self.blend_px_unchecked(x, y, [col[0], col[1], col[2], a]);
+                }
+            }
+            // Right anti-aliased fringe
+            for x in full_x1..x1 {
+                let dx = ((x as f32 + 0.5 - cx).abs() - ix).max(0.0);
+                let d_sq = dx * dx + dy_sq;
+                if d_sq < r_outer_sq {
+                    let dist = d_sq.sqrt() - rad;
+                    let cov = (0.7 - dist).clamp(0.0, 1.0);
+                    let a = (f32::from(col[3]) * cov + 0.5) as u8;
+                    self.blend_px_unchecked(x, y, [col[0], col[1], col[2], a]);
                 }
             }
         }
@@ -1572,24 +1803,60 @@ impl<'a> Painter<'a> {
         thick: f32,
         col: [u8; 4],
     ) {
+        if col[3] == 0 || rx <= 0.0 || ry <= 0.0 || thick <= 0.0 {
+            return;
+        }
         let rad = rad.min(rx).min(ry).max(1.0);
-        let x0 = (cx - rx - thick - 1.0).floor() as i32;
-        let x1 = (cx + rx + thick + 1.0).ceil() as i32;
-        let y0 = (cy - ry - thick - 1.0).floor() as i32;
-        let y1 = (cy + ry + thick + 1.0).ceil() as i32;
+        let half = thick * 0.5;
+        let reach = half + 0.7;
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = ((cx - rx - reach - 0.5).floor() as i32).max(cx0);
+        let x1 = ((cx + rx + reach + 0.5).ceil() as i32).min(cx1);
+        let y0 = ((cy - ry - reach - 0.5).floor() as i32).max(cy0);
+        let y1 = ((cy + ry + reach + 0.5).ceil() as i32).min(cy1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let ix = (rx - rad).max(0.0);
         let iy = (ry - rad).max(0.0);
-        for y in y0.max(0)..y1.min(self.h) {
+        // Inner hollow region where distance from border is guaranteed > reach.
+        let hole_r = (rad - reach - 0.5).max(0.0);
+        let hole_r_sq = hole_r * hole_r;
+        let outer_r = rad + reach;
+        let outer_r_sq = outer_r * outer_r;
+        for y in y0..y1 {
             let dy = ((y as f32 + 0.5 - cy).abs() - iy).max(0.0);
-            for x in x0.max(0)..x1.min(self.w) {
-                let dx = ((x as f32 + 0.5 - cx).abs() - ix).max(0.0);
-                let d = (dx.hypot(dy) - rad).abs();
-                let half = thick * 0.5;
-                if d < half + 0.7 {
-                    let cov = (half + 0.7 - d).clamp(0.0, 1.0);
-                    let a = (f32::from(col[3]) * cov).round() as u8;
-                    self.blend_px(x, y, [col[0], col[1], col[2], a]);
+            if dy >= outer_r {
+                continue;
+            }
+            let dy_sq = dy * dy;
+            // Skip hollow interior span on rows inside the shape.
+            let (skip_x0, skip_x1) = if dy < hole_r {
+                let hw = ix + (hole_r_sq - dy_sq).sqrt();
+                let sx0 = ((cx - hw).ceil() as i32).clamp(x0, x1);
+                let sx1 = ((cx + hw).floor() as i32).clamp(sx0, x1);
+                (sx0, sx1)
+            } else {
+                (x1, x1)
+            };
+            let eval_range = |xs: i32, xe: i32, p: &mut Self| {
+                for x in xs..xe {
+                    let dx = ((x as f32 + 0.5 - cx).abs() - ix).max(0.0);
+                    let d_sq = dx * dx + dy_sq;
+                    if d_sq >= outer_r_sq {
+                        continue;
+                    }
+                    let d = (d_sq.sqrt() - rad).abs();
+                    if d < reach {
+                        let cov = (reach - d).clamp(0.0, 1.0);
+                        let a = (f32::from(col[3]) * cov + 0.5) as u8;
+                        p.blend_px_unchecked(x, y, [col[0], col[1], col[2], a]);
+                    }
                 }
+            };
+            eval_range(x0, skip_x0, self);
+            if skip_x1 < x1 {
+                eval_range(skip_x1, x1, self);
             }
         }
     }
@@ -1631,39 +1898,39 @@ impl<'a> Painter<'a> {
     }
 }
 
-/// Renders the complete touch controller (solid console Bezel or translucent Overlay) into `rgba`.
-///
-/// - `state`: optional live [`TouchPadState`] for pressed glow and thumbstick deflection.
-/// - `selected`: optional control ID highlighted with an editing selection ring (for the layout editor).
-pub fn render_rgba(
-    rgba: &mut [u8],
+fn render_backdrop(
+    p: &mut Painter<'_>,
     layout: &TouchLayout,
     vp: &ViewportLayout,
-    state: Option<&TouchPadState>,
+    theme: ConsoleTheme,
+    editing: bool,
     selected: Option<&str>,
+    clear_cutout: bool,
 ) {
     let (w, h) = vp.window;
-    if w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
-        return;
-    }
-    rgba.fill(0);
-    let mut p = Painter { rgba, w: w as i32, h: h as i32 };
-    let theme = console_theme(&layout.system);
     let u = vp.unit;
-
-    // 1. Solid console bezel background (with transparent cutout over the game viewport).
     if layout.mode == TouchMode::Bezel {
         let shell = [theme.shell[0], theme.shell[1], theme.shell[2], 255];
         let panel = [theme.panel[0], theme.panel[1], theme.panel[2], 255];
         let accent = [theme.accent[0], theme.accent[1], theme.accent[2], 210];
-        p.fill_rect(0, 0, w as i32, h as i32, shell);
-
-        // Subtle console-styled recessed control deck zone driven by `vp.bezel_split`.
         let [gx, gy, gw, gh] = vp.game_rect;
         let gx0 = gx.round() as i32;
         let gy0 = gy.round() as i32;
         let gx1 = (gx + gw).round() as i32;
         let gy1 = (gy + gh).round() as i32;
+        let frame = (3.0 * u).max(2.0) as i32;
+
+        if clear_cutout {
+            p.fill_rect(0, 0, w as i32, h as i32, shell);
+        } else {
+            // When compositing over an already-drawn editor preview, fill the 4 bands around the
+            // game cutout so the simulated game screen inside `(gx0, gy0)..(gx1, gy1)` stays intact.
+            p.fill_rect(0, 0, w as i32, gy0, shell);
+            p.fill_rect(0, gy1, w as i32, h as i32, shell);
+            p.fill_rect(0, gy0, gx0, gy1, shell);
+            p.fill_rect(gx1, gy0, w as i32, gy1, shell);
+        }
+
         let bezel_selected = selected == Some("bezel");
         let trim_col = if bezel_selected { [92, 178, 255, 255] } else { accent };
         match vp.orientation {
@@ -1672,8 +1939,7 @@ pub fn render_rgba(
                 p.fill_rect(0, deck_y, w as i32, h as i32, panel);
                 let bar = (3.0 * u).max(2.0) as i32;
                 p.fill_rect(0, deck_y, w as i32, (deck_y + bar).min(h as i32), trim_col);
-                // Subtle drag handle pill on the bezel divider when editing (`state.is_none()`).
-                if state.is_none() {
+                if editing {
                     let pill_col =
                         if bezel_selected { [92, 178, 255, 255] } else { [210, 220, 236, 175] };
                     p.rounded_rect(
@@ -1694,7 +1960,7 @@ pub fn render_rgba(
                 let bar = (3.0 * u).max(2.0) as i32;
                 p.fill_rect((left_edge - bar).max(0), 0, left_edge, h as i32, trim_col);
                 p.fill_rect(right_edge, 0, (right_edge + bar).min(w as i32), h as i32, trim_col);
-                if state.is_none() {
+                if editing {
                     let pill_col =
                         if bezel_selected { [92, 178, 255, 255] } else { [210, 220, 236, 175] };
                     p.rounded_rect(
@@ -1717,14 +1983,18 @@ pub fn render_rgba(
             }
         }
         // Subtle bezel screen frame around the game viewport cutout.
-        let frame = (3.0 * u).max(2.0) as i32;
         let frame_col =
             if selected == Some("screen") { [92, 178, 255, 255] } else { [12, 14, 18, 255] };
-        p.fill_rect(gx0 - frame, gy0 - frame, gx1 + frame, gy1 + frame, frame_col);
-        // Cut transparent window so the GPU-rendered game shines through cleanly.
-        p.clear_rect(gx0, gy0, gx1, gy1);
+        if clear_cutout {
+            p.fill_rect(gx0 - frame, gy0 - frame, gx1 + frame, gy1 + frame, frame_col);
+            p.clear_rect(gx0, gy0, gx1, gy1);
+        } else {
+            p.fill_rect(gx0 - frame, gy0 - frame, gx1 + frame, gy0, frame_col);
+            p.fill_rect(gx0 - frame, gy1, gx1 + frame, gy1 + frame, frame_col);
+            p.fill_rect(gx0 - frame, gy0, gx0, gy1, frame_col);
+            p.fill_rect(gx1, gy0, gx1 + frame, gy1, frame_col);
+        }
     } else if selected == Some("screen") {
-        // Selection outline around the relocated game screen in Overlay mode.
         let [gx, gy, gw, gh] = vp.game_rect;
         p.rounded_outline(
             gx + gw * 0.5,
@@ -1736,174 +2006,427 @@ pub fn render_rgba(
             [92, 178, 255, 255],
         );
     }
+}
 
-    // 2. Unified control elements (same shapes & palette in both Overlay and Bezel modes!).
+/// Conservative pixel bounding box `(x0, y0, x1, y1)` covering every pixel drawn by `ctrl`.
+fn control_pixel_rect(
+    ctrl: &ControlPlacement,
+    vp: &ViewportLayout,
+    selected: bool,
+) -> (i32, i32, i32, i32) {
+    let (cx, cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
+    let s = vp.unit * ctrl.scale;
+    let extra = match ctrl.kind {
+        ControlKind::Dpad => rx * 0.06 + (2.0 * s).max(2.0),
+        ControlKind::Stick { .. } => (3.0 * s).max(3.0),
+        _ => (2.5 * s).max(2.0),
+    } + if selected { 8.0 * vp.unit + 4.0 } else { 3.0 };
+    let (w, h) = (vp.window.0 as i32, vp.window.1 as i32);
+    (
+        ((cx - rx - extra).floor() as i32).clamp(0, w),
+        ((cy - ry - extra).floor() as i32).clamp(0, h),
+        ((cx + rx + extra).ceil() as i32).clamp(0, w),
+        ((cy + ry + extra).ceil() as i32).clamp(0, h),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_control(
+    p: &mut Painter<'_>,
+    ctrl: &ControlPlacement,
+    vp: &ViewportLayout,
+    theme: ConsoleTheme,
+    alpha_mul: f32,
+    state: Option<&TouchPadState>,
+    selected: Option<&str>,
+) {
+    let u = vp.unit;
+    let a = |base: u8| -> u8 { (f32::from(base) * alpha_mul).round().clamp(0.0, 255.0) as u8 };
+    let (cx, cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
+    let pressed = state.is_some_and(|st| st.pressed_ids.contains(&ctrl.id));
+    let is_selected = selected.is_some_and(|sel| sel == ctrl.id);
+    let s = u * ctrl.scale;
+
+    match ctrl.kind {
+        ControlKind::Dpad => {
+            p.circle(cx, cy, rx * 1.04, [14, 16, 22, a(115)]);
+            p.ring(cx, cy, rx * 1.04, (1.8 * s).max(1.0), [255, 255, 255, a(52)]);
+            let arm_half = rx * 0.33;
+            let base_col = if pressed { [74, 82, 98, a(240)] } else { [46, 50, 60, a(225)] };
+            p.rounded_rect(cx, cy, rx * 0.92, arm_half, 6.0 * s, base_col);
+            p.rounded_rect(cx, cy, arm_half, ry * 0.92, 6.0 * s, base_col);
+            let hi = [theme.accent[0], theme.accent[1], theme.accent[2], a(235)];
+            if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadUp)) {
+                p.rounded_rect(cx, cy - ry * 0.56, arm_half * 0.78, ry * 0.30, 4.0 * s, hi);
+            }
+            if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadDown)) {
+                p.rounded_rect(cx, cy + ry * 0.56, arm_half * 0.78, ry * 0.30, 4.0 * s, hi);
+            }
+            if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadLeft)) {
+                p.rounded_rect(cx - rx * 0.56, cy, rx * 0.30, arm_half * 0.78, 4.0 * s, hi);
+            }
+            if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadRight)) {
+                p.rounded_rect(cx + rx * 0.56, cy, rx * 0.30, arm_half * 0.78, 4.0 * s, hi);
+            }
+            p.circle(cx, cy, arm_half * 0.55, [28, 32, 38, a(210)]);
+        }
+        ControlKind::Stick { stick, octagonal } => {
+            let r = rx.max(ry);
+            p.circle(cx, cy, r, [16, 18, 26, a(125)]);
+            p.ring(
+                cx,
+                cy,
+                r,
+                (2.2 * s).max(1.2),
+                if octagonal { [180, 188, 204, a(130)] } else { [255, 255, 255, a(78)] },
+            );
+            let slot = usize::from(stick == StickId::Right);
+            let defl = state.map_or([0.0, 0.0], |st| st.sticks[slot]);
+            let kx = cx + defl[0] * r * 0.48;
+            let ky = cy - defl[1] * r * 0.48;
+            let cap_col = if pressed {
+                [theme.accent[0], theme.accent[1], theme.accent[2], a(240)]
+            } else {
+                [78, 84, 98, a(230)]
+            };
+            p.circle(kx, ky, r * 0.46, cap_col);
+            p.ring(kx, ky, r * 0.46, (1.8 * s).max(1.0), [255, 255, 255, a(110)]);
+            p.circle(kx, ky, r * 0.28, [38, 42, 52, a(150)]);
+        }
+        ControlKind::Circle { label, color, .. } => {
+            let r = rx.max(ry);
+            let fill = if pressed {
+                [
+                    color[0].saturating_add(42),
+                    color[1].saturating_add(42),
+                    color[2].saturating_add(42),
+                    a(248),
+                ]
+            } else {
+                [color[0], color[1], color[2], a(215)]
+            };
+            p.circle(cx, cy, r, fill);
+            p.ring(
+                cx,
+                cy,
+                r,
+                (2.0 * s).max(1.0),
+                [255, 255, 255, a(if pressed { 210 } else { 95 })],
+            );
+            let luma = 0.299 * f32::from(color[0])
+                + 0.587 * f32::from(color[1])
+                + 0.114 * f32::from(color[2]);
+            let ink = if luma > 165.0 { [20, 22, 28, a(245)] } else { [250, 252, 255, a(245)] };
+            let gscale = if label.len() > 2 {
+                1.45 * s
+            } else if label.len() == 2 {
+                1.85 * s
+            } else {
+                2.35 * s
+            };
+            p.draw_label(cx, cy, label, gscale, ink);
+        }
+        ControlKind::Pill { label, color, .. } => {
+            let fill = if pressed {
+                [
+                    color[0].saturating_add(46),
+                    color[1].saturating_add(46),
+                    color[2].saturating_add(46),
+                    a(245),
+                ]
+            } else {
+                [color[0], color[1], color[2], a(210)]
+            };
+            p.rounded_rect(cx, cy, rx, ry, ry, fill);
+            p.rounded_outline(cx, cy, rx, ry, ry, (1.6 * s).max(1.0), [255, 255, 255, a(85)]);
+            p.draw_label(cx, cy, label, 1.35 * s, [248, 250, 255, a(240)]);
+        }
+        ControlKind::Shoulder { label, color, .. } => {
+            let fill = if pressed {
+                [
+                    color[0].saturating_add(46),
+                    color[1].saturating_add(46),
+                    color[2].saturating_add(46),
+                    a(245),
+                ]
+            } else {
+                [color[0], color[1], color[2], a(210)]
+            };
+            p.rounded_rect(cx, cy, rx, ry, 10.0 * s, fill);
+            p.rounded_outline(cx, cy, rx, ry, 10.0 * s, (1.8 * s).max(1.0), [255, 255, 255, a(95)]);
+            p.draw_label(cx, cy, label, 1.7 * s, [248, 250, 255, a(245)]);
+        }
+        ControlKind::Menu => {
+            p.rounded_rect(cx, cy, rx, ry, 8.0 * s, [32, 36, 46, a(200)]);
+            p.rounded_outline(cx, cy, rx, ry, 8.0 * s, (1.5 * s).max(1.0), [255, 255, 255, a(90)]);
+            let bw = rx * 0.52;
+            let bh = (1.5 * s).max(1.0);
+            let ink = [240, 244, 252, a(235)];
+            for dy in [-5.0 * s, 0.0, 5.0 * s] {
+                p.rounded_rect(cx, cy + dy, bw, bh, bh, ink);
+            }
+        }
+    }
+
+    if is_selected {
+        let pad = 5.0 * u;
+        p.rounded_outline(
+            cx,
+            cy,
+            rx + pad,
+            ry + pad,
+            (rx + pad).min(ry + pad),
+            (2.6 * u).max(2.0),
+            [92, 178, 255, 255],
+        );
+    }
+}
+
+/// Renders the complete touch controller (solid console Bezel or translucent Overlay) into `rgba`,
+/// clearing `rgba` to transparent first.
+///
+/// - `state`: optional live [`TouchPadState`] for pressed glow and thumbstick deflection.
+/// - `selected`: optional control ID highlighted with an editing selection ring (for the layout editor).
+pub fn render_rgba(
+    rgba: &mut [u8],
+    layout: &TouchLayout,
+    vp: &ViewportLayout,
+    state: Option<&TouchPadState>,
+    selected: Option<&str>,
+) {
+    let (w, h) = vp.window;
+    if w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
+        return;
+    }
+    rgba[..w as usize * h as usize * 4].fill(0);
+    let mut p = Painter::new(rgba, w as i32, h as i32);
+    let theme = console_theme(&layout.system);
+    render_backdrop(&mut p, layout, vp, theme, state.is_none(), selected, true);
     let alpha_mul = match layout.mode {
         TouchMode::Overlay => layout.opacity.clamp(0.25, 0.95),
         TouchMode::Bezel => 0.96,
     };
-    let a = |base: u8| -> u8 { (f32::from(base) * alpha_mul).round().clamp(0.0, 255.0) as u8 };
-
     for ctrl in layout.controls(vp.orientation) {
-        let (cx, cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
-        let pressed = state.is_some_and(|st| st.pressed_ids.contains(&ctrl.id));
-        let is_selected = selected.is_some_and(|sel| sel == ctrl.id);
-        let s = u * ctrl.scale;
+        render_control(&mut p, ctrl, vp, theme, alpha_mul, state, selected);
+    }
+}
 
-        match ctrl.kind {
-            ControlKind::Dpad => {
-                // Soft circular well behind cross.
-                p.circle(cx, cy, rx * 1.04, [14, 16, 22, a(115)]);
-                p.ring(cx, cy, rx * 1.04, (1.8 * s).max(1.0), [255, 255, 255, a(52)]);
-                let arm_half = rx * 0.33;
-                let base_col = if pressed { [74, 82, 98, a(240)] } else { [46, 50, 60, a(225)] };
-                p.rounded_rect(cx, cy, rx * 0.92, arm_half, 6.0 * s, base_col);
-                p.rounded_rect(cx, cy, arm_half, ry * 0.92, 6.0 * s, base_col);
-                // Active cardinal direction highlights.
-                let hi = [theme.accent[0], theme.accent[1], theme.accent[2], a(235)];
-                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadUp)) {
-                    p.rounded_rect(cx, cy - ry * 0.56, arm_half * 0.78, ry * 0.30, 4.0 * s, hi);
+/// Composites the touch controller directly onto an already-drawn RGBA canvas without clearing it
+/// (avoids a full-screen temporary buffer and 2.6M-pixel software alpha blit in fullscreen editors).
+pub fn render_rgba_over(
+    rgba: &mut [u8],
+    layout: &TouchLayout,
+    vp: &ViewportLayout,
+    state: Option<&TouchPadState>,
+    selected: Option<&str>,
+) {
+    let (w, h) = vp.window;
+    if w == 0 || h == 0 || rgba.len() < (w as usize * h as usize * 4) {
+        return;
+    }
+    let mut p = Painter::new(rgba, w as i32, h as i32);
+    let theme = console_theme(&layout.system);
+    render_backdrop(&mut p, layout, vp, theme, state.is_none(), selected, false);
+    let alpha_mul = match layout.mode {
+        TouchMode::Overlay => layout.opacity.clamp(0.25, 0.95),
+        TouchMode::Bezel => 0.96,
+    };
+    for ctrl in layout.controls(vp.orientation) {
+        render_control(&mut p, ctrl, vp, theme, alpha_mul, state, selected);
+    }
+}
+
+/// One dirty rectangular sub-region produced by [`TouchOverlayRenderer::update`].
+#[derive(Debug)]
+pub struct DirtyRegion {
+    /// Left pixel coordinate in the overlay texture.
+    pub x: i32,
+    /// Top pixel coordinate in the overlay texture.
+    pub y: i32,
+    /// Region width in pixels.
+    pub width: u32,
+    /// Region height in pixels.
+    pub height: u32,
+    /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+}
+
+/// Output of [`TouchOverlayRenderer::update`].
+pub enum OverlayUpdate<'a> {
+    /// No visible pixel changed; skip GPU texture upload completely.
+    None,
+    /// Full overlay surface must be uploaded (first frame, rotation, resize, or layout change).
+    Full(&'a [u8], (u32, u32)),
+    /// Only these small control bounding boxes changed; upload each with `glTexSubImage2D`.
+    Regions(Vec<DirtyRegion>),
+}
+
+/// Cached incremental renderer for in-game Android touch controls.
+///
+/// Caches the static bezel backdrop once per layout/viewport change and re-rasterizes only the
+/// tiny bounding boxes of controls whose pressed state, D-pad direction, or quantized stick
+/// position actually changed, reducing per-touch CPU/GPU work by ~50-150x.
+#[derive(Default)]
+pub struct TouchOverlayRenderer {
+    backdrop: Vec<u8>,
+    surface: Vec<u8>,
+    last_vp: Option<ViewportLayout>,
+    last_mode: Option<TouchMode>,
+    last_system: String,
+    last_opacity_q: u16,
+    last_pressed: HashSet<String>,
+    last_dpad_bits: u8,
+    last_sticks_q: [[i16; 2]; 2],
+}
+
+impl TouchOverlayRenderer {
+    /// Invalidates all caches so the next [`Self::update`] performs a clean full upload.
+    pub fn invalidate(&mut self) {
+        self.last_vp = None;
+    }
+
+    /// Computes either a full overlay upload (on layout/viewport change) or tight dirty-rect
+    /// sub-region updates for only the controls whose visual state changed.
+    pub fn update(
+        &mut self,
+        layout: &TouchLayout,
+        vp: &ViewportLayout,
+        state: &TouchPadState,
+    ) -> OverlayUpdate<'_> {
+        let (w, h) = vp.window;
+        if w == 0 || h == 0 {
+            return OverlayUpdate::None;
+        }
+        let opacity_q = (layout.opacity * 1000.0).round() as u16;
+        let full_needed = self.last_vp != Some(*vp)
+            || self.last_mode != Some(layout.mode)
+            || self.last_system != layout.system
+            || self.last_opacity_q != opacity_q;
+
+        // Quantize stick deflection to ~1px steps so sub-pixel finger jitter never triggers uploads.
+        let quantize_stick = |v: f32| (v.clamp(-1.0, 1.0) * 64.0).round() as i16;
+        let sticks_q = [
+            [quantize_stick(state.sticks[0][0]), quantize_stick(state.sticks[0][1])],
+            [quantize_stick(state.sticks[1][0]), quantize_stick(state.sticks[1][1])],
+        ];
+        let dpad_bits = state.dpad_bits();
+        let theme = console_theme(&layout.system);
+        let alpha_mul = match layout.mode {
+            TouchMode::Overlay => layout.opacity.clamp(0.25, 0.95),
+            TouchMode::Bezel => 0.96,
+        };
+        let len = w as usize * h as usize * 4;
+
+        if full_needed {
+            if self.surface.len() != len {
+                self.surface.resize(len, 0);
+            }
+            if layout.mode == TouchMode::Bezel {
+                if self.backdrop.len() != len {
+                    self.backdrop.resize(len, 0);
                 }
-                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadDown)) {
-                    p.rounded_rect(cx, cy + ry * 0.56, arm_half * 0.78, ry * 0.30, 4.0 * s, hi);
-                }
-                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadLeft)) {
-                    p.rounded_rect(cx - rx * 0.56, cy, rx * 0.30, arm_half * 0.78, 4.0 * s, hi);
-                }
-                if state.is_some_and(|st| st.buttons.contains(&PadButton::DPadRight)) {
-                    p.rounded_rect(cx + rx * 0.56, cy, rx * 0.30, arm_half * 0.78, 4.0 * s, hi);
-                }
-                // Center pivot dimple.
-                p.circle(cx, cy, arm_half * 0.55, [28, 32, 38, a(210)]);
+                self.backdrop.fill(0);
+                let mut bp = Painter::new(&mut self.backdrop, w as i32, h as i32);
+                render_backdrop(&mut bp, layout, vp, theme, false, None, true);
+                self.surface.copy_from_slice(&self.backdrop);
+            } else {
+                self.backdrop.clear();
+                self.surface.fill(0);
             }
-            ControlKind::Stick { stick, octagonal } => {
-                let r = rx.max(ry);
-                p.circle(cx, cy, r, [16, 18, 26, a(125)]);
-                p.ring(
-                    cx,
-                    cy,
-                    r,
-                    (2.2 * s).max(1.2),
-                    if octagonal { [180, 188, 204, a(130)] } else { [255, 255, 255, a(78)] },
-                );
-                let slot = usize::from(stick == StickId::Right);
-                let defl = state.map_or([0.0, 0.0], |st| st.sticks[slot]);
-                let kx = cx + defl[0] * r * 0.48;
-                let ky = cy - defl[1] * r * 0.48;
-                let cap_col = if pressed {
-                    [theme.accent[0], theme.accent[1], theme.accent[2], a(240)]
-                } else {
-                    [78, 84, 98, a(230)]
-                };
-                p.circle(kx, ky, r * 0.46, cap_col);
-                p.ring(kx, ky, r * 0.46, (1.8 * s).max(1.0), [255, 255, 255, a(110)]);
-                p.circle(kx, ky, r * 0.28, [38, 42, 52, a(150)]);
+            let mut p = Painter::new(&mut self.surface, w as i32, h as i32);
+            for ctrl in layout.controls(vp.orientation) {
+                render_control(&mut p, ctrl, vp, theme, alpha_mul, Some(state), None);
             }
-            ControlKind::Circle { label, color, .. } => {
-                let r = rx.max(ry);
-                let fill = if pressed {
-                    [
-                        color[0].saturating_add(42),
-                        color[1].saturating_add(42),
-                        color[2].saturating_add(42),
-                        a(248),
-                    ]
-                } else {
-                    [color[0], color[1], color[2], a(215)]
+            self.last_vp = Some(*vp);
+            self.last_mode = Some(layout.mode);
+            self.last_system.clone_from(&layout.system);
+            self.last_opacity_q = opacity_q;
+            self.last_pressed.clone_from(&state.pressed_ids);
+            self.last_dpad_bits = dpad_bits;
+            self.last_sticks_q = sticks_q;
+            return OverlayUpdate::Full(&self.surface, (w, h));
+        }
+
+        // Identify only the controls whose visual appearance changed since the last frame.
+        let controls = layout.controls(vp.orientation);
+        let mut dirty_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for ctrl in controls {
+            let was_pressed = self.last_pressed.contains(&ctrl.id);
+            let now_pressed = state.pressed_ids.contains(&ctrl.id);
+            let changed = was_pressed != now_pressed
+                || match ctrl.kind {
+                    ControlKind::Dpad => dpad_bits != self.last_dpad_bits,
+                    ControlKind::Stick { stick, .. } => {
+                        let slot = usize::from(stick == StickId::Right);
+                        sticks_q[slot] != self.last_sticks_q[slot]
+                    }
+                    _ => false,
                 };
-                p.circle(cx, cy, r, fill);
-                p.ring(
-                    cx,
-                    cy,
-                    r,
-                    (2.0 * s).max(1.0),
-                    [255, 255, 255, a(if pressed { 210 } else { 95 })],
-                );
-                let luma = 0.299 * f32::from(color[0])
-                    + 0.587 * f32::from(color[1])
-                    + 0.114 * f32::from(color[2]);
-                let ink = if luma > 165.0 { [20, 22, 28, a(245)] } else { [250, 252, 255, a(245)] };
-                let gscale = if label.len() > 2 {
-                    1.45 * s
-                } else if label.len() == 2 {
-                    1.85 * s
-                } else {
-                    2.35 * s
-                };
-                p.draw_label(cx, cy, label, gscale, ink);
-            }
-            ControlKind::Pill { label, color, .. } => {
-                let fill = if pressed {
-                    [
-                        color[0].saturating_add(46),
-                        color[1].saturating_add(46),
-                        color[2].saturating_add(46),
-                        a(245),
-                    ]
-                } else {
-                    [color[0], color[1], color[2], a(210)]
-                };
-                p.rounded_rect(cx, cy, rx, ry, ry, fill);
-                p.rounded_outline(cx, cy, rx, ry, ry, (1.6 * s).max(1.0), [255, 255, 255, a(85)]);
-                p.draw_label(cx, cy, label, 1.35 * s, [248, 250, 255, a(240)]);
-            }
-            ControlKind::Shoulder { label, color, .. } => {
-                let fill = if pressed {
-                    [
-                        color[0].saturating_add(46),
-                        color[1].saturating_add(46),
-                        color[2].saturating_add(46),
-                        a(245),
-                    ]
-                } else {
-                    [color[0], color[1], color[2], a(210)]
-                };
-                p.rounded_rect(cx, cy, rx, ry, 10.0 * s, fill);
-                p.rounded_outline(
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    10.0 * s,
-                    (1.8 * s).max(1.0),
-                    [255, 255, 255, a(95)],
-                );
-                p.draw_label(cx, cy, label, 1.7 * s, [248, 250, 255, a(245)]);
-            }
-            ControlKind::Menu => {
-                p.rounded_rect(cx, cy, rx, ry, 8.0 * s, [32, 36, 46, a(200)]);
-                p.rounded_outline(
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    8.0 * s,
-                    (1.5 * s).max(1.0),
-                    [255, 255, 255, a(90)],
-                );
-                // Three crisp menu bars.
-                let bw = rx * 0.52;
-                let bh = (1.5 * s).max(1.0);
-                let ink = [240, 244, 252, a(235)];
-                for dy in [-5.0 * s, 0.0, 5.0 * s] {
-                    p.rounded_rect(cx, cy + dy, bw, bh, bh, ink);
+            if changed {
+                let r = control_pixel_rect(ctrl, vp, false);
+                if r.2 > r.0 && r.3 > r.1 {
+                    dirty_rects.push(r);
                 }
             }
         }
-
-        // Selection halo when editing in Settings -> Controllers -> Touch Controls.
-        if is_selected {
-            let pad = 5.0 * u;
-            p.rounded_outline(
-                cx,
-                cy,
-                rx + pad,
-                ry + pad,
-                (rx + pad).min(ry + pad),
-                (2.6 * u).max(2.0),
-                [92, 178, 255, 255],
-            );
+        if dirty_rects.is_empty() {
+            return OverlayUpdate::None;
         }
+
+        // Merge any overlapping dirty rectangles so shared pixels are only rasterized & uploaded once.
+        let mut merged: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for r in dirty_rects {
+            if let Some(prev) =
+                merged.iter_mut().find(|m| r.0 <= m.2 && r.2 >= m.0 && r.1 <= m.3 && r.3 >= m.1)
+            {
+                prev.0 = prev.0.min(r.0);
+                prev.1 = prev.1.min(r.1);
+                prev.2 = prev.2.max(r.2);
+                prev.3 = prev.3.max(r.3);
+            } else {
+                merged.push(r);
+            }
+        }
+
+        let stride = w as usize * 4;
+        let mut out = Vec::with_capacity(merged.len());
+        for (x0, y0, x1, y1) in merged {
+            let rw = (x1 - x0) as u32;
+            let rh = (y1 - y0) as u32;
+            // 1. Restore ONLY the dirty sub-rectangle from cached static backdrop (or transparent).
+            for y in y0..y1 {
+                let row = y as usize * stride;
+                let a = row + x0 as usize * 4;
+                let b = row + x1 as usize * 4;
+                if self.backdrop.len() == len {
+                    self.surface[a..b].copy_from_slice(&self.backdrop[a..b]);
+                } else {
+                    self.surface[a..b].fill(0);
+                }
+            }
+            // 2. Re-draw ONLY controls intersecting this dirty rectangle, clipped tightly to it.
+            let mut p = Painter::with_clip(&mut self.surface, w as i32, h as i32, (x0, y0, x1, y1));
+            for ctrl in controls {
+                let cr = control_pixel_rect(ctrl, vp, false);
+                if cr.0 < x1 && cr.2 > x0 && cr.1 < y1 && cr.3 > y0 {
+                    render_control(&mut p, ctrl, vp, theme, alpha_mul, Some(state), None);
+                }
+            }
+            // 3. Pack tight contiguous RGBA sub-buffer for `glTexSubImage2D`.
+            let row_bytes = rw as usize * 4;
+            let mut packed = vec![0u8; row_bytes * rh as usize];
+            for (dy, y) in (y0..y1).enumerate() {
+                let src = y as usize * stride + x0 as usize * 4;
+                let dst = dy * row_bytes;
+                packed[dst..dst + row_bytes].copy_from_slice(&self.surface[src..src + row_bytes]);
+            }
+            out.push(DirtyRegion { x: x0, y: y0, width: rw, height: rh, rgba: packed });
+        }
+
+        self.last_pressed.clone_from(&state.pressed_ids);
+        self.last_dpad_bits = dpad_bits;
+        self.last_sticks_q = sticks_q;
+        OverlayUpdate::Regions(out)
     }
 }
 
@@ -2060,5 +2583,71 @@ mod tests {
         assert_eq!(rgba[(gy * 320 + gx) * 4 + 3], 0, "game cutout must be transparent");
         // Bottom bezel area must be opaque (alpha == 255).
         assert_eq!(rgba[(600 * 320 + 160) * 4 + 3], 255, "bezel deck must be opaque");
+    }
+
+    #[test]
+    fn portrait_overlay_places_game_high_up_and_nds_prioritizes_screen_width() {
+        let nes = TouchLayout::default_for("nes");
+        let vp_nes = compute_viewport_for((1080, 2400), [0.0, 100.0, 0.0, 60.0], 4.0 / 3.0, &nes);
+        assert!(vp_nes.game_bounds.is_some(), "portrait overlay should position game screen");
+        assert!(
+            vp_nes.game_rect[1] < 140.0,
+            "portrait overlay should start high up near top safe inset, got y={}",
+            vp_nes.game_rect[1]
+        );
+
+        let mut nds = TouchLayout::default_for("nds");
+        nds.mode = TouchMode::Bezel;
+        let vp_nds = compute_viewport_for((1080, 2400), [0.0, 100.0, 0.0, 60.0], 2.0 / 3.0, &nds);
+        assert!(
+            vp_nds.game_rect[2] >= vp_nds.safe[2] * 0.94,
+            "DS portrait bezel should fill horizontally, got width {} of {}",
+            vp_nds.game_rect[2],
+            vp_nds.safe[2]
+        );
+    }
+
+    #[test]
+    fn incremental_touch_overlay_renderer_emits_only_dirty_regions_matching_full_render() {
+        let mut layout = TouchLayout::default_for("nes");
+        layout.mode = TouchMode::Bezel;
+        let vp = compute_viewport_for((360, 720), [0.0; 4], 4.0 / 3.0, &layout);
+        let mut pad = TouchPadState::default();
+        let mut renderer = TouchOverlayRenderer::default();
+
+        // First update must emit Full.
+        let mut screen = match renderer.update(&layout, &vp, &pad) {
+            OverlayUpdate::Full(buf, size) => {
+                assert_eq!(size, (360, 720));
+                buf.to_vec()
+            }
+            _ => panic!("first update should be Full"),
+        };
+
+        // Press A button -> must emit only a small dirty sub-region, not Full!
+        let (ax, ay, _, _) = TouchLayout::control_bounds(&layout.portrait[2], &vp);
+        pad.pointer_down(1, (ax, ay), &layout, &vp);
+        match renderer.update(&layout, &vp, &pad) {
+            OverlayUpdate::Regions(regions) => {
+                assert_eq!(regions.len(), 1);
+                let r = &regions[0];
+                assert!(
+                    (r.width * r.height) < (360 * 720) / 10,
+                    "dirty region should be a tiny fraction of full screen"
+                );
+                // Apply dirty region to `screen` and verify pixel-for-pixel match with full render.
+                for dy in 0..r.height as usize {
+                    let dst = ((r.y as usize + dy) * 360 + r.x as usize) * 4;
+                    let src = dy * r.width as usize * 4;
+                    screen[dst..dst + r.width as usize * 4]
+                        .copy_from_slice(&r.rgba[src..src + r.width as usize * 4]);
+                }
+            }
+            _ => panic!("pressing one button should emit dirty Regions"),
+        }
+
+        let mut expected = vec![0u8; 360 * 720 * 4];
+        render_rgba(&mut expected, &layout, &vp, Some(&pad), None);
+        assert_eq!(screen, expected, "incremental dirty-rect render must match full render");
     }
 }

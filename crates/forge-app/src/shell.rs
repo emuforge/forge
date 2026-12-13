@@ -905,6 +905,7 @@ mod desktop {
             view,
             video: None,
             drawn: (0, 0),
+            frame_buf: Vec::new(),
             pads: Gamepads::new(gilrs),
             pad_held: 0,
             keys_held: 0,
@@ -932,6 +933,8 @@ mod desktop {
         video: Option<Video>,
         /// The size that the view was last drawn at.
         drawn: (u32, u32),
+        /// Cached CPU backbuffer so `View::draw` never reads write-combining GPU PBO memory.
+        frame_buf: Vec<u8>,
         pads: Gamepads,
         pad_held: u16,
         keys_held: u16,
@@ -1431,9 +1434,12 @@ mod desktop {
                 return;
             }
             self.drawn = size;
-            let pixels = video.map_pixels(size);
-            self.view.draw(pixels, size);
-            video.upload_pixels();
+            let len = size.0 as usize * size.1 as usize * 4;
+            if self.frame_buf.len() != len {
+                self.frame_buf.resize(len, 0);
+            }
+            self.view.draw(&mut self.frame_buf, size);
+            video.set_pixels(size, &self.frame_buf);
             video.show();
         }
 

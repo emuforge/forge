@@ -500,6 +500,32 @@ impl Video {
         self.overlay_at = at;
     }
 
+    /// Updates a rectangular sub-region `(x, y, width, height)` of the active overlay texture.
+    pub fn update_overlay_region(&mut self, x: i32, y: i32, width: u32, height: u32, rgba: &[u8]) {
+        if !self.overlay_is_on || width == 0 || height == 0 || x < 0 || y < 0 {
+            return;
+        }
+        assert_eq!(rgba.len(), bytes((width, height)));
+        let slot = &mut self.overlays[self.overlay_at];
+        slot.wait();
+        let Some(overlay) = &slot.item else { return };
+        if (x as usize).saturating_add(width as usize) > overlay.width()
+            || (y as usize).saturating_add(height as usize) > overlay.height()
+        {
+            return;
+        }
+        // SAFETY: the sub-region fits within `overlay`, `rgba` is tightly packed RGBA8 of
+        // `width * height * 4` bytes, and no GPU command is reading this slot after `slot.wait()`.
+        unsafe {
+            overlay.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region((x as u32, y as u32), (width, height)),
+                0,
+                NonNull::from(rgba).cast(),
+                bytes((width, 1)),
+            );
+        }
+    }
+
     /// Memory for the next picture's pixels, of this size: the buffer that the GPU reads them
     /// from, so nothing copies them. [`Video::upload_pixels`] shows them.
     pub(crate) fn map_pixels(&mut self, size: (u32, u32)) -> &mut [u8] {

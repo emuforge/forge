@@ -43,7 +43,8 @@ use crate::shell::{
     pad_digital_buttons, pad_held as pad_held_bits, trigger_pressure,
 };
 use crate::touch_controls::{
-    TouchLayout, ViewportLayout, compute_viewport_for, console_theme, render_rgba,
+    OverlayUpdate, TouchLayout, TouchOverlayRenderer, ViewportLayout, compute_viewport_for,
+    console_theme,
 };
 use crate::video::Video;
 use crate::{basics, logger};
@@ -258,7 +259,7 @@ impl Activity {
         }
         let mut touch_layout = TouchLayout::read(&self.home, core.emulator.name);
         let mut touch_vp: Option<ViewportLayout> = None;
-        let mut touch_rgba: Vec<u8> = Vec::new();
+        let mut touch_renderer = TouchOverlayRenderer::default();
         let mut touch_overlay_on = false;
         let mut using_touch = true;
         let mut menu_dragging = false;
@@ -296,11 +297,13 @@ impl Activity {
                         menu.display_metrics(metrics);
                     }
                     touch_vp = None;
+                    touch_renderer.invalidate();
                     state.touch_pad.mark_dirty();
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                     state.window_went();
                     touch_vp = None;
+                    touch_renderer.invalidate();
                 }
                 PollEvent::Main(
                     MainEvent::WindowResized { .. }
@@ -358,6 +361,7 @@ impl Activity {
                 // button positions, opacity, or size inside the in-game Controls page.
                 touch_layout = TouchLayout::read(&self.home, core.emulator.name);
                 touch_vp = None;
+                touch_renderer.invalidate();
                 touch_overlay_on = false;
                 state.touch_pad.mark_dirty();
             }
@@ -372,41 +376,60 @@ impl Activity {
             }
             let show_touch = !state.host_menu && touch_layout.enabled && using_touch;
             if show_touch {
+                let aspect = match state.current_shape() {
+                    Some(shape) if shape.is_finite() && shape > 0.2 && shape < 5.0 => shape as f32,
+                    _ => console_theme(&touch_layout.system).aspect,
+                };
+                let frame_due = state.halted() || state.woken || Instant::now() >= state.next;
                 if let Some(video) = &mut state.video {
                     let win = video.window_pixels();
                     if win.0 > 0 && win.1 > 0 {
-                        let aspect = if state.size.0 > 0 && state.size.1 > 0 {
-                            (state.size.0 as f32 / state.size.1 as f32).clamp(0.4, 3.0)
-                        } else {
-                            console_theme(&touch_layout.system).aspect
-                        };
                         let vp = compute_viewport_for(win, metrics.insets, aspect, &touch_layout);
                         let vp_changed = touch_vp != Some(vp);
-                        if vp_changed || !touch_overlay_on || state.touch_pad.take_dirty() {
-                            video.set_picture_bounds(vp.game_bounds);
-                            let len = win.0 as usize * win.1 as usize * 4;
-                            if touch_rgba.len() != len {
-                                touch_rgba.resize(len, 0);
+                        let need_sync = vp_changed
+                            || !touch_overlay_on
+                            || (frame_due && state.touch_pad.is_dirty());
+                        if need_sync {
+                            let _ = state.touch_pad.take_dirty();
+                            let was_off = !touch_overlay_on;
+                            if vp_changed || was_off {
+                                video.set_picture_bounds(vp.game_bounds);
+                                video.set_overlay_whole(true);
+                                if was_off {
+                                    touch_renderer.invalidate();
+                                }
                             }
-                            render_rgba(
-                                &mut touch_rgba,
-                                &touch_layout,
-                                &vp,
-                                Some(&state.touch_pad),
-                                None,
-                            );
-                            video.set_overlay_whole(true);
-                            video.set_overlay(Some((&touch_rgba, win)));
+                            let uploaded =
+                                match touch_renderer.update(&touch_layout, &vp, &state.touch_pad) {
+                                    OverlayUpdate::None => false,
+                                    OverlayUpdate::Full(rgba, size) => {
+                                        video.set_overlay(Some((rgba, size)));
+                                        true
+                                    }
+                                    OverlayUpdate::Regions(regions) => {
+                                        for r in regions {
+                                            video.update_overlay_region(
+                                                r.x, r.y, r.width, r.height, &r.rgba,
+                                            );
+                                        }
+                                        true
+                                    }
+                                };
                             touch_vp = Some(vp);
                             touch_overlay_on = true;
                             state.touch_overlay = true;
-                            state.redraw();
+                            // Only present immediately when the game loop won't swap on its own
+                            // this turn (avoids double VSync `eglSwapBuffers` stalls on touch!).
+                            if (uploaded || vp_changed || was_off) && (state.halted() || was_off) {
+                                state.redraw();
+                            }
                         }
                     }
                 }
             } else if touch_overlay_on {
                 state.touch_pad.clear();
                 state.touch_overlay = false;
+                touch_renderer.invalidate();
                 if let Some(video) = &mut state.video {
                     video.set_picture_bounds(None);
                     if !state.host_menu {
@@ -688,6 +711,9 @@ impl Activity {
         came(&mut video);
         let mut force_draw = true;
         let mut metrics_refresh_until: Option<Instant> = None;
+        let mut last_zero_insets_poll = Instant::now();
+        // Cached CPU backbuffer so `View::draw` never reads write-combining GPU PBO memory!
+        let mut frame_buf: Vec<u8> = Vec::new();
         loop {
             let mut flows = Vec::new();
             let mut redraw = force_draw;
@@ -886,8 +912,13 @@ impl Activity {
                     metrics_refresh_until = Some(Instant::now() + Duration::from_millis(300));
                 }
                 // Always refresh display metrics on resize/rotation, while insets settle on the
-                // Android UI thread, or if insets haven't arrived yet.
-                if size != drawn || settling || last_metrics.insets == [0.0; 4] {
+                // Android UI thread, or periodically if insets haven't arrived yet.
+                let poll_zero_insets = last_metrics.insets == [0.0; 4]
+                    && last_zero_insets_poll.elapsed() >= Duration::from_millis(500);
+                if size != drawn || settling || poll_zero_insets {
+                    if poll_zero_insets {
+                        last_zero_insets_poll = Instant::now();
+                    }
                     let m = query_display_metrics(&app);
                     if m != last_metrics {
                         last_metrics = m;
@@ -902,9 +933,12 @@ impl Activity {
                 if size.0 > 0 && size.1 > 0 && (redraw || size != drawn || view.changed()) {
                     drawn = size;
                     force_draw = false;
-                    let pixels = video.map_pixels(size);
-                    view.draw(pixels, size);
-                    video.upload_pixels();
+                    let len = size.0 as usize * size.1 as usize * 4;
+                    if frame_buf.len() != len {
+                        frame_buf.resize(len, 0);
+                    }
+                    view.draw(&mut frame_buf, size);
+                    video.set_pixels(size, &frame_buf);
                     video.show();
                 }
             }

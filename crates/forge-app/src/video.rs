@@ -152,6 +152,7 @@ pub struct Video {
     /// Pixels that go the long way, when the driver gave no memory.
     spare: Vec<u8>,
     overlay: glow::Texture,
+    overlay_tex_size: (u32, u32),
     overlay_program: glow::Program,
     from_texture: PictureProgram,
     /// For shared buffers, when OpenGL can import them.
@@ -354,6 +355,7 @@ impl Video {
                 mapped: None,
                 spare: Vec::new(),
                 overlay: texture(&gl)?,
+                overlay_tex_size: (0, 0),
                 overlay_program: program(&gl, OVERLAY)?,
                 from_texture: picture_program(&gl, FROM_TEXTURE)?,
                 #[cfg(unix)]
@@ -562,11 +564,60 @@ impl Video {
         self.overlay_is_on = image.is_some();
         let Some((rgba, (width, height))) = image else { return };
         assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        if width == 0 || height == 0 {
+            self.overlay_is_on = false;
+            return;
+        }
         // SAFETY: the context is current, the texture was made with it, and the image has as
         // many bytes as OpenGL reads.
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
-            allocate(&self.gl, width as i32, height as i32, Some(rgba));
+            if self.overlay_tex_size == (width, height) {
+                self.gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(rgba)),
+                );
+            } else {
+                allocate(&self.gl, width as i32, height as i32, Some(rgba));
+                self.overlay_tex_size = (width, height);
+            }
+        }
+    }
+
+    /// Updates a rectangular sub-region `(x, y, width, height)` of the currently active overlay
+    /// texture without reallocating or re-uploading the full screen.
+    pub fn update_overlay_region(&mut self, x: i32, y: i32, width: u32, height: u32, rgba: &[u8]) {
+        if !self.overlay_is_on || width == 0 || height == 0 || x < 0 || y < 0 {
+            return;
+        }
+        if (x as u32).saturating_add(width) > self.overlay_tex_size.0
+            || (y as u32).saturating_add(height) > self.overlay_tex_size.1
+        {
+            return;
+        }
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        // SAFETY: the context is current, the texture has been allocated to `overlay_tex_size`,
+        // the sub-rectangle fits within it, and `rgba` has exact tightly packed RGBA8 bytes.
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba)),
+            );
         }
     }
 

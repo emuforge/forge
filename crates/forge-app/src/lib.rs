@@ -44,6 +44,10 @@ pub use standalone::session;
 #[cfg(not(target_family = "wasm"))]
 pub mod touch_controls;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
+mod ui_gl;
+#[cfg(not(target_family = "wasm"))]
+pub mod ui_gpu;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 pub mod video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "video_metal.rs"]

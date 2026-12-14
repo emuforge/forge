@@ -11,8 +11,13 @@
 //! ES and has deprecated OpenGL, so it draws with Metal instead (`video_metal.rs`).
 #![allow(unsafe_code)]
 
+#[cfg(not(target_os = "android"))]
+use std::cell::RefCell;
 use std::error::Error;
 use std::num::NonZeroU32;
+#[cfg(not(target_os = "android"))]
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_menu::canvas_size;
 use glow::HasContext;
@@ -30,12 +35,12 @@ use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(not(target_os = "android"))]
-use winit::window::{Fullscreen, Window};
+use winit::window::{Fullscreen, Window, WindowAttributes};
 
-/// The window the picture is in: winit's, or on Android the activity's own, which the app
-/// drives without winit (`standalone/android.rs`).
+/// The window the picture is in: winit's (`Arc<Window>` so `softbuffer` can share it), or on
+/// Android the activity's own, which the app drives without winit (`standalone/android.rs`).
 #[cfg(not(target_os = "android"))]
-type HostWindow = Window;
+type HostWindow = Arc<Window>;
 #[cfg(target_os = "android")]
 type HostWindow = ndk::native_window::NativeWindow;
 
@@ -43,6 +48,17 @@ use crate::place::{Place, bytes, dot_at, place, place_in_bounds, place_integer, 
 #[cfg(unix)]
 use crate::screen::SharedBuffer;
 use crate::screen::{SharedPicture, Sharing};
+use crate::ui_gl::UiGl;
+use crate::ui_gpu::{UiFrame, env_forces_software_ui, is_software_renderer};
+
+static NEXT_GPU_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_os = "android"))]
+fn env_no_gl() -> bool {
+    std::env::var("EMUFORGE_NO_GL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
 
 /// Covers the whole viewport. It needs no vertices.
 const VERTEX: &str = "
@@ -137,20 +153,15 @@ enum Mapped {
     Memory((u32, u32)),
 }
 
-/// A window with a picture, and perhaps something over it.
-pub struct Video {
+/// OpenGL / OpenGL ES presentation state (GPU fast path + hardware-accelerated UI).
+struct GlState {
     gl: glow::Context,
-    /// The picture's size.
-    size: (u32, u32),
-    source: Source,
     /// The last pixels, and the size that it has.
     pixels: glow::Texture,
     pixels_size: (u32, u32),
     /// The driver's memory that pixels are written into, and from which the GPU copies them.
     upload: glow::Buffer,
     mapped: Option<Mapped>,
-    /// Pixels that go the long way, when the driver gave no memory.
-    spare: Vec<u8>,
     overlay: glow::Texture,
     overlay_tex_size: (u32, u32),
     overlay_upload: glow::Buffer,
@@ -168,6 +179,50 @@ pub struct Video {
     holding: Option<usize>,
     /// Nothing is in it, but OpenGL asks for one.
     vertices: glow::VertexArray,
+    /// Instanced 2D GPU UI renderer (disabled when running on software GL like `llvmpipe`).
+    ui_gl: Option<UiGl>,
+    gpu_accelerated: bool,
+    gpu_epoch: u64,
+    surface: Surface<WindowSurface>,
+    context: PossiblyCurrentContext,
+}
+
+impl Drop for GlState {
+    fn drop(&mut self) {
+        if let Some(ui) = &mut self.ui_gl {
+            // SAFETY: this GL context is current while `GlState` is dropped.
+            unsafe { ui.destroy(&self.gl) };
+        }
+        #[cfg(target_os = "android")]
+        if let Err(e) = self.context.make_not_current_in_place() {
+            log::warn!(target: "video", "cannot let the window go: {e}");
+        }
+    }
+}
+
+/// Pure CPU `softbuffer` window fallback for GPU-less Linux/Windows systems (zero OpenGL / llvmpipe).
+#[cfg(not(target_os = "android"))]
+struct SoftState {
+    _context: softbuffer::Context<Arc<Window>>,
+    surface: RefCell<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    mapped_size: Option<(u32, u32)>,
+    overlay_rgba: Vec<u8>,
+    overlay_size: (u32, u32),
+}
+
+enum Backend {
+    Gl(Box<GlState>),
+    #[cfg(not(target_os = "android"))]
+    Soft(Box<SoftState>),
+}
+
+/// A window with a picture, and perhaps something over it.
+pub struct Video {
+    /// The picture's size.
+    size: (u32, u32),
+    source: Source,
+    /// Pixels that go the long way, when the driver gave no memory or in software fallback mode.
+    spare: Vec<u8>,
     overlay_is_on: bool,
     /// Whether the image over the picture covers the whole window, at its pixels: a front end's
     /// own menu.
@@ -178,24 +233,9 @@ pub struct Video {
     integer: bool,
     /// Optional top-left pixel bounds for the game picture (used by mobile Bezel touch mode).
     picture_bounds: Option<[i32; 4]>,
-    surface: Surface<WindowSurface>,
-    context: PossiblyCurrentContext,
-    /// The window. It is dropped last, as the others use it.
+    backend: Backend,
+    /// The window. It is dropped last, as the backend uses it.
     window: HostWindow,
-}
-
-/// On Android, the activity's window outlives a video: the next one (a game after the list, or
-/// the list after a game) makes its own surface on it. EGL destroys a surface and a context that
-/// are current only when they are no longer current, and until then the window is taken and a
-/// new surface on it fails (EGL_BAD_ALLOC). So they stop being current here, before the fields
-/// are dropped.
-#[cfg(target_os = "android")]
-impl Drop for Video {
-    fn drop(&mut self) {
-        if let Err(e) = self.context.make_not_current_in_place() {
-            log::warn!(target: "video", "cannot let the window go: {e}");
-        }
-    }
 }
 
 impl Video {
@@ -239,15 +279,74 @@ impl Video {
             attributes = attributes.with_window_icon(icon);
             let _ = app;
         }
-        let (window, config) = DisplayBuilder::new()
-            .with_window_attributes(Some(attributes))
-            .build(events, ConfigTemplateBuilder::new(), |mut all| {
-                all.next().expect("glutin gives at least one configuration")
-            })?;
-        let window = window.ok_or("no window")?;
-        let handle = window.window_handle()?.as_raw();
-        let inner = window.inner_size();
-        Self::in_window(&config, handle, inner, size, window)
+        if !env_no_gl() {
+            match DisplayBuilder::new().with_window_attributes(Some(attributes.clone())).build(
+                events,
+                ConfigTemplateBuilder::new(),
+                |mut all| all.next().expect("glutin gives at least one configuration"),
+            ) {
+                Ok((Some(window), config)) => {
+                    let window = Arc::new(window);
+                    let handle = window.window_handle()?.as_raw();
+                    let inner = window.inner_size();
+                    match Self::in_window(&config, handle, inner, size, window) {
+                        Ok(video) => return Ok(video),
+                        Err(e) => {
+                            log::warn!(
+                                target: "video",
+                                "OpenGL init failed ({e}); falling back to software window (softbuffer)"
+                            );
+                        }
+                    }
+                }
+                Ok((None, _)) => {
+                    log::warn!(
+                        target: "video",
+                        "OpenGL display gave no window; falling back to software window (softbuffer)"
+                    );
+                }
+                Err(e) => {
+                    log::warn!(
+                        target: "video",
+                        "OpenGL unavailable ({e}); falling back to software window (softbuffer)"
+                    );
+                }
+            }
+        }
+        Self::in_software_window(events, attributes, size)
+    }
+
+    /// Opens a pure-CPU software window using `softbuffer` (zero OpenGL / llvmpipe required).
+    #[cfg(not(target_os = "android"))]
+    fn in_software_window(
+        events: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        size: (u32, u32),
+    ) -> Result<Self, Box<dyn Error>> {
+        let window = Arc::new(events.create_window(attributes)?);
+        let context = softbuffer::Context::new(window.clone())
+            .map_err(|e| format!("softbuffer context: {e}"))?;
+        let surface = softbuffer::Surface::new(&context, window.clone())
+            .map_err(|e| format!("softbuffer surface: {e}"))?;
+        log::info!(target: "video", "using software window fallback (softbuffer, no OpenGL)");
+        Ok(Self {
+            size,
+            source: Source::Pixels,
+            spare: vec![0; bytes(size)],
+            overlay_is_on: false,
+            overlay_whole: false,
+            shape: None,
+            integer: false,
+            picture_bounds: None,
+            backend: Backend::Soft(Box::new(SoftState {
+                _context: context,
+                surface: RefCell::new(surface),
+                mapped_size: None,
+                overlay_rgba: Vec::new(),
+                overlay_size: (0, 0),
+            })),
+            window,
+        })
     }
 
     /// Draws into the activity's window, through EGL and OpenGL ES.
@@ -347,44 +446,127 @@ impl Video {
                 glow::ZERO,
                 glow::ONE,
             );
+            let software_gl = env_forces_software_ui() || is_software_renderer(&renderer);
+            let ui_gl = if software_gl {
+                log::info!(
+                    target: "video",
+                    "software renderer detected ({renderer}); UI will use CPU painter fallback"
+                );
+                None
+            } else {
+                match UiGl::new(&gl, preamble(&gl, false)) {
+                    Ok(ui) => {
+                        log::info!(target: "video", "GPU-accelerated 2D UI enabled ({renderer})");
+                        Some(ui)
+                    }
+                    Err(e) => {
+                        log::warn!(target: "video", "GPU 2D UI shader failed ({e}); using CPU fallback");
+                        None
+                    }
+                }
+            };
+            let gpu_accelerated = ui_gl.is_some();
+            let gpu_epoch = NEXT_GPU_EPOCH.fetch_add(1, Ordering::Relaxed);
             Ok(Self {
                 size,
                 source: Source::Pixels,
-                pixels,
-                pixels_size: size,
-                upload: gl.create_buffer()?,
-                mapped: None,
                 spare: Vec::new(),
-                overlay: texture(&gl)?,
-                overlay_tex_size: (0, 0),
-                overlay_upload: gl.create_buffer()?,
-                overlay_program: program(&gl, OVERLAY)?,
-                from_texture: picture_program(&gl, FROM_TEXTURE)?,
-                #[cfg(unix)]
-                from_buffer,
-                #[cfg(unix)]
-                interop,
-                #[cfg(unix)]
-                imported: Vec::new(),
-                #[cfg(unix)]
-                holding: None,
-                vertices: gl.create_vertex_array()?,
                 overlay_is_on: false,
                 overlay_whole: false,
                 shape: None,
                 integer: false,
                 picture_bounds: None,
-                gl,
-                surface,
-                context,
+                backend: Backend::Gl(Box::new(GlState {
+                    pixels,
+                    pixels_size: size,
+                    upload: gl.create_buffer()?,
+                    mapped: None,
+                    overlay: texture(&gl)?,
+                    overlay_tex_size: (0, 0),
+                    overlay_upload: gl.create_buffer()?,
+                    overlay_program: program(&gl, OVERLAY)?,
+                    from_texture: picture_program(&gl, FROM_TEXTURE)?,
+                    #[cfg(unix)]
+                    from_buffer,
+                    #[cfg(unix)]
+                    interop,
+                    #[cfg(unix)]
+                    imported: Vec::new(),
+                    #[cfg(unix)]
+                    holding: None,
+                    vertices: gl.create_vertex_array()?,
+                    ui_gl,
+                    gpu_accelerated,
+                    gpu_epoch,
+                    gl,
+                    surface,
+                    context,
+                })),
                 window,
             })
         }
     }
 
+    /// Returns `true` when hardware GPU acceleration is active for 2D UI rendering.
+    #[must_use]
+    pub fn is_gpu_accelerated(&self) -> bool {
+        match &self.backend {
+            Backend::Gl(gl) => gl.gpu_accelerated,
+            #[cfg(not(target_os = "android"))]
+            Backend::Soft(_) => false,
+        }
+    }
+
+    /// Monotonic GPU context epoch for texture upload invalidation.
+    #[must_use]
+    pub fn gpu_epoch(&self) -> u64 {
+        match &self.backend {
+            Backend::Gl(gl) => gl.gpu_epoch,
+            #[cfg(not(target_os = "android"))]
+            Backend::Soft(_) => 0,
+        }
+    }
+
+    /// Renders and presents a GPU 2D UI display list directly on the hardware GPU.
+    /// Returns `false` when the active backend is software-only so the caller uses CPU fallback.
+    pub fn draw_ui(&mut self, frame: &UiFrame) -> bool {
+        let win = self.window_size();
+        let Backend::Gl(gl) = &mut self.backend else {
+            return false;
+        };
+        if !gl.gpu_accelerated {
+            return false;
+        }
+        let Some(ui_gl) = &mut gl.ui_gl else {
+            return false;
+        };
+        if win.width == 0 || win.height == 0 {
+            return true;
+        }
+        // SAFETY: the GL context is current on this thread.
+        unsafe {
+            gl.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            ui_gl.draw(&gl.gl, frame, (win.width, win.height));
+        }
+        #[cfg(not(target_os = "android"))]
+        self.window.pre_present_notify();
+        if let Err(e) = gl.surface.swap_buffers(&gl.context) {
+            log::error!(target: "video", "cannot present GPU UI frame: {e}");
+        }
+        true
+    }
+
     /// Follows the window's new size.
     pub fn resize(&self, width: u32, height: u32) {
-        self.surface.resize(&self.context, at_least_one(width), at_least_one(height));
+        match &self.backend {
+            Backend::Gl(gl) => {
+                gl.surface.resize(&gl.context, at_least_one(width), at_least_one(height));
+            }
+            #[cfg(not(target_os = "android"))]
+            Backend::Soft(soft) => {
+                let _ = soft.surface.borrow_mut().resize(at_least_one(width), at_least_one(height));
+            }
+        }
     }
 
     /// Whether the window fills its screen.
@@ -485,9 +667,10 @@ impl Video {
     /// Sets whether showing a picture waits for the screen. Without it, the game alone keeps the
     /// time.
     pub fn set_vsync(&self, on: bool) {
+        let Backend::Gl(gl) = &self.backend else { return };
         let interval =
             if on { SwapInterval::Wait(NonZeroU32::MIN) } else { SwapInterval::DontWait };
-        if let Err(e) = self.surface.set_swap_interval(&self.context, interval) {
+        if let Err(e) = gl.surface.set_swap_interval(&gl.context, interval) {
             log::warn!(target: "video", "cannot turn VSync {}: {e}", if on { "on" } else { "off" });
         }
     }
@@ -587,15 +770,24 @@ impl Video {
             self.overlay_is_on = false;
             return;
         }
+        let Backend::Gl(gl_state) = &mut self.backend else {
+            #[cfg(not(target_os = "android"))]
+            if let Backend::Soft(soft) = &mut self.backend {
+                soft.overlay_size = (width, height);
+                soft.overlay_rgba.clear();
+                soft.overlay_rgba.extend_from_slice(rgba);
+            }
+            return;
+        };
         let len = rgba.len();
         // SAFETY: the context is current, the texture and PBO were made with it, and `rgba` has
         // exact tightly packed RGBA8 bytes for `width * height`.
         unsafe {
-            let gl = &self.gl;
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
-            if self.overlay_tex_size != (width, height) {
+            let gl = &gl_state.gl;
+            gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.overlay));
+            if gl_state.overlay_tex_size != (width, height) {
                 allocate(gl, width as i32, height as i32, None);
-                self.overlay_tex_size = (width, height);
+                gl_state.overlay_tex_size = (width, height);
             }
             // Stream full-screen overlays through an orphaned PBO (matching `set_pixels`) so
             // `glTexSubImage2D` never stalls waiting for the GPU's previous frame read.
@@ -603,7 +795,7 @@ impl Video {
             if let Ok(len_i32) = i32::try_from(len)
                 && len_i32 > 0
             {
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.overlay_upload));
+                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(gl_state.overlay_upload));
                 gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, len_i32, glow::STREAM_DRAW);
                 let access = glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_BUFFER_BIT;
                 let ptr = gl.map_buffer_range(glow::PIXEL_UNPACK_BUFFER, 0, len_i32, access);
@@ -647,27 +839,47 @@ impl Video {
         if !self.overlay_is_on || width == 0 || height == 0 || x < 0 || y < 0 {
             return;
         }
-        if (x as u32).saturating_add(width) > self.overlay_tex_size.0
-            || (y as u32).saturating_add(height) > self.overlay_tex_size.1
-        {
-            return;
-        }
         assert_eq!(rgba.len(), width as usize * height as usize * 4);
-        // SAFETY: the context is current, the texture has been allocated to `overlay_tex_size`,
-        // the sub-rectangle fits within it, and `rgba` has exact tightly packed RGBA8 bytes.
-        unsafe {
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
-            self.gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                x,
-                y,
-                width as i32,
-                height as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(rgba)),
-            );
+        match &mut self.backend {
+            Backend::Gl(gl_state) => {
+                if (x as u32).saturating_add(width) > gl_state.overlay_tex_size.0
+                    || (y as u32).saturating_add(height) > gl_state.overlay_tex_size.1
+                {
+                    return;
+                }
+                // SAFETY: the context is current, the texture has been allocated to `overlay_tex_size`,
+                // the sub-rectangle fits within it, and `rgba` has exact tightly packed RGBA8 bytes.
+                unsafe {
+                    gl_state.gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.overlay));
+                    gl_state.gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        x,
+                        y,
+                        width as i32,
+                        height as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(rgba)),
+                    );
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            Backend::Soft(soft) => {
+                if (x as u32).saturating_add(width) > soft.overlay_size.0
+                    || (y as u32).saturating_add(height) > soft.overlay_size.1
+                {
+                    return;
+                }
+                let dst_stride = soft.overlay_size.0 as usize * 4;
+                let src_stride = width as usize * 4;
+                for row in 0..height as usize {
+                    let dst_off = (y as usize + row) * dst_stride + x as usize * 4;
+                    let src_off = row * src_stride;
+                    soft.overlay_rgba[dst_off..dst_off + src_stride]
+                        .copy_from_slice(&rgba[src_off..src_off + src_stride]);
+                }
+            }
         }
     }
 
@@ -677,14 +889,22 @@ impl Video {
         #[cfg(unix)]
         self.release();
         let length = bytes(size);
+        let Backend::Gl(gl_state) = &mut self.backend else {
+            #[cfg(not(target_os = "android"))]
+            if let Backend::Soft(soft) = &mut self.backend {
+                soft.mapped_size = Some(size);
+            }
+            self.spare.resize(length, 0);
+            return &mut self.spare;
+        };
         // SAFETY: the context is current, and the buffer was made with it. A mapping that was
         // there is ended first. What the driver maps has `length` bytes, and it stays mapped
         // until `upload_pixels` or the next call: both need `&mut self`, so the slice that is
         // given here is gone by then. Nothing else uses the buffer while it is mapped.
         unsafe {
-            let gl = &self.gl;
-            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.upload));
-            if let Some(Mapped::Driver(_)) = self.mapped.take() {
+            let gl = &gl_state.gl;
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(gl_state.upload));
+            if let Some(Mapped::Driver(_)) = gl_state.mapped.take() {
                 gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
             }
             let mut at = std::ptr::null_mut();
@@ -701,32 +921,42 @@ impl Video {
                 if length > 0 {
                     log::warn!(target: "video", "the driver gave no memory for the picture");
                 }
-                self.mapped = Some(Mapped::Memory(size));
+                gl_state.mapped = Some(Mapped::Memory(size));
                 self.spare.resize(length, 0);
                 return &mut self.spare;
             }
-            self.mapped = Some(Mapped::Driver(size));
+            gl_state.mapped = Some(Mapped::Driver(size));
             std::slice::from_raw_parts_mut(at, length)
         }
     }
 
     /// Shows the pixels that were written since [`Video::map_pixels`], from the next drawing on.
     pub(crate) fn upload_pixels(&mut self) {
-        let Some(mapped) = self.mapped.take() else { return };
+        let Backend::Gl(gl_state) = &mut self.backend else {
+            #[cfg(not(target_os = "android"))]
+            if let Backend::Soft(soft) = &mut self.backend
+                && let Some(size) = soft.mapped_size.take()
+            {
+                self.size = size;
+                self.source = Source::Pixels;
+            }
+            return;
+        };
+        let Some(mapped) = gl_state.mapped.take() else { return };
         let (Mapped::Driver(size) | Mapped::Memory(size)) = mapped;
         let (w, h) = (size.0 as i32, size.1 as i32);
         // SAFETY: the context is current, and everything was made with it. A mapped buffer is
         // unmapped before the GPU reads it, and has the picture's bytes, as `spare` does.
         unsafe {
-            let gl = &self.gl;
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.pixels));
-            if self.pixels_size != size {
+            let gl = &gl_state.gl;
+            gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.pixels));
+            if gl_state.pixels_size != size {
                 allocate(gl, w, h, None);
-                self.pixels_size = size;
+                gl_state.pixels_size = size;
             }
             match mapped {
                 Mapped::Driver(_) => {
-                    gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(self.upload));
+                    gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(gl_state.upload));
                     gl.unmap_buffer(glow::PIXEL_UNPACK_BUFFER);
                     let from = glow::PixelUnpackData::BufferOffset(0);
                     gl.tex_sub_image_2d(
@@ -778,8 +1008,9 @@ impl Video {
     /// Which GPU OpenGL draws with, if it can share buffers with a core.
     pub(crate) fn sharing(&self) -> Option<Sharing> {
         #[cfg(unix)]
-        return self.interop.as_ref().map(|interop| interop.sharing.clone());
-        #[cfg(not(unix))]
+        if let Backend::Gl(gl_state) = &self.backend {
+            return gl_state.interop.as_ref().map(|interop| interop.sharing.clone());
+        }
         None
     }
 
@@ -787,31 +1018,34 @@ impl Video {
     /// imports these.
     #[cfg(unix)]
     pub(crate) fn import(&mut self, buffers: Vec<SharedBuffer>) -> Result<(), String> {
-        let Some(interop) = &self.interop else {
+        let Backend::Gl(gl_state) = &mut self.backend else {
+            return Err("OpenGL cannot share buffers in software mode".into());
+        };
+        let Some(interop) = &gl_state.interop else {
             return Err("OpenGL cannot share buffers here".into());
         };
         // SAFETY: the context is current, and what is deleted was made with it. `finish` waits
         // until no command uses the old buffers.
         unsafe {
-            self.gl.finish();
-            for imported in self.imported.drain(..) {
-                interop.delete(&self.gl, imported);
+            gl_state.gl.finish();
+            for imported in gl_state.imported.drain(..) {
+                interop.delete(&gl_state.gl, imported);
             }
         }
-        self.holding = None;
+        gl_state.holding = None;
         if let Source::Shared { .. } = self.source {
             self.source = Source::Pixels;
-            self.size = self.pixels_size;
+            self.size = gl_state.pixels_size;
         }
         for buffer in buffers {
             // SAFETY: as above. Each fd is given to OpenGL, which owns it from then on.
-            match unsafe { interop.import(&self.gl, buffer) } {
-                Ok(imported) => self.imported.push(imported),
+            match unsafe { interop.import(&gl_state.gl, buffer) } {
+                Ok(imported) => gl_state.imported.push(imported),
                 Err(why) => {
                     // SAFETY: as above.
                     unsafe {
-                        for imported in self.imported.drain(..) {
-                            interop.delete(&self.gl, imported);
+                        for imported in gl_state.imported.drain(..) {
+                            interop.delete(&gl_state.gl, imported);
                         }
                     }
                     return Err(why);
@@ -828,10 +1062,13 @@ impl Video {
         return Err(format!("buffer {} was never shared", picture.id));
         #[cfg(unix)]
         {
-            if self.interop.is_none() {
+            let Backend::Gl(gl_state) = &mut self.backend else {
+                return Err("OpenGL cannot share buffers in software mode".into());
+            };
+            if gl_state.interop.is_none() {
                 return Err("OpenGL cannot share buffers here".into());
             }
-            let Some(at) = self.imported.iter().position(|b| b.id == picture.id) else {
+            let Some(at) = gl_state.imported.iter().position(|b| b.id == picture.id) else {
                 return Err(format!("buffer {} was never shared", picture.id));
             };
             let SharedPicture { size: (w, h), offset, stride, .. } = picture;
@@ -844,18 +1081,24 @@ impl Video {
             if !offset.is_multiple_of(4)
                 || !picture.stride.is_multiple_of(4)
                 || u64::from(picture.stride) < u64::from(w) * 4
-                || (h > 0 && end > self.imported[at].size)
+                || (h > 0 && end > gl_state.imported[at].size)
             {
                 return Err(format!("the picture does not fit in buffer {}", picture.id));
             }
-            if self.holding != Some(at) {
-                self.release();
-                if let Some(interop) = &self.interop {
+            if gl_state.holding != Some(at) {
+                if let (Some(old), Some(interop)) = (gl_state.holding.take(), &gl_state.interop) {
+                    // SAFETY: the context is current, and the semaphore and buffer were made with it.
+                    unsafe {
+                        interop.signal(&gl_state.imported[old]);
+                        gl_state.gl.flush();
+                    }
+                }
+                if let Some(interop) = &gl_state.interop {
                     // SAFETY: the context is current, and the semaphore and buffer were made
                     // with it.
-                    unsafe { interop.wait(&self.imported[at]) };
+                    unsafe { interop.wait(&gl_state.imported[at]) };
                 }
-                self.holding = Some(at);
+                gl_state.holding = Some(at);
             }
             self.source = Source::Shared { at, first, stride };
             self.size = (w, h);
@@ -866,30 +1109,140 @@ impl Video {
     /// Gives the shared buffer that is shown back to the core.
     #[cfg(unix)]
     fn release(&mut self) {
-        let (Some(at), Some(interop)) = (self.holding.take(), &self.interop) else { return };
+        let Backend::Gl(gl_state) = &mut self.backend else { return };
+        let (Some(at), Some(interop)) = (gl_state.holding.take(), &gl_state.interop) else {
+            return;
+        };
         // SAFETY: the context is current, and the semaphore and buffer were made with it.
         unsafe {
-            interop.signal(&self.imported[at]);
-            self.gl.flush();
+            interop.signal(&gl_state.imported[at]);
+            gl_state.gl.flush();
         }
     }
 
     /// Shows the picture again, with what is over it.
     pub fn show(&self) {
-        if !self.draw() {
+        match &self.backend {
+            Backend::Gl(gl_state) => {
+                if !self.draw_gl(gl_state) {
+                    return;
+                }
+                #[cfg(not(target_os = "android"))]
+                self.window.pre_present_notify();
+                if let Err(e) = gl_state.surface.swap_buffers(&gl_state.context) {
+                    log::error!(target: "video", "cannot show the picture: {e}");
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            Backend::Soft(soft) => {
+                self.show_soft(soft);
+            }
+        }
+    }
+
+    /// Blits the CPU picture (and optional alpha overlay) into the `softbuffer` window.
+    #[cfg(not(target_os = "android"))]
+    fn show_soft(&self, soft: &SoftState) {
+        let win = self.window_size();
+        if win.width == 0 || win.height == 0 {
             return;
         }
-        #[cfg(not(target_os = "android"))]
-        self.window.pre_present_notify();
-        if let Err(e) = self.surface.swap_buffers(&self.context) {
-            log::error!(target: "video", "cannot show the picture: {e}");
+        let mut surface = soft.surface.borrow_mut();
+        if surface.resize(at_least_one(win.width), at_least_one(win.height)).is_err() {
+            return;
         }
+        let Ok(mut buf) = surface.buffer_mut() else {
+            return;
+        };
+        let (ww, wh) = (win.width as usize, win.height as usize);
+        let (sw, sh) = (self.size.0 as usize, self.size.1 as usize);
+        if sw == ww && sh == wh && self.spare.len() >= ww * wh * 4 {
+            // Fast 1:1 full-window blit (typical for frontend UI in software fallback mode).
+            for (dst, src) in buf.iter_mut().zip(self.spare.as_chunks::<4>().0) {
+                *dst = (u32::from(src[0]) << 16) | (u32::from(src[1]) << 8) | u32::from(src[2]);
+            }
+        } else {
+            buf.fill(0);
+            if sw > 0 && sh > 0 && self.spare.len() >= sw * sh * 4 {
+                let [px, py_gl, pw, ph] = self.picture_place(win.width, win.height);
+                let py = win.height as i32 - (py_gl + ph);
+                let x0 = px.max(0) as usize;
+                let y0 = py.max(0) as usize;
+                let x1 = (px + pw).min(win.width as i32).max(0) as usize;
+                let y1 = (py + ph).min(win.height as i32).max(0) as usize;
+                let pw_u = pw.max(1) as usize;
+                let ph_u = ph.max(1) as usize;
+                for y in y0..y1 {
+                    let sy = ((y - py.max(0) as usize) * sh / ph_u).min(sh - 1);
+                    let src_row = &self.spare[sy * sw * 4..];
+                    let dst_row = &mut buf[y * ww..];
+                    for (x, pixel) in dst_row.iter_mut().enumerate().take(x1).skip(x0) {
+                        let sx = ((x - px.max(0) as usize) * sw / pw_u).min(sw - 1) * 4;
+                        *pixel = (u32::from(src_row[sx]) << 16)
+                            | (u32::from(src_row[sx + 1]) << 8)
+                            | u32::from(src_row[sx + 2]);
+                    }
+                }
+            }
+        }
+        if self.overlay_is_on && !soft.overlay_rgba.is_empty() {
+            let (ow, oh) = (soft.overlay_size.0 as usize, soft.overlay_size.1 as usize);
+            if ow > 0 && oh > 0 && soft.overlay_rgba.len() >= ow * oh * 4 {
+                let [ox, oy_gl, odw, odh] = self.overlay_place(win.width, win.height);
+                let oy = win.height as i32 - (oy_gl + odh);
+                let x0 = ox.max(0) as usize;
+                let y0 = oy.max(0) as usize;
+                let x1 = (ox + odw).min(win.width as i32).max(0) as usize;
+                let y1 = (oy + odh).min(win.height as i32).max(0) as usize;
+                let odw_u = odw.max(1) as usize;
+                let odh_u = odh.max(1) as usize;
+                for y in y0..y1 {
+                    let sy = ((y - oy.max(0) as usize) * oh / odh_u).min(oh - 1);
+                    let src_row = &soft.overlay_rgba[sy * ow * 4..];
+                    let dst_row = &mut buf[y * ww..];
+                    for (x, pixel) in dst_row.iter_mut().enumerate().take(x1).skip(x0) {
+                        let sx = ((x - ox.max(0) as usize) * ow / odw_u).min(ow - 1) * 4;
+                        let a = u32::from(src_row[sx + 3]);
+                        if a == 0 {
+                            continue;
+                        }
+                        if a == 255 {
+                            *pixel = (u32::from(src_row[sx]) << 16)
+                                | (u32::from(src_row[sx + 1]) << 8)
+                                | u32::from(src_row[sx + 2]);
+                        } else {
+                            let inv = 255 - a;
+                            let d = *pixel;
+                            let dr = ((d >> 16) & 0xff) * inv + u32::from(src_row[sx]) * a;
+                            let dg = ((d >> 8) & 0xff) * inv + u32::from(src_row[sx + 1]) * a;
+                            let db = (d & 0xff) * inv + u32::from(src_row[sx + 2]) * a;
+                            *pixel = ((dr / 255) << 16) | ((dg / 255) << 8) | (db / 255);
+                        }
+                    }
+                }
+            }
+        }
+        self.window.pre_present_notify();
+        let _ = buf.present();
     }
 
     /// The last picture as it is in the window, with what is over it: its size, and three bytes
     /// for each dot.
     pub fn capture(&self) -> Option<((u32, u32), Vec<u8>)> {
-        if !self.draw() {
+        let Backend::Gl(gl_state) = &self.backend else {
+            let (w, h) = self.size;
+            if w == 0 || h == 0 || self.spare.len() < bytes(self.size) {
+                return None;
+            }
+            let rgb: Vec<u8> = self.spare[..bytes(self.size)]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect();
+            return Some(((w, h), rgb));
+        };
+        if !self.draw_gl(gl_state) {
             return None;
         }
         let window = self.window_size();
@@ -904,10 +1257,10 @@ impl Video {
         // SAFETY: the context is current, and there is room for all that OpenGL writes: three
         // bytes for each dot, without anything between the lines.
         unsafe {
-            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            gl_state.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl_state.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             let pixels = glow::PixelPackData::Slice(Some(&mut rgb));
-            self.gl.read_pixels(x, y, w, h, glow::RGB, glow::UNSIGNED_BYTE, pixels);
+            gl_state.gl.read_pixels(x, y, w, h, glow::RGB, glow::UNSIGNED_BYTE, pixels);
         }
         // OpenGL starts with the bottom line.
         let rgb = rgb.chunks_exact(line.max(1)).rev().flatten().copied().collect();
@@ -922,12 +1275,19 @@ impl Video {
         if w == 0 || h == 0 {
             return None;
         }
+        let Backend::Gl(gl_state) = &self.backend else {
+            let len = bytes(self.size);
+            if self.spare.len() < len {
+                return None;
+            }
+            return Some((self.size, self.spare[..len].to_vec()));
+        };
         let line = bytes((width, 1));
         let mut rgba = vec![0; bytes(self.size)];
         // SAFETY: the context is current, and what is made here is deleted here. At the size of
         // the picture, each pixel is one dot. There is room for all that OpenGL writes.
         unsafe {
-            let gl = &self.gl;
+            let gl = &gl_state.gl;
             let target = texture(gl).ok()?;
             allocate(gl, w, h, None);
             let Ok(buffer) = gl.create_framebuffer() else {
@@ -944,7 +1304,7 @@ impl Video {
             );
             let complete = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             if complete == glow::FRAMEBUFFER_COMPLETE {
-                self.draw_picture([0, 0, w, h]);
+                self.draw_picture_gl(gl_state, [0, 0, w, h]);
                 gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
                 let pixels = glow::PixelPackData::Slice(Some(&mut rgba));
                 gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, pixels);
@@ -962,24 +1322,25 @@ impl Video {
     }
 
     /// Draws all of the window, unless it has no size now.
-    fn draw(&self) -> bool {
+    fn draw_gl(&self, gl_state: &GlState) -> bool {
         let window = self.window_size();
         if window.width == 0 || window.height == 0 {
             return false;
         }
-        let gl = &self.gl;
+        let gl = &gl_state.gl;
         // SAFETY: the context is current, and everything used was made with it.
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
-            self.draw_picture(self.picture_place(window.width, window.height));
+            self.draw_picture_gl(gl_state, self.picture_place(window.width, window.height));
             if self.overlay_is_on {
                 let [x, y, w, h] = self.overlay_place(window.width, window.height);
                 gl.viewport(x, y, w, h);
                 gl.enable(glow::BLEND);
-                gl.use_program(Some(self.overlay_program));
-                gl.bind_vertex_array(Some(self.vertices));
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.overlay));
+                gl.use_program(Some(gl_state.overlay_program));
+                gl.bind_vertex_array(Some(gl_state.vertices));
+                gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.overlay));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 gl.disable(glow::BLEND);
             }
@@ -991,25 +1352,25 @@ impl Video {
     ///
     /// # Safety
     /// The context has to be current.
-    unsafe fn draw_picture(&self, place: Place) {
+    unsafe fn draw_picture_gl(&self, gl_state: &GlState, place: Place) {
         let (width, height) = self.size;
         let [x, y, w, h] = place;
         if width == 0 || height == 0 || w <= 0 || h <= 0 {
             return;
         }
-        let gl = &self.gl;
+        let gl = &gl_state.gl;
         // SAFETY: the caller sees to it, and everything used was made with this context.
         unsafe {
             let program = match self.source {
                 Source::Pixels => {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(self.pixels));
-                    gl.use_program(Some(self.from_texture.program));
-                    &self.from_texture
+                    gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.pixels));
+                    gl.use_program(Some(gl_state.from_texture.program));
+                    &gl_state.from_texture
                 }
                 #[cfg(unix)]
                 Source::Shared { at, first, stride } => {
-                    let Some(program) = &self.from_buffer else { return };
-                    gl.bind_texture(glow::TEXTURE_BUFFER, Some(self.imported[at].texture));
+                    let Some(program) = &gl_state.from_buffer else { return };
+                    gl.bind_texture(glow::TEXTURE_BUFFER, Some(gl_state.imported[at].texture));
                     gl.use_program(Some(program.program));
                     gl.uniform_1_i32(program.first.as_ref(), first);
                     gl.uniform_1_i32(program.stride.as_ref(), stride);
@@ -1019,15 +1380,16 @@ impl Video {
             gl.viewport(x, y, w, h);
             gl.uniform_2_i32(program.size.as_ref(), width as i32, height as i32);
             gl.uniform_4_f32(program.place.as_ref(), x as f32, y as f32, w as f32, h as f32);
-            gl.bind_vertex_array(Some(self.vertices));
+            gl.bind_vertex_array(Some(gl_state.vertices));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
     }
 
     /// Whether OpenGL has had an error, for checks.
     pub fn error(&self) -> Option<u32> {
+        let Backend::Gl(gl_state) = &self.backend else { return None };
         // SAFETY: the context is current.
-        match unsafe { self.gl.get_error() } {
+        match unsafe { gl_state.gl.get_error() } {
             glow::NO_ERROR => None,
             e => Some(e),
         }

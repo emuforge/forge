@@ -41,8 +41,11 @@ glutin = "0.32.3"
 glow = "0.16"
 
 # The desktop's window, through winit. Android's is the activity's own.
+# `softbuffer` provides a pure-CPU software window fallback on GPU-less Linux/Windows systems
+# when no OpenGL driver (not even llvmpipe) is available.
 [target.'cfg(not(any(target_os = "android", target_os = "macos", target_os = "ios", target_family = "wasm")))'.dependencies]
 glutin-winit = "0.5.0"
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 
 # macOS and iOS draw with Metal into a CAMetalLayer (video_metal.rs) and use GameController.
 # Each is Zlib OR Apache-2.0 OR MIT, and objc2 is MIT.

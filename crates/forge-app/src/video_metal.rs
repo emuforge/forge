@@ -16,9 +16,11 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_menu::canvas_size;
 use objc2::Message;
@@ -36,8 +38,8 @@ use objc2_metal::{
     MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLSamplerState, MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 #[cfg(target_os = "ios")]
@@ -53,6 +55,11 @@ use crate::place::{
     Place, bytes, dot_at, place, place_in_bounds, place_integer, place_overlay, top,
 };
 use crate::screen::{SharedBuffer, SharedPicture, Sharing};
+use crate::ui_gpu::{
+    GpuInstance, UiCmd, UiFrame, UiTextureFormat, UiTextureUpload, env_forces_software_ui, pack_cmd,
+};
+
+static NEXT_GPU_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// How many pictures can be on their way at once: one that the console writes, one that the GPU
 /// draws, and one that waits to be shown.
@@ -123,6 +130,130 @@ fragment float4 picture(Covered in [[stage_in]], constant Picture &picture [[buf
     }
     return float4(sum / max(total, 1e-6), 1.0);
 }
+
+struct UiInstanceIn {
+    float4 rect;
+    float4 uv;
+    float4 color0;
+    float4 color1;
+    float4 params;
+};
+
+struct UiOut {
+    float4 position [[position]];
+    float2 pos;
+    float2 local;
+    float2 t;
+    float4 rect;
+    float4 uv;
+    float4 color0;
+    float4 color1;
+    float4 params;
+};
+
+static float ui_rounded_sdf(float2 p, float2 half_sz, float radius) {
+    float r = min(radius, min(half_sz.x, half_sz.y));
+    float2 q = abs(p) - (half_sz - float2(r));
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+vertex UiOut ui_vert(uint vid [[vertex_id]], uint iid [[instance_id]],
+                     constant float2 &viewport [[buffer(0)]],
+                     device const UiInstanceIn *instances [[buffer(1)]]) {
+    UiInstanceIn inst = instances[iid];
+    float2 corner = float2(float(vid & 1u), float(vid >> 1u));
+    float2 local = corner * inst.rect.zw;
+    float2 pos = inst.rect.xy + local;
+    float2 ndc = float2(pos.x / viewport.x * 2.0 - 1.0, 1.0 - pos.y / viewport.y * 2.0);
+    UiOut out;
+    out.position = float4(ndc, 0.0, 1.0);
+    out.pos = pos;
+    out.local = local;
+    out.t = corner;
+    out.rect = inst.rect;
+    out.uv = inst.uv;
+    out.color0 = inst.color0;
+    out.color1 = inst.color1;
+    out.params = inst.params;
+    return out;
+}
+
+fragment float4 ui_frag(UiOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                        sampler smooth [[sampler(0)]]) {
+    int kind = int(in.params.w + 0.5);
+    if (kind == 0) {
+        float2 half_sz = in.rect.zw * 0.5;
+        float2 p = in.local - half_sz;
+        float radius = in.params.x;
+        float stroke = in.params.y;
+        float chamfer = in.params.z;
+        float d;
+        if (chamfer > 0.5) {
+            float c = min(chamfer, min(half_sz.x, half_sz.y) * 0.9);
+            float d_box = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
+            float d_diag = (abs(p.x) + abs(p.y) - (half_sz.x + half_sz.y - c)) * 0.70710678;
+            d = max(d_box, d_diag);
+        } else if (radius > 0.5) {
+            d = ui_rounded_sdf(p, half_sz, radius);
+        } else {
+            d = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
+        }
+        float cov = clamp(0.5 - d, 0.0, 1.0);
+        if (stroke > 0.0) {
+            float inner = clamp(0.5 - (d + stroke), 0.0, 1.0);
+            cov = max(cov - inner, 0.0);
+        }
+        if (cov <= 0.001) discard_fragment();
+        int grad = int(in.uv.x + 0.5);
+        float4 col = in.color0;
+        if (grad == 1) {
+            col = mix(in.color0, in.color1, clamp(in.t.y, 0.0, 1.0));
+        } else if (grad == 2) {
+            col = mix(in.color0, in.color1, clamp(in.t.x, 0.0, 1.0));
+        } else if (grad == 3) {
+            col = mix(in.color0, in.color1, smoothstep(0.0, 1.0, clamp(in.t.y, 0.0, 1.0)));
+        } else if (grad == 4) {
+            col = mix(in.color0, in.color1, smoothstep(0.0, 1.0, clamp(in.t.x, 0.0, 1.0)));
+        }
+        return float4(col.rgb, col.a * cov);
+    } else if (kind == 1) {
+        float2 n = in.t * 2.0 - 1.0;
+        float d2 = dot(n, n);
+        if (d2 >= 1.0) discard_fragment();
+        float inv = 1.0 - d2;
+        return float4(in.color0.rgb, in.color0.a * inv * inv);
+    } else if (kind == 2) {
+        float2 p = in.pos - in.uv.xy;
+        float2 half_sz = in.uv.zw;
+        float d = ui_rounded_sdf(p, half_sz, in.params.x);
+        float spread = max(in.params.y, 1.0);
+        float t = clamp(1.0 - max(d, 0.0) / spread, 0.0, 1.0);
+        float a = in.color0.a * t * t * 0.68;
+        if (a <= 0.002) discard_fragment();
+        return float4(in.color0.rgb, a);
+    } else if (kind == 3) {
+        float sp = max(in.params.x, 4.0);
+        float2 m = fmod(floor(in.pos), sp);
+        if (m.x >= 1.0 || m.y >= 1.0) discard_fragment();
+        return in.color0;
+    } else if (kind == 4) {
+        float2 uv = mix(in.uv.xy, in.uv.zw, in.t);
+        float4 s = tex.sample(smooth, uv);
+        float cov = 1.0;
+        if (in.params.x > 0.5) {
+            float2 half_sz = in.rect.zw * 0.5;
+            float d = ui_rounded_sdf(in.local - half_sz, half_sz, in.params.x);
+            cov = clamp(0.5 - d, 0.0, 1.0);
+            if (cov <= 0.001) discard_fragment();
+        }
+        return float4(s.rgb * in.color0.rgb, s.a * in.color0.a * cov);
+    } else {
+        float2 uv = mix(in.uv.xy, in.uv.zw, in.t);
+        float mask = tex.sample(smooth, uv).r;
+        if (mask <= 0.002) discard_fragment();
+        return float4(in.color0.rgb, in.color0.a * mask);
+    }
+}
 ";
 
 /// [`SHADERS`]' `Picture`.
@@ -171,6 +302,11 @@ pub struct Video {
     layer: Retained<CAMetalLayer>,
     picture_pipeline: Retained<Pipeline>,
     overlay_pipeline: Retained<Pipeline>,
+    ui_pipeline: Retained<Pipeline>,
+    ui_textures: HashMap<u64, Retained<Texture>>,
+    ui_dummy_tex: Retained<Texture>,
+    gpu_accelerated: bool,
+    gpu_epoch: u64,
     sampler: Retained<Sampler>,
     /// The buffers of pixels, and the size of the picture in each.
     pixels: [(Slot<Buffer>, (u32, u32)); FRAMES],
@@ -254,10 +390,21 @@ impl Video {
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| format!("the shaders have no {name}"))
         };
-        let (cover, picture, overlay) =
-            (function("cover")?, function("picture")?, function("overlay")?);
+        let (cover, picture, overlay, ui_vert, ui_frag) = (
+            function("cover")?,
+            function("picture")?,
+            function("overlay")?,
+            function("ui_vert")?,
+            function("ui_frag")?,
+        );
         let picture_pipeline = pipeline(&device, &cover, &picture, false)?;
         let overlay_pipeline = pipeline(&device, &cover, &overlay, true)?;
+        let ui_pipeline = pipeline(&device, &ui_vert, &ui_frag, true)?;
+        let ui_dummy_tex =
+            texture(&device, (1, 1), MTLPixelFormat::RGBA8Unorm, MTLTextureUsage::ShaderRead)
+                .ok_or("Metal gave no dummy UI texture")?;
+        let gpu_accelerated = !env_forces_software_ui();
+        let gpu_epoch = NEXT_GPU_EPOCH.fetch_add(1, Ordering::Relaxed);
         let sampler = {
             let descriptor = MTLSamplerDescriptor::new();
             descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -307,6 +454,11 @@ impl Video {
             layer,
             picture_pipeline,
             overlay_pipeline,
+            ui_pipeline,
+            ui_textures: HashMap::new(),
+            ui_dummy_tex,
+            gpu_accelerated,
+            gpu_epoch,
             sampler,
             pixels: std::array::from_fn(|_| (Slot::empty(), (0, 0))),
             shown: 0,
@@ -675,6 +827,218 @@ impl Video {
     /// Shows a picture in a shared buffer: none can be shared with Metal yet.
     pub(crate) fn show_shared(&mut self, picture: SharedPicture) -> Result<(), String> {
         Err(format!("buffer {} was never shared", picture.id))
+    }
+
+    /// Returns `true` when Metal GPU acceleration is enabled for 2D UI rendering.
+    #[must_use]
+    pub fn is_gpu_accelerated(&self) -> bool {
+        self.gpu_accelerated
+    }
+
+    /// Monotonic GPU context epoch for texture upload invalidation.
+    #[must_use]
+    pub fn gpu_epoch(&self) -> u64 {
+        self.gpu_epoch
+    }
+
+    /// Renders and presents a GPU 2D UI display list directly on Metal.
+    pub fn draw_ui(&mut self, frame: &UiFrame) -> bool {
+        if !self.gpu_accelerated {
+            return false;
+        }
+        for id in &frame.releases {
+            self.ui_textures.remove(id);
+        }
+        for upload in &frame.uploads {
+            match upload {
+                UiTextureUpload::Full { id, width, height, format, pixels } => {
+                    if *width == 0 || *height == 0 {
+                        continue;
+                    }
+                    let (mtl_fmt, bpp) = match format {
+                        UiTextureFormat::Rgba8 => (MTLPixelFormat::RGBA8Unorm, 4usize),
+                        UiTextureFormat::Alpha8 => (MTLPixelFormat::R8Unorm, 1usize),
+                    };
+                    let Some(tex) = texture(
+                        &self.device,
+                        (*width, *height),
+                        mtl_fmt,
+                        MTLTextureUsage::ShaderRead,
+                    ) else {
+                        continue;
+                    };
+                    let region = MTLRegion {
+                        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                        size: MTLSize {
+                            width: *width as usize,
+                            height: *height as usize,
+                            depth: 1,
+                        },
+                    };
+                    if let Some(ptr) = NonNull::new(pixels.as_ptr().cast_mut().cast::<c_void>()) {
+                        // SAFETY: `pixels` holds `width * height * bpp` bytes for `region`.
+                        unsafe {
+                            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                                region,
+                                0,
+                                ptr,
+                                *width as usize * bpp,
+                            );
+                        }
+                    }
+                    self.ui_textures.insert(*id, tex);
+                }
+                UiTextureUpload::SubRect { id, x, y, width, height, format, pixels } => {
+                    if *width == 0 || *height == 0 {
+                        continue;
+                    }
+                    let Some(tex) = self.ui_textures.get(id) else { continue };
+                    let bpp = match format {
+                        UiTextureFormat::Rgba8 => 4usize,
+                        UiTextureFormat::Alpha8 => 1usize,
+                    };
+                    let region = MTLRegion {
+                        origin: MTLOrigin { x: *x as usize, y: *y as usize, z: 0 },
+                        size: MTLSize {
+                            width: *width as usize,
+                            height: *height as usize,
+                            depth: 1,
+                        },
+                    };
+                    if let Some(ptr) = NonNull::new(pixels.as_ptr().cast_mut().cast::<c_void>()) {
+                        // SAFETY: `pixels` holds `width * height * bpp` bytes for `region`.
+                        unsafe {
+                            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                                region,
+                                0,
+                                ptr,
+                                *width as usize * bpp,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut instances: Vec<GpuInstance> = Vec::with_capacity(frame.commands.len());
+        let mut batches: Vec<(usize, usize, Option<u64>, Option<[i32; 4]>)> = Vec::new();
+        let mut cur_clip: Option<[i32; 4]> = None;
+        for &cmd in &frame.commands {
+            match cmd {
+                UiCmd::Clip(c) => cur_clip = Some(c),
+                UiCmd::Unclip => cur_clip = None,
+                other => {
+                    let Some((inst, tex_id)) = pack_cmd(other) else { continue };
+                    let idx = instances.len();
+                    instances.push(inst);
+                    if let Some(last) = batches.last_mut()
+                        && last.3 == cur_clip
+                        && last.2 == tex_id
+                    {
+                        last.1 += 1;
+                    } else {
+                        batches.push((idx, 1, tex_id, cur_clip));
+                    }
+                }
+            }
+        }
+        autoreleasepool(|_| {
+            let Some(drawable) = self.drawable() else { return };
+            let Some(commands) = self.queue.commandBuffer() else { return };
+            let target = drawable.texture();
+            let (tw, th) = (target.width(), target.height());
+            if tw == 0 || th == 0 {
+                return;
+            }
+            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+            // SAFETY: color attachment 0 always exists on a newly created descriptor.
+            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            color.setTexture(Some(&target));
+            color.setLoadAction(MTLLoadAction::Clear);
+            color.setStoreAction(MTLStoreAction::Store);
+            color.setClearColor(MTLClearColor {
+                red: f64::from(frame.clear[0]) / 255.0,
+                green: f64::from(frame.clear[1]) / 255.0,
+                blue: f64::from(frame.clear[2]) / 255.0,
+                alpha: 1.0,
+            });
+            let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else { return };
+            encoder.setViewport(MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: tw as f64,
+                height: th as f64,
+                znear: 0.0,
+                zfar: 1.0,
+            });
+            if !instances.is_empty() {
+                let byte_len = std::mem::size_of_val(instances.as_slice());
+                if let Some(inst_buf) = self
+                    .device
+                    .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+                {
+                    // SAFETY: shared Metal buffer has `byte_len` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            instances.as_ptr().cast::<u8>(),
+                            inst_buf.contents().as_ptr().cast::<u8>(),
+                            byte_len,
+                        );
+                    }
+                    let vp = [tw as f32, th as f32];
+                    encoder.setRenderPipelineState(&self.ui_pipeline);
+                    // SAFETY: `vp` is valid for the duration of `setVertexBytes`.
+                    unsafe {
+                        encoder.setVertexBytes_length_atIndex(
+                            NonNull::from(&vp).cast(),
+                            std::mem::size_of_val(&vp),
+                            0,
+                        );
+                        encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
+                        encoder.setFragmentTexture_atIndex(Some(&self.ui_dummy_tex), 0);
+                    }
+                    let full_scissor = MTLScissorRect { x: 0, y: 0, width: tw, height: th };
+                    for (start, count, tex_id, clip) in batches {
+                        let sc = if let Some([cx, cy, cw, ch]) = clip {
+                            let sx = (cx.max(0) as usize).min(tw);
+                            let sy = (cy.max(0) as usize).min(th);
+                            let sw = (cw.max(0) as usize).min(tw.saturating_sub(sx));
+                            let sh = (ch.max(0) as usize).min(th.saturating_sub(sy));
+                            if sw == 0 || sh == 0 {
+                                continue;
+                            }
+                            MTLScissorRect { x: sx, y: sy, width: sw, height: sh }
+                        } else {
+                            full_scissor
+                        };
+                        encoder.setScissorRect(sc);
+                        // SAFETY: offset is aligned and within `inst_buf`.
+                        unsafe {
+                            if let Some(tid) = tex_id {
+                                let Some(tex) = self.ui_textures.get(&tid) else { continue };
+                                encoder.setFragmentTexture_atIndex(Some(tex), 0);
+                            }
+                            encoder.setVertexBuffer_offset_atIndex(
+                                Some(&inst_buf),
+                                start * std::mem::size_of::<GpuInstance>(),
+                                1,
+                            );
+                            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                                MTLPrimitiveType::TriangleStrip,
+                                0,
+                                4,
+                                count,
+                            );
+                        }
+                    }
+                }
+            }
+            encoder.endEncoding();
+            self.window.pre_present_notify();
+            commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            commands.commit();
+            self.last.replace(Some(commands));
+        });
+        true
     }
 
     /// Shows the picture again, with what is over it.

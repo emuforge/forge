@@ -473,8 +473,23 @@ pub trait View {
     fn changed(&self) -> bool;
 
     /// Draws itself: four bytes (red, green, blue and alpha) for each pixel of the window, which
-    /// is `size`.
+    /// is `size`. Used on CPU software fallback and headless tests.
     fn draw(&mut self, rgba: &mut [u8], size: (u32, u32));
+
+    /// Notifies the view whether hardware GPU acceleration is active for UI rendering (`true` on
+    /// real OpenGL/GLES/Metal GPUs; `false` on `llvmpipe`/software/GPU-less fallbacks so the view
+    /// can disable heavy animations and complex shaders).
+    fn set_gpu_accelerated(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// Optional GPU fast path: records a 2D [`crate::ui_gpu::UiFrame`] display list executed
+    /// directly on the hardware GPU. Returns `true` if drawn, or `false` to fall back to
+    /// [`View::draw`].
+    fn draw_gpu(&mut self, frame: &mut crate::ui_gpu::UiFrame) -> bool {
+        let _ = frame;
+        false
+    }
 
     /// A button was pressed, or repeats.
     fn press(&mut self, button: Button) -> Flow;
@@ -970,6 +985,7 @@ mod desktop {
             video: None,
             drawn: (0, 0),
             frame_buf: Vec::new(),
+            ui_frame: crate::ui_gpu::UiFrame::default(),
             pads: Gamepads::new(gilrs),
             pad_held: 0,
             keys_held: 0,
@@ -1009,6 +1025,8 @@ mod desktop {
         drawn: (u32, u32),
         /// Cached CPU backbuffer so `View::draw` never reads write-combining GPU PBO memory.
         frame_buf: Vec<u8>,
+        /// Reused GPU 2D UI display list buffer (zero per-frame heap churn on the GPU fast path).
+        ui_frame: crate::ui_gpu::UiFrame,
         pads: Gamepads,
         pad_held: u16,
         keys_held: u16,
@@ -1588,6 +1606,12 @@ mod desktop {
                 return;
             }
             self.drawn = size;
+            if video.is_gpu_accelerated() {
+                self.ui_frame.begin(size, video.gpu_epoch());
+                if self.view.draw_gpu(&mut self.ui_frame) && video.draw_ui(&self.ui_frame) {
+                    return;
+                }
+            }
             let len = size.0 as usize * size.1 as usize * 4;
             if self.frame_buf.len() != len {
                 self.frame_buf.resize(len, 0);
@@ -1865,6 +1889,7 @@ mod desktop {
                         self.menu_touch.set_scale(metrics.scale);
                     }
                     self.view.display_metrics(metrics);
+                    self.view.set_gpu_accelerated(video.is_gpu_accelerated());
                     self.video = Some(video);
                     self.draw(true);
                 }

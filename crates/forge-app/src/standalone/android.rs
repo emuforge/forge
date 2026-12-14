@@ -964,6 +964,15 @@ impl Activity {
                 if size.0 > 0 && size.1 > 0 && (redraw || size != drawn || view.changed()) {
                     drawn = size;
                     force_draw = false;
+                    let gpu_on = video.is_gpu_accelerated();
+                    view.set_gpu_accelerated(gpu_on);
+                    if gpu_on {
+                        let mut ui_frame = crate::ui_gpu::UiFrame::default();
+                        ui_frame.begin(size, video.gpu_epoch());
+                        if view.draw_gpu(&mut ui_frame) && video.draw_ui(&ui_frame) {
+                            continue;
+                        }
+                    }
                     let len = size.0 as usize * size.1 as usize * 4;
                     if frame_buf.len() != len {
                         frame_buf.resize(len, 0);

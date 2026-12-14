@@ -273,6 +273,61 @@ class RunnerRetry(unittest.TestCase):
                 announce.cmd_retry("emuforge/msemu", 42)
             self.assertEqual(out.read_text(encoding="utf-8").strip(), "retried=false")
 
+    def test_cmd_retry_skips_superseded_commit(self):
+        run = {
+            "id": 42,
+            "conclusion": "cancelled",
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": "a" * 40,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "gh_out"
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
+                    mock.patch.object(announce, "api", return_value=run), \
+                    mock.patch.object(announce, "maybe", return_value={"object": {"sha": "b" * 40}}), \
+                    mock.patch.object(announce, "pages") as paged, \
+                    mock.patch("subprocess.run") as ran:
+                announce.cmd_retry("emuforge/ps1emu", 42)
+            paged.assert_not_called()
+            ran.assert_not_called()
+            self.assertEqual(out.read_text(encoding="utf-8").strip(), "retried=false")
+
+    def test_cmd_build_skips_cancelled_superseded_commit(self):
+        run = {
+            **RUN,
+            "event": "push",
+            "conclusion": "cancelled",
+            "head_branch": "main",
+            "head_sha": "a" * 40,
+        }
+
+        def fake_api(path):
+            if path.endswith("/actions/runs/42"):
+                return run
+            if path == "repos/emuforge/ps1emu":
+                return {"default_branch": "main"}
+            raise AssertionError(f"unexpected api call: {path}")
+
+        def fake_maybe(path):
+            if "/releases/tags/" in path:
+                return None
+            if path.endswith("/git/ref/heads/main"):
+                return {"object": {"sha": "b" * 40}}
+            raise AssertionError(f"unexpected maybe call: {path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            said = io.StringIO()
+            with redirect_stdout(said), \
+                    mock.patch.object(announce, "api", side_effect=fake_api), \
+                    mock.patch.object(announce, "maybe", side_effect=fake_maybe), \
+                    mock.patch.object(announce, "pages") as paged:
+                announce.cmd_build("emuforge/ps1emu", 42, tmp)
+            paged.assert_not_called()
+            self.assertIn("newer commit was pushed", said.getvalue())
+            self.assertFalse((Path(tmp) / "message.json").exists())
+            self.assertFalse((Path(tmp) / "report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

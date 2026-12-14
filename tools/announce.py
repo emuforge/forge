@@ -26,6 +26,7 @@ import sys
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -357,9 +358,12 @@ def cmd_build(repository, number, out):
     if run["event"] != "push" or not kind:
         print("This run was not for a pre-release or a version: nothing to report.")
         return
-    jobs = pages(f"repos/{repository}/actions/runs/{int(number)}/jobs?filter=latest", "jobs")
     name = branch if kind == "stable" else run["head_sha"][:7]
     release = maybe(f"repos/{repository}/releases/tags/{name}")
+    if run.get("conclusion") == "cancelled" and not release and not is_tag and is_superseded(repository, run):
+        print("This run was cancelled after a newer commit was pushed: nothing to report.")
+        return
+    jobs = pages(f"repos/{repository}/actions/runs/{int(number)}/jobs?filter=latest", "jobs")
     if release and kind == "stable" and release["prerelease"]:
         kind = "pre-release"
     report = make_report(repository, run, jobs, kind, release)
@@ -525,10 +529,26 @@ def set_output(name, value):
             out.write(f"{name}={value}\n")
 
 
+def is_superseded(repository, run):
+    """Whether a newer commit has already been pushed to the run's branch."""
+    branch = run.get("head_branch") or ""
+    sha = run.get("head_sha") or ""
+    if not branch or not sha:
+        return False
+    quoted = urllib.parse.quote(branch, safe="/")
+    ref = maybe(f"repos/{repository}/git/ref/heads/{quoted}")
+    tip = (ref or {}).get("object", {}).get("sha")
+    return bool(tip and tip != sha)
+
+
 def cmd_retry(repository, number):
     run = api(f"repos/{repository}/actions/runs/{int(number)}")
     attempt = int(run.get("run_attempt") or 1)
     if run.get("conclusion") == "success":
+        set_output("retried", "false")
+        return
+    if is_superseded(repository, run):
+        print(f"Commit {(run.get('head_sha') or '')[:7]} was superseded on {run.get('head_branch')}; not retrying.")
         set_output("retried", "false")
         return
     jobs = pages(f"repos/{repository}/actions/runs/{int(number)}/jobs?filter=latest", "jobs")

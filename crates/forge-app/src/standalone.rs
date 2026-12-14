@@ -799,8 +799,8 @@ pub(crate) struct App {
     host_menu: bool,
     /// Whether the desktop shell is currently showing its hover titlebar overlay.
     host_chrome: bool,
-    /// Whether the Android touch controller overlay owns the video overlay texture.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    /// Whether the mobile touch controller overlay owns the video overlay texture.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
     pub(crate) touch_overlay: bool,
     /// Whether a call paused the game.
     paused: bool,
@@ -821,9 +821,12 @@ pub(crate) struct App {
     players: [Option<PadId>; PLAYERS],
     /// Optional per-port tuning from a front end (`shell::Game::ports`).
     ports: Option<[PortTuning; PLAYERS]>,
-    /// Live on-screen multi-touch controller state (Android).
-    #[cfg(target_os = "android")]
+    /// Live on-screen multi-touch controller state (Android and iOS).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     touch_pad: crate::touch_controls::TouchPadState,
+    /// iOS touch controller layout and overlay renderer.
+    #[cfg(target_os = "ios")]
+    ios_touch: IosTouch,
     rumble: Rumble,
     /// Whether the console woke the app.
     woken: bool,
@@ -881,7 +884,7 @@ impl App {
         let p0_connected = self.ports.as_ref().is_none_or(|p| p[0].connected);
         if p0_connected {
             input[0] = controls.keyboard(&self.keys);
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 input[0] = input[0].with(controls.gamepad(&self.touch_pad));
             }
@@ -1952,6 +1955,10 @@ impl App {
                     self.key(key, event.state == ElementState::Pressed, event.repeat);
                 }
             }
+            #[cfg(target_os = "ios")]
+            WindowEvent::Touch(touch) => {
+                self.on_ios_touch(touch);
+            }
             _ => {}
         }
         true
@@ -1991,6 +1998,7 @@ impl App {
         let stopped = self.session.stopped.take();
         let mut video = self.video.take();
         if let Some(video) = &mut video {
+            video.set_picture_bounds(None);
             video.set_overlay_whole(false);
             video.set_overlay(None);
             video.set_shape(None);
@@ -1998,6 +2006,173 @@ impl App {
         // The console stops before the sound device that it pushes to.
         drop(self);
         (video, stopped)
+    }
+}
+
+/// iOS on-screen multi-touch controller state, mirroring `standalone::android`.
+#[cfg(target_os = "ios")]
+struct IosTouch {
+    home: PathBuf,
+    layout: crate::touch_controls::TouchLayout,
+    renderer: crate::touch_controls::TouchOverlayRenderer,
+    vp: Option<crate::touch_controls::ViewportLayout>,
+    overlay_on: bool,
+    using_touch: bool,
+    was_host_menu: bool,
+}
+
+#[cfg(target_os = "ios")]
+impl IosTouch {
+    fn new(home: PathBuf, emulator: &str) -> Self {
+        let layout = crate::touch_controls::TouchLayout::read(&home, emulator);
+        Self {
+            home,
+            layout,
+            renderer: crate::touch_controls::TouchOverlayRenderer::default(),
+            vp: None,
+            overlay_on: false,
+            using_touch: true,
+            was_host_menu: false,
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl App {
+    /// Routes a UIKit multi-touch event into the on-screen touch controller (or wakes touch mode
+    /// when a hardware gamepad was active).
+    fn on_ios_touch(&mut self, touch: winit::event::Touch) {
+        use winit::event::TouchPhase;
+
+        if self.host_menu || !self.ios_touch.layout.enabled {
+            return;
+        }
+        let id = (touch.id & 0x7FFF_FFFF) as i32;
+        let pos = (touch.location.x as f32, touch.location.y as f32);
+        if !self.ios_touch.using_touch {
+            if touch.phase == TouchPhase::Started {
+                self.ios_touch.using_touch = true;
+                self.touch_pad.mark_dirty();
+            }
+            return;
+        }
+        let Some(vp) = self.ios_touch.vp.as_ref() else { return };
+        match touch.phase {
+            TouchPhase::Started => {
+                if self.touch_pad.pointer_down(id, pos, &self.ios_touch.layout, vp) {
+                    self.touch_pad.clear();
+                    self.toggle_menu();
+                }
+            }
+            TouchPhase::Moved => {
+                self.touch_pad.pointer_move(id, pos, &self.ios_touch.layout, vp);
+            }
+            TouchPhase::Ended => {
+                self.touch_pad.pointer_up(id, &self.ios_touch.layout, vp);
+            }
+            TouchPhase::Cancelled => {
+                self.touch_pad.clear();
+            }
+        }
+    }
+
+    /// Synchronizes the iOS touch controller overlay texture and Bezel game viewport.
+    fn sync_ios_touch(&mut self, woken: bool, now: Instant) {
+        use crate::touch_controls::{OverlayUpdate, compute_viewport_for, console_theme};
+
+        if self.ios_touch.was_host_menu && !self.host_menu {
+            self.ios_touch.layout = crate::touch_controls::TouchLayout::read(
+                &self.ios_touch.home,
+                self.session.emulator.name,
+            );
+            self.ios_touch.vp = None;
+            self.ios_touch.overlay_on = false;
+            self.touch_pad.mark_dirty();
+        }
+        self.ios_touch.was_host_menu = self.host_menu;
+
+        if self.ios_touch.using_touch && !self.host_menu && !self.menu.is_open() {
+            let mut active_pad = 0u16;
+            self.gamepads.each(|_, pad| active_pad |= crate::shell::pad_held(pad, 0));
+            if active_pad != 0 {
+                self.ios_touch.using_touch = false;
+            }
+        }
+
+        let show_touch = !self.host_menu
+            && !self.menu.is_open()
+            && self.ios_touch.layout.enabled
+            && self.ios_touch.using_touch;
+        if show_touch {
+            let aspect = match self.current_shape() {
+                Some(shape) if shape.is_finite() && shape > 0.2 && shape < 5.0 => shape as f32,
+                _ => console_theme(&self.ios_touch.layout.system).aspect,
+            };
+            let frame_due = self.halted() || woken || now >= self.next;
+            let mut redraw_now = false;
+            if let Some(video) = &mut self.video {
+                let win = video.window_pixels();
+                if win.0 > 0 && win.1 > 0 {
+                    let insets = video.safe_area_insets();
+                    let vp = compute_viewport_for(win, insets, aspect, &self.ios_touch.layout);
+                    let vp_changed = self.ios_touch.vp != Some(vp);
+                    let need_sync = vp_changed
+                        || !self.ios_touch.overlay_on
+                        || (frame_due && self.touch_pad.is_dirty());
+                    if need_sync {
+                        let _ = self.touch_pad.take_dirty();
+                        let was_off = !self.ios_touch.overlay_on;
+                        if vp_changed || was_off {
+                            video.set_picture_bounds(vp.game_bounds);
+                            video.set_overlay_whole(true);
+                            if was_off {
+                                self.ios_touch.renderer.invalidate();
+                            }
+                        }
+                        let uploaded = match self.ios_touch.renderer.update(
+                            &self.ios_touch.layout,
+                            &vp,
+                            &self.touch_pad,
+                        ) {
+                            OverlayUpdate::None => false,
+                            OverlayUpdate::Full(rgba, size) => {
+                                video.set_overlay(Some((rgba, size)));
+                                true
+                            }
+                            OverlayUpdate::Regions(regions) => {
+                                for r in regions {
+                                    video.update_overlay_region(
+                                        r.x, r.y, r.width, r.height, &r.rgba,
+                                    );
+                                }
+                                true
+                            }
+                        };
+                        self.ios_touch.vp = Some(vp);
+                        self.ios_touch.overlay_on = true;
+                        self.touch_overlay = true;
+                        redraw_now =
+                            (uploaded || vp_changed || was_off) && (self.halted() || was_off);
+                    }
+                }
+            }
+            if redraw_now {
+                self.redraw();
+            }
+        } else if self.ios_touch.overlay_on {
+            self.touch_pad.clear();
+            self.touch_overlay = false;
+            self.ios_touch.renderer.invalidate();
+            if let Some(video) = &mut self.video
+                && !self.host_menu
+            {
+                video.set_picture_bounds(None);
+                video.set_overlay_whole(false);
+                video.set_overlay(None);
+            }
+            self.ios_touch.overlay_on = false;
+            self.touch_pad.mark_dirty();
+        }
     }
 }
 
@@ -2076,6 +2251,8 @@ impl App {
         let now = Instant::now();
         let woken = std::mem::take(&mut self.woken);
         let own = self.session.pace == Pace::Own;
+        #[cfg(target_os = "ios")]
+        self.sync_ios_touch(woken, now);
         // A call wakes the app too, which is no frame of a stepped console's.
         if now >= self.next || (woken && own) {
             let frame = Duration::from_secs_f64(1.0 / self.session.console.frame_rate());
@@ -2169,10 +2346,12 @@ pub(crate) fn open(
     }
     let devices = devices == Devices::All;
     let audio = if devices { open_audio(&mut *session.console, &session.settings) } else { None };
-    // gilrs has no Android: the app reads its gamepads itself there (`android.rs`).
-    let gilrs = (devices && !cfg!(target_os = "android") && crate::basics::gamepads_allowed())
-        .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
-        .flatten();
+    // gilrs has no Android or iOS: mobile reads platform gamepads itself (`android.rs`, `pads.rs`).
+    let gilrs = (devices
+        && !cfg!(any(target_os = "android", target_os = "ios"))
+        && crate::basics::gamepads_allowed())
+    .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
+    .flatten();
     let gamepads = Gamepads::new(gilrs);
     // With the player's files that it found
     let emulator = session.emulator;
@@ -2199,6 +2378,8 @@ pub(crate) fn open(
     let listened = false;
     let now = Instant::now();
     let hotkeys = Hotkeys::load(&session.data_dir);
+    #[cfg(target_os = "ios")]
+    let ios_touch = IosTouch::new(session.data_dir.clone(), emulator.name);
     let mut app = App {
         session,
         slot: 0,
@@ -2220,8 +2401,10 @@ pub(crate) fn open(
         gamepads,
         players: [None; PLAYERS],
         ports: None,
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         touch_pad: crate::touch_controls::TouchPadState::default(),
+        #[cfg(target_os = "ios")]
+        ios_touch,
         rumble: Rumble::default(),
         woken: false,
         pending,
@@ -2271,6 +2454,8 @@ pub(crate) fn open(
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn start(core: Core, options: Options) -> Result<u8, String> {
+    #[cfg(target_os = "ios")]
+    crate::ios_scene::register();
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
     start_in(events, core, options)
 }
@@ -2279,9 +2464,25 @@ fn start(core: Core, options: Options) -> Result<u8, String> {
 /// ends quietly when none is picked.
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn pick_and_start(core: Core) -> Result<u8, String> {
+    #[cfg(target_os = "ios")]
+    crate::ios_scene::register();
     let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
+    #[cfg(target_os = "ios")]
+    let proxy = events.create_proxy();
     let waker = Some(Waker::new(events.create_proxy()));
-    let mut picking = Picking { core, waker, app: None, failed: None, done: false };
+    let mut picking = Picking {
+        core,
+        waker,
+        app: None,
+        failed: None,
+        done: false,
+        #[cfg(target_os = "ios")]
+        proxy,
+        #[cfg(target_os = "ios")]
+        video: None,
+        #[cfg(target_os = "ios")]
+        picking_active: false,
+    };
     let began = Instant::now();
     let result = events.run_app(&mut picking);
     if let Some(why) = picking.failed {
@@ -2307,24 +2508,51 @@ struct Picking {
     app: Option<App>,
     failed: Option<String>,
     done: bool,
+    #[cfg(target_os = "ios")]
+    proxy: winit::event_loop::EventLoopProxy<()>,
+    #[cfg(target_os = "ios")]
+    video: Option<Video>,
+    #[cfg(target_os = "ios")]
+    picking_active: bool,
 }
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 impl Picking {
-    /// Lets the player pick a game, and opens it.
-    fn pick(&mut self) -> Result<Option<App>, String> {
+    /// Opens a picked game file into a running [`App`].
+    fn open_picked(&mut self, game: PathBuf) -> Result<App, String> {
         let core = self.core;
-        let kinds = args::game_kinds(core.emulator, core.opens.games());
-        let Some(game) = crate::picker::pick_game(core.emulator.name, &kinds)? else {
-            return Ok(None);
-        };
         log::info!(target: "app", "picked {}", game.display());
         let Command::Run(options) =
             args::parse([std::ffi::OsString::from("--"), game.into_os_string()])?
         else {
             return Err("the game that was picked cannot be opened".into());
         };
-        open(core, options, Devices::All, MenuBy::Core, self.waker.take()).map(Some)
+        open(core, options, Devices::All, MenuBy::Core, self.waker.take())
+    }
+
+    /// Lets the player pick a game, and opens it.
+    #[cfg(not(target_os = "ios"))]
+    fn pick(&mut self) -> Result<Option<App>, String> {
+        let core = self.core;
+        let kinds = args::game_kinds(core.emulator, core.opens.games());
+        let Some(game) = crate::picker::pick_game(core.emulator.name, &kinds)? else {
+            return Ok(None);
+        };
+        self.open_picked(game).map(Some)
+    }
+
+    /// Presents iOS's asynchronous document picker over the active window.
+    #[cfg(target_os = "ios")]
+    fn start_ios_pick(&mut self) {
+        if self.picking_active {
+            return;
+        }
+        let kinds = args::game_kinds(self.core.emulator, self.core.opens.games());
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        self.picking_active = crate::picker::ios::start_pick_game(&kinds, move || {
+            let proxy = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = proxy.send_event(());
+        });
     }
 }
 
@@ -2333,6 +2561,27 @@ impl ApplicationHandler for Picking {
     fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
         if let Some(app) = &mut self.app {
             app.user_event(events, ());
+        } else {
+            #[cfg(target_os = "ios")]
+            if let Some(picked) = crate::picker::ios::take_picked() {
+                self.picking_active = false;
+                if let Some(game) = picked {
+                    match self.open_picked(game) {
+                        Ok(mut app) => {
+                            if let Some(video) = self.video.take() {
+                                app.take_window(video);
+                            } else {
+                                app.resumed(events);
+                            }
+                            self.app = Some(app);
+                        }
+                        Err(why) => {
+                            log::error!(target: "app", "cannot open picked game: {why}");
+                            self.failed = Some(why);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2340,19 +2589,39 @@ impl ApplicationHandler for Picking {
         if let Some(app) = &mut self.app {
             return app.resumed(events);
         }
-        if self.done {
-            return;
-        }
-        self.done = true;
-        match self.pick() {
-            Ok(Some(mut app)) => {
-                app.resumed(events);
-                self.app = Some(app);
+        #[cfg(target_os = "ios")]
+        {
+            if self.video.is_none() {
+                match Video::new(events, self.core.emulator.name, (256, 240), true) {
+                    Ok(video) => self.video = Some(video),
+                    Err(why) => {
+                        self.failed = Some(format!("cannot open a window: {why}"));
+                        events.exit();
+                        return;
+                    }
+                }
             }
-            Ok(None) => events.exit(),
-            Err(why) => {
-                self.failed = Some(why);
-                events.exit();
+            if !self.done {
+                self.done = true;
+                self.start_ios_pick();
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            if self.done {
+                return;
+            }
+            self.done = true;
+            match self.pick() {
+                Ok(Some(mut app)) => {
+                    app.resumed(events);
+                    self.app = Some(app);
+                }
+                Ok(None) => events.exit(),
+                Err(why) => {
+                    self.failed = Some(why);
+                    events.exit();
+                }
             }
         }
     }
@@ -2360,6 +2629,14 @@ impl ApplicationHandler for Picking {
     fn window_event(&mut self, events: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
         if let Some(app) = &mut self.app {
             app.window_event(events, window, event);
+        } else {
+            #[cfg(target_os = "ios")]
+            if let WindowEvent::Touch(touch) = event
+                && touch.phase == winit::event::TouchPhase::Started
+                && !self.picking_active
+            {
+                self.start_ios_pick();
+            }
         }
     }
 

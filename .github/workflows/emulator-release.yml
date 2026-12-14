@@ -42,6 +42,10 @@ on:
         description: Bundle Homebrew's MoltenVK in the macOS app (for emulators using Vulkan)
         type: boolean
         default: false
+      ios:
+        description: Build and publish the unsigned/ad-hoc iOS ARM64 IPA and forge-c core framework
+        type: boolean
+        default: false
       windows:
         description: Build and publish the Windows app and libretro core
         type: boolean
@@ -399,6 +403,43 @@ jobs:
           path: emulator/target/release-macos/dist/*.zip
           if-no-files-found: error
           retention-days: 7
+  ios:
+    name: iOS / arm64
+    if: ${{ inputs.ios }}
+    needs: label
+    runs-on: macos-15
+    env:
+      CARGO_NET_RETRY: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: emulator
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emuforge/forge
+          path: forge
+          persist-credentials: false
+      - name: Install Rust iOS target
+        run: |
+          set -euo pipefail
+          # shellcheck source=release/retry.sh
+          . forge/release/retry.sh
+          (cd emulator && retry rustup target add aarch64-apple-ios)
+      - name: Build and package IPA
+        env:
+          ID: ${{ needs.label.outputs.id }}
+          LABEL: ${{ needs.label.outputs.label }}
+          FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+        run: forge/release/build-ios.sh emulator "$LABEL"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-ios
+          path: |
+            emulator/target/release-ios/dist/*
+            !emulator/target/release-ios/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
   windows:
     name: Windows / ${{ inputs.windows_archs }}
     if: ${{ inputs.windows }}
@@ -484,7 +525,7 @@ jobs:
           retention-days: 7
   publish:
     name: ${{ needs.label.outputs.stable == 'true' && 'Publish the release' || 'Publish the pre-release' }}
-    needs: [label, linux, linux-arm64, linux-musl, linux-arm64-musl, android, wasm, macos, windows]
+    needs: [label, linux, linux-arm64, linux-musl, linux-arm64-musl, android, wasm, macos, ios, windows]
     if: >-
       !cancelled() &&
       github.event_name == 'push' &&
@@ -497,6 +538,7 @@ jobs:
       needs.android.result == 'success' &&
       needs.wasm.result == 'success' &&
       (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
+      (needs.ios.result == 'success' || needs.ios.result == 'skipped') &&
       (needs.windows.result == 'success' || needs.windows.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
@@ -537,6 +579,7 @@ jobs:
           LINUX_MUSL: ${{ inputs.linux_musl }}
           MACOS: ${{ inputs.macos }}
           MACOS_ARCHS: ${{ inputs.macos_archs }}
+          IOS: ${{ inputs.ios }}
           WINDOWS: ${{ inputs.windows }}
           WINDOWS_ARCHS: ${{ inputs.windows_archs }}
         run: |
@@ -555,6 +598,9 @@ jobs:
             read -r -a archs <<<"$MACOS_ARCHS"
             ((${#archs[@]} == 1)) && kind=${archs[0]} || kind=universal
             ls -- "$PREFIX-$kind-macos.zip"
+          fi
+          if [ "$IOS" = "true" ]; then
+            ls -- "$PREFIX-arm64-ios.ipa"
           fi
           if [ "$WINDOWS" = "true" ]; then
             read -r -a win_archs <<<"$WINDOWS_ARCHS"
@@ -592,7 +638,7 @@ jobs:
             (cd ../libretro && python3 -m zipfile -c "../dist/$PREFIX-arm64-android-libretro.zip" \
               "${ID}_libretro_android.so" "${ID}_libretro.info")
           fi
-          if compgen -G "*-core.zip" >/dev/null; then
+          if [ ! -f "$core" ] && [ ! -f "$info" ] && compgen -G "*-core.zip" >/dev/null; then
             ls -- "$PREFIX-x86_64-linux-core.zip" "$PREFIX-arm64-android-core.zip"
             if [ "$LINUX_ARM64" = "true" ]; then
               ls -- "$PREFIX-aarch64-linux-core.zip"
@@ -605,6 +651,9 @@ jobs:
             fi
             if [ "$MACOS" = "true" ]; then
               ls -- "$PREFIX-$kind-macos-core.zip"
+            fi
+            if [ "$IOS" = "true" ]; then
+              ls -- "$PREFIX-arm64-ios-core.zip"
             fi
             if [ "$WINDOWS" = "true" ]; then
               for arch in "${win_archs[@]}"; do

@@ -1,5 +1,5 @@
-//! The gamepads, wherever they come from: gilrs on the desktop, and on Android the app's own
-//! ([`Android`]), which reads the activity's key and motion events, as gilrs has no Android.
+//! The gamepads, wherever they come from: gilrs on the desktop, on Android the app's own
+//! ([`Android`]), and on iOS Apple's GameController framework ([`Ios`]), as gilrs has neither.
 //! The rest of the app sees one list of pads, each read through [`PadRead`].
 
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
@@ -13,6 +13,9 @@ pub(crate) enum PadId {
     /// An input device of Android, by its id.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Android(i32),
+    /// An Apple GameController device on iOS, keyed by controller object address.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Ios(usize),
 }
 
 /// What happened on a gamepad, as far as the app listens.
@@ -23,24 +26,30 @@ pub(crate) enum PadEvent {
 }
 
 /// Every gamepad the app has.
-#[cfg_attr(target_os = "android", derive(Default))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), derive(Default))]
 pub(crate) struct Gamepads {
     pub(crate) gilrs: Option<Gilrs>,
     #[cfg(target_os = "android")]
     pub(crate) android: Android,
+    #[cfg(target_os = "ios")]
+    pub(crate) ios: Ios,
 }
 
 impl Gamepads {
-    /// gilrs' gamepads, if there are any, and on Android the app's own.
+    /// gilrs' gamepads, if there are any, and on mobile the platform's own.
     pub(crate) fn new(gilrs: Option<Gilrs>) -> Self {
         #[cfg(target_os = "macos")]
         if gilrs.is_some() {
             crate::home_button::claim();
         }
+        #[cfg(target_os = "ios")]
+        crate::home_button::claim();
         Self {
             gilrs,
             #[cfg(target_os = "android")]
             android: Android::default(),
+            #[cfg(target_os = "ios")]
+            ios: Ios::default(),
         }
     }
 
@@ -65,6 +74,15 @@ impl Gamepads {
         if let Some((device, event)) = self.android.events.pop_front() {
             return Some((PadId::Android(device), event));
         }
+        #[cfg(target_os = "ios")]
+        {
+            if self.ios.events.is_empty() {
+                self.ios.poll();
+            }
+            if let Some((device, event)) = self.ios.events.pop_front() {
+                return Some((PadId::Ios(device), event));
+            }
+        }
         None
     }
 
@@ -78,6 +96,10 @@ impl Gamepads {
         #[cfg(target_os = "android")]
         for (id, pad) in &self.android.pads {
             f(PadId::Android(*id), pad);
+        }
+        #[cfg(target_os = "ios")]
+        for (id, _, pad) in &self.ios.pads {
+            f(PadId::Ios(*id), pad);
         }
     }
 
@@ -95,6 +117,13 @@ impl Gamepads {
             }
             #[cfg(not(target_os = "android"))]
             PadId::Android(_) => None,
+            #[cfg(target_os = "ios")]
+            PadId::Ios(id) => {
+                let (_, _, pad) = self.ios.pads.iter().find(|(known, _, _)| *known == id)?;
+                Some(f(pad))
+            }
+            #[cfg(not(target_os = "ios"))]
+            PadId::Ios(_) => None,
         }
     }
 
@@ -106,13 +135,23 @@ impl Gamepads {
                 Some(pad.name().to_owned())
             }
             PadId::Android(_) => None,
+            #[cfg(target_os = "ios")]
+            PadId::Ios(id) => {
+                self.ios.pads.iter().find(|(known, _, _)| *known == id).map(|(_, n, _)| n.clone())
+            }
+            #[cfg(not(target_os = "ios"))]
+            PadId::Ios(_) => None,
         }
     }
 
-    /// Whether there are gamepads to read: gilrs', or Android's once one has been heard from.
+    /// Whether there are gamepads to read: gilrs', or mobile's once one is connected.
     pub(crate) fn any(&self) -> bool {
         #[cfg(target_os = "android")]
         if !self.android.pads.is_empty() {
+            return true;
+        }
+        #[cfg(target_os = "ios")]
+        if !self.ios.pads.is_empty() {
             return true;
         }
         self.gilrs.is_some()
@@ -189,17 +228,136 @@ impl Android {
     }
 }
 
-/// The axes an Android pad has, in the order of [`Pad::axes`].
-#[cfg(target_os = "android")]
+/// iOS gamepads via Apple's `GCController` framework (MFi, Xbox, DualSense, Switch Pro, Backbone).
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+pub(crate) struct Ios {
+    pub(crate) pads: Vec<(usize, String, Pad)>,
+    pub(crate) events: std::collections::VecDeque<(usize, PadEvent)>,
+}
+
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code, reason = "reading Apple GCController state on the main thread")]
+impl Ios {
+    /// Polls every connected `GCController` and queues press/axis/disconnect events.
+    pub(crate) fn poll(&mut self) {
+        use objc2_game_controller::{GCController, GCDevice};
+
+        // SAFETY: `GCController::controllers()` is read on the main thread.
+        let controllers = unsafe { GCController::controllers() };
+        let mut live_ids = Vec::with_capacity(controllers.len());
+        for controller in controllers {
+            let id = (&*controller as *const GCController) as usize;
+            live_ids.push(id);
+            let Some(ext) = (unsafe { controller.extendedGamepad() }) else {
+                continue;
+            };
+            let name = unsafe { controller.vendorName() }
+                .map_or_else(|| "Game Controller".to_owned(), |s| s.to_string());
+            let at = match self.pads.iter().position(|(known, _, _)| *known == id) {
+                Some(at) => at,
+                None => {
+                    self.pads.push((id, name, Pad::default()));
+                    self.pads.len() - 1
+                }
+            };
+            let pad = &mut self.pads[at].2;
+            {
+                let mut update_button = |button: Button, pressed: bool, value: f32| {
+                    let was = pad.is_pressed(button);
+                    let next =
+                        if pressed { value.max(HELD) } else { value.clamp(0.0, HELD - 0.01) };
+                    pad.set(button, next);
+                    if pad.is_pressed(button) && !was {
+                        self.events.push_back((id, PadEvent::Pressed(button)));
+                    }
+                };
+                unsafe {
+                    let a = ext.buttonA();
+                    update_button(Button::South, a.isPressed(), a.value());
+                    let b = ext.buttonB();
+                    update_button(Button::East, b.isPressed(), b.value());
+                    let x = ext.buttonX();
+                    update_button(Button::West, x.isPressed(), x.value());
+                    let y = ext.buttonY();
+                    update_button(Button::North, y.isPressed(), y.value());
+
+                    let dpad = ext.dpad();
+                    let up = dpad.up();
+                    update_button(Button::DPadUp, up.isPressed(), up.value());
+                    let down = dpad.down();
+                    update_button(Button::DPadDown, down.isPressed(), down.value());
+                    let left = dpad.left();
+                    update_button(Button::DPadLeft, left.isPressed(), left.value());
+                    let right = dpad.right();
+                    update_button(Button::DPadRight, right.isPressed(), right.value());
+
+                    let l1 = ext.leftShoulder();
+                    update_button(Button::LeftTrigger, l1.isPressed(), l1.value());
+                    let r1 = ext.rightShoulder();
+                    update_button(Button::RightTrigger, r1.isPressed(), r1.value());
+                    let l2 = ext.leftTrigger();
+                    update_button(Button::LeftTrigger2, l2.isPressed(), l2.value());
+                    let r2 = ext.rightTrigger();
+                    update_button(Button::RightTrigger2, r2.isPressed(), r2.value());
+
+                    let menu = ext.buttonMenu();
+                    update_button(Button::Start, menu.isPressed(), menu.value());
+                    if let Some(opts) = ext.buttonOptions() {
+                        update_button(Button::Select, opts.isPressed(), opts.value());
+                    }
+                    if let Some(home) = ext.buttonHome() {
+                        update_button(Button::Mode, home.isPressed(), home.value());
+                    }
+                    if let Some(l3) = ext.leftThumbstickButton() {
+                        update_button(Button::LeftThumb, l3.isPressed(), l3.value());
+                    }
+                    if let Some(r3) = ext.rightThumbstickButton() {
+                        update_button(Button::RightThumb, r3.isPressed(), r3.value());
+                    }
+                }
+            }
+            let mut update_axis = |axis: Axis, value: f32| {
+                let idx = AXES.iter().position(|a| *a == axis).expect("one of AXES");
+                if (pad.axes[idx] - value).abs() > 0.002 {
+                    pad.axes[idx] = value;
+                    self.events.push_back((id, PadEvent::Axis(axis, value)));
+                }
+            };
+            unsafe {
+                let lstick = ext.leftThumbstick();
+                update_axis(Axis::LeftStickX, lstick.xAxis().value());
+                update_axis(Axis::LeftStickY, lstick.yAxis().value());
+                let rstick = ext.rightThumbstick();
+                update_axis(Axis::RightStickX, rstick.xAxis().value());
+                update_axis(Axis::RightStickY, rstick.yAxis().value());
+            }
+        }
+        let mut gone = Vec::new();
+        self.pads.retain(|(id, _, _)| {
+            let keep = live_ids.contains(id);
+            if !keep {
+                gone.push(*id);
+            }
+            keep
+        });
+        for id in gone {
+            self.events.push_back((id, PadEvent::Gone));
+        }
+    }
+}
+
+/// The axes a mobile pad has, in the order of [`Pad::axes`].
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const AXES: [Axis; 4] = [Axis::LeftStickX, Axis::LeftStickY, Axis::RightStickX, Axis::RightStickY];
 
 /// How far a button with a pressure is pressed when it counts as held, as gilrs has it for
 /// triggers.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const HELD: f32 = 0.5;
 
-/// What one Android gamepad holds.
-#[cfg(target_os = "android")]
+/// What one Android or iOS gamepad holds.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Default)]
 pub(crate) struct Pad {
     /// How far each button is pressed, by gilrs' button.
@@ -207,7 +365,7 @@ pub(crate) struct Pad {
     axes: [f32; 4],
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl Pad {
     fn set(&mut self, button: Button, value: f32) {
         match self.buttons.iter_mut().find(|(b, _)| *b == button) {
@@ -217,7 +375,7 @@ impl Pad {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl PadRead for Pad {
     fn is_pressed(&self, button: Button) -> bool {
         self.pressure(button) >= HELD

@@ -35,30 +35,35 @@ winit = "0.30.13"
 gilrs = "0.11.2"
 cpal = "0.18.2"
 
-# OpenGL, everywhere but macOS, which has Metal (video_metal.rs).
-[target.'cfg(not(any(target_os = "macos", target_family = "wasm")))'.dependencies]
+# OpenGL, everywhere but Apple platforms (macOS and iOS use Metal in video_metal.rs).
+[target.'cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))'.dependencies]
 glutin = "0.32.3"
 glow = "0.16"
 
 # The desktop's window, through winit. Android's is the activity's own.
-[target.'cfg(not(any(target_os = "android", target_os = "macos", target_family = "wasm")))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_os = "macos", target_os = "ios", target_family = "wasm")))'.dependencies]
 glutin-winit = "0.5.0"
 
-# macOS draws with Metal into a CAMetalLayer on winit's view (video_metal.rs). Each is
-# Zlib OR Apache-2.0 OR MIT, and objc2 is MIT.
-[target.'cfg(target_os = "macos")'.dependencies]
+# macOS and iOS draw with Metal into a CAMetalLayer (video_metal.rs) and use GameController.
+# Each is Zlib OR Apache-2.0 OR MIT, and objc2 is MIT.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6.3"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSString", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSURL"] }
-# The home button of a gamepad, for the app's menu and not the system's overlay (home_button.rs).
-objc2-game-controller = { version = "0.3.2", default-features = false, features = ["std", "GCController", "GCControllerButtonInput", "GCControllerElement", "GCExtendedGamepad", "GCPhysicalInputProfile"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSString", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSURL"] }
+# GameController: home button claim on macOS/iOS (home_button.rs) and full gamepad reading on iOS.
+objc2-game-controller = { version = "0.3.2", default-features = false, features = ["std", "GCController", "GCControllerAxisInput", "GCControllerButtonInput", "GCControllerDirectionPad", "GCControllerElement", "GCDevice", "GCExtendedGamepad", "GCPhysicalInputProfile"] }
 block2 = "0.6.2"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-quartz-core", "objc2-uniform-type-identifiers", "NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSView", "NSWindow"] }
-# The types of file that the window for picking a game shows (picker.rs).
+# File types for picking games and folders (picker.rs).
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "CALayer", "CAMetalLayer"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLLibrary", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture", "MTLTypes"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-quartz-core", "objc2-uniform-type-identifiers", "NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSView", "NSWindow"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-quartz-core", "objc2-uniform-type-identifiers", "UIApplication", "UIDocumentPickerViewController", "UIGeometry", "UIPasteboard", "UIResponder", "UIScene", "UISceneOptions", "UISceneSession", "UIScreen", "UIView", "UIViewController", "UIWindow", "UIWindowScene"] }
 
 # PipeWire and PulseAudio, without a system library. cpal's own feature for them stays off.
 [target.'cfg(target_os = "linux")'.dependencies]

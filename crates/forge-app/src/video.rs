@@ -458,6 +458,16 @@ impl Video {
         self.window.theme().map(|t| t == winit::window::Theme::Dark)
     }
 
+    /// Host display metrics (DPI scale, touch availability, safe-area insets, and dark mode).
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub fn display_metrics(&self) -> crate::shell::DisplayMetrics {
+        crate::shell::DisplayMetrics {
+            dark_mode: self.is_dark_mode(),
+            ..crate::shell::DisplayMetrics::default()
+        }
+    }
+
     /// The window's size in pixels, which a picture of its own size fills dot for dot.
     pub fn window_pixels(&self) -> (u32, u32) {
         let size = self.window_size();

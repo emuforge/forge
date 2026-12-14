@@ -13,14 +13,16 @@ pub mod awake;
 pub mod basics;
 pub mod clock;
 pub mod control;
-#[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+#[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
 pub(crate) mod dbus;
 pub mod desktop;
 pub mod files;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod home_button;
 #[cfg(not(target_family = "wasm"))]
 pub mod hotkeys;
+#[cfg(target_os = "ios")]
+pub(crate) mod ios_scene;
 pub mod library;
 #[cfg(not(target_family = "wasm"))]
 pub mod libretro;
@@ -41,8 +43,8 @@ pub mod standalone;
 pub use standalone::session;
 #[cfg(not(target_family = "wasm"))]
 pub mod touch_controls;
-#[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 pub mod video;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "video_metal.rs"]
 pub mod video;

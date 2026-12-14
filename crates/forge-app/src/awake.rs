@@ -23,10 +23,11 @@ pub fn allowed() -> bool {
 pub struct Awake {
     /// What it was told last.
     on: bool,
-    /// What it was told to say why, to the desktop. Android's flag and Windows' call say nothing.
-    #[cfg_attr(any(target_os = "android", windows), allow(dead_code))]
+    /// What it was told to say why, to the desktop. Android's flag, iOS's timer and Windows' call
+    /// say nothing.
+    #[cfg_attr(any(target_os = "android", target_os = "ios", windows), allow(dead_code))]
     reason: String,
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
     bus: Option<std::sync::mpsc::Sender<bool>>,
     #[cfg(target_os = "macos")]
     assertion: Option<u32>,
@@ -49,7 +50,10 @@ impl Awake {
         Self {
             on: false,
             reason: format!("{app}\n{reason}"),
-            #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+            #[cfg(all(
+                unix,
+                not(any(target_os = "android", target_os = "macos", target_os = "ios"))
+            ))]
             bus: None,
             #[cfg(target_os = "macos")]
             assertion: None,
@@ -80,7 +84,7 @@ impl Awake {
         self.tell(on);
     }
 
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
     fn tell(&mut self, on: bool) {
         if self.bus.is_none() {
             if !on {
@@ -100,6 +104,13 @@ impl Awake {
     fn tell(&mut self, on: bool) {
         if let Some(window) = &self.window {
             window(on);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn tell(&mut self, on: bool) {
+        if let Some(main) = objc2::MainThreadMarker::new() {
+            objc2_ui_kit::UIApplication::sharedApplication(main).setIdleTimerDisabled(on);
         }
     }
 
@@ -132,7 +143,7 @@ impl Drop for Awake {
 
 /// The desktop's screen saver on the session's D-Bus, from a thread of its own, as the bus can
 /// be slow to answer and a game's frames must not wait for it.
-#[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+#[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
 pub(crate) mod dbus {
     use std::io;
     use std::sync::mpsc::{Sender, channel};
@@ -288,7 +299,7 @@ mod tests {
         assert!(!awake.is_on());
         // No bus is asked while it is off.
         awake.set(false);
-        #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
         assert!(awake.bus.is_none());
     }
 }

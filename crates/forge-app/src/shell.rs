@@ -44,7 +44,7 @@ pub(crate) const PAD_TURN: Duration = Duration::from_millis(16);
 const SLOP: f64 = 24.0;
 
 /// Reads plain text from the OS clipboard, when available (Wayland, X11, macOS, Windows).
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn read_clipboard() -> Option<String> {
     let run = |cmd: &str, args: &[&str]| -> Option<String> {
         let out = std::process::Command::new(cmd).args(args).output().ok()?;
@@ -80,6 +80,16 @@ pub fn read_clipboard() -> Option<String> {
 #[cfg(target_os = "android")]
 pub fn read_clipboard() -> Option<String> {
     crate::standalone::documents::read_clipboard()
+}
+
+/// Reads plain text from iOS's `UIPasteboard.generalPasteboard`.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code, reason = "reading UIKit generalPasteboard string")]
+pub fn read_clipboard() -> Option<String> {
+    // SAFETY: `generalPasteboard().string()` is read on the main thread.
+    let text = unsafe { objc2_ui_kit::UIPasteboard::generalPasteboard().string() }?;
+    let clean: String = text.to_string().chars().filter(|c| !c.is_control() || *c == ' ').collect();
+    (!clean.is_empty()).then_some(clean)
 }
 
 /// A button of the standard pad, by position, or the key in its place.
@@ -774,7 +784,7 @@ pub(crate) fn trigger_pressure(
 }
 
 /// Which axis a touch drag locked onto once past slop.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
     Vertical,
@@ -782,7 +792,7 @@ enum DragAxis {
 }
 
 /// A touch that may become a vertical or horizontal drag.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct Touch {
     down: Option<(f64, f64)>,
@@ -792,7 +802,7 @@ pub(crate) struct Touch {
 }
 
 /// What a touch did.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 pub(crate) enum Touched {
     Nothing,
     Scroll(f64),
@@ -801,7 +811,7 @@ pub(crate) enum Touched {
     Tap((f64, f64)),
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 impl Touch {
     pub(crate) fn set_scale(&mut self, scale: f32) {
         self.slop = (f64::from(scale.max(1.0)) * 12.0).max(SLOP);
@@ -894,6 +904,8 @@ mod desktop {
     /// # Errors
     /// There is no display, or no window could be opened.
     pub fn run(title: &str, fullscreen: bool, view: &mut dyn View) -> Result<(), String> {
+        #[cfg(target_os = "ios")]
+        crate::ios_scene::register();
         let events = EventLoop::new().map_err(|e| format!("there is no display: {e}"))?;
         let game_proxy = events.create_proxy();
         let proxy = std::sync::Mutex::new(events.create_proxy());
@@ -902,7 +914,7 @@ mod desktop {
             let _ = proxy.send_event(());
         });
         view.shown(waker);
-        let gilrs = basics::gamepads_allowed()
+        let gilrs = (!cfg!(target_os = "ios") && basics::gamepads_allowed())
             .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
             .flatten();
         let mut shell = Shell {
@@ -919,6 +931,16 @@ mod desktop {
             clicks: Clicks::default(),
             pointer: None,
             dragging: false,
+            #[cfg(target_os = "ios")]
+            touch: super::Touch::default(),
+            #[cfg(target_os = "ios")]
+            touch_id: None,
+            #[cfg(target_os = "ios")]
+            menu_touch: super::Touch::default(),
+            #[cfg(target_os = "ios")]
+            menu_touch_id: None,
+            #[cfg(target_os = "ios")]
+            menu_dragging: false,
             modifiers: ModifiersState::empty(),
             pending,
             proxy: game_proxy,
@@ -948,6 +970,16 @@ mod desktop {
         clicks: Clicks,
         pointer: Option<(f64, f64)>,
         dragging: bool,
+        #[cfg(target_os = "ios")]
+        touch: super::Touch,
+        #[cfg(target_os = "ios")]
+        touch_id: Option<u64>,
+        #[cfg(target_os = "ios")]
+        menu_touch: super::Touch,
+        #[cfg(target_os = "ios")]
+        menu_touch_id: Option<u64>,
+        #[cfg(target_os = "ios")]
+        menu_dragging: bool,
         modifiers: ModifiersState,
         pending: Arc<AtomicBool>,
         /// What a game's console wakes the app with.
@@ -1142,8 +1174,19 @@ mod desktop {
                 self.fullscreen = on;
                 video.set_fullscreen(on);
             }
-            // There is no picker of the system's here.
+            // On iOS, present the system folder picker asynchronously and deliver via user_event.
             if self.view.pick_folder() {
+                #[cfg(target_os = "ios")]
+                {
+                    let proxy = std::sync::Mutex::new(self.proxy.clone());
+                    if !crate::picker::ios::start_pick_folder(move || {
+                        let proxy = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let _ = proxy.send_event(());
+                    }) {
+                        self.view.picked_folder(None);
+                    }
+                }
+                #[cfg(not(target_os = "ios"))]
                 self.view.picked_folder(None);
             }
             if let Some(game) = self.view.game() {
@@ -1209,24 +1252,23 @@ mod desktop {
             }
             if wants_pads {
                 let mut snaps = Vec::new();
-                if let Some(gilrs) = &self.pads.gilrs {
-                    for (_, pad) in gilrs.gamepads() {
-                        snaps.push(PadSnapshot {
-                            name: pad.name().to_owned(),
-                            buttons: super::pad_digital_buttons(&pad),
-                            sticks: [
-                                pad.value(Axis::LeftStickX),
-                                pad.value(Axis::LeftStickY),
-                                pad.value(Axis::RightStickX),
-                                pad.value(Axis::RightStickY),
-                            ],
-                            triggers: [
-                                super::trigger_pressure(&pad, PadButton::LeftTrigger2),
-                                super::trigger_pressure(&pad, PadButton::RightTrigger2),
-                            ],
-                        });
-                    }
-                }
+                self.pads.each(|id, pad| {
+                    let name = self.pads.name(id).unwrap_or_else(|| "Game Controller".to_owned());
+                    snaps.push(PadSnapshot {
+                        name,
+                        buttons: super::pad_digital_buttons(pad),
+                        sticks: [
+                            pad.value(Axis::LeftStickX),
+                            pad.value(Axis::LeftStickY),
+                            pad.value(Axis::RightStickX),
+                            pad.value(Axis::RightStickY),
+                        ],
+                        triggers: [
+                            super::trigger_pressure(pad, PadButton::LeftTrigger2),
+                            super::trigger_pressure(pad, PadButton::RightTrigger2),
+                        ],
+                    });
+                });
                 menu.pads(&snaps);
             }
             if was_open {
@@ -1347,6 +1389,62 @@ mod desktop {
                         MouseScrollDelta::PixelDelta(at) => -at.y,
                     };
                     menu.scroll(by, app)
+                }
+                #[cfg(target_os = "ios")]
+                WindowEvent::Touch(touch) => {
+                    use winit::event::TouchPhase;
+                    let at = (touch.location.x, touch.location.y);
+                    match touch.phase {
+                        TouchPhase::Started if self.menu_touch_id.is_none() => {
+                            self.menu_touch_id = Some(touch.id);
+                            menu.input_source(InputSource::MouseKeyboard);
+                            if menu.drag(super::DragPhase::Start, at, app) {
+                                self.menu_dragging = true;
+                            } else {
+                                self.menu_touch.down(at);
+                            }
+                            MenuFlow::Stay
+                        }
+                        TouchPhase::Moved if self.menu_touch_id == Some(touch.id) => {
+                            if self.menu_dragging {
+                                let _ = menu.drag(super::DragPhase::Move, at, app);
+                                MenuFlow::Stay
+                            } else {
+                                match self.menu_touch.moved(at) {
+                                    super::Touched::Scroll(by) => menu.scroll(by, app),
+                                    _ => MenuFlow::Stay,
+                                }
+                            }
+                        }
+                        TouchPhase::Ended if self.menu_touch_id == Some(touch.id) => {
+                            self.menu_touch_id = None;
+                            if self.menu_dragging {
+                                self.menu_dragging = false;
+                                let _ = menu.drag(super::DragPhase::End, at, app);
+                                MenuFlow::Stay
+                            } else {
+                                match self.menu_touch.up(at) {
+                                    super::Touched::Tap(pt) => menu.point(pt, Point::Touch, app),
+                                    super::Touched::ScrollEnd => {
+                                        menu.scroll_end();
+                                        MenuFlow::Stay
+                                    }
+                                    _ => MenuFlow::Stay,
+                                }
+                            }
+                        }
+                        TouchPhase::Cancelled if self.menu_touch_id == Some(touch.id) => {
+                            self.menu_touch_id = None;
+                            if self.menu_dragging {
+                                self.menu_dragging = false;
+                                let _ = menu.drag(super::DragPhase::End, at, app);
+                            } else if self.menu_touch.cancel() {
+                                menu.scroll_end();
+                            }
+                            MenuFlow::Stay
+                        }
+                        _ => MenuFlow::Stay,
+                    }
                 }
                 other => {
                     app.on_window(other);
@@ -1675,6 +1773,17 @@ mod desktop {
                 }
                 return;
             }
+            #[cfg(target_os = "ios")]
+            if let Some(picked) = crate::picker::ios::take_picked() {
+                let folder = picked.map(|p| {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                    super::PickedFolder { tree: p.to_string_lossy().into_owned(), name }
+                });
+                self.view.picked_folder(folder);
+            }
             self.pending.store(false, Ordering::Release);
             let flow = self.view.woken();
             self.flow(events, flow);
@@ -1689,10 +1798,13 @@ mod desktop {
                 Ok(video) => {
                     video.set_vsync(true);
                     self.view.maximized_changed(video.is_maximized());
-                    self.view.display_metrics(super::DisplayMetrics {
-                        dark_mode: video.is_dark_mode(),
-                        ..super::DisplayMetrics::default()
-                    });
+                    let metrics = video.display_metrics();
+                    #[cfg(target_os = "ios")]
+                    {
+                        self.touch.set_scale(metrics.scale);
+                        self.menu_touch.set_scale(metrics.scale);
+                    }
+                    self.view.display_metrics(metrics);
                     self.video = Some(video);
                     self.draw(true);
                 }
@@ -1862,13 +1974,22 @@ mod desktop {
                     if let Some(video) = &self.video {
                         video.resize(size.width, size.height);
                         self.view.maximized_changed(video.is_maximized());
+                        let metrics = video.display_metrics();
+                        #[cfg(target_os = "ios")]
+                        {
+                            self.touch.set_scale(metrics.scale);
+                            self.menu_touch.set_scale(metrics.scale);
+                        }
+                        self.view.display_metrics(metrics);
                     }
                 }
                 WindowEvent::ThemeChanged(theme) => {
-                    self.view.display_metrics(super::DisplayMetrics {
-                        dark_mode: Some(theme == winit::window::Theme::Dark),
-                        ..super::DisplayMetrics::default()
-                    });
+                    let mut metrics = self
+                        .video
+                        .as_ref()
+                        .map_or_else(super::DisplayMetrics::default, Video::display_metrics);
+                    metrics.dark_mode = Some(theme == winit::window::Theme::Dark);
+                    self.view.display_metrics(metrics);
                 }
                 WindowEvent::RedrawRequested => self.draw(true),
                 WindowEvent::ModifiersChanged(new) => self.modifiers = new.state(),
@@ -1954,6 +2075,67 @@ mod desktop {
                     };
                     let flow = self.view.scroll(by);
                     self.flow(events, flow);
+                }
+                #[cfg(target_os = "ios")]
+                WindowEvent::Touch(touch) => {
+                    use winit::event::TouchPhase;
+                    let at = (touch.location.x, touch.location.y);
+                    match touch.phase {
+                        TouchPhase::Started if self.touch_id.is_none() => {
+                            self.touch_id = Some(touch.id);
+                            self.view.input_source(InputSource::MouseKeyboard);
+                            if self.view.drag(super::DragPhase::Start, at) {
+                                self.dragging = true;
+                            } else {
+                                self.touch.down(at);
+                            }
+                        }
+                        TouchPhase::Moved if self.touch_id == Some(touch.id) => {
+                            if self.dragging {
+                                let _ = self.view.drag(super::DragPhase::Move, at);
+                            } else {
+                                match self.touch.moved(at) {
+                                    super::Touched::Scroll(by) => {
+                                        let flow = self.view.scroll(by);
+                                        self.flow(events, flow);
+                                    }
+                                    super::Touched::ScrollX(down, by) => {
+                                        let flow = self.view.scroll_x(down, by);
+                                        self.flow(events, flow);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        TouchPhase::Ended if self.touch_id == Some(touch.id) => {
+                            self.touch_id = None;
+                            if self.dragging {
+                                self.dragging = false;
+                                let _ = self.view.drag(super::DragPhase::End, at);
+                            } else {
+                                match self.touch.up(at) {
+                                    super::Touched::Tap(pt) => {
+                                        let flow = self.view.point(pt, Point::Touch);
+                                        self.flow(events, flow);
+                                    }
+                                    super::Touched::ScrollEnd => {
+                                        self.view.scroll_end();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        TouchPhase::Cancelled if self.touch_id == Some(touch.id) => {
+                            self.touch_id = None;
+                            if self.dragging {
+                                self.dragging = false;
+                                let _ = self.view.drag(super::DragPhase::End, at);
+                            } else if self.touch.cancel() {
+                                self.view.scroll_end();
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }

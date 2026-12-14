@@ -367,6 +367,15 @@ impl Found {
             if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
                 candidates.push(p);
             } else if p.is_dir()
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("framework"))
+            {
+                if let Some(stem) = p.file_stem() {
+                    let bin = p.join(stem);
+                    if bin.is_file() {
+                        candidates.push(bin);
+                    }
+                }
+            } else if p.is_dir()
                 && let Ok(sub) = std::fs::read_dir(&p)
             {
                 for sub_entry in sub.flatten() {

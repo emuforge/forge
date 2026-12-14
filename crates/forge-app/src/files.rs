@@ -273,6 +273,10 @@ pub fn default_data_dir(emulator: &str) -> Option<PathBuf> {
         var("APPDATA").map(|p| p.join(emulator))
     } else if cfg!(target_os = "macos") {
         var("HOME").map(|p| p.join("Library/Application Support").join(emulator))
+    } else if cfg!(target_os = "ios") {
+        // Each iOS app lives in its own sandbox; `Documents` is exposed directly in Files.app
+        // when `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace` are set.
+        var("HOME").map(|p| p.join("Documents"))
     } else {
         var("XDG_DATA_HOME")
             .or_else(|| var("HOME").map(|p| p.join(".local/share")))

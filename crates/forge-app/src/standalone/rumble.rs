@@ -95,7 +95,7 @@ impl Rumble {
                 }
                 return;
             }
-            (PadId::Gilrs(_), None) => return,
+            (PadId::Gilrs(_), None) | (PadId::Ios(_), _) => return,
         };
         if motor.effect.is_none() {
             match effects(gilrs, pad) {

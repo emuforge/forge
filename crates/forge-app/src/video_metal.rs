@@ -24,6 +24,7 @@ use forge_menu::canvas_size;
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
@@ -39,7 +40,11 @@ use objc2_metal::{
     MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
-use winit::dpi::{LogicalSize, PhysicalSize};
+#[cfg(target_os = "ios")]
+use objc2_ui_kit::UIView;
+#[cfg(target_os = "macos")]
+use winit::dpi::LogicalSize;
+use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window};
@@ -218,17 +223,25 @@ impl Video {
         fullscreen: bool,
         decorated: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        let mut attributes = Window::default_attributes()
-            .with_title(title)
-            .with_inner_size(LogicalSize::new(960, 720))
-            .with_decorations(decorated)
-            .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
-        // macOS shows the icon of the app's bundle, and winit's own does nothing here; it is
-        // given as everywhere else.
-        if crate::desktop::app().is_some() {
-            let icon = crate::desktop::icon_rgba()
-                .and_then(|(rgba, (w, h))| winit::window::Icon::from_rgba(rgba, w, h).ok());
-            attributes = attributes.with_window_icon(icon);
+        #[cfg_attr(target_os = "ios", allow(unused_mut))]
+        let mut attributes = Window::default_attributes().with_title(title);
+        #[cfg(target_os = "macos")]
+        {
+            attributes = attributes
+                .with_inner_size(LogicalSize::new(960, 720))
+                .with_decorations(decorated)
+                .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
+            // macOS shows the icon of the app's bundle, and winit's own does nothing here; it is
+            // given as everywhere else.
+            if crate::desktop::app().is_some() {
+                let icon = crate::desktop::icon_rgba()
+                    .and_then(|(rgba, (w, h))| winit::window::Icon::from_rgba(rgba, w, h).ok());
+                attributes = attributes.with_window_icon(icon);
+            }
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (fullscreen, decorated);
         }
         let window = events.create_window(attributes)?;
         let device = MTLCreateSystemDefaultDevice().ok_or("there is no GPU for Metal")?;
@@ -263,15 +276,30 @@ impl Video {
             unsafe { kCGColorSpaceSRGB },
         ));
         layer.setColorspace(srgb.as_deref());
-        let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
-            return Err("the window is not an AppKit window".into());
-        };
-        // SAFETY: it is the view of `window`, which outlives this call, and this runs on the
-        // main thread, as winit's event loop does.
-        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-        // The layer is given before the view wants one, so that it hosts it as it is.
-        view.setLayer(Some(&layer));
-        view.setWantsLayer(true);
+        #[cfg(target_os = "macos")]
+        {
+            let RawWindowHandle::AppKit(handle) = window.window_handle()?.as_raw() else {
+                return Err("the window is not an AppKit window".into());
+            };
+            // SAFETY: it is the view of `window`, which outlives this call, and this runs on the
+            // main thread, as winit's event loop does.
+            let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+            // The layer is given before the view wants one, so that it hosts it as it is.
+            view.setLayer(Some(&layer));
+            view.setWantsLayer(true);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let RawWindowHandle::UiKit(handle) = window.window_handle()?.as_raw() else {
+                return Err("the window is not a UIKit window".into());
+            };
+            // SAFETY: `ui_view` is the view of `window`, which outlives this call, and this runs
+            // on the main thread as winit's event loop does.
+            let view: &UIView = unsafe { handle.ui_view.cast().as_ref() };
+            crate::ios_scene::attach_window(view);
+            layer.setFrame(view.bounds());
+            view.layer().addSublayer(&layer);
+        }
 
         let video = Self {
             device,
@@ -304,11 +332,53 @@ impl Video {
 
     /// Follows the window's new size.
     pub fn resize(&self, width: u32, height: u32) {
-        self.layer.setContentsScale(self.window.scale_factor());
+        let scale = self.window.scale_factor();
+        self.layer.setContentsScale(scale);
+        #[cfg(target_os = "ios")]
+        if let Ok(handle) = self.window.window_handle()
+            && let RawWindowHandle::UiKit(uikit) = handle.as_raw()
+        {
+            // SAFETY: `ui_view` belongs to `self.window` and runs on the main thread.
+            let view: &UIView = unsafe { uikit.ui_view.cast().as_ref() };
+            self.layer.setFrame(view.bounds());
+        }
         let size = (width.max(1), height.max(1));
         if self.drawable.get() != size {
             self.layer.setDrawableSize(CGSize::new(f64::from(size.0), f64::from(size.1)));
             self.drawable.set(size);
+        }
+    }
+
+    /// Physical-pixel safe-area insets `[left, top, right, bottom]` (notch, Dynamic Island, home
+    /// indicator on iOS; zeros on macOS).
+    #[must_use]
+    pub fn safe_area_insets(&self) -> [f32; 4] {
+        #[cfg(target_os = "ios")]
+        if let Ok(handle) = self.window.window_handle()
+            && let RawWindowHandle::UiKit(uikit) = handle.as_raw()
+        {
+            // SAFETY: `ui_view` belongs to `self.window` and runs on the main thread.
+            let view: &UIView = unsafe { uikit.ui_view.cast().as_ref() };
+            let insets = view.safeAreaInsets();
+            let scale = self.window.scale_factor() as f32;
+            return [
+                (insets.left as f32 * scale).max(0.0),
+                (insets.top as f32 * scale).max(0.0),
+                (insets.right as f32 * scale).max(0.0),
+                (insets.bottom as f32 * scale).max(0.0),
+            ];
+        }
+        [0.0; 4]
+    }
+
+    /// Host display metrics (DPI scale, touch availability, safe-area insets, and dark mode).
+    #[must_use]
+    pub fn display_metrics(&self) -> crate::shell::DisplayMetrics {
+        crate::shell::DisplayMetrics {
+            scale: self.window.scale_factor() as f32,
+            touch: cfg!(target_os = "ios"),
+            insets: self.safe_area_insets(),
+            dark_mode: self.is_dark_mode(),
         }
     }
 
@@ -378,9 +448,12 @@ impl Video {
     }
 
     /// Sets whether showing a picture waits for the screen. Without it, the game alone keeps the
-    /// time.
+    /// time. On iOS, Core Animation always paces presentation.
     pub fn set_vsync(&self, on: bool) {
+        #[cfg(target_os = "macos")]
         self.layer.setDisplaySyncEnabled(on);
+        #[cfg(target_os = "ios")]
+        let _ = on;
     }
 
     /// Sets the picture's width for its height. `None` is the window's shape.
@@ -861,6 +934,8 @@ fn texture(
     descriptor.setUsage(usage);
     let storage = if usage.contains(MTLTextureUsage::RenderTarget) {
         MTLStorageMode::Private
+    } else if cfg!(target_os = "ios") {
+        MTLStorageMode::Shared
     } else {
         MTLStorageMode::Managed
     };

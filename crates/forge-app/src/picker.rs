@@ -55,10 +55,19 @@ pub(crate) fn pick_game(emulator: &str, kinds: &[String]) -> Result<Option<PathB
     Ok(Some(PathBuf::from(path.to_string())))
 }
 
+/// Picks a game on iOS through an asynchronous `UIDocumentPickerViewController` (`ios` module).
+/// Synchronous picking is not used on iOS because UIKit presents document pickers modally inside
+/// the running event loop.
+#[cfg(target_os = "ios")]
+#[allow(dead_code)]
+pub(crate) fn pick_game(_emulator: &str, _kinds: &[String]) -> Result<Option<PathBuf>, String> {
+    Err("iOS picks games asynchronously through UIDocumentPickerViewController".into())
+}
+
 /// Picks a game on Linux and other Unix desktops: first through the XDG Desktop Portal over the
 /// session D-Bus (zero C dependencies, works on Wayland, X11 and inside AppImages), falling back
 /// to `kdialog` or `zenity` when no portal is available.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 pub(crate) fn pick_game(emulator: &str, kinds: &[String]) -> Result<Option<PathBuf>, String> {
     match unix::pick_portal(emulator, kinds) {
         Ok(picked) => Ok(picked),
@@ -87,7 +96,181 @@ pub(crate) fn pick_game(_emulator: &str, _kinds: &[String]) -> Result<Option<Pat
     Err("which game?".into())
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code, reason = "UIKit UIDocumentPickerViewController and delegate bindings")]
+pub(crate) mod ios {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{NSObject, ProtocolObject};
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_foundation::{NSArray, NSObjectProtocol, NSString, NSURL};
+    use objc2_ui_kit::{
+        UIApplication, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIViewController,
+        UIWindowScene,
+    };
+    use objc2_uniform_type_identifiers::UTType;
+
+    type WakeFn = Box<dyn Fn() + Send + Sync>;
+
+    #[derive(Default)]
+    struct State {
+        pending: Option<Option<PathBuf>>,
+        wake: Option<WakeFn>,
+        /// Retained delegate so UIKit's weak delegate pointer stays alive until dismissal.
+        active_delegate: Option<usize>,
+        /// Security-scoped URLs kept open for the lifetime of the process so ROM folders and
+        /// picked files remain readable.
+        scoped_urls: Vec<usize>,
+    }
+
+    fn state() -> &'static Mutex<State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(State::default()))
+    }
+
+    fn deliver(picked: Option<PathBuf>, delegate_addr: usize) {
+        let wake = {
+            let mut st = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.pending = Some(picked);
+            if st.active_delegate == Some(delegate_addr) {
+                st.active_delegate = None;
+            }
+            st.wake.take()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    struct DelegateIvars;
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "ForgeDocumentPickerDelegate"]
+        #[ivars = DelegateIvars]
+        struct PickerDelegate;
+
+        unsafe impl NSObjectProtocol for PickerDelegate {}
+
+        unsafe impl UIDocumentPickerDelegate for PickerDelegate {
+            #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]
+            fn did_pick_urls(
+                &self,
+                _controller: &UIDocumentPickerViewController,
+                urls: &NSArray<NSURL>,
+            ) {
+                let mut picked = None;
+                if let Some(url) = urls.firstObject() {
+                    let accessed = unsafe { url.startAccessingSecurityScopedResource() };
+                    if accessed {
+                        let ptr = Retained::into_raw(url.clone()) as usize;
+                        let mut st =
+                            state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.scoped_urls.push(ptr);
+                    }
+                    if let Some(path) = url.path() {
+                        picked = Some(PathBuf::from(path.to_string()));
+                    }
+                }
+                deliver(picked, (self as *const Self) as usize);
+            }
+
+            #[unsafe(method(documentPickerWasCancelled:))]
+            fn was_cancelled(&self, _controller: &UIDocumentPickerViewController) {
+                deliver(None, (self as *const Self) as usize);
+            }
+        }
+    );
+
+    impl PickerDelegate {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(DelegateIvars);
+            // SAFETY: standard `-[NSObject init]` on freshly allocated subclass.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    /// Finds the frontmost `UIViewController` on the active iOS window scene.
+    fn top_view_controller(mtm: MainThreadMarker) -> Option<Retained<UIViewController>> {
+        let app = UIApplication::sharedApplication(mtm);
+        let scenes = app.connectedScenes();
+        for scene in scenes {
+            if let Ok(window_scene) = scene.downcast::<UIWindowScene>() {
+                let windows = window_scene.windows();
+                for window in windows {
+                    if let Some(mut vc) = window.rootViewController() {
+                        while let Some(presented) = vc.presentedViewController() {
+                            vc = presented;
+                        }
+                        return Some(vc);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn present(types: Vec<Retained<UTType>>, wake: impl Fn() + Send + Sync + 'static) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else { return false };
+        let Some(host) = top_view_controller(mtm) else { return false };
+        let content_types = NSArray::from_retained_slice(&types);
+        let picker = UIDocumentPickerViewController::initForOpeningContentTypes(
+            UIDocumentPickerViewController::alloc(mtm),
+            &content_types,
+        );
+        picker.setAllowsMultipleSelection(false);
+        let delegate = PickerDelegate::new(mtm);
+        picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        let delegate_addr = (&*delegate as *const PickerDelegate) as usize;
+        // Keep the delegate alive while UIKit holds a weak reference to it.
+        let leaked = Retained::into_raw(delegate) as usize;
+        {
+            let mut st = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.pending = None;
+            st.wake = Some(Box::new(wake));
+            st.active_delegate = Some(leaked);
+            let _ = delegate_addr;
+        }
+        host.presentViewController_animated_completion(&picker, true, None);
+        true
+    }
+
+    /// Presents iOS's document picker for choosing a game file.
+    pub(crate) fn start_pick_game(
+        kinds: &[String],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> bool {
+        let mut types: Vec<Retained<UTType>> = kinds
+            .iter()
+            .filter_map(|kind| UTType::typeWithFilenameExtension(&NSString::from_str(kind)))
+            .collect();
+        // Always include generic item so custom/unregistered ROM extensions (.nes, .sfc, .gba,
+        // .z64, .chd, etc.) remain selectable in Files.app!
+        if let Some(item) = UTType::typeWithIdentifier(&NSString::from_str("public.item")) {
+            types.push(item);
+        }
+        present(types, wake)
+    }
+
+    /// Presents iOS's document picker for choosing a folder of ROMs.
+    pub(crate) fn start_pick_folder(wake: impl Fn() + Send + Sync + 'static) -> bool {
+        let Some(folder) = UTType::typeWithIdentifier(&NSString::from_str("public.folder")) else {
+            return false;
+        };
+        present(vec![folder], wake)
+    }
+
+    /// Takes the completed picker result, if the user has chosen a file/folder or cancelled.
+    pub(crate) fn take_picked() -> Option<Option<PathBuf>> {
+        let mut st = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pending.take()
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 mod unix {
     use std::ffi::OsString;
     use std::io;
@@ -442,7 +625,7 @@ mod tests {
         assert_eq!(String::from_utf16(&empty).unwrap(), "All files\0*.*\0\0");
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
     mod unix_tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;

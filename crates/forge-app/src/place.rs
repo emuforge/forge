@@ -93,7 +93,7 @@ pub(crate) fn bytes((width, height): (u32, u32)) -> usize {
 
 /// The distance of a place from the top edge of a window this high, for what counts from the top
 /// (Metal). It is the same place: the same pixels are covered.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn top(place: Place, height: u32) -> i32 {
     let [_, bottom, _, h] = place;
     height as i32 - bottom - h

@@ -1207,7 +1207,7 @@ impl App {
     }
 
     /// Shows the last picture again, as the window has changed.
-    fn redraw(&mut self) {
+    pub(crate) fn redraw(&mut self) {
         self.update_overlay();
         if let Some(video) = &self.video {
             video.show();
@@ -1963,6 +1963,16 @@ impl App {
                 self.keys.clear();
                 self.mouse.let_go();
                 self.fast = false;
+                #[cfg(target_os = "ios")]
+                {
+                    self.touch_pad.clear();
+                    self.pause(true);
+                }
+            }
+            #[cfg(target_os = "ios")]
+            WindowEvent::Focused(true) => {
+                self.pause(false);
+                self.redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {

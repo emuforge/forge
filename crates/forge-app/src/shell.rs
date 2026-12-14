@@ -1793,6 +1793,16 @@ mod desktop {
         }
 
         fn resumed(&mut self, events: &ActiveEventLoop) {
+            if let Some(app) = &mut self.playing {
+                #[cfg(target_os = "ios")]
+                {
+                    crate::control::Control::pause(app, false);
+                    app.redraw();
+                }
+                #[cfg(not(target_os = "ios"))]
+                let _ = app;
+                return;
+            }
             if self.video.is_some() {
                 return;
             }
@@ -1815,6 +1825,13 @@ mod desktop {
                     self.failed = Some(format!("cannot open a window: {e}"));
                     events.exit();
                 }
+            }
+        }
+
+        fn suspended(&mut self, _: &ActiveEventLoop) {
+            #[cfg(target_os = "ios")]
+            if let Some(app) = &mut self.playing {
+                crate::control::Control::pause(app, true);
             }
         }
 

@@ -17,6 +17,7 @@
 #                            Payload/<id>.app/Frameworks/ (used by emuforge frontend)
 #   IOS_SIGN_IDENTITY        codesign identity (defaults to "-" for ad-hoc / unsigned IPA)
 #   IOS_PROVISIONING_PROFILE Optional .mobileprovision to embed as embedded.mobileprovision
+#   IOS_ENTITLEMENTS         Optional entitlements plist for signed device/TestFlight builds
 #   CARGO_OFFLINE            Set to 0 to allow Cargo network access (default 1: --offline after fetch)
 #
 # Outputs:
@@ -336,6 +337,10 @@ rmdir "$app/Frameworks" 2>/dev/null || true
 # Code-sign nested frameworks before the app bundle. Default "-" is ad-hoc / unsigned for
 # sideloading (AltStore, SideStore, Sideloadly, TrollStore, Feather re-sign automatically).
 sign_id=${IOS_SIGN_IDENTITY:--}
+entitlements_args=()
+if [[ -n ${IOS_ENTITLEMENTS:-} && -f $IOS_ENTITLEMENTS ]]; then
+  entitlements_args=(--entitlements "$IOS_ENTITLEMENTS" --generate-entitlement-der)
+fi
 if [[ -d $app/Frameworks ]]; then
   for fw in "$app/Frameworks/"*; do
     [[ -e $fw ]] || continue
@@ -343,7 +348,7 @@ if [[ -d $app/Frameworks ]]; then
   done
 fi
 codesign --force --sign "$sign_id" --timestamp=none "$app/$id"
-codesign --force --sign "$sign_id" --timestamp=none "$app"
+codesign --force --sign "$sign_id" --timestamp=none ${entitlements_args[@]+"${entitlements_args[@]}"} "$app"
 
 if [[ $is_sim == 1 ]]; then
   cp -R "$app" "$out/dist/$id.app"

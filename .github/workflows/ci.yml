@@ -23,6 +23,15 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Cross-check Apple (macOS/iOS Metal) code on Linux so Metal regressions cannot land untested.
+      - run: |
+          for attempt in 1 2 3; do
+            rustup target add aarch64-apple-darwin aarch64-apple-ios && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 5
+          done
+      - run: cargo clippy -p forge-app -p forge-jit-memory --lib --tests --target aarch64-apple-darwin --locked -- -D warnings
+      - run: cargo clippy -p forge-app --lib --tests --target aarch64-apple-ios --locked -- -D warnings
       # The API's OpenAPI document, which only the hub builds
       - run: cargo test -p forge-lab --features schema --locked api::tests
       # The core interface from a program, in Rust, in C and in WebAssembly, with the test core.

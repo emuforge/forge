@@ -875,8 +875,17 @@ impl Video {
                             depth: 1,
                         },
                     };
+                    let Some(expected) = (*width as usize)
+                        .checked_mul(*height as usize)
+                        .and_then(|n| n.checked_mul(bpp))
+                    else {
+                        continue;
+                    };
+                    if pixels.len() < expected {
+                        continue;
+                    }
                     if let Some(ptr) = NonNull::new(pixels.as_ptr().cast_mut().cast::<c_void>()) {
-                        // SAFETY: `pixels` holds `width * height * bpp` bytes for `region`.
+                        // SAFETY: `pixels` holds at least `width * height * bpp` bytes for `region`.
                         unsafe {
                             tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                                 region,
@@ -897,6 +906,20 @@ impl Video {
                         UiTextureFormat::Rgba8 => 4usize,
                         UiTextureFormat::Alpha8 => 1usize,
                     };
+                    if (*x as usize).saturating_add(*width as usize) > tex.width()
+                        || (*y as usize).saturating_add(*height as usize) > tex.height()
+                    {
+                        continue;
+                    }
+                    let Some(expected) = (*width as usize)
+                        .checked_mul(*height as usize)
+                        .and_then(|n| n.checked_mul(bpp))
+                    else {
+                        continue;
+                    };
+                    if pixels.len() < expected {
+                        continue;
+                    }
                     let region = MTLRegion {
                         origin: MTLOrigin { x: *x as usize, y: *y as usize, z: 0 },
                         size: MTLSize {
@@ -906,7 +929,8 @@ impl Video {
                         },
                     };
                     if let Some(ptr) = NonNull::new(pixels.as_ptr().cast_mut().cast::<c_void>()) {
-                        // SAFETY: `pixels` holds `width * height * bpp` bytes for `region`.
+                        // SAFETY: `region` fits inside `tex` and `pixels` holds at least
+                        // `width * height * bpp` bytes.
                         unsafe {
                             tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                                 region,
@@ -919,8 +943,14 @@ impl Video {
                 }
             }
         }
+        struct DrawBatch {
+            start: usize,
+            count: usize,
+            tex_id: Option<u64>,
+            clip: Option<[i32; 4]>,
+        }
         let mut instances: Vec<GpuInstance> = Vec::with_capacity(frame.commands.len());
-        let mut batches: Vec<(usize, usize, Option<u64>, Option<[i32; 4]>)> = Vec::new();
+        let mut batches: Vec<DrawBatch> = Vec::new();
         let mut cur_clip: Option<[i32; 4]> = None;
         for &cmd in &frame.commands {
             match cmd {
@@ -931,18 +961,23 @@ impl Video {
                     let idx = instances.len();
                     instances.push(inst);
                     if let Some(last) = batches.last_mut()
-                        && last.3 == cur_clip
-                        && last.2 == tex_id
+                        && last.clip == cur_clip
+                        && last.tex_id == tex_id
                     {
-                        last.1 += 1;
+                        last.count += 1;
                     } else {
-                        batches.push((idx, 1, tex_id, cur_clip));
+                        batches.push(DrawBatch { start: idx, count: 1, tex_id, clip: cur_clip });
                     }
                 }
             }
         }
+        let window = self.window_size();
+        if window.width == 0 || window.height == 0 {
+            return true;
+        }
+        self.resize(window.width, window.height);
         autoreleasepool(|_| {
-            let Some(drawable) = self.drawable() else { return };
+            let Some(drawable) = self.layer.nextDrawable() else { return };
             let Some(commands) = self.queue.commandBuffer() else { return };
             let target = drawable.texture();
             let (tw, th) = (target.width(), target.height());
@@ -997,16 +1032,21 @@ impl Video {
                         encoder.setFragmentTexture_atIndex(Some(&self.ui_dummy_tex), 0);
                     }
                     let full_scissor = MTLScissorRect { x: 0, y: 0, width: tw, height: th };
-                    for (start, count, tex_id, clip) in batches {
+                    for DrawBatch { start, count, tex_id, clip } in batches {
                         let sc = if let Some([cx, cy, cw, ch]) = clip {
-                            let sx = (cx.max(0) as usize).min(tw);
-                            let sy = (cy.max(0) as usize).min(th);
-                            let sw = (cw.max(0) as usize).min(tw.saturating_sub(sx));
-                            let sh = (ch.max(0) as usize).min(th.saturating_sub(sy));
-                            if sw == 0 || sh == 0 {
+                            let x0 = cx.max(0);
+                            let y0 = cy.max(0);
+                            let x1 = cx.saturating_add(cw).min(tw.min(i32::MAX as usize) as i32);
+                            let y1 = cy.saturating_add(ch).min(th.min(i32::MAX as usize) as i32);
+                            if x1 <= x0 || y1 <= y0 {
                                 continue;
                             }
-                            MTLScissorRect { x: sx, y: sy, width: sw, height: sh }
+                            MTLScissorRect {
+                                x: x0 as usize,
+                                y: y0 as usize,
+                                width: (x1 - x0) as usize,
+                                height: (y1 - y0) as usize,
+                            }
                         } else {
                             full_scissor
                         };
@@ -1347,7 +1387,7 @@ mod tests {
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&options()))
             .expect("the shaders compile");
-        for name in ["cover", "picture", "overlay"] {
+        for name in ["cover", "picture", "overlay", "ui_vert", "ui_frag"] {
             assert!(library.newFunctionWithName(&NSString::from_str(name)).is_some(), "{name}");
         }
     }

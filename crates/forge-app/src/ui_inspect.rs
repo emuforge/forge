@@ -701,8 +701,18 @@ impl UiSnapshot {
             }
         }
 
-        // Draw semantic region boxes in z-order.
-        for region in &self.regions {
+        // Draw semantic region boxes in layer order: chrome/content first, overlays (Modal/OSK) on top.
+        let mut sorted_regions: Vec<&UiRegion> = self.regions.iter().collect();
+        sorted_regions.sort_by_key(|r| {
+            let layer = match r.kind {
+                UiRegionKind::Osk => 3,
+                UiRegionKind::Modal | UiRegionKind::GameMenu => 2,
+                k if k.is_chrome() => 0,
+                _ => 1,
+            };
+            (layer, r.z)
+        });
+        for region in sorted_regions {
             if region.rect.area() <= 0.0 {
                 continue;
             }
@@ -1182,17 +1192,13 @@ fn compute_real_estate(
     };
 
     if !regions.is_empty() {
-        for r in regions {
-            let tag = if r.kind == UiRegionKind::Osk {
-                OSK
-            } else if r.kind == UiRegionKind::Modal || r.kind == UiRegionKind::GameMenu {
-                MODAL
-            } else if r.kind.is_chrome() {
-                CHROME
-            } else {
-                CONTENT
-            };
-            stamp(&mut cells, r.rect, tag);
+        // Stamp chrome & content first, then elements/text, then Modal & OSK on top so overlays
+        // are accurately accounted for in `modal_pct` and `osk_pct`.
+        for r in regions.iter().filter(|r| r.kind.is_chrome()) {
+            stamp(&mut cells, r.rect, CHROME);
+        }
+        for r in regions.iter().filter(|r| !r.kind.is_chrome() && !r.kind.is_overlay()) {
+            stamp(&mut cells, r.rect, CONTENT);
         }
     } else {
         // Fallback when a view hasn't emitted explicit regions: use elements, text, and non-full-screen panels.
@@ -1204,12 +1210,18 @@ fn compute_real_estate(
         }
     }
     for el in elements {
-        if el.meta.role.is_control() && !el.occluded {
+        if el.meta.role.is_control() && !el.occluded && el.meta.region.as_deref() != Some("osk") {
             stamp(&mut cells, el.visible_rect, CONTENT);
         }
     }
     for t in texts {
         stamp(&mut cells, t.rect.intersect(t.clip), CONTENT);
+    }
+    for r in regions.iter().filter(|r| matches!(r.kind, UiRegionKind::Modal | UiRegionKind::GameMenu)) {
+        stamp(&mut cells, r.rect, MODAL);
+    }
+    for r in regions.iter().filter(|r| r.kind == UiRegionKind::Osk) {
+        stamp(&mut cells, r.rect, OSK);
     }
 
     let total = (GW * GH) as f32;

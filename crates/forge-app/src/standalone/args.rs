@@ -128,6 +128,13 @@ pub struct Options {
     pub settings: Vec<(usize, i32)>,
     /// Where to write what a person's session did, when it ends (`--play-record FILE`).
     pub play_record: Option<PathBuf>,
+    /// When `true`, settings and controls are owned by a front end rather than persisted to
+    /// `settings.txt` / `controls.txt` inside the core's data directory.
+    pub managed_settings: bool,
+    /// Optional initial `controls.txt` text supplied by a front end for this run.
+    pub controls: Option<String>,
+    /// Optional initial mobile touch layout text supplied by a front end for this run.
+    pub touch_layout: Option<String>,
 }
 
 impl Options {
@@ -185,6 +192,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
         control: None,
         settings: Vec::new(),
         play_record: None,
+        managed_settings: false,
+        controls: None,
+        touch_layout: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {

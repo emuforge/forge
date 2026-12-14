@@ -247,19 +247,65 @@ pub struct Game {
     pub args: Vec<std::ffi::OsString>,
     /// Optional 4-port gamepad assignment, deadzone, and rumble configuration.
     pub ports: Option<[PortTuning; PLAYERS]>,
+    /// Optional initial setting values `(index, value)` applied before the console turns on.
+    pub settings: Vec<(usize, i32)>,
+    /// Optional initial `controls.txt`-formatted button mapping text for this run.
+    pub controls: Option<String>,
+    /// Optional initial mobile touch layout for this run.
+    pub touch_layout: Option<crate::touch_controls::TouchLayout>,
+    /// When `true`, settings and controls persistence is owned by the front end rather than
+    /// `settings.txt` / `controls.txt` inside the core's data folder.
+    pub managed_settings: bool,
 }
 
 impl Game {
     /// Creates a launch request with default gamepad port settings.
     #[must_use]
     pub fn new(core: Core, args: Vec<std::ffi::OsString>) -> Self {
-        Self { core, args, ports: None }
+        Self {
+            core,
+            args,
+            ports: None,
+            settings: Vec::new(),
+            controls: None,
+            touch_layout: None,
+            managed_settings: false,
+        }
     }
 
     /// Attaches per-port controller configuration to this launch request.
     #[must_use]
     pub fn with_ports(mut self, ports: [PortTuning; PLAYERS]) -> Self {
         self.ports = Some(ports);
+        self
+    }
+
+    /// Attaches initial setting values `(index, value)` applied before the console turns on.
+    #[must_use]
+    pub fn with_settings(mut self, settings: Vec<(usize, i32)>) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Attaches `controls.txt`-formatted button mappings for this session.
+    #[must_use]
+    pub fn with_controls_text(mut self, controls: Option<String>) -> Self {
+        self.controls = controls;
+        self
+    }
+
+    /// Attaches a mobile touch controller layout for this session.
+    #[must_use]
+    pub fn with_touch_layout(mut self, layout: Option<crate::touch_controls::TouchLayout>) -> Self {
+        self.touch_layout = layout;
+        self
+    }
+
+    /// Tells the core session whether settings and controls persistence is managed by the front
+    /// end (`true` prevents `Session::set` from overwriting `settings.txt` or `controls.txt`).
+    #[must_use]
+    pub fn with_managed_settings(mut self, managed: bool) -> Self {
+        self.managed_settings = managed;
         self
     }
 }
@@ -894,7 +940,7 @@ mod desktop {
     };
     use crate::basics::{self, Action, Clicks};
     use crate::standalone::pads::{Gamepads, PadEvent};
-    use crate::standalone::{App, Controls, MenuBy, Source, Turn, Waker, open_for};
+    use crate::standalone::{App, Controls, MenuBy, Source, Turn, Waker, open_game};
     use crate::video::Video;
 
     /// **Shows a view in a window of its own** until it leaves or the window is closed. It opens
@@ -1195,7 +1241,7 @@ mod desktop {
         }
 
         /// Plays a game that the view chose, in its window.
-        fn play(&mut self, game: super::Game) {
+        fn play(&mut self, mut game: super::Game) {
             let proxy = std::sync::Mutex::new(self.proxy.clone());
             let waker = Waker::once(move || {
                 let proxy = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1203,9 +1249,10 @@ mod desktop {
             });
             let Some(video) = self.video.take() else { return };
             let menu_by = if self.view.game_menu().is_some() { MenuBy::Host } else { MenuBy::Core };
-            match open_for(game.core, game.args, waker, menu_by) {
+            let ports = game.ports.take();
+            match open_game(game, waker, menu_by) {
                 Ok(mut app) => {
-                    if let Some(ports) = game.ports {
+                    if let Some(ports) = ports {
                         app.set_ports(ports);
                     }
                     app.take_window(video);

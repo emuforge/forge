@@ -1222,10 +1222,16 @@ impl TouchLayout {
     /// Reads `<data_dir>/touch/<system>.txt` overlaid onto the system default.
     #[must_use]
     pub fn read(data_dir: &Path, system: &str) -> Self {
+        match std::fs::read_to_string(Self::path(data_dir, system)) {
+            Ok(raw) => Self::parse(system, &raw),
+            Err(_) => Self::default_for(system),
+        }
+    }
+
+    /// Parses a touch coordinate map string overlaid onto the system default.
+    #[must_use]
+    pub fn parse(system: &str, raw: &str) -> Self {
         let mut layout = Self::default_for(system);
-        let Ok(raw) = std::fs::read_to_string(Self::path(data_dir, system)) else {
-            return layout;
-        };
         for line in raw.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1292,15 +1298,9 @@ impl TouchLayout {
         layout
     }
 
-    /// Saves the coordinate map cleanly to `<data_dir>/touch/<system>.txt`.
-    ///
-    /// # Errors
-    /// Returns an I/O error if the directory or file cannot be written.
-    pub fn write(&self, data_dir: &Path) -> std::io::Result<()> {
-        let path = Self::path(data_dir, &self.system);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    /// Formats the coordinate map into its portable text representation.
+    #[must_use]
+    pub fn to_text(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "# emuforge touch controller coordinate map ({})", self.system);
         let _ = writeln!(out, "enabled = {}", if self.enabled { "true" } else { "false" });
@@ -1332,7 +1332,19 @@ impl TouchLayout {
                 );
             }
         }
-        std::fs::write(path, out)
+        out
+    }
+
+    /// Saves the coordinate map cleanly to `<data_dir>/touch/<system>.txt`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the directory or file cannot be written.
+    pub fn write(&self, data_dir: &Path) -> std::io::Result<()> {
+        let path = Self::path(data_dir, &self.system);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_text())
     }
 
     /// Pixel center `(cx, cy)` and half-extents `(rx, ry)` of `ctrl` inside `vp`.
@@ -2484,6 +2496,10 @@ mod tests {
         layout.write(&dir).expect("write coordinate map");
 
         let read = TouchLayout::read(&dir, "snes");
+        let parsed = TouchLayout::parse("snes", &layout.to_text());
+        assert_eq!(parsed.mode, read.mode);
+        assert!((parsed.opacity - read.opacity).abs() < 0.01);
+        assert!((parsed.portrait[0].x - read.portrait[0].x).abs() < 0.001);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read.mode, TouchMode::Bezel);
         assert!((read.opacity - 0.48).abs() < 0.02);

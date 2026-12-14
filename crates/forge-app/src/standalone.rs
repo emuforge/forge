@@ -2055,9 +2055,15 @@ fn ios_touch_home(session_data_dir: &Path, emulator: &str) -> PathBuf {
 
 #[cfg(target_os = "ios")]
 impl IosTouch {
-    fn new(session_data_dir: &Path, emulator: &str) -> Self {
+    fn new(
+        session_data_dir: &Path,
+        emulator: &str,
+        override_layout: Option<&crate::touch_controls::TouchLayout>,
+    ) -> Self {
         let home = ios_touch_home(session_data_dir, emulator);
-        let layout = crate::touch_controls::TouchLayout::read(&home, emulator);
+        let layout = override_layout
+            .cloned()
+            .unwrap_or_else(|| crate::touch_controls::TouchLayout::read(&home, emulator));
         Self {
             home,
             layout,
@@ -2116,10 +2122,12 @@ impl App {
         if self.ios_touch.was_host_menu && !self.host_menu {
             self.ios_touch.home =
                 ios_touch_home(&self.session.data_dir, self.session.emulator.name);
-            self.ios_touch.layout = crate::touch_controls::TouchLayout::read(
-                &self.ios_touch.home,
-                self.session.emulator.name,
-            );
+            self.ios_touch.layout = self.session.touch_override.clone().unwrap_or_else(|| {
+                crate::touch_controls::TouchLayout::read(
+                    &self.ios_touch.home,
+                    self.session.emulator.name,
+                )
+            });
             self.ios_touch.vp = None;
             self.ios_touch.overlay_on = false;
             self.touch_pad.mark_dirty();
@@ -2211,21 +2219,24 @@ impl App {
     }
 }
 
-/// **Opens a game in a core** with the command line's arguments (the game first), for a front
-/// end's window ([`App::take_window`]).
+/// **Opens a game in a core** from a [`crate::shell::Game`] request for a front end's window
+/// ([`App::take_window`]), forwarding front-end-managed settings, controls, and touch layouts.
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
-pub(crate) fn open_for(
-    core: Core,
-    args: impl IntoIterator<Item = std::ffi::OsString>,
+pub(crate) fn open_game(
+    game: crate::shell::Game,
     waker: (Waker, Arc<AtomicBool>),
     menu_by: MenuBy,
 ) -> Result<App, String> {
-    let options = match args::parse(args)? {
+    let mut options = match args::parse(game.args)? {
         Command::Run(options) => options,
         _ => return Err("no game was given".into()),
     };
+    options.settings.extend(game.settings);
+    options.managed_settings = game.managed_settings;
+    options.controls = game.controls;
+    options.touch_layout = game.touch_layout.map(|l| l.to_text());
     log::set_max_level(options.log.max(log::max_level()));
-    open(core, options, Devices::All, menu_by, Some(waker))
+    open(game.core, options, Devices::All, menu_by, Some(waker))
 }
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
@@ -2373,9 +2384,19 @@ pub(crate) fn open(
         given.push(settings::cpu(emulator.settings, cpu)?);
     }
     let (waker, pending) = waker.unwrap_or_else(|| (Waker::none(), Arc::default()));
-    // `--core` keeps no file of settings or controls: the front end has them.
-    let files = menu_by != MenuBy::None;
+    // `--core` and front-end-managed sessions keep no file of settings or controls: the front end
+    // owns them.
+    let files = menu_by != MenuBy::None && !options.managed_settings;
     let mut session = Session::open(core, &options.game, &data_dir, files, &given, waker.clone())?;
+    if let Some(ref controls_text) = options.controls {
+        session.set_controls_text(controls_text);
+    }
+    if let Some(ref touch_text) = options.touch_layout {
+        session.set_touch_layout(Some(crate::touch_controls::TouchLayout::parse(
+            emulator.name,
+            touch_text,
+        )));
+    }
     if options.fullscreen && !session.saved.is_on(FULLSCREEN) {
         session.set(FULLSCREEN, 1);
     }
@@ -2414,7 +2435,8 @@ pub(crate) fn open(
     let now = Instant::now();
     let hotkeys = Hotkeys::load(&session.data_dir);
     #[cfg(target_os = "ios")]
-    let ios_touch = IosTouch::new(&session.data_dir, emulator.name);
+    let ios_touch =
+        IosTouch::new(&session.data_dir, emulator.name, session.touch_override.as_ref());
     let mut app = App {
         session,
         slot: 0,

@@ -278,6 +278,18 @@ pub trait Control {
         self.session_mut().reload_controls();
     }
 
+    /// Applies `controls.txt`-formatted button mappings live without writing `controls.txt`.
+    fn set_controls_text(&mut self, text: &str) {
+        self.session_mut().set_controls_text(text);
+    }
+
+    /// Updates the live mobile touch controller layout for this session without touching
+    /// global per-system touch files.
+    #[cfg(not(target_family = "wasm"))]
+    fn set_touch_layout(&mut self, layout: Option<crate::touch_controls::TouchLayout>) {
+        self.session_mut().set_touch_layout(layout);
+    }
+
     /// Deletes a savestate slot and its thumbnail.
     ///
     /// # Errors

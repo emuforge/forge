@@ -336,6 +336,9 @@ pub struct Session {
     pub(crate) plugged: [bool; PLAYERS],
     /// Why the game stopped, if it did. No frames are run then.
     pub(crate) stopped: Option<String>,
+    /// Optional mobile touch controller layout supplied or updated by a front end.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) touch_override: Option<crate::touch_controls::TouchLayout>,
 }
 
 impl Session {
@@ -486,6 +489,8 @@ impl Session {
             waker,
             plugged: [false; PLAYERS],
             stopped: None,
+            #[cfg(not(target_family = "wasm"))]
+            touch_override: None,
         };
         session.plug([true, false, false, false], true);
         log::info!(target: "core", "running '{}' ({})", session.name, &session.id[..8]);
@@ -599,6 +604,8 @@ impl Session {
             waker: Waker::none(),
             plugged: [false; PLAYERS],
             stopped: None,
+            #[cfg(not(target_family = "wasm"))]
+            touch_override: None,
         };
         session.plug([true, false, false, false], true);
         log::info!(target: "core", "running '{}' ({})", session.name, &session.id[..8]);
@@ -891,6 +898,31 @@ impl Session {
                 Err(_) => defaults,
             };
         }
+    }
+
+    /// Parses `controls.txt`-formatted `text` onto the console's defaults and applies it live
+    /// without touching `controls.txt` on disk. Passing an empty string restores defaults.
+    pub fn set_controls_text(&mut self, text: &str) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let emulator = self.emulator;
+            let defaults = Controls::new(emulator.name, emulator.buttons, self.console.axes())
+                .with_analog(self.analog);
+            self.controls = if text.trim().is_empty() {
+                defaults
+            } else {
+                defaults.clone().read(text).unwrap_or(defaults)
+            };
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = text;
+    }
+
+    /// Replaces the active mobile touch controller layout for this session (or clears the
+    /// override to fall back to `<data_dir>/touch/<system>.txt`).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_touch_layout(&mut self, layout: Option<crate::touch_controls::TouchLayout>) {
+        self.touch_override = layout;
     }
 
     /// Deletes a savestate slot (state, picture, and orphaned sidecar files).

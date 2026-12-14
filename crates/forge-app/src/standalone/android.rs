@@ -216,16 +216,32 @@ impl Activity {
         &mut self,
         core: Core,
         args: impl IntoIterator<Item = OsString>,
+        menu: Option<&mut dyn GameMenu>,
+    ) -> Ended {
+        self.play_game(crate::shell::Game::new(core, args.into_iter().collect()), menu)
+    }
+
+    /// Runs a [`crate::shell::Game`] request (forwarding front-end-managed settings, controls,
+    /// port tunings, and touch layout) with an optional [`GameMenu`].
+    pub fn play_game(
+        &mut self,
+        mut game: crate::shell::Game,
         mut menu: Option<&mut dyn GameMenu>,
     ) -> Ended {
         if self.destroyed {
             return Ended::Destroyed;
         }
-        let mut options = match args::parse(args) {
+        let ports = game.ports.take();
+        let core = game.core;
+        let mut options = match args::parse(game.args) {
             Ok(Command::Run(options)) => options,
             Ok(_) => return Ended::Failed("no game was given".into()),
             Err(e) => return Ended::Failed(e),
         };
+        options.settings.extend(game.settings);
+        options.managed_settings = game.managed_settings;
+        options.controls = game.controls;
+        options.touch_layout = game.touch_layout.map(|l| l.to_text());
         log::set_max_level(options.log.max(log::max_level()));
         options.data_dir.get_or_insert_with(|| self.home.clone());
         let app = self.app.clone();
@@ -236,6 +252,9 @@ impl Activity {
             Ok(state) => state,
             Err(e) => return Ended::Failed(e),
         };
+        if let Some(ports) = ports {
+            state.set_ports(ports);
+        }
         // The screen stays on while the game runs: a game played with a gamepad's sticks is not
         // always counted as using the phone.
         let flags = app.clone();
@@ -257,7 +276,11 @@ impl Activity {
         if let Some(menu) = menu.as_deref_mut() {
             menu.display_metrics(metrics);
         }
-        let mut touch_layout = TouchLayout::read(&self.home, core.emulator.name);
+        let mut touch_layout = state
+            .session
+            .touch_override
+            .clone()
+            .unwrap_or_else(|| TouchLayout::read(&self.home, core.emulator.name));
         let mut touch_vp: Option<ViewportLayout> = None;
         let mut touch_renderer = TouchOverlayRenderer::default();
         let mut touch_overlay_on = false;
@@ -360,9 +383,14 @@ impl Activity {
                 );
             }
             if was_open && !host.open {
-                // Reload per-system touch layout in case the player edited Overlay/Bezel,
-                // button positions, opacity, or size inside the in-game Controls page.
-                touch_layout = TouchLayout::read(&self.home, core.emulator.name);
+                // Reload per-system (or front-end profile) touch layout in case the player edited
+                // Overlay/Bezel, button positions, opacity, or size inside the in-game Controls
+                // page.
+                touch_layout = state
+                    .session
+                    .touch_override
+                    .clone()
+                    .unwrap_or_else(|| TouchLayout::read(&self.home, core.emulator.name));
                 touch_vp = None;
                 touch_renderer.invalidate();
                 touch_overlay_on = false;
@@ -971,7 +999,7 @@ impl Activity {
             if let Some(game) = view.game() {
                 // The window has one drawer at a time: the game's, and then the view's again.
                 video = None;
-                let ended = match self.play_with(game.core, game.args, view.game_menu()) {
+                let ended = match self.play_game(game, view.game_menu()) {
                     Ended::Quit => ShellEnded::Quit,
                     Ended::Failed(why) => ShellEnded::Failed(why),
                     Ended::Destroyed => return false,

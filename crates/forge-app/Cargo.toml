@@ -50,7 +50,7 @@ glutin-winit = "0.5.0"
 objc2 = "0.6.3"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSBundle", "NSString", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSURL"] }
 # GameController: home button claim on macOS/iOS (home_button.rs) and full gamepad reading on iOS.
-objc2-game-controller = { version = "0.3.2", default-features = false, features = ["std", "GCController", "GCControllerAxisInput", "GCControllerButtonInput", "GCControllerDirectionPad", "GCControllerElement", "GCDevice", "GCExtendedGamepad", "GCPhysicalInputProfile"] }
+objc2-game-controller = { version = "0.3.2", default-features = false, features = ["std", "block2", "GCController", "GCControllerAxisInput", "GCControllerButtonInput", "GCControllerDirectionPad", "GCControllerElement", "GCDevice", "GCExtendedGamepad", "GCPhysicalInputProfile"] }
 block2 = "0.6.2"
 # File types for picking games and folders (picker.rs).
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType"] }

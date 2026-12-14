@@ -151,9 +151,10 @@ impl Gamepads {
             return true;
         }
         #[cfg(target_os = "ios")]
-        if !self.ios.pads.is_empty() {
-            return true;
+        {
+            true
         }
+        #[cfg(not(target_os = "ios"))]
         self.gilrs.is_some()
     }
 
@@ -246,6 +247,7 @@ impl Ios {
         // SAFETY: `GCController::controllers()` is read on the main thread.
         let controllers = unsafe { GCController::controllers() };
         let mut live_ids = Vec::with_capacity(controllers.len());
+        let mut latched_home = crate::home_button::take_latched();
         for controller in controllers {
             let id = (&*controller as *const GCController) as usize;
             live_ids.push(id);
@@ -257,6 +259,7 @@ impl Ios {
             let at = match self.pads.iter().position(|(known, _, _)| *known == id) {
                 Some(at) => at,
                 None => {
+                    crate::home_button::claim();
                     self.pads.push((id, name, Pad::default()));
                     self.pads.len() - 1
                 }
@@ -306,8 +309,11 @@ impl Ios {
                     if let Some(opts) = ext.buttonOptions() {
                         update_button(Button::Select, opts.isPressed(), opts.value());
                     }
+                    let take_home = std::mem::take(&mut latched_home);
                     if let Some(home) = ext.buttonHome() {
-                        update_button(Button::Mode, home.isPressed(), home.value());
+                        update_button(Button::Mode, home.isPressed() || take_home, home.value());
+                    } else if take_home {
+                        update_button(Button::Mode, true, 1.0);
                     }
                     if let Some(l3) = ext.leftThumbstickButton() {
                         update_button(Button::LeftThumb, l3.isPressed(), l3.value());

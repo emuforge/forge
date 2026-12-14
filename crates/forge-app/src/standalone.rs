@@ -1276,12 +1276,25 @@ impl App {
             }
         }
         if listens.is_none() && self.menu_by != MenuBy::None {
+            let gilrs_owned: Vec<_> = self
+                .gamepads
+                .gilrs
+                .as_ref()
+                .map(|g| g.gamepads().map(|(_, p)| p).collect())
+                .unwrap_or_default();
             let mut pad_refs: Vec<&dyn PadRead> = Vec::new();
-            if let Some(gilrs) = &self.gamepads.gilrs {
-                let pads_owned: Vec<_> = gilrs.gamepads().map(|(_, p)| p).collect();
-                for p in &pads_owned {
-                    pad_refs.push(p);
-                }
+            for p in &gilrs_owned {
+                pad_refs.push(p);
+            }
+            #[cfg(target_os = "android")]
+            for (_, p) in &self.gamepads.android.pads {
+                pad_refs.push(p);
+            }
+            #[cfg(target_os = "ios")]
+            for (_, _, p) in &self.gamepads.ios.pads {
+                pad_refs.push(p);
+            }
+            if !pad_refs.is_empty() {
                 let poll = self.hotkey_tracker.poll(&self.hotkeys, &pad_refs, Instant::now());
                 hotkey_actions = poll.triggered;
                 hotkey_ff = poll.fast_forward_held;
@@ -2022,8 +2035,17 @@ struct IosTouch {
 }
 
 #[cfg(target_os = "ios")]
+fn ios_touch_home(session_data_dir: &Path, emulator: &str) -> PathBuf {
+    if crate::touch_controls::TouchLayout::path(session_data_dir, emulator).exists() {
+        return session_data_dir.to_path_buf();
+    }
+    files::default_data_dir(emulator).unwrap_or_else(|| session_data_dir.to_path_buf())
+}
+
+#[cfg(target_os = "ios")]
 impl IosTouch {
-    fn new(home: PathBuf, emulator: &str) -> Self {
+    fn new(session_data_dir: &Path, emulator: &str) -> Self {
+        let home = ios_touch_home(session_data_dir, emulator);
         let layout = crate::touch_controls::TouchLayout::read(&home, emulator);
         Self {
             home,
@@ -2081,6 +2103,8 @@ impl App {
         use crate::touch_controls::{OverlayUpdate, compute_viewport_for, console_theme};
 
         if self.ios_touch.was_host_menu && !self.host_menu {
+            self.ios_touch.home =
+                ios_touch_home(&self.session.data_dir, self.session.emulator.name);
             self.ios_touch.layout = crate::touch_controls::TouchLayout::read(
                 &self.ios_touch.home,
                 self.session.emulator.name,
@@ -2379,7 +2403,7 @@ pub(crate) fn open(
     let now = Instant::now();
     let hotkeys = Hotkeys::load(&session.data_dir);
     #[cfg(target_os = "ios")]
-    let ios_touch = IosTouch::new(session.data_dir.clone(), emulator.name);
+    let ios_touch = IosTouch::new(&session.data_dir, emulator.name);
     let mut app = App {
         session,
         slot: 0,

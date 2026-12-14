@@ -15,6 +15,8 @@
 #   IOS_TARGET               Rust target: aarch64-apple-ios (default) or aarch64-apple-ios-sim
 #   IOS_EXTRA_FRAMEWORKS_DIR Optional dir of pre-built *.framework or *.dylib cores to embed in
 #                            Payload/<id>.app/Frameworks/ (used by emuforge frontend)
+#   IOS_MOLTENVK             Optional path to iOS MoltenVK.framework to embed (for Vulkan cores)
+#   IOS_MOLTENVK_LICENSE     Optional path to MoltenVK LICENSE file (defaults beside IOS_MOLTENVK)
 #   IOS_SIGN_IDENTITY        codesign identity (defaults to "-" for ad-hoc / unsigned IPA)
 #   IOS_PROVISIONING_PROFILE Optional .mobileprovision to embed as embedded.mobileprovision
 #   IOS_ENTITLEMENTS         Optional entitlements plist for signed device/TestFlight builds
@@ -202,6 +204,31 @@ if [[ -n ${IOS_EXTRA_FRAMEWORKS_DIR:-} && -d $IOS_EXTRA_FRAMEWORKS_DIR ]]; then
   done
 fi
 
+# Embed optional iOS MoltenVK.framework (for Vulkan cores such as n64emu).
+if [[ -n ${IOS_MOLTENVK:-} ]]; then
+  [[ -d $IOS_MOLTENVK && -f $IOS_MOLTENVK/MoltenVK ]] || {
+    echo "build-ios: no MoltenVK.framework at $IOS_MOLTENVK" >&2
+    exit 1
+  }
+  rm -rf "$app/Frameworks/MoltenVK.framework"
+  cp -R "$IOS_MOLTENVK" "$app/Frameworks/MoltenVK.framework"
+  mvk_lic=${IOS_MOLTENVK_LICENSE:-}
+  if [[ -z $mvk_lic ]]; then
+    for cand in \
+      "$(dirname "$IOS_MOLTENVK")/LICENSE" \
+      "$(dirname "$(dirname "$(dirname "$(dirname "$IOS_MOLTENVK")")")")/LICENSE"; do
+      if [[ -f $cand ]]; then
+        mvk_lic=$cand
+        break
+      fi
+    done
+  fi
+  if [[ -n $mvk_lic && -f $mvk_lic ]]; then
+    mkdir -p "$app/licenses"
+    cp "$mvk_lic" "$app/licenses/MoltenVK-LICENSE"
+  fi
+fi
+
 # Generate iOS app icons from packaging/linux/<id>.png (standard icon set).
 icon_plist=""
 icon_src=""
@@ -295,6 +322,7 @@ cat >"$app/Info.plist" <<EOF
   <key>UIViewControllerBasedStatusBarAppearance</key><false/>
   <key>UIFileSharingEnabled</key><true/>
   <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+  <key>LSSupportsGameMode</key><true/>
   <key>GCSupportsControllerUserInteraction</key><true/>
   <key>GCSupportedGameControllers</key>
   <array>

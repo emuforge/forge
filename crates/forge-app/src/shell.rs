@@ -1663,24 +1663,23 @@ mod desktop {
             self.pad_held = held;
             if wants_pads {
                 let mut snaps = Vec::new();
-                if let Some(gilrs) = &self.pads.gilrs {
-                    for (_, pad) in gilrs.gamepads() {
-                        snaps.push(PadSnapshot {
-                            name: pad.name().to_owned(),
-                            buttons: super::pad_digital_buttons(&pad),
-                            sticks: [
-                                pad.value(Axis::LeftStickX),
-                                pad.value(Axis::LeftStickY),
-                                pad.value(Axis::RightStickX),
-                                pad.value(Axis::RightStickY),
-                            ],
-                            triggers: [
-                                super::trigger_pressure(&pad, PadButton::LeftTrigger2),
-                                super::trigger_pressure(&pad, PadButton::RightTrigger2),
-                            ],
-                        });
-                    }
-                }
+                self.pads.each(|id, pad| {
+                    let name = self.pads.name(id).unwrap_or_else(|| "Game Controller".to_owned());
+                    snaps.push(PadSnapshot {
+                        name,
+                        buttons: super::pad_digital_buttons(pad),
+                        sticks: [
+                            pad.value(Axis::LeftStickX),
+                            pad.value(Axis::LeftStickY),
+                            pad.value(Axis::RightStickX),
+                            pad.value(Axis::RightStickY),
+                        ],
+                        triggers: [
+                            super::trigger_pressure(pad, PadButton::LeftTrigger2),
+                            super::trigger_pressure(pad, PadButton::RightTrigger2),
+                        ],
+                    });
+                });
                 self.view.pads(&snaps);
             }
             if capturing {

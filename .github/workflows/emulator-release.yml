@@ -46,6 +46,10 @@ on:
         description: Build and publish the unsigned/ad-hoc iOS ARM64 IPA and forge-c core framework
         type: boolean
         default: false
+      ios_moltenvk:
+        description: Bundle Khronos MoltenVK.framework in the iOS app (for emulators using Vulkan)
+        type: boolean
+        default: false
       windows:
         description: Build and publish the Windows app and libretro core
         type: boolean
@@ -426,11 +430,16 @@ jobs:
           # shellcheck source=release/retry.sh
           . forge/release/retry.sh
           (cd emulator && retry rustup target add aarch64-apple-ios)
+      - name: Fetch MoltenVK for iOS
+        if: ${{ inputs.ios_moltenvk }}
+        run: forge/release/fetch-ios-moltenvk.sh moltenvk-ios
       - name: Build and package IPA
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
           FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          IOS_MOLTENVK: ${{ inputs.ios_moltenvk && format('{0}/moltenvk-ios/MoltenVK.framework', github.workspace) || '' }}
+          IOS_MOLTENVK_LICENSE: ${{ inputs.ios_moltenvk && format('{0}/moltenvk-ios/LICENSE', github.workspace) || '' }}
         run: forge/release/build-ios.sh emulator "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

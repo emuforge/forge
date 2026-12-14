@@ -1340,6 +1340,37 @@ impl App {
         }
     }
 
+    /// Whether the app has been asked to quit.
+    pub(crate) fn is_quit(&self) -> bool {
+        self.quit
+    }
+
+    /// Why the game stopped, if it stopped with an error.
+    pub(crate) fn stopped_reason(&self) -> Option<&str> {
+        self.session.stopped.as_deref()
+    }
+
+    /// Steps one frame headlessly with explicit player inputs and updates the internal RGBA buffer.
+    pub(crate) fn step_headless(&mut self, inputs: [Input; PLAYERS]) -> Result<bool, String> {
+        if self.quit {
+            return Ok(false);
+        }
+        if let Some(why) = &self.session.stopped {
+            return Err(why.clone());
+        }
+        if self.halted() {
+            return Ok(true);
+        }
+        self.session.step(&inputs)?;
+        self.frames += 1;
+        let _ = self.session.console.sound();
+        let _ = self.take_picture();
+        if self.frames.is_multiple_of(KEEP_EVERY) {
+            self.session.keep_saves();
+        }
+        Ok(!self.quit && self.session.stopped.is_none())
+    }
+
     /// The menu's keys and buttons: forge's menu opens or closes, or the host's, or nothing.
     pub(crate) fn toggle_menu(&mut self) {
         match self.menu_by {
@@ -2245,6 +2276,24 @@ pub(crate) fn open_game(
     options.touch_layout = game.touch_layout.map(|l| l.to_text());
     log::set_max_level(options.log.max(log::max_level()));
     open(game.core, options, Devices::All, menu_by, Some(waker))
+}
+
+/// Opens a [`crate::shell::Game`] headlessly with no audio, gamepad, or window devices,
+/// for automated UI and game-loop verification (`crate::agent`).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn open_game_headless(
+    game: crate::shell::Game,
+    menu_by: MenuBy,
+) -> Result<App, String> {
+    let mut options = match args::parse(game.args)? {
+        Command::Run(options) => options,
+        _ => return Err("no game was given".into()),
+    };
+    options.settings.extend(game.settings);
+    options.managed_settings = game.managed_settings;
+    options.controls = game.controls;
+    options.touch_layout = game.touch_layout.map(|l| l.to_text());
+    open(game.core, options, Devices::None, menu_by, None)
 }
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]

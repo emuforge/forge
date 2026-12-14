@@ -6,6 +6,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(target_family = "wasm"))]
+pub mod agent;
+#[cfg(not(target_family = "wasm"))]
 pub mod audio;
 #[cfg(not(target_family = "wasm"))]
 pub mod awake;
@@ -47,6 +49,8 @@ pub mod touch_controls;
 mod ui_gl;
 #[cfg(not(target_family = "wasm"))]
 pub mod ui_gpu;
+#[cfg(not(target_family = "wasm"))]
+pub mod ui_inspect;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 pub mod video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]

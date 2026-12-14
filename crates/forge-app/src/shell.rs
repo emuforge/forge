@@ -459,6 +459,13 @@ pub trait GameMenu {
     fn display_metrics(&mut self, metrics: DisplayMetrics) {
         let _ = metrics;
     }
+
+    /// Optional semantic UI inspection pass: records regions, painted panels, text runs, and
+    /// interactive hit targets into `out` so headless agent harnesses can inspect layout, focus,
+    /// and real-estate utilization without parsing screenshots.
+    fn inspect(&mut self, size: (u32, u32), game: &dyn Control, out: &mut crate::ui_inspect::UiRecorder) {
+        let _ = (size, game, out);
+    }
 }
 
 /// A screen of a front end's own.
@@ -659,6 +666,13 @@ pub trait View {
     /// Notifies the view when the player switches between mouse/keyboard and gamepad input.
     fn input_source(&mut self, source: InputSource) {
         let _ = source;
+    }
+
+    /// Optional semantic UI inspection pass: records regions, painted panels, text runs, and
+    /// interactive hit targets into `out` so headless agent harnesses can inspect layout, focus,
+    /// and real-estate utilization without parsing screenshots.
+    fn inspect(&mut self, size: (u32, u32), out: &mut crate::ui_inspect::UiRecorder) {
+        let _ = (size, out);
     }
 }
 

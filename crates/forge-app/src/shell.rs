@@ -1227,6 +1227,7 @@ mod desktop {
             let capturing = menu.capturing_input();
             let wants_pads = menu.wants_pads();
             let mut captured_pad: Option<&'static str> = None;
+            self.pads.poll();
             while let Some((_, event)) = self.pads.next_event() {
                 if capturing
                     && captured_pad.is_none()
@@ -1514,6 +1515,7 @@ mod desktop {
                 self.video = Some(video);
             }
             // What is held when the game ends is no press: A that quit the game plays nothing.
+            self.pads.poll();
             while self.pads.next_event().is_some() {}
             let mut held = 0;
             let before = self.pad_held;
@@ -1640,6 +1642,7 @@ mod desktop {
             let capturing = self.view.capturing_input();
             let wants_pads = self.view.wants_pads();
             let mut captured_pad: Option<&'static str> = None;
+            self.pads.poll();
             while let Some((_, event)) = self.pads.next_event() {
                 if capturing
                     && captured_pad.is_none()

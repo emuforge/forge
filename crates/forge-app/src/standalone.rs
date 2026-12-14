@@ -1225,6 +1225,7 @@ impl App {
         let listens = self.menu.listens().filter(|&(_, device)| device == 0);
         let mut pressed = None;
         let before = self.players;
+        self.gamepads.poll();
         while let Some((id, event)) = self.gamepads.next_event() {
             match event {
                 PadEvent::Pressed(button) if listens.is_some() => {

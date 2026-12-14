@@ -14,7 +14,7 @@
 use std::ptr::NonNull;
 use std::sync::Once;
 #[cfg(target_os = "ios")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::RcBlock;
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
@@ -24,15 +24,16 @@ use objc2_game_controller::{
     GCController, GCControllerDidConnectNotification, GCSystemGestureState,
 };
 
-/// Latches brief Home/Guide button presses delivered asynchronously by UIKit/GameController on iOS
-/// so taps shorter than one frame are never missed by polling.
+/// Monotonic count of Home/Guide button presses delivered asynchronously by GameController on iOS
+/// so every independent gamepad poller (shell and in-game app) observes brief taps without
+/// stealing from each other.
 #[cfg(target_os = "ios")]
-static HOME_LATCHED: AtomicBool = AtomicBool::new(false);
+static HOME_PRESS_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Returns whether a Home/Guide button press was observed since the last poll and clears the latch.
+/// Current count of observed iOS Home/Guide button presses.
 #[cfg(target_os = "ios")]
-pub(crate) fn take_latched() -> bool {
-    HOME_LATCHED.swap(false, Ordering::AcqRel)
+pub(crate) fn press_count() -> u64 {
+    HOME_PRESS_COUNT.load(Ordering::Acquire)
 }
 
 /// Asks for the home button of every controller, now and when one connects. It runs on the main
@@ -77,14 +78,15 @@ fn claim_connected() {
                      _: std::ffi::c_float,
                      pressed: objc2::runtime::Bool| {
                         if pressed.as_bool() {
-                            HOME_LATCHED.store(true, Ordering::Release);
+                            HOME_PRESS_COUNT.fetch_add(1, Ordering::Release);
+                            log::info!(target: "app", "iOS controller home button pressed");
                         }
                     },
                 );
                 let raw = (&*handler as *const block2::DynBlock<_>).cast_mut();
                 home.setPressedChangedHandler(raw);
             }
-            log::debug!(target: "app", "claimed game controller home button");
+            log::info!(target: "app", "claimed game controller home button");
         }
     }
 }

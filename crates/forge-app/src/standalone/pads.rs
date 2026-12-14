@@ -49,8 +49,14 @@ impl Gamepads {
             #[cfg(target_os = "android")]
             android: Android::default(),
             #[cfg(target_os = "ios")]
-            ios: Ios::default(),
+            ios: Ios::new(),
         }
+    }
+
+    /// Samples platform gamepad state once per frame before draining events.
+    pub(crate) fn poll(&mut self) {
+        #[cfg(target_os = "ios")]
+        self.ios.poll();
     }
 
     /// The next thing that happened on any of them.
@@ -75,13 +81,8 @@ impl Gamepads {
             return Some((PadId::Android(device), event));
         }
         #[cfg(target_os = "ios")]
-        {
-            if self.ios.events.is_empty() {
-                self.ios.poll();
-            }
-            if let Some((device, event)) = self.ios.events.pop_front() {
-                return Some((PadId::Ios(device), event));
-            }
+        if let Some((device, event)) = self.ios.events.pop_front() {
+            return Some((PadId::Ios(device), event));
         }
         None
     }
@@ -235,11 +236,20 @@ impl Android {
 pub(crate) struct Ios {
     pub(crate) pads: Vec<(usize, String, Pad)>,
     pub(crate) events: std::collections::VecDeque<(usize, PadEvent)>,
+    last_home_count: u64,
 }
 
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code, reason = "reading Apple GCController state on the main thread")]
 impl Ios {
+    pub(crate) fn new() -> Self {
+        Self {
+            pads: Vec::new(),
+            events: std::collections::VecDeque::new(),
+            last_home_count: crate::home_button::press_count(),
+        }
+    }
+
     /// Polls every connected `GCController` and queues press/axis/disconnect events.
     pub(crate) fn poll(&mut self) {
         use objc2_game_controller::{GCController, GCDevice};
@@ -247,7 +257,9 @@ impl Ios {
         // SAFETY: `GCController::controllers()` is read on the main thread.
         let controllers = unsafe { GCController::controllers() };
         let mut live_ids = Vec::with_capacity(controllers.len());
-        let mut latched_home = crate::home_button::take_latched();
+        let now_home = crate::home_button::press_count();
+        let mut latched_home = now_home != self.last_home_count;
+        self.last_home_count = now_home;
         for controller in controllers {
             let id = (&*controller as *const GCController) as usize;
             live_ids.push(id);

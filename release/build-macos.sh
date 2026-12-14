@@ -95,7 +95,7 @@ fi
 
 cd "$emulator"
 for target in "${targets[@]}"; do
-  retry cargo fetch --locked --target "$target"
+  retry cargo fetch --locked --target "$target" --target host-tuple
   MACOSX_DEPLOYMENT_TARGET=$floor EMUFORGE_BUILD_COMMIT=$label CARGO_TARGET_DIR=$out \
     cargo build --release --locked --offline --target "$target" "${packages[@]}"
 done

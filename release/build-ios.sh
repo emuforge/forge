@@ -121,7 +121,8 @@ if [[ ${CARGO_LOCKED:-1} == 1 ]]; then
 fi
 offline_flag=()
 if [[ ${CARGO_OFFLINE:-1} == 1 ]]; then
-  retry cargo fetch ${locked_flag[@]+"${locked_flag[@]}"} --target "$target"
+  # Cross-compiling still needs host-target crates cached for --offline builds.
+  retry cargo fetch ${locked_flag[@]+"${locked_flag[@]}"} --target "$target" --target host-tuple
   offline_flag=(--offline)
 fi
 

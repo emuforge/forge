@@ -230,7 +230,7 @@ for arch in "${archs[@]}"; do
     arm64)  target=aarch64-pc-windows-msvc; flag_var=CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS ;;
   esac
 
-  retry cargo fetch --locked --target "$target"
+  retry cargo fetch --locked --target "$target" --target host-tuple
 
   # Both the app and libretro library share +crt-static so Cargo compiles dependencies once.
   # Only the app binary gets /SUBSYSTEM:WINDOWS and the icon resource via `cargo rustc`.

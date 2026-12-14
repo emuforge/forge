@@ -1293,6 +1293,10 @@ impl Console for DynamicConsole {
         })
     }
 
+    fn loads_own_saves(&self) -> bool {
+        true
+    }
+
     fn card(&self, port: usize) -> Option<&[u8]> {
         let f = self.loaded.table.card_data?;
         let mut size = 0usize;

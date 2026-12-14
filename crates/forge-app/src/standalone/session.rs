@@ -146,6 +146,7 @@ pub(crate) fn kept_now(console: &dyn Console, which: Which) -> Option<&[u8]> {
 pub(crate) fn keep_saves(
     console: &mut dyn Console,
     asked: Asked,
+    data_dir: &Path,
     save: PathBuf,
     mut before: Vec<Kept>,
 ) -> Result<Vec<Kept>, String> {
@@ -153,22 +154,31 @@ pub(crate) fn keep_saves(
         let at = before.iter().position(|kept| kept.which == which)?;
         Some(before.swap_remove(at).file)
     };
+    let owns_saves = console.loads_own_saves();
     let mut kept = Vec::new();
     if let Some(now) = console.battery().map(<[u8]>::to_vec) {
         let file = match (take(Which::Battery), asked.battery) {
             (Some(file), _) => file,
             (None, Some((path, given))) => Battery::read_before(path, given.unwrap_or(now)),
+            (None, None) if owns_saves => Battery::read_before(save, now),
             (None, None) => Battery::open(save, &now, |kept| console.load_battery(kept))?,
         };
         kept.push(Kept { which: Which::Battery, file });
     }
     for (port, asked) in asked.cards.into_iter().enumerate() {
-        if let (Some((path, given)), Some(now)) = (asked, console.card(port)) {
-            let which = Which::Card(port);
-            let given = given.unwrap_or_else(|| now.to_vec());
-            let file = take(which).unwrap_or_else(|| Battery::read_before(path, given));
-            kept.push(Kept { which, file });
-        }
+        let Some(now) = console.card(port) else { continue };
+        let which = Which::Card(port);
+        let file = match (take(which), asked) {
+            (Some(file), _) => file,
+            (None, Some((path, given))) => {
+                Battery::read_before(path, given.unwrap_or_else(|| now.to_vec()))
+            }
+            (None, None) if owns_saves => {
+                Battery::read_before(super::start::card_path(data_dir, port), now.to_vec())
+            }
+            (None, None) => continue,
+        };
+        kept.push(Kept { which, file });
     }
     Ok(kept)
 }
@@ -436,7 +446,7 @@ impl Session {
         {
             log::warn!(target: "app", "the console asked for the save of other data than its own");
         }
-        let kept = keep_saves(&mut *console, asked, save, Vec::new())?;
+        let kept = keep_saves(&mut *console, asked, data_dir, save, Vec::new())?;
         let analog = console.analog();
         #[cfg(not(target_family = "wasm"))]
         let controls = {
@@ -995,6 +1005,7 @@ impl Session {
         };
         let asked = start.asked();
         if asked.battery.is_none()
+            && !console.loads_own_saves()
             && let Some(kept) = &now.battery
         {
             console.load_battery(kept);
@@ -1002,7 +1013,7 @@ impl Session {
         if !self.in_memory {
             let save = self.data_dir.join("saves").join(format!("{}.sav", self.id));
             let before = std::mem::take(&mut self.kept);
-            self.kept = match keep_saves(&mut *console, asked, save, before) {
+            self.kept = match keep_saves(&mut *console, asked, &self.data_dir, save, before) {
                 Ok(kept) => kept,
                 Err(e) => return Err(NotOn::Still(e)),
             };

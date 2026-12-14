@@ -641,6 +641,14 @@ pub trait Console {
         false
     }
 
+    /// Whether this console already read and validated its own battery and port saves from
+    /// `data_dir` when it was turned on (for example, a dynamically loaded `forge-c` core that
+    /// runs its own inner [`Session`]). When `true`, the outer [`Session`] attaches to those
+    /// save files without re-invoking [`Console::load_battery`].
+    fn loads_own_saves(&self) -> bool {
+        false
+    }
+
     /// **The console's memory, by name,** for tools and scripts ([`crate::control`]): its work
     /// RAM, a cartridge's RAM and so on. By default it has none.
     fn memory(&self) -> &'static [Memory] {

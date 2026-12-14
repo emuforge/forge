@@ -93,7 +93,8 @@ impl<'a> AgentHost<'a> {
         let pending = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&pending);
         let (waker, _) = Waker::once(move || flag.store(true, Ordering::Release));
-        let display = DisplayMetrics { scale: 1.0, insets: [0.0; 4], touch: false, dark_mode: Some(true) };
+        let display =
+            DisplayMetrics { scale: 1.0, insets: [0.0; 4], touch: false, dark_mode: Some(true) };
         view.shown(waker);
         view.set_gpu_accelerated(false);
         view.display_metrics(display);
@@ -119,7 +120,11 @@ impl<'a> AgentHost<'a> {
     ///
     /// # Errors
     /// Returns an I/O error if reading or writing fails.
-    pub fn run_io<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> std::io::Result<()> {
+    pub fn run_io<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
+        mut writer: W,
+    ) -> std::io::Result<()> {
         let hello = json!({
             "event": "hello",
             "protocol": "emuforge-ui-agent/0.1",
@@ -239,7 +244,8 @@ impl<'a> AgentHost<'a> {
             })),
             "snapshot" => {
                 let grid = parse_grid_arg(req.get("grid"), false);
-                let include_text = req.get("include_text").and_then(Value::as_bool).unwrap_or(false);
+                let include_text =
+                    req.get("include_text").and_then(Value::as_bool).unwrap_or(false);
                 let snap = self.capture_snapshot();
                 Ok(self.decorate_snapshot(&snap, grid, include_text))
             }
@@ -448,11 +454,15 @@ impl<'a> AgentHost<'a> {
                 .map(|(_, s, d)| (*s, *d))
                 .ok_or_else(|| ("bad_preset", format!("unknown preset '{preset}'")))?
         } else {
-            let w = req.get("width").and_then(Value::as_u64).unwrap_or(u64::from(self.size.0)) as u32;
-            let h = req.get("height").and_then(Value::as_u64).unwrap_or(u64::from(self.size.1)) as u32;
-            let scale = req.get("scale").and_then(Value::as_f64).map_or(self.display.scale, |v| v as f32);
+            let w =
+                req.get("width").and_then(Value::as_u64).unwrap_or(u64::from(self.size.0)) as u32;
+            let h =
+                req.get("height").and_then(Value::as_u64).unwrap_or(u64::from(self.size.1)) as u32;
+            let scale =
+                req.get("scale").and_then(Value::as_f64).map_or(self.display.scale, |v| v as f32);
             let touch = req.get("touch").and_then(Value::as_bool).unwrap_or(self.display.touch);
-            let dark_mode = req.get("dark_mode").and_then(Value::as_bool).or(self.display.dark_mode);
+            let dark_mode =
+                req.get("dark_mode").and_then(Value::as_bool).or(self.display.dark_mode);
             let insets = req
                 .get("insets")
                 .and_then(Value::as_array)
@@ -551,7 +561,8 @@ impl<'a> AgentHost<'a> {
             .ok_or(("bad_request", "missing array field 'pads'".into()))?;
         let mut snaps = Vec::with_capacity(arr.len());
         for item in arr {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("Virtual Gamepad").to_owned();
+            let name =
+                item.get("name").and_then(Value::as_str).unwrap_or("Virtual Gamepad").to_owned();
             let mut buttons = 0u32;
             if let Some(btns) = item.get("buttons").and_then(Value::as_array) {
                 for b in btns.iter().filter_map(Value::as_str) {
@@ -647,7 +658,10 @@ impl<'a> AgentHost<'a> {
             self.last_flow = self.view.captured_key(key);
         } else if !self.view.typing() && (key.eq_ignore_ascii_case("Ctrl+F") || key == "/") {
             self.last_flow = self.view.find();
-        } else if self.view.typing() && key.chars().count() == 1 && !key.chars().next().is_some_and(char::is_control) {
+        } else if self.view.typing()
+            && key.chars().count() == 1
+            && !key.chars().next().is_some_and(char::is_control)
+        {
             self.last_flow = self.view.text(key);
         } else if let Some(btn) = map_key_to_button(key, self.view.typing()) {
             dir = is_dir_button(btn).then_some(btn);
@@ -671,7 +685,8 @@ impl<'a> AgentHost<'a> {
         if !self.view.typing() {
             return Err((
                 "not_typing",
-                "view is not currently in typing mode (open search or focus a text field first)".into(),
+                "view is not currently in typing mode (open search or focus a text field first)"
+                    .into(),
             ));
         }
         let before = self.capture_snapshot();
@@ -744,8 +759,14 @@ impl<'a> AgentHost<'a> {
     }
 
     fn cmd_point(&mut self, req: &Value, how: Point) -> Result<Value, (&'static str, String)> {
-        let x = req.get("x").and_then(Value::as_f64).ok_or(("bad_request", "missing number 'x'".into()))?;
-        let y = req.get("y").and_then(Value::as_f64).ok_or(("bad_request", "missing number 'y'".into()))?;
+        let x = req
+            .get("x")
+            .and_then(Value::as_f64)
+            .ok_or(("bad_request", "missing number 'x'".into()))?;
+        let y = req
+            .get("y")
+            .and_then(Value::as_f64)
+            .ok_or(("bad_request", "missing number 'y'".into()))?;
         let grid = parse_grid_arg(req.get("grid"), false);
         let before = self.capture_snapshot();
         self.dispatch_point((x, y), how);
@@ -792,7 +813,10 @@ impl<'a> AgentHost<'a> {
     }
 
     fn cmd_scroll(&mut self, req: &Value) -> Result<Value, (&'static str, String)> {
-        let by = req.get("by").and_then(Value::as_f64).ok_or(("bad_request", "missing number 'by'".into()))?;
+        let by = req
+            .get("by")
+            .and_then(Value::as_f64)
+            .ok_or(("bad_request", "missing number 'by'".into()))?;
         let before = self.capture_snapshot();
         if let Some(app) = &mut self.playing {
             if self.game_menu_open
@@ -810,11 +834,12 @@ impl<'a> AgentHost<'a> {
     }
 
     fn cmd_scroll_x(&mut self, req: &Value) -> Result<Value, (&'static str, String)> {
-        let by = req.get("by").and_then(Value::as_f64).ok_or(("bad_request", "missing number 'by'".into()))?;
-        let origin = parse_pair_f64(req.get("origin")).unwrap_or((
-            f64::from(self.size.0) * 0.5,
-            f64::from(self.size.1) * 0.5,
-        ));
+        let by = req
+            .get("by")
+            .and_then(Value::as_f64)
+            .ok_or(("bad_request", "missing number 'by'".into()))?;
+        let origin = parse_pair_f64(req.get("origin"))
+            .unwrap_or((f64::from(self.size.0) * 0.5, f64::from(self.size.1) * 0.5));
         let before = self.capture_snapshot();
         if let Some(app) = &mut self.playing {
             if self.game_menu_open
@@ -832,8 +857,10 @@ impl<'a> AgentHost<'a> {
     }
 
     fn cmd_drag(&mut self, req: &Value) -> Result<Value, (&'static str, String)> {
-        let from = parse_pair_f64(req.get("from")).ok_or(("bad_request", "missing [x,y] 'from'".into()))?;
-        let to = parse_pair_f64(req.get("to")).ok_or(("bad_request", "missing [x,y] 'to'".into()))?;
+        let from = parse_pair_f64(req.get("from"))
+            .ok_or(("bad_request", "missing [x,y] 'from'".into()))?;
+        let to =
+            parse_pair_f64(req.get("to")).ok_or(("bad_request", "missing [x,y] 'to'".into()))?;
         let steps = req.get("steps").and_then(Value::as_u64).unwrap_or(6).clamp(1, 64) as usize;
         let before = self.capture_snapshot();
         let mut captured = false;
@@ -866,8 +893,10 @@ impl<'a> AgentHost<'a> {
     }
 
     fn cmd_swipe(&mut self, req: &Value) -> Result<Value, (&'static str, String)> {
-        let from = parse_pair_f64(req.get("from")).ok_or(("bad_request", "missing [x,y] 'from'".into()))?;
-        let to = parse_pair_f64(req.get("to")).ok_or(("bad_request", "missing [x,y] 'to'".into()))?;
+        let from = parse_pair_f64(req.get("from"))
+            .ok_or(("bad_request", "missing [x,y] 'from'".into()))?;
+        let to =
+            parse_pair_f64(req.get("to")).ok_or(("bad_request", "missing [x,y] 'to'".into()))?;
         let steps = req.get("steps").and_then(Value::as_u64).unwrap_or(8).clamp(2, 64) as usize;
         let before = self.capture_snapshot();
 
@@ -1106,7 +1135,9 @@ impl<'a> AgentHost<'a> {
                 let after = self.capture_snapshot();
                 let delta = FocusDelta::compute(&before, &after, Some(btn));
                 // Best-effort step back so probe stays near starting focus.
-                if delta.direction_match == "aligned" && before.state.screen_stack == after.state.screen_stack {
+                if delta.direction_match == "aligned"
+                    && before.state.screen_stack == after.state.screen_stack
+                {
                     if let Some(app) = &mut self.playing {
                         if self.game_menu_open
                             && let Some(menu) = self.view.game_menu()
@@ -1589,7 +1620,12 @@ mod tests {
         }
         fn inspect(&mut self, size: (u32, u32), _game: &dyn Control, out: &mut UiRecorder) {
             let vp = InspectRect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-            out.push_region(UiRegionKind::GameMenu, "pause_menu", "Paused", InspectRect::new(200.0, 120.0, 400.0, 240.0));
+            out.push_region(
+                UiRegionKind::GameMenu,
+                "pause_menu",
+                "Paused",
+                InspectRect::new(200.0, 120.0, 400.0, 240.0),
+            );
             for (i, label) in ["Resume", "Quit"].iter().enumerate() {
                 out.push_element(
                     InspectRect::new(220.0, 150.0 + i as f32 * 60.0, 360.0, 48.0),
@@ -1629,10 +1665,7 @@ mod tests {
                 Button::Right => self.selected = (self.selected + 1).min(1),
                 Button::Left => self.selected = self.selected.saturating_sub(1),
                 Button::South => {
-                    let core = Core {
-                        emulator: &DUMMY_EMU,
-                        opens: Opens::Files,
-                    };
+                    let core = Core { emulator: &DUMMY_EMU, opens: Opens::Files };
                     self.pending_game = Some(Game::new(
                         core,
                         vec![
@@ -1667,7 +1700,12 @@ mod tests {
             let vp = InspectRect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
             out.state_mut().shell = Some("deck".into());
             out.state_mut().screen_stack = vec!["home".into()];
-            out.push_region(UiRegionKind::Library, "library", "Games", InspectRect::new(40.0, 80.0, 560.0, 260.0));
+            out.push_region(
+                UiRegionKind::Library,
+                "library",
+                "Games",
+                InspectRect::new(40.0, 80.0, 560.0, 260.0),
+            );
             for (i, label) in ["Game One", "Game Two"].iter().enumerate() {
                 out.push_element(
                     InspectRect::new(60.0 + i as f32 * 260.0, 100.0, 220.0, 200.0),
@@ -1719,7 +1757,9 @@ mod tests {
             assert!(png_path.exists());
 
             // 4. Audit matrix runs across presets and restores viewport.
-            let r = host.handle(&json!({ "cmd": "audit_matrix", "presets": ["desktop-720p", "mobile-portrait"] }));
+            let r = host.handle(
+                &json!({ "cmd": "audit_matrix", "presets": ["desktop-720p", "mobile-portrait"] }),
+            );
             assert_eq!(r["ok"]["matrix"].as_array().unwrap().len(), 2);
 
             // 5. Press South launches the real core headlessly.
@@ -1729,7 +1769,8 @@ mod tests {
 
             // 6. Send gameplay input + step frames, confirm frame hash changes.
             let h1 = r["ok"]["game"]["frame_hash"].as_str().unwrap().to_owned();
-            let _ = host.handle(&json!({ "cmd": "game_input", "port": 0, "buttons": ["A", "Right"] }));
+            let _ =
+                host.handle(&json!({ "cmd": "game_input", "port": 0, "buttons": ["A", "Right"] }));
             let r = host.handle(&json!({ "cmd": "step_frames", "frames": 5 }));
             assert_eq!(r["ok"]["stepped"], 5);
             assert_ne!(r["ok"]["game"]["frame_hash"].as_str().unwrap(), h1);

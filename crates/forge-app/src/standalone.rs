@@ -2281,10 +2281,7 @@ pub(crate) fn open_game(
 /// Opens a [`crate::shell::Game`] headlessly with no audio, gamepad, or window devices,
 /// for automated UI and game-loop verification (`crate::agent`).
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn open_game_headless(
-    game: crate::shell::Game,
-    menu_by: MenuBy,
-) -> Result<App, String> {
+pub(crate) fn open_game_headless(game: crate::shell::Game, menu_by: MenuBy) -> Result<App, String> {
     let mut options = match args::parse(game.args)? {
         Command::Run(options) => options,
         _ => return Err("no game was given".into()),

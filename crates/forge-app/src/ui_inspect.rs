@@ -539,16 +539,14 @@ impl UiRecorder {
                 if clip.w > 0.0 && clip.h > 0.0 { clip.intersect(vp_rect) } else { vp_rect };
             let visible_rect = rect.intersect(effective_clip);
             let area = rect.area();
-            let visible_ratio = if area > 0.0 { (visible_rect.area() / area).clamp(0.0, 1.0) } else { 0.0 };
+            let visible_ratio =
+                if area > 0.0 { (visible_rect.area() / area).clamp(0.0, 1.0) } else { 0.0 };
 
             // Infer owning region if not explicitly supplied.
             if meta.region.is_none() {
                 let (cx, cy) = rect.center();
-                meta.region = regions
-                    .iter()
-                    .rev()
-                    .find(|r| r.rect.contains(cx, cy))
-                    .map(|r| r.id.clone());
+                meta.region =
+                    regions.iter().rev().find(|r| r.rect.contains(cx, cy)).map(|r| r.id.clone());
             }
 
             // An element is occluded if a later-drawn overlay region covers > 50% of its visible rect
@@ -647,9 +645,9 @@ impl UiSnapshot {
     #[must_use]
     pub fn find_ref(&self, id: &str) -> Option<&UiElement> {
         let norm = id.trim();
-        self.elements.iter().find(|e| {
-            e.id == norm || e.id.strip_prefix('@').is_some_and(|raw| raw == norm)
-        })
+        self.elements
+            .iter()
+            .find(|e| e.id == norm || e.id.strip_prefix('@').is_some_and(|raw| raw == norm))
     }
 
     /// Renders a compact ASCII block layout map of the screen (`cols` x `rows`), showing safe-area
@@ -944,7 +942,8 @@ impl UiSnapshot {
 
         // Lint markers (red).
         for lint in &self.lints {
-            let col = if lint.severity == "error" { [255, 50, 60, 240] } else { [255, 150, 30, 230] };
+            let col =
+                if lint.severity == "error" { [255, 50, 60, 240] } else { [255, 150, 30, 230] };
             stroke_rect(rgba, w, h, lint.rect, 2, col);
         }
     }
@@ -976,11 +975,7 @@ pub struct FocusDelta {
 impl FocusDelta {
     /// Computes the focus delta between `before` and `after` for an optional directional button.
     #[must_use]
-    pub fn compute(
-        before: &UiSnapshot,
-        after: &UiSnapshot,
-        dir_button: Option<Button>,
-    ) -> Self {
+    pub fn compute(before: &UiSnapshot, after: &UiSnapshot, dir_button: Option<Button>) -> Self {
         let bf = before.focused();
         let af = after.focused();
         let (dx, dy) = match (bf, af) {
@@ -1083,11 +1078,7 @@ fn find_nearest_in_direction(
     let (cx, cy) = cur.rect.center();
     let mut best: Option<(String, String, f32)> = None;
     for el in &snap.elements {
-        if !el.meta.role.is_control()
-            || el.occluded
-            || el.visible_ratio < 0.25
-            || el.meta.focused
-        {
+        if !el.meta.role.is_control() || el.occluded || el.visible_ratio < 0.25 || el.meta.focused {
             continue;
         }
         let (ex, ey) = el.rect.center();
@@ -1176,14 +1167,12 @@ fn compute_real_estate(
         }
         let c0 = (((inter.x - usable.x) / usable.w) * GW as f32).floor().clamp(0.0, (GW - 1) as f32)
             as usize;
-        let c1 = (((inter.right() - usable.x) / usable.w) * GW as f32)
-            .ceil()
-            .clamp(0.0, GW as f32) as usize;
+        let c1 = (((inter.right() - usable.x) / usable.w) * GW as f32).ceil().clamp(0.0, GW as f32)
+            as usize;
         let r0 = (((inter.y - usable.y) / usable.h) * GH as f32).floor().clamp(0.0, (GH - 1) as f32)
             as usize;
-        let r1 = (((inter.bottom() - usable.y) / usable.h) * GH as f32)
-            .ceil()
-            .clamp(0.0, GH as f32) as usize;
+        let r1 = (((inter.bottom() - usable.y) / usable.h) * GH as f32).ceil().clamp(0.0, GH as f32)
+            as usize;
         for row in cells.iter_mut().take(r1).skip(r0) {
             for cell in row.iter_mut().take(c1).skip(c0) {
                 *cell = kind;
@@ -1217,7 +1206,9 @@ fn compute_real_estate(
     for t in texts {
         stamp(&mut cells, t.rect.intersect(t.clip), CONTENT);
     }
-    for r in regions.iter().filter(|r| matches!(r.kind, UiRegionKind::Modal | UiRegionKind::GameMenu)) {
+    for r in
+        regions.iter().filter(|r| matches!(r.kind, UiRegionKind::Modal | UiRegionKind::GameMenu))
+    {
         stamp(&mut cells, r.rect, MODAL);
     }
     for r in regions.iter().filter(|r| r.kind == UiRegionKind::Osk) {
@@ -1260,24 +1251,16 @@ fn compute_real_estate(
             ((c1 - c0 + 1) as f32 / GW as f32) * usable.w,
             ((r1 - r0 + 1) as f32 / GH as f32) * usable.h,
         );
-        dead_zones.push(DeadZone {
-            rect,
-            pct_of_usable: z_pct,
-            hint: zone_hint(rect, usable),
-        });
+        dead_zones.push(DeadZone { rect, pct_of_usable: z_pct, hint: zone_hint(rect, usable) });
     }
 
     let scale = display.scale.max(0.5);
-    let controls: Vec<&UiElement> =
-        elements.iter().filter(|e| e.meta.role.is_control()).collect();
+    let controls: Vec<&UiElement> = elements.iter().filter(|e| e.meta.role.is_control()).collect();
     let visible_element_count =
         controls.iter().filter(|e| e.visible_ratio >= 0.5 && !e.occluded).count();
     let clipped_element_count = controls.iter().filter(|e| e.visible_ratio < 0.95).count();
-    let min_font_dp = texts
-        .iter()
-        .filter(|t| t.font_size > 1.0)
-        .map(|t| t.font_size / scale)
-        .reduce(f32::min);
+    let min_font_dp =
+        texts.iter().filter(|t| t.font_size > 1.0).map(|t| t.font_size / scale).reduce(f32::min);
     let min_touch_target_dp = controls
         .iter()
         .filter(|e| e.visible_ratio >= 0.5 && !e.occluded)
@@ -1406,7 +1389,10 @@ fn compute_lints(
                 lints.push(UiLint {
                     code: "osk_collision",
                     severity: "error",
-                    message: format!("On-screen keyboard overlaps focused input '{}'", el.meta.label),
+                    message: format!(
+                        "On-screen keyboard overlaps focused input '{}'",
+                        el.meta.label
+                    ),
                     element_id: Some(el.id.clone()),
                     rect: osk.rect.intersect(el.rect),
                 });
@@ -1420,7 +1406,10 @@ fn compute_lints(
             lints.push(UiLint {
                 code: "focus_occluded",
                 severity: "error",
-                message: format!("Focused element {} ('{}') is occluded by an overlay", f.id, f.meta.label),
+                message: format!(
+                    "Focused element {} ('{}') is occluded by an overlay",
+                    f.id, f.meta.label
+                ),
                 element_id: Some(f.id.clone()),
                 rect: f.rect,
             });
@@ -1627,7 +1616,12 @@ fn blend_px(rgba: &mut [u8], w: i32, h: i32, x: i32, y: i32, col: [u8; 4]) {
     rgba[idx + 3] = 255;
 }
 
-fn fill_rgba(rgba: &mut [u8], (w, h): (i32, i32), (x, y, rw, rh): (i32, i32, i32, i32), col: [u8; 4]) {
+fn fill_rgba(
+    rgba: &mut [u8],
+    (w, h): (i32, i32),
+    (x, y, rw, rh): (i32, i32, i32, i32),
+    col: [u8; 4],
+) {
     let x0 = x.max(0);
     let y0 = y.max(0);
     let x1 = (x + rw).min(w);
@@ -1695,8 +1689,18 @@ mod tests {
             screen_stack: vec!["home".into()],
             ..UiStateSummary::default()
         });
-        rec.push_region(UiRegionKind::TopBar, "top_bar", "Top", InspectRect::new(0.0, 0.0, 1280.0, 60.0));
-        rec.push_region(UiRegionKind::Library, "library", "Games", InspectRect::new(20.0, 80.0, 400.0, 620.0));
+        rec.push_region(
+            UiRegionKind::TopBar,
+            "top_bar",
+            "Top",
+            InspectRect::new(0.0, 0.0, 1280.0, 60.0),
+        );
+        rec.push_region(
+            UiRegionKind::Library,
+            "library",
+            "Games",
+            InspectRect::new(20.0, 80.0, 400.0, 620.0),
+        );
         rec.push_element(
             InspectRect::new(30.0, 100.0, 380.0, 48.0),
             InspectRect::new(0.0, 0.0, 1280.0, 720.0),
@@ -1726,8 +1730,18 @@ mod tests {
             screen_stack: vec!["home".into()],
             ..UiStateSummary::default()
         });
-        rec.push_region(UiRegionKind::SearchBar, "search", "Search", InspectRect::new(10.0, 600.0, 370.0, 46.0));
-        rec.push_region(UiRegionKind::Osk, "osk", "Keyboard", InspectRect::new(0.0, 620.0, 390.0, 260.0));
+        rec.push_region(
+            UiRegionKind::SearchBar,
+            "search",
+            "Search",
+            InspectRect::new(10.0, 600.0, 370.0, 46.0),
+        );
+        rec.push_region(
+            UiRegionKind::Osk,
+            "osk",
+            "Keyboard",
+            InspectRect::new(0.0, 620.0, 390.0, 260.0),
+        );
         rec.push_element(
             InspectRect::new(20.0, 100.0, 24.0, 24.0),
             InspectRect::new(0.0, 0.0, 390.0, 844.0),
@@ -1749,7 +1763,12 @@ mod tests {
         );
         let snap = rec.finish(
             (390, 844),
-            DisplayMetrics { scale: 1.0, insets: [0.0, 44.0, 0.0, 34.0], touch: true, dark_mode: None },
+            DisplayMetrics {
+                scale: 1.0,
+                insets: [0.0, 44.0, 0.0, 34.0],
+                touch: true,
+                dark_mode: None,
+            },
         );
         let codes: Vec<&str> = snap.lints.iter().map(|l| l.code).collect();
         assert!(codes.contains(&"modal_cutoff"), "expected modal_cutoff: {codes:?}");

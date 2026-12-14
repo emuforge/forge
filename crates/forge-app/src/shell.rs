@@ -463,7 +463,12 @@ pub trait GameMenu {
     /// Optional semantic UI inspection pass: records regions, painted panels, text runs, and
     /// interactive hit targets into `out` so headless agent harnesses can inspect layout, focus,
     /// and real-estate utilization without parsing screenshots.
-    fn inspect(&mut self, size: (u32, u32), game: &dyn Control, out: &mut crate::ui_inspect::UiRecorder) {
+    fn inspect(
+        &mut self,
+        size: (u32, u32),
+        game: &dyn Control,
+        out: &mut crate::ui_inspect::UiRecorder,
+    ) {
         let _ = (size, game, out);
     }
 }

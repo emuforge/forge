@@ -359,7 +359,7 @@ if [[ $is_sim == 1 ]]; then
   echo "build-ios: $out/dist/$id.app (iOS Simulator $floor+)"
 else
   ipa=$out/dist/$prefix-arm64-ios.ipa
-  (cd "$work" && ditto -c -k --norsrc Payload "$ipa")
+  (cd "$work" && ditto -c -k --keepParent --norsrc Payload "$ipa")
   if [[ -n $core_dylib && -f $out/$target/release/$core_dylib ]]; then
     core_stage=$work/core
     mkdir -p "$core_stage"

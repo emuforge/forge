@@ -1289,6 +1289,7 @@ mod desktop {
                     self.menu.pads(app, menu, held);
                 }
             }
+            let _ = menu.tick();
             self.menu.draw(app, menu);
         }
 
@@ -2149,10 +2150,19 @@ mod desktop {
                     Turn::End => self.game_ended(),
                     Turn::Until(next) => {
                         self.game_menu();
-                        // The view's menu looks at the gamepads as the view does.
+                        // The view's menu looks at the gamepads and animations as the view does.
                         let pads =
                             (self.menu.open && self.pads.any()).then(|| Instant::now() + PAD_TURN);
-                        let next = pads.map_or(next, |pads| pads.min(next));
+                        let menu_anim = self
+                            .menu
+                            .open
+                            .then(|| self.view.game_menu().and_then(|m| m.next()))
+                            .flatten();
+                        let next = [Some(next), pads, menu_anim]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .unwrap_or(next);
                         events.set_control_flow(ControlFlow::WaitUntil(next));
                         return;
                     }
@@ -2160,6 +2170,13 @@ mod desktop {
                 }
             }
             self.read_pads(events);
+            if self.view.next().is_some_and(|at| Instant::now() >= at) {
+                let flow = self.view.woken();
+                self.flow(events, flow);
+                if self.playing.is_some() {
+                    return;
+                }
+            }
             self.draw(false);
             // Gamepads are only read, so they are looked at while there are any.
             let pads = self.pads.any().then(|| Instant::now() + PAD_TURN);

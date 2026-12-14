@@ -360,7 +360,7 @@ else
     mkdir -p "$core_stage"
     make_framework "$out/$target/release/$core_dylib" "${id}_core" "$core_stage" "org.emuforge.core.$id"
     codesign --force --sign "$sign_id" --timestamp=none "$core_stage/${id}_core.framework"
-    (cd "$core_stage" && ditto -c -k --norsrc "${id}_core.framework" "$out/dist/$prefix-arm64-ios-core.zip")
+    (cd "$core_stage" && ditto -c -k --keepParent --norsrc "${id}_core.framework" "$out/dist/$prefix-arm64-ios-core.zip")
   fi
   (cd "$out/dist" && shasum -a 256 -- "$prefix"-* >SHA256SUMS)
   echo "build-ios: $ipa (iOS $floor+, arm64)"

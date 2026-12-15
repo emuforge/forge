@@ -1,0 +1,44 @@
+//! Savestates: all of the Intel 8080 CPU state, with forge's [`Stateful`].
+
+use forge_state::{StateIo, Stateful};
+
+use crate::{Cpu, flag};
+
+impl Stateful for Cpu {
+    /// Serializes the CPU in section `8080`, version 1.
+    fn state(&mut self, io: &mut StateIo) {
+        io.section(*b"8080", 1, |io, _| {
+            let Self {
+                a,
+                f,
+                bc,
+                de,
+                hl,
+                sp,
+                pc,
+                inte,
+                ei_delay,
+                halted,
+                int_pending,
+                int_opcode,
+                cycles,
+            } = self;
+            a.state(io);
+            f.state(io);
+            bc.state(io);
+            de.state(io);
+            hl.state(io);
+            sp.state(io);
+            pc.state(io);
+            inte.state(io);
+            ei_delay.state(io);
+            halted.state(io);
+            int_pending.state(io);
+            int_opcode.state(io);
+            cycles.state(io);
+            if io.loading() && (*f & !flag::MASK) != flag::ONE {
+                io.fail("the 8080 status word has invalid fixed flag bits");
+            }
+        });
+    }
+}

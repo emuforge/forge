@@ -822,6 +822,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-m68000"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-m6809"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-mcs48"
 version = "0.1.0"
 dependencies = [
@@ -831,6 +845,17 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
+
+[[package]]
+name = "forge-ng-bios"
+version = "0.1.0"
+
+[[package]]
+name = "forge-ng-video"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
 
 [[package]]
 name = "forge-opll-patches"
@@ -933,6 +958,14 @@ name = "forge-ym2413"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+]
+
+[[package]]
+name = "forge-ym2610"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+ "forge-ym2149",
 ]
 
 [[package]]

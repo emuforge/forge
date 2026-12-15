@@ -139,7 +139,7 @@ pub struct OplOperator {
     pub rr: u8,
     /// Waveform select (`$E0..$F5`, 0..=7).
     pub waveform: u8,
-    /// 19-bit phase accumulator.
+    /// 20-bit phase accumulator (`0..2^20`; top 10 bits index the 1024-entry waveform table).
     pub phase: u32,
     /// 9-bit envelope attenuation (`0` = loudest, `511` = silent).
     pub env_level: u16,
@@ -760,6 +760,12 @@ impl Opl {
         if op.env_state == EnvState::Off {
             return;
         }
+        if op.env_state == EnvState::Decay {
+            let sl_target = if op.sl == 15 { 496 } else { u16::from(op.sl) << 4 };
+            if op.env_level >= sl_target {
+                op.env_state = EnvState::Sustain;
+            }
+        }
         let ksn = ((block & 7) << 1) | ((fnum >> if nts { 8 } else { 9 }) as u8 & 1);
         let ksr_val = if op.ksr { ksn } else { ksn >> 2 };
         let base_rate = match op.env_state {
@@ -779,15 +785,18 @@ impl Opl {
             return;
         }
         let eff_rate = (base_rate * 4 + ksr_val).min(63);
-        let shift = (12u8.saturating_sub(eff_rate >> 2)) as u32;
+        let hi = eff_rate >> 2;
+        let lo = eff_rate & 3;
+        let shift = u32::from(12u8.saturating_sub(hi));
         if (eg_clock & ((1u32 << shift) - 1)) != 0 {
             return;
         }
         let step_idx = ((eg_clock >> shift) & 7) as usize;
-        let row = if eff_rate >= 48 {
-            usize::from(eff_rate - 48).min(15)
-        } else {
-            usize::from((eff_rate & 3) + 8)
+        let row = match hi {
+            0..=12 => usize::from(lo),
+            13 => usize::from(4 + lo),
+            14 => usize::from(8 + lo),
+            _ => 12,
         };
         let delta = u16::from(EG_INC[row][step_idx]);
         match op.env_state {
@@ -956,7 +965,7 @@ impl Opl {
         for op in &mut ch.ops {
             let v = if op.vib { vib_d } else { 0 };
             let inc = calc_phase_step(fnum, block, op.mult, v);
-            op.phase = op.phase.wrapping_add(inc) & 0x7_FFFF;
+            op.phase = op.phase.wrapping_add(inc) & 0xF_FFFF;
             Self::step_operator_eg(op, fnum, block, nts, eg_clock);
         }
 
@@ -968,12 +977,12 @@ impl Opl {
         } else {
             (ch.ops[0].out_prev[0] + ch.ops[0].out_prev[1]) >> (9 - feedback)
         };
-        let p0 = ((ch.ops[0].phase >> 9) as i32).wrapping_add(fb_mod) as u32;
+        let p0 = ((ch.ops[0].phase >> 10) as i32).wrapping_add(fb_mod) as u32;
         let out0 = tables.eval_waveform(p0, wf0, att0);
         ch.ops[0].out_prev[1] = ch.ops[0].out_prev[0];
         ch.ops[0].out_prev[0] = out0;
 
-        let p1_base = (ch.ops[1].phase >> 9) as i32;
+        let p1_base = (ch.ops[1].phase >> 10) as i32;
         if cnt {
             let out1 = tables.eval_waveform(p1_base as u32, wf1, att1);
             out0 + out1
@@ -1012,7 +1021,7 @@ impl Opl {
             for op in &mut self.channels[idx].ops {
                 let v = if op.vib { vib_d } else { 0 };
                 let inc = calc_phase_step(fnum, block, op.mult, v);
-                op.phase = op.phase.wrapping_add(inc) & 0x7_FFFF;
+                op.phase = op.phase.wrapping_add(inc) & 0xF_FFFF;
                 Self::step_operator_eg(op, fnum, block, nts, eg_clock);
             }
         }
@@ -1029,14 +1038,14 @@ impl Opl {
             let prev = self.channels[prim_idx].ops[0].out_prev;
             (prev[0] + prev[1]) >> (9 - feedback)
         };
-        let p0 = ((self.channels[prim_idx].ops[0].phase >> 9) as i32).wrapping_add(fb_mod) as u32;
+        let p0 = ((self.channels[prim_idx].ops[0].phase >> 10) as i32).wrapping_add(fb_mod) as u32;
         let out0 = tables.eval_waveform(p0, wf0, att0);
         self.channels[prim_idx].ops[0].out_prev[1] = self.channels[prim_idx].ops[0].out_prev[0];
         self.channels[prim_idx].ops[0].out_prev[0] = out0;
 
-        let p1_base = (self.channels[prim_idx].ops[1].phase >> 9) as i32;
-        let p2_base = (self.channels[sec_idx].ops[0].phase >> 9) as i32;
-        let p3_base = (self.channels[sec_idx].ops[1].phase >> 9) as i32;
+        let p1_base = (self.channels[prim_idx].ops[1].phase >> 10) as i32;
+        let p2_base = (self.channels[sec_idx].ops[0].phase >> 10) as i32;
+        let p3_base = (self.channels[sec_idx].ops[1].phase >> 10) as i32;
 
         match (cnt_a, cnt_b) {
             (false, false) => {
@@ -1086,7 +1095,7 @@ impl Opl {
             for op in &mut ch.ops {
                 let v = if op.vib { vib_d } else { 0 };
                 let inc = calc_phase_step(fnum, block, op.mult, v);
-                op.phase = op.phase.wrapping_add(inc) & 0x7_FFFF;
+                op.phase = op.phase.wrapping_add(inc) & 0xF_FFFF;
                 Self::step_operator_eg(op, fnum, block, nts, eg_clock);
             }
         }
@@ -1108,21 +1117,21 @@ impl Opl {
                 let prev = self.channels[6].ops[0].out_prev;
                 (prev[0] + prev[1]) >> (9 - fb)
             };
-            let p0 = ((self.channels[6].ops[0].phase >> 9) as i32).wrapping_add(fb_mod) as u32;
+            let p0 = ((self.channels[6].ops[0].phase >> 10) as i32).wrapping_add(fb_mod) as u32;
             let out0 = tables.eval_waveform(p0, wf0, att0);
             self.channels[6].ops[0].out_prev[1] = self.channels[6].ops[0].out_prev[0];
             self.channels[6].ops[0].out_prev[0] = out0;
             let p1 = if cnt {
-                self.channels[6].ops[1].phase >> 9
+                self.channels[6].ops[1].phase >> 10
             } else {
-                ((self.channels[6].ops[1].phase >> 9) as i32).wrapping_add(out0 >> 1) as u32
+                ((self.channels[6].ops[1].phase >> 10) as i32).wrapping_add(out0 >> 1) as u32
             };
             tables.eval_waveform(p1, wf1, att1) << 1
         };
 
         // Shared phase bit for High-Hat and Top Cymbal from Ch 7 op 0 and Ch 8 op 1.
-        let hh_p = self.channels[7].ops[0].phase >> 9;
-        let tc_p = self.channels[8].ops[1].phase >> 9;
+        let hh_p = self.channels[7].ops[0].phase >> 10;
+        let tc_p = self.channels[8].ops[1].phase >> 10;
         let rm_bit = ((((hh_p >> 2) ^ (hh_p >> 7)) & 1)
             | ((hh_p >> 3) & 1)
             | (((tc_p >> 5) ^ (tc_p >> 3)) & 1))
@@ -1168,7 +1177,7 @@ impl Opl {
             &self.tables,
         );
         let tom_out =
-            self.tables.eval_waveform(self.channels[8].ops[0].phase >> 9, wf_tom, att_tom) << 1;
+            self.tables.eval_waveform(self.channels[8].ops[0].phase >> 10, wf_tom, att_tom) << 1;
 
         // Top Cymbal (Ch 8 op 1).
         let tc_phase = if rm_bit { 0x300 } else { 0x100 };
@@ -1504,5 +1513,148 @@ mod tests {
         let mut io = StateIo::probe();
         Opl::ym3812().state(&mut io);
         assert_eq!(io.shape_hash(), 1_124_464_394_425_819_021, "{}", io.shape());
+    }
+
+    fn measure_zero_crossing_hz(samples: &[i16], sample_rate: f64) -> f64 {
+        let mut crossings = Vec::new();
+        for i in 1..samples.len() {
+            if samples[i - 1] <= 0 && samples[i] > 0 {
+                let frac = f64::from(-samples[i - 1])
+                    / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 4, "too few rising zero crossings: {}", crossings.len());
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        let cycles = (crossings.len() - 1) as f64;
+        cycles * sample_rate / span
+    }
+
+    #[test]
+    fn measured_pitch_matches_opl_datasheet_formula() {
+        // Yamaha OPL formula: f_out = (fnum * fs / 2^20) * 2^block * mult
+        // At fs = 3,579,545 / 72 = 49,715.9028 Hz:
+        // block=4, fnum=577, mult=1 -> 437.715 Hz (not 875.43 Hz!).
+        let cases: &[(u8, u16, u8, f64)] = &[
+            (4, 577, 1, 577.0 * 16.0 * 1.0 * NATIVE_SAMPLE_RATE / 1_048_576.0),
+            (4, 577, 0, 577.0 * 16.0 * 0.5 * NATIVE_SAMPLE_RATE / 1_048_576.0),
+            (4, 577, 2, 577.0 * 16.0 * 2.0 * NATIVE_SAMPLE_RATE / 1_048_576.0),
+            (5, 577, 1, 577.0 * 32.0 * 1.0 * NATIVE_SAMPLE_RATE / 1_048_576.0),
+            (3, 580, 1, 580.0 * 8.0 * 1.0 * NATIVE_SAMPLE_RATE / 1_048_576.0),
+        ];
+
+        for &(block, fnum, mult, expected_hz) in cases {
+            let mut opl = Opl::ym3812();
+            opl.write_reg(0, 0x20, 0x20 | mult);
+            opl.write_reg(0, 0x40, 0x3F); // Silent modulator
+            opl.write_reg(0, 0x60, 0xF0);
+            opl.write_reg(0, 0x80, 0x0F);
+
+            opl.write_reg(0, 0x23, 0x20 | mult); // Carrier: EGT=1, MULT=mult
+            opl.write_reg(0, 0x43, 0x00); // TL=0
+            opl.write_reg(0, 0x63, 0xF0); // Instant attack, DR=0
+            opl.write_reg(0, 0x83, 0x0F); // SL=0, RR=15
+            opl.write_reg(0, 0xC0, 0x00); // FM mode
+            opl.write_reg(0, 0xA0, (fnum & 0xFF) as u8);
+            opl.write_reg(0, 0xB0, 0x20 | ((block & 7) << 2) | ((fnum >> 8) as u8 & 3));
+
+            let samples: Vec<i16> = (0..4096).map(|_| opl.step_sample()).collect();
+            let measured = measure_zero_crossing_hz(&samples[64..], NATIVE_SAMPLE_RATE);
+            let rel_err = (measured - expected_hz).abs() / expected_hz;
+            assert!(
+                rel_err < 0.005,
+                "block={block} fnum={fnum} mult={mult}: measured {measured:.2} Hz, expected {expected_hz:.2} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_decay_and_attack_match_opl_datasheet_times() {
+        // Yamaha YM3812 Application Manual 0..90 dB (480 steps) decay times at fs = 49,715.9 Hz:
+        // DR=8 -> 306.88 ms, DR=10 -> 76.72 ms, DR=12 -> 19.18 ms,
+        // DR=13 -> 9.59 ms, DR=14 -> 4.79 ms, DR=15 -> 2.40 ms.
+        let cases: &[(u8, f64)] =
+            &[(8, 306.88), (10, 76.72), (12, 19.18), (13, 9.59), (14, 4.79), (15, 2.40)];
+
+        for &(dr, expected_ms) in cases {
+            let mut opl = Opl::ym3812();
+            opl.write_reg(0, 0x23, 0x21); // EGT=1, KSR=0, MULT=1
+            opl.write_reg(0, 0x43, 0x00); // TL=0
+            opl.write_reg(0, 0x63, 0xF0 | dr); // AR=15 (instant), DR=dr
+            opl.write_reg(0, 0x83, 0xF0); // SL=15 (496 steps), RR=0
+            opl.write_reg(0, 0xA0, 0x00);
+            opl.write_reg(0, 0xB0, 0x20); // Key-on, block=0, fnum=0 (ksr_val=0)
+
+            let mut samples = 0u32;
+            while opl.channels[0].ops[1].env_level < 480 && samples < 100_000 {
+                opl.step_sample();
+                samples += 1;
+            }
+            assert!(
+                opl.channels[0].ops[1].env_level >= 480,
+                "DR={dr} failed to decay to 480 within 100k samples (stuck at {})",
+                opl.channels[0].ops[1].env_level
+            );
+            let measured_ms = f64::from(samples) * 1000.0 / NATIVE_SAMPLE_RATE;
+            let rel_err = (measured_ms - expected_ms).abs() / expected_ms;
+            assert!(
+                rel_err < 0.03,
+                "DR={dr}: measured {measured_ms:.2} ms, expected {expected_ms:.2} ms"
+            );
+        }
+
+        // Verify attack time at AR=12 (~1.38 ms) and AR=8 (~22.08 ms).
+        for &(ar, expected_ms) in &[(8u8, 22.08f64), (12u8, 1.38f64)] {
+            let mut opl = Opl::ym3812();
+            opl.write_reg(0, 0x23, 0x21);
+            opl.write_reg(0, 0x43, 0x00);
+            opl.write_reg(0, 0x63, ar << 4); // AR=ar, DR=0
+            opl.write_reg(0, 0x83, 0x00);
+            opl.write_reg(0, 0xA0, 0x00);
+            opl.write_reg(0, 0xB0, 0x20);
+
+            let mut samples = 0u32;
+            while opl.channels[0].ops[1].env_level > 0 && samples < 10_000 {
+                opl.step_sample();
+                samples += 1;
+            }
+            assert_eq!(opl.channels[0].ops[1].env_level, 0, "AR={ar} did not complete attack");
+            let measured_ms = f64::from(samples) * 1000.0 / NATIVE_SAMPLE_RATE;
+            let rel_err = (measured_ms - expected_ms).abs() / expected_ms;
+            assert!(
+                rel_err < 0.06,
+                "AR={ar}: measured {measured_ms:.2} ms, expected {expected_ms:.2} ms"
+            );
+        }
+
+        // Percussive mode (EGT=0) with SL=0 and DR=0 must transition immediately to Sustain
+        // and decay at RR rather than sticking at env_level=0 forever.
+        let mut opl = Opl::ym3812();
+        opl.write_reg(0, 0x23, 0x01); // EGT=0 (percussive), MULT=1
+        opl.write_reg(0, 0x63, 0xF0); // AR=15, DR=0
+        opl.write_reg(0, 0x83, 0x0F); // SL=0, RR=15
+        opl.write_reg(0, 0xB0, 0x20);
+        for _ in 0..200 {
+            opl.step_sample();
+        }
+        assert_eq!(opl.channels[0].ops[1].env_state, EnvState::Off);
+        assert_eq!(opl.channels[0].ops[1].env_level, 511);
+    }
+
+    #[test]
+    fn key_scale_level_matches_opl_datasheet_across_all_settings() {
+        let tables = OplTables::build();
+        // Pitch-invariance check: (block=7, fnum>>6 == 1) and (block=4, fnum>>6 == 8) have the
+        // same pitch (64 * 2^7 == 512 * 2^4) and must yield identical KSL attenuation (18.0 dB = 96 steps at 6 dB/oct).
+        assert_eq!(tables.key_scale_level(3, 7, 0x040), 96);
+        assert_eq!(tables.key_scale_level(3, 4, 0x200), 96);
+        // Block 4, fnum>>6 == 1 is the 0 dB floor; block 7, fnum>>6 == 15 is 42.0 dB (224 steps).
+        assert_eq!(tables.key_scale_level(3, 4, 0x040), 0);
+        assert_eq!(tables.key_scale_level(3, 7, 0x3C0), 224);
+        // Verify all 4 KSL settings at (block=7, fnum>>6 == 15): 0, 3.0, 1.5, 6.0 dB/oct.
+        assert_eq!(tables.key_scale_level(0, 7, 0x3C0), 0); // 0.0 dB/oct
+        assert_eq!(tables.key_scale_level(1, 7, 0x3C0), 112); // 3.0 dB/oct (21.0 dB)
+        assert_eq!(tables.key_scale_level(2, 7, 0x3C0), 56); // 1.5 dB/oct (10.5 dB)
+        assert_eq!(tables.key_scale_level(3, 7, 0x3C0), 224); // 6.0 dB/oct (42.0 dB)
     }
 }

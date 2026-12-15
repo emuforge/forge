@@ -10,23 +10,25 @@ use std::f64::consts::PI;
 pub(crate) const MULTIPLY: [u32; 16] = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30];
 
 /// OPL envelope generator increment table (indexed by `(row, eg_cycle_mod_8)`).
-pub(crate) const EG_INC: [[u8; 8]; 16] = [
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 1, 0, 1, 0, 1, 0, 1],
-    [0, 1, 0, 1, 0, 1, 0, 1],
-    [0, 1, 0, 1, 0, 1, 0, 1],
-    [0, 1, 0, 1, 0, 1, 1, 1],
-    [0, 1, 1, 1, 0, 1, 1, 1],
-    [0, 1, 1, 1, 0, 1, 1, 1],
-    [0, 1, 0, 1, 0, 1, 0, 1],
-    [0, 1, 0, 1, 1, 1, 0, 1],
-    [0, 1, 1, 1, 0, 1, 1, 1],
-    [0, 1, 1, 1, 1, 1, 1, 1],
-    [1, 1, 1, 1, 1, 1, 1, 1],
-    [1, 1, 1, 2, 1, 1, 1, 2],
-    [1, 2, 1, 2, 1, 2, 1, 2],
-    [1, 2, 2, 2, 1, 2, 2, 2],
+///
+/// - Rows `0..=3`: `eff_rate < 52` (`hi <= 12`, `lo = 0..=3`), averages `4/8, 5/8, 6/8, 7/8`.
+/// - Rows `4..=7`: `eff_rate = 52..=55` (`hi = 13`, `lo = 0..=3`), averages `1.00, 1.25, 1.50, 1.75`.
+/// - Rows `8..=11`: `eff_rate = 56..=59` (`hi = 14`, `lo = 0..=3`), averages `2.00, 2.50, 3.00, 3.50`.
+/// - Row `12`: `eff_rate = 60..=63` (`hi = 15`), constant `4` steps/sample (`2.40 ms` decay).
+pub(crate) const EG_INC: [[u8; 8]; 13] = [
+    [0, 1, 0, 1, 0, 1, 0, 1], // row 0:  hi <= 12, lo = 0 (avg 0.500)
+    [0, 1, 0, 1, 1, 1, 0, 1], // row 1:  hi <= 12, lo = 1 (avg 0.625)
+    [0, 1, 1, 1, 0, 1, 1, 1], // row 2:  hi <= 12, lo = 2 (avg 0.750)
+    [0, 1, 1, 1, 1, 1, 1, 1], // row 3:  hi <= 12, lo = 3 (avg 0.875)
+    [1, 1, 1, 1, 1, 1, 1, 1], // row 4:  hi == 13, lo = 0 (avg 1.000)
+    [1, 1, 1, 2, 1, 1, 1, 2], // row 5:  hi == 13, lo = 1 (avg 1.250)
+    [1, 2, 1, 2, 1, 2, 1, 2], // row 6:  hi == 13, lo = 2 (avg 1.500)
+    [1, 2, 2, 2, 1, 2, 2, 2], // row 7:  hi == 13, lo = 3 (avg 1.750)
+    [2, 2, 2, 2, 2, 2, 2, 2], // row 8:  hi == 14, lo = 0 (avg 2.000)
+    [2, 2, 2, 4, 2, 2, 2, 4], // row 9:  hi == 14, lo = 1 (avg 2.500)
+    [2, 4, 2, 4, 2, 4, 2, 4], // row 10: hi == 14, lo = 2 (avg 3.000)
+    [2, 4, 4, 4, 2, 4, 4, 4], // row 11: hi == 14, lo = 3 (avg 3.500)
+    [4, 4, 4, 4, 4, 4, 4, 4], // row 12: hi == 15, all lo (avg 4.000)
 ];
 
 /// Number of 64-sample steps in one OPL tremolo (AM) cycle (`210 * 64 = 13,440` samples, ~3.7 Hz).
@@ -88,11 +90,11 @@ impl OplTables {
             log_sin[i] = (-x.sin().log2() * 256.0).round() as u16;
             exp[i] = (((f64::from(i as u16) / 256.0).exp2() - 1.0) * 1024.0).round() as u16;
         }
-        let mut ksl_6db = [0u16; 16];
-        for (f, slot) in ksl_6db.iter_mut().enumerate().skip(1) {
-            let steps_0375 = 2 * (24.0 + 8.0 * f64::from(f as u8).log2()).ceil() as u16;
-            *slot = steps_0375 * 2;
-        }
+        // Exact Yamaha OPL KSL ROM table at block 7, 6.0 dB/oct, in 0.1875 dB steps
+        // (4x the 0.75 dB ROM values [0, 24, 32, 37, 40, 43, 45, 47, 48, 50, 51, 52, 53, 54, 55, 56],
+        // spanning 18.0 dB at fnum>>6 == 1 to 42.0 dB at fnum>>6 == 15 at block 7).
+        let ksl_6db: [u16; 16] =
+            [0, 96, 128, 148, 160, 172, 180, 188, 192, 200, 204, 208, 212, 216, 220, 224];
         Self { log_sin, exp, ksl_6db }
     }
 
@@ -219,7 +221,10 @@ pub(crate) fn vibrato_delta(fnum: u16, column: u8, deep: bool) -> i32 {
     }
 }
 
-/// Computes 19-bit OPL phase increment for one sample from `(fnum, block, mult, vib_delta)`.
+/// Computes 20-bit OPL phase increment for one sample from `(fnum, block, mult, vib_delta)`.
+///
+/// With a 20-bit phase accumulator (`0..2^20`) and top 10 bits (`phase >> 10`) indexing the
+/// 1024-entry waveform table, the output frequency is `(fnum * fs / 2^20) * 2^block * mult`.
 #[inline(always)]
 pub(crate) fn calc_phase_step(fnum: u16, block: u8, mult: u8, vib: i32) -> u32 {
     let base = ((i32::from(fnum & 0x3FF) << 1) + vib).max(0) as u32;

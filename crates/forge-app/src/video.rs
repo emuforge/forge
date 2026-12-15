@@ -55,9 +55,10 @@ static NEXT_GPU_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_os = "android"))]
 fn env_no_gl() -> bool {
-    std::env::var("EMUFORGE_NO_GL")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    crate::ui_gpu::is_software_only()
+        || std::env::var("EMUFORGE_NO_GL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
 /// Covers the whole viewport. It needs no vertices.

@@ -789,6 +789,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-hc55516"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-i8080"
 version = "0.1.0"
 dependencies = [
@@ -829,7 +836,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-m6800"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-m68000"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-m6805"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -850,8 +871,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-mcs51"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-menu"
 version = "0.1.0"
+
+[[package]]
+name = "forge-msm5205"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-namco-wsg"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
 
 [[package]]
 name = "forge-ng-bios"
@@ -866,6 +908,13 @@ dependencies = [
 
 [[package]]
 name = "forge-oki6295"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-opl"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -895,7 +944,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-qsound"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-rf5c68"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-riot"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-s2650"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-segapcm"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -952,6 +1029,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-upd7759"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-wasm"
 version = "0.1.0"
 dependencies = [
@@ -995,6 +1079,20 @@ version = "0.1.0"
 dependencies = [
  "forge-state",
  "forge-ym2149",
+]
+
+[[package]]
+name = "forge-ym2612"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-ymz280b"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
 ]
 
 [[package]]

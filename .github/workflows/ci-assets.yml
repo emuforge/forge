@@ -243,11 +243,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          ./dist/bin/forge-docs --help >/dev/null
+          (./dist/bin/forge-docs 2>&1 || true) | grep -q 'usage: forge-docs'
           deny_ver=$(./dist/bin/cargo-deny --version)
           ndk_ver=$(./dist/bin/cargo-ndk --version)
           echo "Verified: $deny_ver | $ndk_ver | forge-docs"
-          tar -C dist/bin -czf out/forge-ci-tools-x86_64-linux.tar.gz .
+          (cd dist/bin && tar -czf "$OLDPWD/out/forge-ci-tools-x86_64-linux.tar.gz" *)
+          tar -tzf out/forge-ci-tools-x86_64-linux.tar.gz
           (cd out && sha256sum forge-ci-tools-x86_64-linux.tar.gz > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
           cat > out/notes.md <<EOF
           Prebuilt Linux x86_64 CI tools (glibc 2.28+, Rust \`${TOOLCHAIN}\`, commit \`${GITHUB_SHA::7}\`):

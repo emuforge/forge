@@ -102,9 +102,10 @@ impl Lab {
     fn usage(&self) -> String {
         format!(
             "usage:
-  {0}-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--out DIR]
+  {0}-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--require-audio] [--out DIR]
       run the games that are in games.tsv, each in its own process; without
-      --again, those this build has not run
+      --again, those this build has not run. With --require-audio, fails if
+      any running release produced silent audio (peak=0)
   {0}-lab summary [--out DIR]
       what the runs found, failures grouped by cause
   {0}-lab vouch FILE --by agent|person [--out DIR]
@@ -219,8 +220,10 @@ named in it. Only what pack writes is to be shared.",
             outcome.ok_or_else(|| format!("{name} is no outcome; see help"))
         });
         let again = again.transpose()?;
+        let require_audio = args.flags.contains("require-audio");
         let out = args.out();
         let mut work = self.runs(&args.plain, jobs, &out)?;
+        let targeted: Vec<PathBuf> = work.keys().cloned().collect();
         let releases = work.len();
         work.retain(|folder, (_, record)| {
             let before = Record::read(folder).ok();
@@ -241,10 +244,26 @@ named in it. Only what pack writes is to be shared.",
                     unreadable.fetch_add(1, Ordering::Relaxed);
                     println!("[{n}/{total}] {}: left out, as its file cannot be read", record.name);
                 }
-                Ok(Some(r)) if r.outcome == Outcome::Running && r.first_picture.is_some() => {}
+                Ok(Some(r)) if r.outcome == Outcome::Running && r.first_picture.is_some() => {
+                    if r.audio_peak == Some(0) {
+                        let (name, release) = (&r.name, &r.release);
+                        println!(
+                            "[{n}/{total}] {name} ({release}): warning: silent audio (peak=0)"
+                        );
+                    }
+                }
                 Ok(Some(r)) => {
                     let (name, release) = (&r.name, &r.release);
-                    println!("[{n}/{total}] {name} ({release}): {} {}", r.outcome.name(), r.why);
+                    let audio_note = if r.outcome == Outcome::Running && r.audio_peak == Some(0) {
+                        " [silent audio]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "[{n}/{total}] {name} ({release}): {} {}{audio_note}",
+                        r.outcome.name(),
+                        r.why
+                    );
                 }
                 Err(why) => eprintln!("[{n}/{total}] {}: {why}", folder.display()),
             }
@@ -254,6 +273,9 @@ named in it. Only what pack writes is to be shared.",
             println!("left out: {unreadable:5}  cannot be read when they were to be run");
         }
         summary(&out);
+        if require_audio {
+            check_required_audio(&targeted)?;
+        }
         Ok(())
     }
 
@@ -462,7 +484,8 @@ pub fn main(lab: &Lab) -> ExitCode {
     };
     let read = |known: &[&str]| Args::read(rest, known);
     let result = match command.as_str() {
-        "sweep" => read(&["jobs", "seconds", "again", "out"]).and_then(|a| lab.sweep(&a)),
+        "sweep" => Args::read_with(rest, &["jobs", "seconds", "again", "out"], &["require-audio"])
+            .and_then(|a| lab.sweep(&a)),
         "sweep-one" => read(&["seconds", "out"]).and_then(|a| lab.sweep_one(&a)),
         "summary" => read(&["out"]).map(|a| summary(&a.out())),
         "vouch" => read(&["by", "out"]).and_then(|a| lab.vouch(&a)),
@@ -629,6 +652,51 @@ fn summary(out: &Path) {
     for ((outcome, why), names) in causes {
         let some = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
         println!("{:5}  {outcome} {why} ({some})", names.len());
+    }
+    let (audible, silent_names) = audio_summary(&records);
+    if audible > 0 || !silent_names.is_empty() {
+        if silent_names.is_empty() {
+            println!("audio: {audible} audible, 0 silent");
+        } else {
+            let some = silent_names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+            println!("audio: {audible} audible, {} silent ({some})", silent_names.len());
+        }
+    }
+}
+
+/// Counts audible and silent running releases among records that measured audio.
+fn audio_summary(records: &[(PathBuf, Record)]) -> (usize, Vec<&str>) {
+    let mut audible = 0usize;
+    let mut silent = Vec::new();
+    for (_, r) in records {
+        if r.outcome != Outcome::Running {
+            continue;
+        }
+        match r.audio_peak {
+            Some(0) => silent.push(r.name.as_str()),
+            Some(_) => audible += 1,
+            None => {}
+        }
+    }
+    (audible, silent)
+}
+
+/// Fails if any targeted running release recorded total silence (`audio_peak == Some(0)`).
+fn check_required_audio(folders: &[PathBuf]) -> Result<(), String> {
+    let mut silent = Vec::new();
+    for folder in folders {
+        if let Ok(r) = Record::read(folder)
+            && r.outcome == Outcome::Running
+            && r.audio_peak == Some(0)
+        {
+            silent.push(format!("{} ({})", r.name, r.release));
+        }
+    }
+    if silent.is_empty() {
+        Ok(())
+    } else {
+        let some = silent.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        Err(format!("{} running release(s) produced silent audio (peak=0): {some}", silent.len()))
     }
 }
 
@@ -841,5 +909,37 @@ mod tests {
         };
         assert!(flags(&["--all", "--out", "x"]).unwrap().flags.contains("all"));
         assert!(flags(&["--every"]).is_err() && args(&["--all"]).is_err());
+    }
+
+    #[test]
+    fn require_audio_flags_silent_running_releases_and_ignores_audible_or_unmeasured() {
+        let out = std::env::temp_dir().join(format!("forge-sweep-audio-{}", std::process::id()));
+        let game = games::all(LAB.games).into_values().next().unwrap();
+        let make = |id: &str, outcome: Outcome, peak: Option<u16>| {
+            let mut r = Record::new(LAB.commit, &game);
+            r.id = id.into();
+            r.name = id.to_uppercase();
+            r.outcome = outcome;
+            r.first_picture = Some(1.0);
+            r.audio_peak = peak;
+            let folder = r.folder(&out);
+            std::fs::create_dir_all(&folder).unwrap();
+            r.write(&folder).unwrap();
+            folder
+        };
+        let f_audible = make("aud", Outcome::Running, Some(9000));
+        let f_unmeasured = make("unm", Outcome::Running, None);
+        let f_silent = make("sil", Outcome::Running, Some(0));
+        let f_boot_err = make("err", Outcome::BootError, Some(0));
+
+        assert!(check_required_audio(&[f_audible.clone(), f_unmeasured.clone()]).is_ok());
+        assert!(check_required_audio(&[f_boot_err]).is_ok());
+        let err = check_required_audio(&[f_audible, f_silent]).unwrap_err();
+        assert!(err.contains("silent audio") && err.contains("SIL"), "{err}");
+
+        let records = record::all(&out);
+        let (audible, silent) = audio_summary(&records);
+        assert_eq!((audible, silent), (1, vec!["SIL"]));
+        let _ = std::fs::remove_dir_all(out);
     }
 }

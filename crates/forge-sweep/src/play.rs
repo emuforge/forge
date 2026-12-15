@@ -163,6 +163,13 @@ pub trait Machine {
     fn start_button(&self) -> StartButton {
         StartButton::Start
     }
+
+    /// Peak audio sample amplitude observed across the run so far, if the core renders and
+    /// measures audio during sweeps. `None` (the default) means audio was not measured.
+    /// `Some(0)` means audio rendering ran and produced total silence.
+    fn audio_peak(&self) -> Option<u16> {
+        None
+    }
 }
 
 /// The picture after this is held from a state on.
@@ -300,7 +307,7 @@ pub(crate) fn play(
     let mut machine = match started {
         Ok(machine) => machine,
         Err(why) => {
-            (record.outcome, record.why) = (Outcome::BootError, why);
+            (record.outcome, record.why, record.audio_peak) = (Outcome::BootError, why, None);
             return Ok(());
         }
     };
@@ -360,6 +367,7 @@ pub(crate) fn play(
         write_picture(&scene(folder, 0), &picture)?;
     }
     record.scenes = u32::try_from(seen.len()).unwrap_or(u32::MAX);
+    record.audio_peak = machine.audio_peak();
     notebook.write(folder, &*machine, record.seconds, true)
 }
 
@@ -699,5 +707,45 @@ mod tests {
         };
         assert_eq!(all(false), [true, true, false, false]);
         assert_eq!(all(true), [false, true, true, true]);
+    }
+
+    #[test]
+    fn audio_peak_is_recorded_only_when_the_core_measures_audio() {
+        struct WithAudio {
+            made: Made,
+            peak: u16,
+        }
+        impl Machine for WithAudio {
+            fn rate(&self) -> f64 {
+                self.made.rate()
+            }
+            fn run_frame(&mut self, held: Buttons) -> Result<(), String> {
+                self.made.run_frame(held)
+            }
+            fn picture(&self) -> Picture {
+                self.made.picture()
+            }
+            fn save_state(&mut self) -> Vec<u8> {
+                self.made.save_state()
+            }
+            fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+                self.made.load_state(state)
+            }
+            fn audio_peak(&self) -> Option<u16> {
+                Some(self.peak)
+            }
+        }
+
+        let (default_rec, _) =
+            played("audio-none", Ok(Box::new(Made::new(|_, _| ((320, 224), 100)))));
+        assert_eq!(default_rec.audio_peak, None);
+
+        let silent = WithAudio { made: Made::new(|_, _| ((320, 224), 100)), peak: 0 };
+        let (silent_rec, _) = played("audio-silent", Ok(Box::new(silent)));
+        assert_eq!(silent_rec.audio_peak, Some(0));
+
+        let audible = WithAudio { made: Made::new(|_, _| ((320, 224), 100)), peak: 12_345 };
+        let (audible_rec, _) = played("audio-audible", Ok(Box::new(audible)));
+        assert_eq!(audible_rec.audio_peak, Some(12_345));
     }
 }

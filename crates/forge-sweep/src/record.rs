@@ -53,6 +53,10 @@ pub struct Record {
     /// How far the person says it got (`played`). Until they say it, nothing of the run is packed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached: Option<Stage>,
+    /// Peak audio amplitude observed across the run, if the core measured audio (`Some(0)` means
+    /// total silence). Never published in batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_peak: Option<u16>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde gives a reference
@@ -82,6 +86,7 @@ impl Record {
             person: false,
             held: 0,
             reached: None,
+            audio_peak: None,
         }
     }
 

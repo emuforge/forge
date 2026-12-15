@@ -379,6 +379,14 @@ pub trait GameMenu {
     /// as they are.
     fn draw(&mut self, rgba: &mut [u8], size: (u32, u32), game: &dyn Control);
 
+    /// Optional GPU-accelerated 2D UI display list path composited directly over the paused game
+    /// frame without CPU full-window rasterization or RGBA texture upload. Return `true` if the
+    /// menu recorded into `frame`, or `false` to fall back to CPU [`GameMenu::draw`].
+    fn draw_gpu(&mut self, frame: &mut crate::ui_gpu::UiFrame, game: &dyn Control) -> bool {
+        let _ = (frame, game);
+        false
+    }
+
     /// A button was pressed, or repeats.
     fn press(&mut self, button: Button, game: &mut dyn Control) -> MenuFlow;
 
@@ -732,6 +740,7 @@ pub(crate) struct MenuHost {
     /// The size that it was last drawn at.
     drawn: (u32, u32),
     pixels: Vec<u8>,
+    ui_frame: crate::ui_gpu::UiFrame,
     held: Held,
 }
 
@@ -779,6 +788,12 @@ impl MenuHost {
             return;
         }
         self.drawn = size;
+        if app.is_gpu_accelerated() {
+            self.ui_frame.begin(size, app.gpu_epoch());
+            if menu.draw_gpu(&mut self.ui_frame, app) && app.show_host_menu_gpu(&self.ui_frame) {
+                return;
+            }
+        }
         let len = size.0 as usize * size.1 as usize * 4;
         if self.pixels.len() != len {
             self.pixels.resize(len, 0);

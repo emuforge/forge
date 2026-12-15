@@ -144,11 +144,11 @@ struct UiOut {
     float2 pos;
     float2 local;
     float2 t;
-    float4 rect;
-    float4 uv;
-    float4 color0;
-    float4 color1;
-    float4 params;
+    float4 rect [[flat]];
+    float4 uv [[flat]];
+    float4 color0 [[flat]];
+    float4 color1 [[flat]];
+    float4 params [[flat]];
 };
 
 static float ui_rounded_sdf(float2 p, float2 half_sz, float radius) {
@@ -295,6 +295,14 @@ impl<T: ?Sized> Slot<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UiDrawBatch {
+    start: usize,
+    count: usize,
+    tex_id: Option<u64>,
+    clip: Option<[i32; 4]>,
+}
+
 /// A window with a picture, and perhaps something over it.
 pub struct Video {
     device: Retained<Device>,
@@ -305,6 +313,12 @@ pub struct Video {
     ui_pipeline: Retained<Pipeline>,
     ui_textures: HashMap<u64, Retained<Texture>>,
     ui_dummy_tex: Retained<Texture>,
+    ui_instances: Vec<GpuInstance>,
+    ui_batches: Vec<UiDrawBatch>,
+    ui_vbo: [Slot<Buffer>; FRAMES],
+    ui_vbo_cap: [usize; FRAMES],
+    ui_vbo_at: usize,
+    last_scale: Cell<f64>,
     gpu_accelerated: bool,
     gpu_epoch: u64,
     sampler: Retained<Sampler>,
@@ -457,6 +471,12 @@ impl Video {
             ui_pipeline,
             ui_textures: HashMap::new(),
             ui_dummy_tex,
+            ui_instances: Vec::with_capacity(512),
+            ui_batches: Vec::with_capacity(64),
+            ui_vbo: std::array::from_fn(|_| Slot::empty()),
+            ui_vbo_cap: [0; FRAMES],
+            ui_vbo_at: 0,
+            last_scale: Cell::new(0.0),
             gpu_accelerated,
             gpu_epoch,
             sampler,
@@ -484,7 +504,12 @@ impl Video {
 
     /// Follows the window's new size.
     pub fn resize(&self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
         let scale = self.window.scale_factor();
+        if self.drawable.get() == size && (self.last_scale.get() - scale).abs() < 1e-4 {
+            return;
+        }
+        self.last_scale.set(scale);
         self.layer.setContentsScale(scale);
         #[cfg(target_os = "ios")]
         if let Ok(handle) = self.window.window_handle()
@@ -494,7 +519,6 @@ impl Video {
             let view: &UIView = unsafe { uikit.ui_view.cast().as_ref() };
             self.layer.setFrame(view.bounds());
         }
-        let size = (width.max(1), height.max(1));
         if self.drawable.get() != size {
             self.layer.setDrawableSize(CGSize::new(f64::from(size.0), f64::from(size.1)));
             self.drawable.set(size);
@@ -843,6 +867,15 @@ impl Video {
 
     /// Renders and presents a GPU 2D UI display list directly on Metal.
     pub fn draw_ui(&mut self, frame: &UiFrame) -> bool {
+        self.draw_ui_inner(frame, false)
+    }
+
+    /// Renders the paused game picture and composites a GPU 2D UI display list directly on top.
+    pub fn draw_ui_over(&mut self, frame: &UiFrame) -> bool {
+        self.draw_ui_inner(frame, true)
+    }
+
+    fn draw_ui_inner(&mut self, frame: &UiFrame, over_picture: bool) -> bool {
         if !self.gpu_accelerated {
             return false;
         }
@@ -943,14 +976,8 @@ impl Video {
                 }
             }
         }
-        struct DrawBatch {
-            start: usize,
-            count: usize,
-            tex_id: Option<u64>,
-            clip: Option<[i32; 4]>,
-        }
-        let mut instances: Vec<GpuInstance> = Vec::with_capacity(frame.commands.len());
-        let mut batches: Vec<DrawBatch> = Vec::new();
+        self.ui_instances.clear();
+        self.ui_batches.clear();
         let mut cur_clip: Option<[i32; 4]> = None;
         for &cmd in &frame.commands {
             match cmd {
@@ -958,15 +985,23 @@ impl Video {
                 UiCmd::Unclip => cur_clip = None,
                 other => {
                     let Some((inst, tex_id)) = pack_cmd(other) else { continue };
-                    let idx = instances.len();
-                    instances.push(inst);
-                    if let Some(last) = batches.last_mut()
+                    let idx = self.ui_instances.len();
+                    self.ui_instances.push(inst);
+                    if let Some(last) = self.ui_batches.last_mut()
                         && last.clip == cur_clip
-                        && last.tex_id == tex_id
+                        && (tex_id.is_none() || last.tex_id.is_none() || last.tex_id == tex_id)
                     {
+                        if last.tex_id.is_none() {
+                            last.tex_id = tex_id;
+                        }
                         last.count += 1;
                     } else {
-                        batches.push(DrawBatch { start: idx, count: 1, tex_id, clip: cur_clip });
+                        self.ui_batches.push(UiDrawBatch {
+                            start: idx,
+                            count: 1,
+                            tex_id,
+                            clip: cur_clip,
+                        });
                     }
                 }
             }
@@ -976,6 +1011,29 @@ impl Video {
             return true;
         }
         self.resize(window.width, window.height);
+        let slot_idx = self.ui_vbo_at;
+        self.ui_vbo_at = (self.ui_vbo_at + 1) % FRAMES;
+        if !self.ui_instances.is_empty() {
+            let byte_len = std::mem::size_of_val(self.ui_instances.as_slice());
+            self.ui_vbo[slot_idx].wait();
+            if self.ui_vbo_cap[slot_idx] < byte_len || self.ui_vbo[slot_idx].item.is_none() {
+                let next_cap = byte_len.next_power_of_two().max(16 * 1024);
+                self.ui_vbo[slot_idx].item = self
+                    .device
+                    .newBufferWithLength_options(next_cap, MTLResourceOptions::StorageModeShared);
+                self.ui_vbo_cap[slot_idx] = next_cap;
+            }
+            if let Some(inst_buf) = &self.ui_vbo[slot_idx].item {
+                // SAFETY: shared Metal buffer has at least `byte_len` bytes and is idle.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.ui_instances.as_ptr().cast::<u8>(),
+                        inst_buf.contents().as_ptr().cast::<u8>(),
+                        byte_len,
+                    );
+                }
+            }
+        }
         autoreleasepool(|_| {
             let Some(drawable) = self.layer.nextDrawable() else { return };
             let Some(commands) = self.queue.commandBuffer() else { return };
@@ -984,18 +1042,32 @@ impl Video {
             if tw == 0 || th == 0 {
                 return;
             }
+            if over_picture {
+                let size = (tw as u32, th as u32);
+                self.encode(
+                    &commands,
+                    &target,
+                    size,
+                    Some(self.picture_place(size.0, size.1)),
+                    false,
+                );
+            }
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
             // SAFETY: color attachment 0 always exists on a newly created descriptor.
             let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             color.setTexture(Some(&target));
-            color.setLoadAction(MTLLoadAction::Clear);
+            if over_picture {
+                color.setLoadAction(MTLLoadAction::Load);
+            } else {
+                color.setLoadAction(MTLLoadAction::Clear);
+                color.setClearColor(MTLClearColor {
+                    red: f64::from(frame.clear[0]) / 255.0,
+                    green: f64::from(frame.clear[1]) / 255.0,
+                    blue: f64::from(frame.clear[2]) / 255.0,
+                    alpha: 1.0,
+                });
+            }
             color.setStoreAction(MTLStoreAction::Store);
-            color.setClearColor(MTLClearColor {
-                red: f64::from(frame.clear[0]) / 255.0,
-                green: f64::from(frame.clear[1]) / 255.0,
-                blue: f64::from(frame.clear[2]) / 255.0,
-                alpha: 1.0,
-            });
             let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else { return };
             encoder.setViewport(MTLViewport {
                 originX: 0.0,
@@ -1005,72 +1077,61 @@ impl Video {
                 znear: 0.0,
                 zfar: 1.0,
             });
-            if !instances.is_empty() {
-                let byte_len = std::mem::size_of_val(instances.as_slice());
-                if let Some(inst_buf) = self
-                    .device
-                    .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
-                {
-                    // SAFETY: shared Metal buffer has `byte_len` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            instances.as_ptr().cast::<u8>(),
-                            inst_buf.contents().as_ptr().cast::<u8>(),
-                            byte_len,
-                        );
-                    }
-                    let vp = [tw as f32, th as f32];
-                    encoder.setRenderPipelineState(&self.ui_pipeline);
-                    // SAFETY: `vp` is valid for the duration of `setVertexBytes`.
-                    unsafe {
-                        encoder.setVertexBytes_length_atIndex(
-                            NonNull::from(&vp).cast(),
-                            std::mem::size_of_val(&vp),
-                            0,
-                        );
-                        encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
-                        encoder.setFragmentTexture_atIndex(Some(&self.ui_dummy_tex), 0);
-                    }
-                    let full_scissor = MTLScissorRect { x: 0, y: 0, width: tw, height: th };
-                    for DrawBatch { start, count, tex_id, clip } in batches {
-                        let sc = if let Some([cx, cy, cw, ch]) = clip {
-                            let x0 = cx.max(0);
-                            let y0 = cy.max(0);
-                            let x1 = cx.saturating_add(cw).min(tw.min(i32::MAX as usize) as i32);
-                            let y1 = cy.saturating_add(ch).min(th.min(i32::MAX as usize) as i32);
-                            if x1 <= x0 || y1 <= y0 {
-                                continue;
-                            }
-                            MTLScissorRect {
-                                x: x0 as usize,
-                                y: y0 as usize,
-                                width: (x1 - x0) as usize,
-                                height: (y1 - y0) as usize,
-                            }
-                        } else {
-                            full_scissor
-                        };
-                        encoder.setScissorRect(sc);
-                        // SAFETY: offset is aligned and within `inst_buf`.
-                        unsafe {
-                            if let Some(tid) = tex_id {
-                                let Some(tex) = self.ui_textures.get(&tid) else { continue };
-                                encoder.setFragmentTexture_atIndex(Some(tex), 0);
-                            }
-                            encoder.setVertexBuffer_offset_atIndex(
-                                Some(&inst_buf),
-                                start * std::mem::size_of::<GpuInstance>(),
-                                1,
-                            );
-                            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                                MTLPrimitiveType::TriangleStrip,
-                                0,
-                                4,
-                                count,
-                            );
+            if !self.ui_instances.is_empty()
+                && let Some(inst_buf) = &self.ui_vbo[slot_idx].item
+            {
+                let vp = [tw as f32, th as f32];
+                encoder.setRenderPipelineState(&self.ui_pipeline);
+                // SAFETY: `vp` is valid for the duration of `setVertexBytes`.
+                unsafe {
+                    encoder.setVertexBytes_length_atIndex(
+                        NonNull::from(&vp).cast(),
+                        std::mem::size_of_val(&vp),
+                        0,
+                    );
+                    encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
+                    encoder.setFragmentTexture_atIndex(Some(&self.ui_dummy_tex), 0);
+                }
+                let full_scissor = MTLScissorRect { x: 0, y: 0, width: tw, height: th };
+                for &UiDrawBatch { start, count, tex_id, clip } in &self.ui_batches {
+                    let sc = if let Some([cx, cy, cw, ch]) = clip {
+                        let x0 = cx.max(0);
+                        let y0 = cy.max(0);
+                        let x1 = cx.saturating_add(cw).min(tw.min(i32::MAX as usize) as i32);
+                        let y1 = cy.saturating_add(ch).min(th.min(i32::MAX as usize) as i32);
+                        if x1 <= x0 || y1 <= y0 {
+                            continue;
                         }
+                        MTLScissorRect {
+                            x: x0 as usize,
+                            y: y0 as usize,
+                            width: (x1 - x0) as usize,
+                            height: (y1 - y0) as usize,
+                        }
+                    } else {
+                        full_scissor
+                    };
+                    encoder.setScissorRect(sc);
+                    // SAFETY: offset is aligned and within `inst_buf`.
+                    unsafe {
+                        if let Some(tid) = tex_id {
+                            let Some(tex) = self.ui_textures.get(&tid) else { continue };
+                            encoder.setFragmentTexture_atIndex(Some(tex), 0);
+                        }
+                        encoder.setVertexBuffer_offset_atIndex(
+                            Some(inst_buf),
+                            start * std::mem::size_of::<GpuInstance>(),
+                            1,
+                        );
+                        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                            MTLPrimitiveType::TriangleStrip,
+                            0,
+                            4,
+                            count,
+                        );
                     }
                 }
+                self.ui_vbo[slot_idx].read_by.replace(Some(commands.retain()));
             }
             encoder.endEncoding();
             self.window.pre_present_notify();

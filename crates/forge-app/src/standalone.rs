@@ -1438,6 +1438,24 @@ impl App {
         self.redraw();
     }
 
+    /// Whether the active game window has hardware GPU acceleration for UI display lists.
+    pub(crate) fn is_gpu_accelerated(&self) -> bool {
+        self.video.as_ref().is_some_and(Video::is_gpu_accelerated)
+    }
+
+    /// Monotonic GPU context epoch of the active game window.
+    pub(crate) fn gpu_epoch(&self) -> u64 {
+        self.video.as_ref().map_or(0, Video::gpu_epoch)
+    }
+
+    /// Composites a GPU-accelerated host menu display list directly over the paused game frame.
+    pub(crate) fn show_host_menu_gpu(&mut self, frame: &crate::ui_gpu::UiFrame) -> bool {
+        let Some(video) = &mut self.video else { return false };
+        video.set_overlay_whole(false);
+        video.set_overlay(None);
+        video.draw_ui_over(frame)
+    }
+
     /// Shows the host's menu over the whole window: four bytes for each of the window's pixels,
     /// which it sees through where they are not opaque.
     pub(crate) fn show_host_menu(&mut self, rgba: &[u8], size: (u32, u32)) {

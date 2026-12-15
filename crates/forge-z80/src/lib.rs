@@ -269,6 +269,9 @@ pub struct Cpu {
     /// A `DD` (1) or `FD` (2) prefix was fetched, and the opcode that it applies to was not. It is
     /// only set after a run of several prefixes, which Young (3.7) says act one after the other.
     pub(crate) prefix: u8,
+    /// Enables Zilog Z180 / Hitachi HD64180 extended `ED` instructions (`IN0`, `OUT0`, `OTIM`,
+    /// `OTDM`, `OTIMR`, `OTDMR`, `TST`, `TSTIO`, `MLT`, `SLP`). False by default (standard Z80).
+    pub(crate) z180: bool,
     cycles: u64,
 }
 
@@ -310,8 +313,28 @@ impl Cpu {
             halted: false,
             nmi_pending: false,
             prefix: 0,
+            z180: false,
             cycles: 0,
         }
+    }
+
+    /// Creates a CPU with Zilog Z180 / Hitachi HD64180 extended `ED` instructions enabled.
+    #[must_use]
+    pub fn new_z180() -> Self {
+        let mut cpu = Self::new();
+        cpu.z180 = true;
+        cpu
+    }
+
+    /// Enables or disables Zilog Z180 / Hitachi HD64180 extended `ED` instructions.
+    pub fn set_z180(&mut self, enabled: bool) {
+        self.z180 = enabled;
+    }
+
+    /// Returns `true` when Zilog Z180 / Hitachi HD64180 extended `ED` instructions are enabled.
+    #[must_use]
+    pub const fn is_z180(&self) -> bool {
+        self.z180
     }
 
     /// T-states since power on.

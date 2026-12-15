@@ -5,10 +5,11 @@ use forge_state::{StateIo, Stateful};
 use crate::Cpu;
 
 impl Stateful for Cpu {
-    /// It is a section of its own, `Z80 `, version 1. After it has failed, another state has to
-    /// be loaded.
+    /// Section `Z80 `, version 1 for standard Z80 CPUs and version 2 when Z180 mode is enabled.
+    /// Loading accepts both version 1 (restoring standard Z80 mode) and version 2.
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"Z80 ", 1, |io, _| {
+        let version = if self.z180 || io.loading() { 2 } else { 1 };
+        io.section(*b"Z80 ", version, |io, v| {
             let Self {
                 a,
                 f,
@@ -35,6 +36,7 @@ impl Stateful for Cpu {
                 halted,
                 nmi_pending,
                 prefix,
+                z180,
                 cycles,
             } = self;
             a.state(io);
@@ -63,6 +65,11 @@ impl Stateful for Cpu {
             nmi_pending.state(io);
             prefix.state(io);
             cycles.state(io);
+            if v >= 2 {
+                z180.state(io);
+            } else if io.loading() {
+                *z180 = false;
+            }
             if io.loading() {
                 if *im > 2 {
                     io.fail("the Z80 has no interrupt mode above 2");

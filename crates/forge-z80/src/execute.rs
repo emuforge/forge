@@ -586,6 +586,9 @@ impl Cpu {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn ed_prefixed(&mut self, bus: &mut impl Bus) {
         let op = self.fetch_opcode(bus);
+        if self.z180 && self.ed_z180(bus, op) {
+            return;
+        }
         match op {
             0x40..=0x7F => match op & 7 {
                 // IN r,(C): the flags of the value, H and N cleared, C kept; ED 70 only sets the
@@ -682,6 +685,93 @@ impl Cpu {
             },
             0xA0..=0xA3 | 0xA8..=0xAB | 0xB0..=0xB3 | 0xB8..=0xBB => self.block(bus, op),
             _ => {}
+        }
+    }
+
+    /// Zilog Z180 / Hitachi HD64180 extended `ED` instructions (Z180 CPU User Manual UM0050).
+    /// Returns `true` if `op` was handled as a Z180-specific instruction.
+    fn ed_z180(&mut self, bus: &mut impl Bus, op: u8) -> bool {
+        match op {
+            // IN0 r,(n): A15..A8 = 0x00, A7..A0 = n; flags from input byte, C preserved.
+            // ED 30 updates flags without storing into a register.
+            0x00 | 0x08 | 0x10 | 0x18 | 0x20 | 0x28 | 0x30 | 0x38 => {
+                let port = u16::from(self.immediate(bus));
+                let value = self.input(bus, port);
+                self.wz = port.wrapping_add(1);
+                self.set_f((self.f & C) | SZXYP[usize::from(value)]);
+                if op != 0x30 {
+                    self.set_reg::<0>(op >> 3, value);
+                }
+                true
+            }
+            // OUT0 (n),r: A15..A8 = 0x00, A7..A0 = n; flags unaffected.
+            // ED 31 outputs 0x00.
+            0x01 | 0x09 | 0x11 | 0x19 | 0x21 | 0x29 | 0x31 | 0x39 => {
+                let port = u16::from(self.immediate(bus));
+                let value = if op == 0x31 { 0 } else { self.reg::<0>(op >> 3) };
+                self.output(bus, port, value);
+                self.wz = port.wrapping_add(1);
+                true
+            }
+            // TST r / TST (HL): non-destructive A & operand; flags identical to AND.
+            0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C => {
+                let value =
+                    if op == 0x34 { self.read(bus, self.hl) } else { self.reg::<0>(op >> 3) };
+                self.set_f(SZXYP[usize::from(self.a & value)] | H);
+                true
+            }
+            // TST n: non-destructive A & n; flags identical to AND.
+            0x64 => {
+                let value = self.immediate(bus);
+                self.set_f(SZXYP[usize::from(self.a & value)] | H);
+                true
+            }
+            // TSTIO n: non-destructive IN(0x00:C) & n; flags identical to AND.
+            0x74 => {
+                let mask = self.immediate(bus);
+                let port = u16::from(self.bc as u8);
+                let value = self.input(bus, port);
+                self.wz = port.wrapping_add(1);
+                self.set_f(SZXYP[usize::from(value & mask)] | H);
+                true
+            }
+            // MLT ss (BC, DE, HL, SP): unsigned high * low -> 16-bit ss; flags unaffected.
+            // 17 T-states total (ED 4 + op 4 + 9 internal).
+            0x4C | 0x5C | 0x6C | 0x7C => {
+                let val = self.pair::<0>(op >> 4);
+                let product = u16::from((val >> 8) as u8) * u16::from(val as u8);
+                self.set_pair::<0>(op >> 4, product);
+                self.cycles += 9;
+                true
+            }
+            // SLP: enter low-power sleep mode until RESET, NMI, or enabled maskable interrupt.
+            0x76 => {
+                self.halted = true;
+                true
+            }
+            // OTIM (0x83), OTDM (0x8B), OTIMR (0x93), OTDMR (0x9B):
+            // Output (HL) to port 0x00:C, inc/dec HL and C, dec B, repeat while B != 0.
+            0x83 | 0x8B | 0x93 | 0x9B => {
+                let down = (op & 8) != 0;
+                let repeats = (op & 0x10) != 0;
+                let step = if down { 0xFFFFu16 } else { 1 };
+                let value = self.read(bus, self.hl);
+                let c = self.bc as u8;
+                let port = u16::from(c);
+                self.output(bus, port, value);
+                self.hl = self.hl.wrapping_add(step);
+                let next_c = c.wrapping_add(step as u8);
+                let next_b = self.dec8((self.bc >> 8) as u8);
+                self.bc = (u16::from(next_b) << 8) | u16::from(next_c);
+                self.wz = u16::from(next_c);
+                if repeats && next_b != 0 {
+                    self.cycles += 2;
+                    self.pc = self.pc.wrapping_sub(2);
+                    self.wz = self.pc.wrapping_add(1);
+                }
+                true
+            }
+            _ => false,
         }
     }
 

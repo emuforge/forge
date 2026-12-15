@@ -78,6 +78,13 @@ pub trait Bus {
     /// Read a byte from a 24-bit address at CPU cycle `at`.
     fn read_byte(&mut self, addr: u32, at: u64) -> u8;
 
+    /// Fetch a byte from program space (`FC=010/110`, used by PC-relative byte addressing modes)
+    /// at CPU cycle `at`. Defaults to [`Bus::read_byte`]; machines with split program/data buses
+    /// (such as encrypted program ROMs) may override it.
+    fn fetch_byte(&mut self, addr: u32, at: u64) -> u8 {
+        self.read_byte(addr, at)
+    }
+
     /// Read a big-endian 16-bit word from an even 24-bit address at CPU cycle `at`.
     fn read_word(&mut self, addr: u32, at: u64) -> u16;
 
@@ -283,8 +290,8 @@ impl Cpu {
         self.prev_ipl = 0;
         self.nmi_pending = false;
         self.next_irq_check = self.cycles;
-        self.ssp = self.bus_read_long_raw(bus, 0x000000);
-        self.pc = self.bus_read_long_raw(bus, 0x000004);
+        self.ssp = self.bus_fetch_long_raw(bus, 0x000000);
+        self.pc = self.bus_fetch_long_raw(bus, 0x000004);
         self.cycles = self.cycles.wrapping_add(132);
     }
 
@@ -677,6 +684,75 @@ impl Cpu {
             return Err(AddressError { addr, write: false, program: false, ir: self.current_ir });
         }
         Ok(self.bus_read_long_raw(bus, addr))
+    }
+
+    /// Read a byte from program space (`FC=010/110`, e.g. PC-relative byte operands).
+    #[inline(always)]
+    pub(crate) fn read_program_byte<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
+        let a = addr & 0x00FF_FFFF;
+        if !bus.read_is_pure(a) {
+            self.loop_dirty = true;
+        }
+        let wait = bus.wait_cycles(a, self.cycles);
+        if wait != 0 {
+            self.cycles = self.cycles.wrapping_add(wait);
+        }
+        bus.fetch_byte(a, self.cycles)
+    }
+
+    /// Read a big-endian word from program space without alignment check.
+    #[inline(always)]
+    pub(crate) fn bus_fetch_word_raw<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
+        let a = addr & 0x00FF_FFFF;
+        if !bus.read_is_pure(a) {
+            self.loop_dirty = true;
+        }
+        let wait = bus.wait_cycles(a, self.cycles);
+        if wait != 0 {
+            self.cycles = self.cycles.wrapping_add(wait);
+        }
+        bus.fetch_word(a, self.cycles)
+    }
+
+    /// Read a big-endian long from program space without alignment check (used for Reset SSP/PC).
+    #[inline(always)]
+    pub(crate) fn bus_fetch_long_raw<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
+        let a = addr & 0x00FF_FFFF;
+        let a2 = addr.wrapping_add(2) & 0x00FF_FFFF;
+        if !bus.read_is_pure(a) || !bus.read_is_pure(a2) {
+            self.loop_dirty = true;
+        }
+        let wait = bus.wait_cycles(a, self.cycles) + bus.wait_cycles(a2, self.cycles);
+        if wait != 0 {
+            self.cycles = self.cycles.wrapping_add(wait);
+        }
+        bus.fetch_long(a, self.cycles)
+    }
+
+    /// Read a big-endian word from program space (`FC=010/110`), raising Address Error on odd addresses.
+    #[inline(always)]
+    pub(crate) fn read_program_word<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        addr: u32,
+    ) -> Result<u16, AddressError> {
+        if addr & 1 != 0 {
+            return Err(AddressError { addr, write: false, program: true, ir: self.current_ir });
+        }
+        Ok(self.bus_fetch_word_raw(bus, addr))
+    }
+
+    /// Read a big-endian long from program space (`FC=010/110`), raising Address Error on odd addresses.
+    #[inline(always)]
+    pub(crate) fn read_program_long<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        addr: u32,
+    ) -> Result<u32, AddressError> {
+        if addr & 1 != 0 {
+            return Err(AddressError { addr, write: false, program: true, ir: self.current_ir });
+        }
+        Ok(self.bus_fetch_long_raw(bus, addr))
     }
 
     /// Write a byte on the 24-bit bus.

@@ -12,6 +12,7 @@ pub(crate) enum ResolvedEa {
     DataReg(usize),
     AddrReg(usize),
     Memory(u32),
+    ProgramMemory(u32),
     Immediate(u32),
 }
 
@@ -70,17 +71,17 @@ impl Cpu {
                     Ok((ResolvedEa::Memory(addr), 12 + long_extra))
                 }
                 2 => {
-                    // (d16, PC): base is the address of the extension word.
+                    // (d16, PC): base is the address of the extension word (Program Space FC=010/110).
                     let base = self.pc;
                     let disp = self.fetch_word(bus)? as i16 as i32 as u32;
-                    Ok((ResolvedEa::Memory(base.wrapping_add(disp)), 8 + long_extra))
+                    Ok((ResolvedEa::ProgramMemory(base.wrapping_add(disp)), 8 + long_extra))
                 }
                 3 => {
-                    // (d8, PC, Xn): base is the address of the extension word.
+                    // (d8, PC, Xn): base is the address of the extension word (Program Space FC=010/110).
                     let base = self.pc;
                     let ext = self.fetch_word(bus)?;
                     let addr = self.calc_indexed_ea(base, ext);
-                    Ok((ResolvedEa::Memory(addr), 10 + long_extra))
+                    Ok((ResolvedEa::ProgramMemory(addr), 10 + long_extra))
                 }
                 4 => {
                     // #imm
@@ -169,6 +170,11 @@ impl Cpu {
                 Size::Word => Ok(u32::from(self.read_word(bus, addr)?)),
                 Size::Long => self.read_long(bus, addr),
             },
+            ResolvedEa::ProgramMemory(addr) => match size {
+                Size::Byte => Ok(u32::from(self.read_program_byte(bus, addr))),
+                Size::Word => Ok(u32::from(self.read_program_word(bus, addr)?)),
+                Size::Long => self.read_program_long(bus, addr),
+            },
         }
     }
 
@@ -203,6 +209,9 @@ impl Cpu {
                 Size::Word => self.write_word(bus, addr, val as u16),
                 Size::Long => self.write_long(bus, addr, val),
             },
+            ResolvedEa::ProgramMemory(_) => {
+                unreachable!("cannot write to PC-relative program EA")
+            }
             ResolvedEa::Immediate(_) => unreachable!("cannot write to immediate EA"),
         }
     }

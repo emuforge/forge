@@ -540,3 +540,159 @@ fn invariant_wait_loop_fast_forward_matches_single_step_exactly() {
     vcpu.run(&mut vbus, 500);
     assert_eq!(vcpu.d[1], 1, "volatile wait loop must exit once read changes");
 }
+
+#[test]
+fn program_space_routing_for_reset_pc_relative_and_movem() {
+    /// Split Program Space / Data Space bus (analogous to MC68000 FC=010/110 vs FC=001/101).
+    struct SplitSpaceBus {
+        prog: Vec<u8>,
+        data: Vec<u8>,
+    }
+
+    impl SplitSpaceBus {
+        fn new() -> Self {
+            Self { prog: vec![0; 0x2000], data: vec![0xAA; 0x2000] }
+        }
+
+        fn write_prog_word(&mut self, addr: usize, val: u16) {
+            self.prog[addr..addr + 2].copy_from_slice(&val.to_be_bytes());
+        }
+
+        fn write_prog_long(&mut self, addr: usize, val: u32) {
+            self.prog[addr..addr + 4].copy_from_slice(&val.to_be_bytes());
+        }
+
+        fn write_data_long(&mut self, addr: usize, val: u32) {
+            self.data[addr..addr + 4].copy_from_slice(&val.to_be_bytes());
+        }
+    }
+
+    impl Bus for SplitSpaceBus {
+        fn read_byte(&mut self, addr: u32, _at: u64) -> u8 {
+            self.data[(addr as usize) & 0x1FFF]
+        }
+
+        fn fetch_byte(&mut self, addr: u32, _at: u64) -> u8 {
+            self.prog[(addr as usize) & 0x1FFF]
+        }
+
+        fn read_word(&mut self, addr: u32, _at: u64) -> u16 {
+            let a = (addr as usize) & 0x1FFE;
+            u16::from_be_bytes([self.data[a], self.data[a + 1]])
+        }
+
+        fn fetch_word(&mut self, addr: u32, _at: u64) -> u16 {
+            let a = (addr as usize) & 0x1FFE;
+            u16::from_be_bytes([self.prog[a], self.prog[a + 1]])
+        }
+
+        fn write_byte(&mut self, addr: u32, val: u8, _at: u64) {
+            self.data[(addr as usize) & 0x1FFF] = val;
+        }
+
+        fn write_word(&mut self, addr: u32, val: u16, _at: u64) {
+            let a = (addr as usize) & 0x1FFE;
+            let [hi, lo] = val.to_be_bytes();
+            self.data[a] = hi;
+            self.data[a + 1] = lo;
+        }
+    }
+
+    let mut bus = SplitSpaceBus::new();
+
+    // Reset vectors live in Program Space (`fetch_long`), while Data Space holds garbage.
+    bus.write_prog_long(0x0000, 0x0000_1800); // SSP
+    bus.write_prog_long(0x0004, 0x0000_0400); // PC
+    bus.write_data_long(0x0000, 0xDEAD_BEEF);
+    bus.write_data_long(0x0004, 0xBAD0_CAFE);
+
+    // Tables at $0500..$0520 in Program Space vs distinct bytes in Data Space at the exact same
+    // addresses.
+    bus.prog[0x0500] = 0x5A; // byte at $0500
+    bus.data[0x0500] = 0xEE;
+    bus.write_prog_word(0x0502, 0x1234); // word at $0502
+    bus.data[0x0502..0x0504].copy_from_slice(&0x9999u16.to_be_bytes());
+    bus.write_prog_long(0x0504, 0xCAFE_BABE); // long at $0504
+    bus.write_data_long(0x0504, 0x1111_2222);
+
+    // MOVEM tables at $0510 (words) and $0514 (longs).
+    bus.write_prog_word(0x0510, 0x0102);
+    bus.write_prog_word(0x0512, 0x8001); // sign-extends to 0xFFFF_8001
+    bus.write_prog_long(0x0514, 0x1122_3344);
+    bus.write_prog_long(0x0518, 0x5566_7788);
+
+    // Program at $0400:
+    //   0400: MOVE.B  ($00FE, PC), D1        ; 123A 00FE -> base $0402 + $00FE = $0500 (prog 0x5A)
+    //   0404: MOVE.W  ($00FC, PC), D2        ; 343A 00FC -> base $0406 + $00FC = $0502 (prog 0x1234)
+    //   0408: MOVE.L  ($00FA, PC), D3        ; 263A 00FA -> base $040A + $00FA = $0504 (prog 0xCAFEBABE)
+    //   040C: MOVE.B  ($40, PC, D0.W), D4    ; 183B 0040 -> base $040E + $40 + D0($00B2) = $0500
+    //   0410: MOVE.W  ($40, PC, D0.W), D5    ; 3A3B 0040 -> base $0412 + $40 + D0($00B0) = $0502
+    //   0414: MOVE.L  ($40, PC, D0.W), D6    ; 2C3B 0040 -> base $0416 + $40 + D0($00AE) = $0504
+    //   0418: MOVEM.W ($00F6, PC), D1-D2     ; 4CBA 0006 00F6 -> base $041C + $00F4? Wait: mask fetched first -> PC=$041C, disp=$00F4 -> $0510
+    //   041E: MOVEM.L ($40, PC, D0.W), D3-D4 ; 4CFB 0018 0040 -> mask fetched -> PC=$0422, base=$0422 + $40 + D0($00B2) = $0514
+    //   0424: MOVE.L  ($0504).W, D7          ; 2E38 0504 -> Data Space (0x1111_2222)
+    //   0428: MOVE.B  (A0), D0               ; 1010 -> Data Space at A0=$0500 (0xEE)
+    let program: &[u16] = &[
+        0x123A, 0x00FE, // 0400: MOVE.B ($00FE,PC),D1
+        0x343A, 0x00FC, // 0404: MOVE.W ($00FC,PC),D2
+        0x263A, 0x00FA, // 0408: MOVE.L ($00FA,PC),D3
+        0x183B, 0x0040, // 040C: MOVE.B ($40,PC,D0.W),D4
+        0x3A3B, 0x0040, // 0410: MOVE.W ($40,PC,D0.W),D5
+        0x2C3B, 0x0040, // 0414: MOVE.L ($40,PC,D0.W),D6
+        0x4CBA, 0x0006, 0x00F4, // 0418: MOVEM.W ($00F4,PC),D1-D2 (base $041C + $00F4 = $0510)
+        0x4CFB, 0x0018, 0x0040, // 041E: MOVEM.L ($40,PC,D0.W),D3-D4 (base $0422 + $40 + D0)
+        0x2E38, 0x0504, // 0424: MOVE.L ($0504).W,D7 (Data Space)
+        0x1010, // 0428: MOVE.B (A0),D0 (Data Space)
+    ];
+    for (i, &w) in program.iter().enumerate() {
+        bus.write_prog_word(0x0400 + i * 2, w);
+    }
+
+    let mut cpu = Cpu::new();
+    cpu.reset(&mut bus);
+    assert_eq!(cpu.ssp, 0x0000_1800, "Reset SSP must come from Program Space");
+    assert_eq!(cpu.pc, 0x0000_0400, "Reset PC must come from Program Space");
+
+    // (d16, PC) byte, word, long
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[1] & 0xFF, 0x5A);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[2] & 0xFFFF, 0x1234);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[3], 0xCAFE_BABE);
+
+    // (d8, PC, D0.W) byte ($040E + $40 + $00B2 = $0500)
+    cpu.d[0] = 0x00B2;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[4] & 0xFF, 0x5A);
+
+    // (d8, PC, D0.W) word ($0412 + $40 + $00B0 = $0502)
+    cpu.d[0] = 0x00B0;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[5] & 0xFFFF, 0x1234);
+
+    // (d8, PC, D0.W) long ($0416 + $40 + $00AE = $0504)
+    cpu.d[0] = 0x00AE;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[6], 0xCAFE_BABE);
+
+    // MOVEM.W (d16, PC), D1-D2
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[1], 0x0000_0102);
+    assert_eq!(cpu.d[2], 0xFFFF_8001);
+
+    // MOVEM.L ($40, PC, D0.W), D3-D4 ($0422 + $40 + $00B2 = $0514)
+    cpu.d[0] = 0x00B2;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[3], 0x1122_3344);
+    assert_eq!(cpu.d[4], 0x5566_7788);
+
+    // Absolute short ($0504).W -> Data Space
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[7], 0x1111_2222);
+
+    // Register indirect (A0) -> Data Space
+    cpu.set_a(0, 0x0500);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.d[0] & 0xFF, 0xEE);
+}

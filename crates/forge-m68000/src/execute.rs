@@ -810,11 +810,25 @@ impl Cpu {
             (a, c, None)
         };
 
+        let is_program = mode == 7 && (reg == 2 || reg == 3);
         for bit in 0..16 {
             if mask & (1u16 << bit) != 0 {
                 let val = match size {
-                    Size::Word => (self.read_word(bus, addr)? as i16) as i32 as u32,
-                    Size::Long => self.read_long(bus, addr)?,
+                    Size::Word => {
+                        let w = if is_program {
+                            self.read_program_word(bus, addr)?
+                        } else {
+                            self.read_word(bus, addr)?
+                        };
+                        (w as i16) as i32 as u32
+                    }
+                    Size::Long => {
+                        if is_program {
+                            self.read_program_long(bus, addr)?
+                        } else {
+                            self.read_long(bus, addr)?
+                        }
+                    }
                     Size::Byte => unreachable!(),
                 };
                 if bit < 8 {

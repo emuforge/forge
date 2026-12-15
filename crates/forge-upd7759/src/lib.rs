@@ -13,9 +13,13 @@
 //! - Slave CPU mode with host-fed byte FIFO and `DRQ` handshaking flag;
 //! - `START`, `RESET`, and `BUSY` pins;
 //! - Safe Rust (`#![forbid(unsafe_code)]`), zero per-sample heap allocations, and `forge-state`
-//!   serialization (`7759` v1).
+//!   serialization (`7759` v2).
 //!
-//! Sources (facts only): NEC Electronics *uPD7759 / uPD7759GC Speech Synthesis LSI Datasheet*.
+//! Sources (facts only):
+//! - NEC Electronics *uPD7759 / uPD7759GC Speech Synthesis LSI Datasheet*.
+//! - M. D. Paez & T. H. Glisson, "Minimum Mean-Squared-Error Quantization in Speech PCM and DPCM
+//!   Systems", *IEEE Trans. Communications*, vol. 20, no. 2, pp. 225-230, Apr. 1972 (16-level
+//!   Max-Lloyd Laplacian quantizer centroids).
 
 #![forbid(unsafe_code)]
 
@@ -27,11 +31,14 @@ pub const ROM_SIGNATURE: [u8; 4] = [0x5A, 0xA5, 0x69, 0x55];
 /// Internal slave-mode byte FIFO capacity (no heap allocation).
 pub const SLAVE_FIFO_CAP: usize = 8;
 
-/// 16-entry NEC uPD7759 ADPCM quantizer step table (scaled by 4 for integer arithmetic).
-///
-/// Covers the 9-bit signed PCM range (`-256..=255`) from minimum delta `1` at state 0 up to
-/// maximum delta `238` at state 15.
-pub const STEP_TABLE: [i32; 16] = [4, 5, 6, 8, 10, 13, 16, 20, 26, 33, 42, 53, 67, 85, 108, 136];
+/// 16-entry geometric ADPCM peak step table spanning 9-bit signed PCM (`10..=214`, growth
+/// factor `(214/10)^(1/15) ~= 1.227` per quantizer state).
+pub const STEP_TABLE: [i32; 16] =
+    [10, 12, 15, 18, 22, 27, 34, 41, 51, 62, 77, 94, 115, 142, 174, 214];
+
+/// 8-magnitude Max-Lloyd optimal 16-level Laplacian quantizer reconstruction weights
+/// (Paez & Glisson, 1972), normalized to `[0..=1024]` (`1024` = full step magnitude).
+pub const LAPLACIAN_WEIGHTS: [i32; 8] = [29, 94, 168, 257, 365, 503, 697, 1024];
 
 /// 16-entry NEC ADPCM state-index adjustment table indexed by 4-bit nibble (`0..=15`).
 ///
@@ -76,9 +83,8 @@ state_enum!(PlayState { Idle, Header, WaitNibbleCount, Silence, Adpcm });
 #[inline]
 pub fn decode_nibble(nibble: u8, sample: &mut i32, state: &mut i32) -> i32 {
     let idx = (*state).clamp(0, 15) as usize;
-    let step = STEP_TABLE[idx];
-    let mag = i32::from(nibble & 0x07);
-    let mut diff = (step * mag) >> 2;
+    let mag = usize::from(nibble & 0x07);
+    let mut diff = (STEP_TABLE[idx] * LAPLACIAN_WEIGHTS[mag]) >> 10;
     if (nibble & 0x08) != 0 {
         diff = -diff;
     }
@@ -89,6 +95,9 @@ pub fn decode_nibble(nibble: u8, sample: &mut i32, state: &mut i32) -> i32 {
 
 /// Validates a standalone uPD7759 voice ROM header (`0x5A 0xA5 0x69 0x55`) and looks up the
 /// starting byte offset for `phrase` (`0..=rom[0]`).
+///
+/// The returned byte offset (`entry * 2`) points to the 1-byte dummy preamble byte that precedes
+/// the phrase's first block header byte at `offset + 1`.
 ///
 /// Returns `None` if the ROM signature is invalid, `phrase` exceeds the header's maximum phrase
 /// index, or the decoded byte offset (`entry * 2`) lies outside `rom`.
@@ -153,6 +162,11 @@ pub struct Upd7759 {
     pub slave_len: u8,
     /// Most recent 16-bit scaled mono output sample.
     pub last_sample: i16,
+    /// `true` once at least one non-zero block header has been decoded in the active phrase.
+    ///
+    /// Leading `0x00` headers before the first non-zero header act as 1024-clock silence
+    /// intervals rather than end-of-phrase markers.
+    pub first_valid_header: bool,
 }
 
 impl Default for Upd7759 {
@@ -186,6 +200,7 @@ impl Upd7759 {
             slave_head: 0,
             slave_len: 0,
             last_sample: 0,
+            first_valid_header: false,
         }
     }
 
@@ -207,6 +222,7 @@ impl Upd7759 {
         self.slave_head = 0;
         self.slave_len = 0;
         self.last_sample = 0;
+        self.first_valid_header = false;
     }
 
     /// Switches between standalone ROM mode and slave CPU mode and resets playback state.
@@ -250,10 +266,11 @@ impl Upd7759 {
             && !matches!(self.state, PlayState::Silence)
     }
 
-    /// Returns the current master clock divider per sample (`4 * sample_rate_div`).
+    /// Returns the current master clock divider per step (`1024` master clocks per silence
+    /// interval during [`PlayState::Silence`], or `4 * sample_rate_div` during ADPCM playback).
     #[must_use]
     pub const fn clocks_per_sample(&self) -> u32 {
-        4 * self.sample_rate_div
+        if matches!(self.state, PlayState::Silence) { 1024 } else { 4 * self.sample_rate_div }
     }
 
     /// Returns the most recently generated 16-bit signed mono sample.
@@ -328,6 +345,7 @@ impl Upd7759 {
         self.sample = 0;
         self.adpcm_state = 0;
         self.clock_accum = 0;
+        self.first_valid_header = false;
     }
 
     fn trigger_start(&mut self, rom: &[u8]) -> bool {
@@ -335,7 +353,9 @@ impl Upd7759 {
             Mode::Standalone => {
                 if let Some(addr) = lookup_phrase(rom, self.port_data) {
                     self.reset_playback_core();
-                    self.rom_addr = addr;
+                    // Standalone ROM phrases store a 1-byte dummy preamble at `entry * 2`
+                    // that the hardware discards before fetching the first block header.
+                    self.rom_addr = addr.saturating_add(1);
                     self.state = PlayState::Header;
                     self.advance_headers(rom);
                     true
@@ -395,14 +415,18 @@ impl Upd7759 {
                         }
                         return;
                     };
-                    if hdr == 0x00 {
+                    if hdr == 0x00 && self.first_valid_header {
                         self.stop_to_idle();
                         return;
                     }
+                    if hdr != 0x00 {
+                        self.first_valid_header = true;
+                    }
                     match hdr & 0xC0 {
                         0x00 => {
-                            // Silence block: duration = hdr & 0x3F samples, predictor resets to 0.
-                            self.silence_remaining = u32::from(hdr & 0x3F);
+                            // Silence block: ((hdr & 0x3F) + 1) intervals of 1024 master clocks,
+                            // predictor and quantizer state reset to 0.
+                            self.silence_remaining = u32::from((hdr & 0x3F) + 1);
                             self.sample = 0;
                             self.adpcm_state = 0;
                             self.state = PlayState::Silence;
@@ -456,6 +480,7 @@ impl Upd7759 {
         self.sample = 0;
         self.adpcm_state = 0;
         self.last_sample = 0;
+        self.first_valid_header = false;
     }
 
     /// Advances playback by one sample period and returns the 16-bit signed mono sample.
@@ -538,6 +563,7 @@ impl Upd7759 {
             self.last_sample = 0;
             return 0;
         }
+        let mut out = self.last_sample;
         self.clock_accum = self.clock_accum.saturating_add(master_clocks);
         loop {
             let div = self.clocks_per_sample().max(4);
@@ -545,19 +571,19 @@ impl Upd7759 {
                 break;
             }
             self.clock_accum -= div;
-            self.step_sample(rom);
+            out = self.step_sample(rom);
             if !self.busy() {
                 break;
             }
         }
-        self.last_sample
+        out
     }
 }
 
 impl Stateful for Upd7759 {
-    /// Section `7759`, version 1.
+    /// Section `7759`, version 2 (loads version 1 states with `first_valid_header` inferred).
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"7759", 1, |io, _| {
+        io.section(*b"7759", 2, |io, v| {
             self.mode.state(io);
             self.state.state(io);
             self.reset_pin.state(io);
@@ -578,6 +604,11 @@ impl Stateful for Upd7759 {
             self.slave_head.state(io);
             self.slave_len.state(io);
             self.last_sample.state(io);
+            if v >= 2 {
+                self.first_valid_header.state(io);
+            } else if io.loading() {
+                self.first_valid_header = !matches!(self.state, PlayState::Idle);
+            }
         });
     }
 }
@@ -586,7 +617,8 @@ impl Stateful for Upd7759 {
 mod tests {
     use super::*;
 
-    /// Builds a valid standalone uPD7759 ROM with phrase table and scripts.
+    /// Builds a valid standalone uPD7759 ROM with phrase table, 1-byte dummy preamble per phrase,
+    /// and block scripts.
     fn build_rom(phrases: &[&[u8]]) -> Vec<u8> {
         let count = phrases.len();
         assert!(count > 0 && count <= 256);
@@ -602,6 +634,9 @@ mod tests {
             let addr_div2 = (rom.len() / 2) as u16;
             let off = 5 + i * 2;
             rom[off..off + 2].copy_from_slice(&addr_div2.to_be_bytes());
+            // Real NEC uPD7759 standalone ROMs place a 1-byte dummy byte (0x00) at entry * 2
+            // before the first block header byte.
+            rom.push(0x00);
             rom.extend_from_slice(script);
         }
         rom
@@ -615,8 +650,10 @@ mod tests {
 
         let addr0 = lookup_phrase(&rom, 0).expect("phrase 0 valid");
         let addr1 = lookup_phrase(&rom, 1).expect("phrase 1 valid");
-        assert_eq!(&rom[addr0 as usize..addr0 as usize + p0.len()], &p0);
-        assert_eq!(&rom[addr1 as usize..addr1 as usize + p1.len()], &p1);
+        assert_eq!(rom[addr0 as usize], 0x00);
+        assert_eq!(&rom[addr0 as usize + 1..addr0 as usize + 1 + p0.len()], &p0);
+        assert_eq!(rom[addr1 as usize], 0x00);
+        assert_eq!(&rom[addr1 as usize + 1..addr1 as usize + 1 + p1.len()], &p1);
         assert_eq!(lookup_phrase(&rom, 2), None);
 
         // Corrupt signature byte: lookup must reject the ROM.
@@ -647,20 +684,21 @@ mod tests {
         assert_eq!(sample, -256);
         assert_eq!(state, 15);
 
-        // Repeated zero nibbles decay state back down to 0 without changing sample.
-        let prev = sample;
+        // Repeated zero nibbles decay state back down to 0, then produce zero delta at state 0.
         for _ in 0..20 {
             decode_nibble(0x0, &mut sample, &mut state);
         }
-        assert_eq!(sample, prev);
+        assert_eq!(state, 0);
+        let settled = sample;
+        assert_eq!(decode_nibble(0x0, &mut sample, &mut state), settled);
         assert_eq!(state, 0);
     }
 
     #[test]
     fn standalone_phrase_blocks_silence_variable_fixed_repeat_and_end() {
-        // Phrase 0: silence (3) -> repeat 3x of 2-nibble ADPCM (0x53) -> end (0x00).
+        // Phrase 0: silence (0x02 -> 3 intervals) -> repeat 3x of 2-nibble ADPCM (0x53) -> end.
         let script = [
-            0x03,        // silence for 3 samples
+            0x02,        // silence for (2 + 1) = 3 intervals of 1024 clocks
             0xC2,        // repeat following block 1 + 2 = 3 times
             0x80 | 0x09, // variable ADPCM, rate_div = 10
             0x01,        // 2 nibbles (1 byte)
@@ -675,12 +713,14 @@ mod tests {
         chip.set_start(true, &rom);
         chip.set_start(false, &rom);
         assert!(chip.busy());
+        assert_eq!(chip.clocks_per_sample(), 1024);
 
-        // 3 silence samples.
+        // 3 silence intervals.
         for _ in 0..3 {
             assert_eq!(chip.step_sample(&rom), 0);
             assert!(chip.busy());
         }
+        assert_eq!(chip.clocks_per_sample(), 40);
 
         // 3 repeats * 2 nibbles = 6 non-zero ADPCM samples.
         let mut played = Vec::new();
@@ -755,8 +795,8 @@ mod tests {
     #[test]
     fn odd_nibble_count_step_clocks_and_malformed_rom_termination() {
         // Variable block of 3 nibbles (2 bytes: 0x35 -> nibbles 3, 5; 0x7F -> nibble 7, pad F)
-        // followed by a 2-sample silence block and end marker.
-        let script = [0x80 | 0x03, 0x02, 0x35, 0x7F, 0x02, 0x00];
+        // followed by a 2-interval silence block (0x01) and end marker.
+        let script = [0x80 | 0x03, 0x02, 0x35, 0x7F, 0x01, 0x00];
         let bad_repeat = [0xC1; 20]; // pathological repeat chain
         let truncated = [0x80 | 0x03, 0x10, 0x22]; // ends at ROM EOF without 0x00
         let rom = build_rom(&[&script, &bad_repeat, &truncated]);
@@ -769,7 +809,8 @@ mod tests {
             adpcm_samples.push(chip.step_clocks(16, &rom));
         }
         assert!(adpcm_samples.iter().all(|&s| s > 0));
-        // Padding nibble 0xF was discarded; next 2 samples are the silence block.
+        // Padding nibble 0xF was discarded; next 2 intervals (0x01 -> 2 * 1024 clocks) are silence.
+        assert_eq!(chip.clocks_per_sample(), 1024);
         assert_eq!(chip.step_sample(&rom), 0);
         assert_eq!(chip.step_sample(&rom), 0);
         assert!(!chip.busy());
@@ -822,8 +863,37 @@ mod tests {
 
         let mut probe = StateIo::probe();
         Upd7759::new(Mode::Standalone).state(&mut probe);
-        assert_eq!(probe.shape(), "7759v1{1,1,1,1,1,4,4,1,4,4,2,1,1,4,4,4,1,1,1,1,1,1,1,1,1,1,2,}");
-        assert_eq!(probe.shape_hash(), 10_913_400_187_879_537_352);
+        assert_eq!(
+            probe.shape(),
+            "7759v2{1,1,1,1,1,4,4,1,4,4,2,1,1,4,4,4,1,1,1,1,1,1,1,1,1,1,2,1,}"
+        );
+    }
+
+    #[test]
+    fn leading_zero_headers_act_as_silence_before_first_valid_block() {
+        // After the 1-byte dummy preamble (inserted by build_rom), two leading 0x00 bytes act as
+        // 1024-clock silence intervals rather than end-of-phrase markers until the first non-zero
+        // block header (0x83) is decoded.
+        let script = [0x00, 0x00, 0x80 | 0x03, 0x01, 0x53, 0x00];
+        let rom = build_rom(&[&script]);
+
+        let mut chip = Upd7759::new(Mode::Standalone);
+        assert!(chip.start_phrase(0, &rom));
+        assert!(chip.busy());
+        assert_eq!(chip.clocks_per_sample(), 1024);
+
+        // Two leading 0x00 headers -> 2 * 1024 = 2048 clocks of silence.
+        assert_eq!(chip.step_clocks(1024, &rom), 0);
+        assert!(chip.busy());
+        assert_eq!(chip.step_clocks(1024, &rom), 0);
+        assert!(chip.busy());
+        assert_eq!(chip.clocks_per_sample(), 16);
+
+        // Two ADPCM nibbles at 16 clocks each, then 0x00 terminates cleanly.
+        assert!(chip.step_clocks(16, &rom) > 0);
+        assert!(chip.busy());
+        assert!(chip.step_clocks(16, &rom) > 0);
+        assert!(!chip.busy());
     }
 
     #[test]

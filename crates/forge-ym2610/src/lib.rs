@@ -325,11 +325,17 @@ impl Ym2610 {
     }
 
     fn write_fm_reg(&mut self, bank_base: usize, reg: u8, val: u8) {
-        // Channel 2 (bank 0) 3-slot mode frequency registers: $A8..$AA (low), $AC..$AE (high).
+        // Channel 2 (bank 0) 3-slot mode frequency registers:
+        // $A9/$AD -> Op1 (idx 0), $AA/$AE -> Op2 (idx 1), $A8/$AC -> Op3 (idx 2).
         if bank_base == 0 {
             match reg {
                 0xA8..=0xAA => {
-                    let s = usize::from(reg - 0xA8);
+                    let s = match reg {
+                        0xA9 => 0,
+                        0xAA => 1,
+                        0xA8 => 2,
+                        _ => unreachable!(),
+                    };
                     let hi = self.ch2_slot_latches[s];
                     self.ch2_slot_blocks[s] = (hi >> 3) & 7;
                     self.ch2_slot_fnums[s] = (u16::from(hi & 7) << 8) | u16::from(val);
@@ -345,7 +351,12 @@ impl Ym2610 {
                     return;
                 }
                 0xAC..=0xAE => {
-                    let s = usize::from(reg - 0xAC);
+                    let s = match reg {
+                        0xAD => 0,
+                        0xAE => 1,
+                        0xAC => 2,
+                        _ => unreachable!(),
+                    };
                     self.ch2_slot_latches[s] = val;
                     return;
                 }
@@ -446,6 +457,20 @@ impl Ym2610 {
         }
     }
 
+    /// Clocks the integrated SSG by `ssg_clocks` ticks of the 2 MHz YM2610 SSG clock
+    /// (`8 MHz / 4`, i.e., `36` ticks per 144-clock FM sample).
+    ///
+    /// Because `forge-ym2149` (`Chip::Ym2149`) divides its input clock by 16 per half-period
+    /// (32 per full tone cycle) while the YM2610 SSG divides its 2 MHz clock by 8 per
+    /// half-period (`f_tone = 8 MHz / (64 * TP) = 125,000 / TP Hz`), feeding `2x` yields exact
+    /// datasheet tone, noise, and envelope frequencies.
+    #[inline]
+    pub fn clock_ssg(&mut self, ssg_clocks: u32) {
+        if ssg_clocks > 0 {
+            self.ssg.clock_many(ssg_clocks.saturating_mul(2));
+        }
+    }
+
     /// Advance the YM2610 by one native FM sample (`144` YM2610 clocks = `1/55555.56` s),
     /// returning stereo `(left, right)` PCM samples in `i16`.
     ///
@@ -539,10 +564,9 @@ impl Ym2610 {
             right += fr >> 1;
         }
 
-        // 4. SSG (`forge-ym2149` at 2 MHz = 36 clocks per FM sample).
-        if ssg_clocks > 0 {
-            self.ssg.clock_many(ssg_clocks);
-        }
+        // 4. SSG (`forge-ym2149` at 2 MHz = 36 SSG clocks per FM sample; doubled internally for
+        // `Chip::Ym2149`'s 16-clock half-period divider so f_tone = 8 MHz / (64 * TP)).
+        self.clock_ssg(ssg_clocks);
         if emit {
             let ssg_out = (self.ssg.output() * 3500.0) as i32;
             left += ssg_out;
@@ -794,5 +818,110 @@ mod tests {
         assert_eq!(restored.timer_a_reload, ym.timer_a_reload);
         assert_eq!(restored.timer_ctrl, ym.timer_ctrl);
         assert_eq!(restored.adpcm_a_tl, ym.adpcm_a_tl);
+    }
+
+    fn measure_zero_crossing_hz(samples: &[i16], sample_rate: f64) -> f64 {
+        let mut crossings = Vec::new();
+        for i in 1..samples.len() {
+            if samples[i - 1] <= 0 && samples[i] > 0 {
+                let frac = f64::from(-samples[i - 1])
+                    / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 4, "too few rising crossings: {}", crossings.len());
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        ((crossings.len() - 1) as f64) * sample_rate / span
+    }
+
+    #[test]
+    fn ym2610_fm_pitch_ssg_pitch_and_high_rate_eg_match_datasheet() {
+        // 1. FM pitch: f_out = (fnum * fs / 2^21) * 2^block * mul at fs = 8 MHz / 144 = 55,555.56 Hz.
+        // block=4, fnum=1038, mul=1 -> 439.98 Hz.
+        let mut ym = Ym2610::new();
+        let fnum = 1038u16;
+        let block = 4u8;
+        let expected_fm = f64::from(fnum) * 16.0 * NATIVE_SAMPLE_RATE / 2_097_152.0;
+        for &(r, v) in &[
+            (0x31, 0x01),
+            (0x41, 0x00),
+            (0x51, 0x1F),
+            (0xB1, 0x07),
+            (0xB5, 0xC0),
+            (0xA5, (block << 3) | ((fnum >> 8) as u8 & 7)),
+            (0xA1, (fnum & 0xFF) as u8),
+            (0x28, 0x11),
+        ] {
+            ym.write_port(0, r);
+            ym.write_port(1, v);
+        }
+        let samples: Vec<i16> = (0..4096).map(|_| ym.step_sample(&[], &[]).0).collect();
+        let measured_fm = measure_zero_crossing_hz(&samples[64..], NATIVE_SAMPLE_RATE);
+        assert!(
+            (measured_fm - expected_fm).abs() / expected_fm < 0.005,
+            "YM2610 FM pitch: measured {measured_fm:.2} Hz, expected {expected_fm:.2} Hz"
+        );
+
+        // 2. SSG pitch: f_tone = 8,000,000 / (64 * TP) = 125,000 / TP Hz.
+        // TP = 284 -> 440.14 Hz (not 220.07 Hz!).
+        let mut ssg_ym = Ym2610::new();
+        let tp = 284u16;
+        for &(r, v) in &[
+            (0x00, (tp & 0xFF) as u8),
+            (0x01, (tp >> 8) as u8),
+            (0x07, 0x3E), // tone A on
+            (0x08, 0x0F), // vol 15
+        ] {
+            ssg_ym.write_port(0, r);
+            ssg_ym.write_port(1, v);
+        }
+        let ssg_samples: Vec<i16> = (0..4096).map(|_| ssg_ym.step_sample(&[], &[]).0).collect();
+        // SSG is unipolar (0..+3500); measure rising edges across midpoint 1000.
+        let mut rises = Vec::new();
+        for i in 1..ssg_samples.len() {
+            if ssg_samples[i - 1] < 1000 && ssg_samples[i] >= 1000 {
+                rises.push(i as f64);
+            }
+        }
+        assert!(rises.len() >= 10, "too few SSG edges: {}", rises.len());
+        let measured_ssg =
+            ((rises.len() - 1) as f64) * NATIVE_SAMPLE_RATE / (rises.last().unwrap() - rises[0]);
+        let expected_ssg = 125_000.0 / f64::from(tp);
+        assert!(
+            (measured_ssg - expected_ssg).abs() / expected_ssg < 0.01,
+            "YM2610 SSG pitch: measured {measured_ssg:.2} Hz, expected {expected_ssg:.2} Hz"
+        );
+
+        // 3. High-rate EG decay: DR=24 (eff_rate=48 -> 1 step/EG tick = 3072 samples) and
+        // DR=30 (eff_rate=60 -> 8 steps/EG tick = 384 samples) must not freeze or under-step.
+        for &(dr, expected_samples) in &[(24u8, 3072u32), (26, 1536), (28, 768), (30, 384)] {
+            let mut eg_ym = Ym2610::new();
+            for &(r, v) in &[
+                (0x31, 0x01),
+                (0x41, 0x00),
+                (0x51, 0x1F), // AR=31 (instant)
+                (0x61, dr),   // DR=dr
+                (0x81, 0xF0), // SL=15 (992), RR=0
+                (0xB1, 0x07),
+                (0xB5, 0xC0),
+                (0x28, 0x11),
+            ] {
+                eg_ym.write_port(0, r);
+                eg_ym.write_port(1, v);
+            }
+            let mut n = 0u32;
+            while eg_ym.fm[0].ops[0].env_level < 992 && n < 20_000 {
+                eg_ym.step_sample(&[], &[]);
+                n += 1;
+            }
+            assert!(
+                eg_ym.fm[0].ops[0].env_level >= 992,
+                "YM2610 DR={dr} stuck at env={}",
+                eg_ym.fm[0].ops[0].env_level
+            );
+            let rel =
+                (f64::from(n) - f64::from(expected_samples)).abs() / f64::from(expected_samples);
+            assert!(rel < 0.05, "YM2610 DR={dr}: took {n} samples, expected ~{expected_samples}");
+        }
     }
 }

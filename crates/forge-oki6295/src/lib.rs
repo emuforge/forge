@@ -529,4 +529,33 @@ mod tests {
         assert_eq!(oki.channels[0].cur_addr, 0x420);
         assert_eq!(oki.channels[0].end_addr, 0x421);
     }
+
+    #[test]
+    fn pin7_sample_rates_and_adpcm_alternating_tone_frequency() {
+        // At 1.056 MHz master clock: Pin7 high (/132) = 8,000 Hz, Pin7 low (/165) = 6,400 Hz.
+        let mut oki = Oki6295::new(true);
+        assert_eq!(1_056_000 / oki.clocks_per_sample(), 8_000);
+        oki.set_pin7(false);
+        assert_eq!(1_056_000 / oki.clocks_per_sample(), 6_400);
+
+        // Repeating [0x3B, 0xB3] (+3, -3, -3, +3) forms a symmetric 4-sample-period bipolar
+        // wave (2,000 Hz at 8 kHz): +14, 0, -14, 0 (scaled << 2 -> +56, 0, -56, 0).
+        let mut payload = [0u8; 32]; // 64 nibbles
+        for (i, slot) in payload.iter_mut().enumerate() {
+            *slot = if i & 1 == 0 { 0x3B } else { 0xB3 };
+        }
+        let rom = build_test_rom(&[(1, 0x400, &payload)]);
+        oki.set_pin7(true);
+        oki.write(0x81, &rom);
+        oki.write(0x10, &rom);
+        let samples: Vec<i16> = (0..64).map(|_| oki.step_sample(&rom)).collect();
+        let mut rising = 0u32;
+        for i in 1..samples.len() {
+            if samples[i - 1] <= 0 && samples[i] > 0 {
+                rising += 1;
+            }
+        }
+        assert_eq!(rising, 15, "expected 15 rising zero crossings over 64 samples (2 kHz @ 8 kHz)");
+        assert_eq!(oki.read_status(), 0x00);
+    }
 }

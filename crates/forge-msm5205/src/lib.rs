@@ -540,4 +540,25 @@ mod tests {
         assert_eq!(probe.shape(), "5205v1{1,1,1,1,1,1,4,4,4,1,1,2,}");
         assert_eq!(probe.shape_hash(), 12_431_454_335_706_450_134);
     }
+
+    #[test]
+    fn vck_sample_rates_match_384khz_and_640khz_datasheets() {
+        // MSM5205 @ 384 kHz: S1=0,S2=0 -> 4 kHz; S1=0,S2=1 -> 6 kHz; S1=1,S2=0 -> 8 kHz.
+        for &(s1, s2, expected_hz) in
+            &[(false, false, 4_000u32), (false, true, 6_000), (true, false, 8_000)]
+        {
+            let mut chip = Msm5205::with_variant(ChipVariant::Msm5205);
+            chip.set_s1_s2(s1, s2);
+            assert_eq!(chip.step_clocks(384_000), expected_hz);
+        }
+
+        // MSM6585 @ 640 kHz: /160 -> 4 kHz, /80 -> 8 kHz, /40 -> 16 kHz, /20 -> 32 kHz.
+        for &(code, expected_hz) in
+            &[(0b00u8, 4_000u32), (0b10, 8_000), (0b01, 16_000), (0b11, 32_000)]
+        {
+            let mut chip = Msm5205::with_variant(ChipVariant::Msm6585);
+            chip.set_prescaler_code(code);
+            assert_eq!(chip.step_clocks(640_000), expected_hz);
+        }
+    }
 }

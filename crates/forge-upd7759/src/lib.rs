@@ -825,4 +825,26 @@ mod tests {
         assert_eq!(probe.shape(), "7759v1{1,1,1,1,1,4,4,1,4,4,2,1,1,4,4,4,1,1,1,1,1,1,1,1,1,1,2,}");
         assert_eq!(probe.shape_hash(), 10_913_400_187_879_537_352);
     }
+
+    #[test]
+    fn playback_duration_matches_640khz_sample_rate_divider() {
+        // Fixed 256-nibble ADPCM block with header 0x40 | 19 (sample_rate_div = 20 -> 80 clocks/sample).
+        // At 640 kHz nominal clock, 80 clocks/sample = 8,000 Hz, so 256 samples take exactly
+        // 256 * 80 = 20,480 master clocks (32.0 ms).
+        let mut script = Vec::with_capacity(130);
+        script.push(0x40 | 19);
+        script.extend_from_slice(&[0x3B; 128]); // alternating +3 / -3 nibbles
+        script.push(0x00);
+        let rom = build_rom(&[&script]);
+
+        let mut chip = Upd7759::new(Mode::Standalone);
+        assert!(chip.start_phrase(0, &rom));
+        assert_eq!(chip.clocks_per_sample(), 80);
+        assert_eq!(640_000 / chip.clocks_per_sample(), 8_000);
+
+        chip.step_clocks(20_400, &rom); // 255 samples -> still busy
+        assert!(chip.busy());
+        chip.step_clocks(80, &rom); // 256th sample finishes phrase
+        assert!(!chip.busy());
+    }
 }

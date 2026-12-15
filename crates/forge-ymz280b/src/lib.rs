@@ -788,4 +788,47 @@ mod tests {
         Ymz280b::new().state(&mut io);
         assert_eq!(io.shape_hash(), 5_584_774_143_039_156_923, "{}", io.shape());
     }
+
+    #[test]
+    fn pcm8_loop_pitch_matches_ymz280b_fn_formula_up_to_88_2khz() {
+        // 100-byte single-cycle signed 8-bit sine wave at 0x0000..0x0064.
+        // At 44,100 Hz native rate:
+        // - FN=255 (1.0x = 44.1 kHz) -> 44,100 / 100 = 441.0 Hz
+        // - FN=127 (0.5x = 22.05 kHz) -> 220.5 Hz
+        // - FN=511 (2.0x = 88.2 kHz, 9-bit PCM FN) -> 882.0 Hz
+        let mut rom = vec![0u8; 128];
+        for (i, slot) in rom.iter_mut().take(100).enumerate() {
+            let s = ((i as f64) * std::f64::consts::TAU / 100.0).sin();
+            *slot = ((s * 100.0).round() as i8) as u8;
+        }
+        for &(fn_reg, expected_hz) in &[(127u16, 220.5f64), (255, 441.0), (511, 882.0)] {
+            let mut chip = Ymz280b::new();
+            chip.write_reg(0xFF, 0x80);
+            write_addr(&mut chip, 0, 0, 0x00_0000);
+            write_addr(&mut chip, 0, 1, 0x00_0000);
+            write_addr(&mut chip, 0, 2, 100);
+            write_addr(&mut chip, 0, 3, 120);
+            chip.write_reg(0x00, (fn_reg & 0xFF) as u8);
+            chip.write_reg(0x02, 0xFF);
+            chip.write_reg(0x03, 0x08);
+            chip.write_reg(0x01, 0xD0 | ((fn_reg >> 8) as u8 & 1)); // KON + PCM8 + Loop + FN[8]
+
+            let samples: Vec<i16> = (0..4096).map(|_| chip.step_sample(&rom)).collect();
+            let mut crossings = Vec::new();
+            for i in 65..samples.len() {
+                if samples[i - 1] <= 0 && samples[i] > 0 {
+                    let frac = f64::from(-samples[i - 1])
+                        / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                    crossings.push((i - 1) as f64 + frac);
+                }
+            }
+            assert!(crossings.len() >= 10);
+            let measured = ((crossings.len() - 1) as f64) * NATIVE_SAMPLE_RATE
+                / (crossings.last().unwrap() - crossings[0]);
+            assert!(
+                (measured - expected_hz).abs() / expected_hz < 0.01,
+                "YMZ280B FN={fn_reg}: measured {measured:.2} Hz, expected {expected_hz:.2} Hz"
+            );
+        }
+    }
 }

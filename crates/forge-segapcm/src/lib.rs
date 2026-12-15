@@ -568,4 +568,51 @@ mod tests {
         assert_eq!(probe.shape(), "SPCMv1{256,16,1,1,2,2,}");
         assert_eq!(probe.shape_hash(), 13_876_655_459_823_274_275);
     }
+
+    #[test]
+    fn measured_loop_pitch_matches_16_8_delta_rate() {
+        // 256-byte page (0x0000..=0x00FF) containing 4 full sine cycles (64 bytes/cycle).
+        // At 31,250 Hz native rate and delta = 0x80 (0.5 byte/sample):
+        // f_out = 31,250 * 0.5 / 64 = 244.14 Hz.
+        // At delta = 0xE6 (230/256 byte/sample): f_out = 31,250 * (230/256) / 64 = 438.69 Hz.
+        let mut rom = vec![0x80u8; 0x100];
+        for (i, slot) in rom.iter_mut().enumerate() {
+            let s = ((i as f64) * std::f64::consts::TAU / 64.0).sin();
+            *slot = (128.0 + s * 100.0).round() as u8;
+        }
+        let native_hz = 31_250.0;
+        for delta in [0x80u8, 0xE6u8] {
+            let mut pcm = SegaPcm::new(BankConfig::UNBANKED);
+            configure_channel(
+                &mut pcm,
+                0,
+                ChannelCfg {
+                    start: 0x0000,
+                    loop_addr: 0x0000,
+                    end_page: 0x00,
+                    delta,
+                    lvol: 127,
+                    rvol: 127,
+                    flags: 0x00,
+                },
+            );
+            let samples: Vec<i16> = (0..4096).map(|_| pcm.step_sample(&rom).0).collect();
+            let mut crossings = Vec::new();
+            for i in 65..samples.len() {
+                if samples[i - 1] <= 0 && samples[i] > 0 {
+                    let frac = f64::from(-samples[i - 1])
+                        / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                    crossings.push((i - 1) as f64 + frac);
+                }
+            }
+            assert!(crossings.len() >= 10);
+            let measured = ((crossings.len() - 1) as f64) * native_hz
+                / (crossings.last().unwrap() - crossings[0]);
+            let expected = native_hz * (f64::from(delta) / 256.0) / 64.0;
+            assert!(
+                (measured - expected).abs() / expected < 0.01,
+                "SegaPCM delta=0x{delta:02X}: measured {measured:.2} Hz, expected {expected:.2} Hz"
+            );
+        }
+    }
 }

@@ -496,4 +496,37 @@ mod tests {
         assert_eq!(probe.shape(), "CVSDv1{1,1,2,2,4,4,4,1,4,4,1,1,1,1,2,}");
         assert_eq!(probe.shape_hash(), 3_657_440_991_938_304_543);
     }
+
+    #[test]
+    fn syllabic_and_integrator_decay_time_constants_match_datasheet() {
+        // HC-55516 at 16 kbps: syllabic tau ~= 4 ms (64 bits -> 1/e ~= 36.8%),
+        // integrator tau ~= 1 ms (16 bits -> 1/e ~= 36.8%).
+        let mut chip = Hc55516::with_variant(CvsdVariant::Hc55516);
+        for _ in 0..40 {
+            chip.clock_bit(true);
+        }
+        let syl0 = chip.syllabic as f64;
+        let int0 = chip.integrator as f64;
+        assert!(syl0 > 0.0 && int0 > 0.0);
+
+        // Alternate 1/0 for 16 bits (1.0 ms at 16 kbps): integrator decays to ~1/e.
+        for i in 0..16 {
+            chip.clock_bit((i & 1) == 0);
+        }
+        let int_1ms_ratio = (chip.integrator as f64) / int0;
+        assert!(
+            (int_1ms_ratio - (-1.0f64).exp()).abs() < 0.05,
+            "HC55516 1 ms integrator ratio={int_1ms_ratio:.3}"
+        );
+
+        // Continue alternating to 64 total bits (4.0 ms at 16 kbps): syllabic decays to ~1/e.
+        for i in 16..64 {
+            chip.clock_bit((i & 1) == 0);
+        }
+        let syl_4ms_ratio = (chip.syllabic as f64) / syl0;
+        assert!(
+            (syl_4ms_ratio - (-1.0f64).exp()).abs() < 0.03,
+            "HC55516 4 ms syllabic ratio={syl_4ms_ratio:.3}"
+        );
+    }
 }

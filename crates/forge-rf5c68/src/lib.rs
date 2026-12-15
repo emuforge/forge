@@ -550,4 +550,51 @@ mod tests {
         );
         assert_eq!(probe.shape_hash(), 16_689_998_037_211_006_895);
     }
+
+    #[test]
+    fn measured_loop_pitch_matches_5_11_fd_rate() {
+        // 64-byte single-cycle sign-magnitude sine wave at 0x0100..0x013F with 0xFF loop sentinel at 0x0140.
+        // At Mega-CD RF5C164 native rate 12.5 MHz / 384 = 32,552.083 Hz:
+        // FD = 0x0800 (1.0 byte/sample) -> 32,552.083 / 64 = 508.63 Hz.
+        // FD = 0x06E8 (~0.8633 byte/sample) -> 439.09 Hz.
+        let native_hz = 12_500_000.0 / 384.0;
+        for fd in [0x0800u16, 0x06E8u16, 0x0400u16] {
+            let mut chip = Rf5c68::new();
+            for i in 0..64u16 {
+                let s = ((f64::from(i) * std::f64::consts::TAU) / 64.0).sin();
+                let mag = (s.abs() * 100.0).round() as u8;
+                let encoded = if s >= 0.0 { 0x80 | mag } else { mag };
+                chip.write_wave_ram(0x0100 + i, encoded);
+            }
+            chip.write_wave_ram(0x0140, LOOP_MARKER);
+
+            chip.write_reg(0x07, 0xC0); // sound_on=1, ch0
+            chip.write_reg(0x00, 0xFF);
+            chip.write_reg(0x01, 0xFF);
+            chip.write_reg(0x02, (fd & 0xFF) as u8);
+            chip.write_reg(0x03, (fd >> 8) as u8);
+            chip.write_reg(0x04, 0x00);
+            chip.write_reg(0x05, 0x01); // LS = 0x0100
+            chip.write_reg(0x06, 0x01); // ST = 0x0100
+            chip.write_reg(0x08, 0xFE); // ch0 ON
+
+            let samples: Vec<i16> = (0..4096).map(|_| chip.step_sample().0).collect();
+            let mut crossings = Vec::new();
+            for i in 65..samples.len() {
+                if samples[i - 1] <= 0 && samples[i] > 0 {
+                    let frac = f64::from(-samples[i - 1])
+                        / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                    crossings.push((i - 1) as f64 + frac);
+                }
+            }
+            assert!(crossings.len() >= 10);
+            let measured = ((crossings.len() - 1) as f64) * native_hz
+                / (crossings.last().unwrap() - crossings[0]);
+            let expected = native_hz * (f64::from(fd) / 2048.0) / 64.0;
+            assert!(
+                (measured - expected).abs() / expected < 0.02,
+                "RF5C68 FD=0x{fd:04X}: measured {measured:.2} Hz, expected {expected:.2} Hz"
+            );
+        }
+    }
 }

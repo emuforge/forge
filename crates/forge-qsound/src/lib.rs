@@ -57,9 +57,10 @@ pub const PAN_CURVE: [i32; 33] = [
     16207, 16305, 16364, 16384,
 ];
 
-/// Clean-room 4-bit ADPCM step-size scale factors (Q6 fixed-point, `64` = `1.0x`).
+/// Clean-room 4-bit ADPCM step-size scale factors (Q6 fixed-point, `64` = `1.0x`),
+/// indexed by `step + 8` for signed 4-bit `step` (`-8..=+7`): symmetric around `0` (`-3..=+3` -> 58).
 const ADPCM_STEP_MUL: [i32; 16] =
-    [154, 154, 128, 102, 77, 58, 58, 58, 58, 58, 58, 77, 102, 128, 154, 154];
+    [154, 154, 128, 102, 77, 58, 58, 58, 58, 58, 58, 58, 77, 102, 128, 154];
 
 /// One of the 16 QSound PCM playback voices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

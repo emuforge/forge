@@ -225,3 +225,50 @@ fn state_roundtrip_and_layout_hash() {
     QSoundHle::new().state(&mut probe);
     assert_eq!(probe.shape_hash(), 8_492_317_367_580_131_476, "{}", probe.shape());
 }
+
+#[test]
+fn pcm_voice_measured_pitch_matches_qsound_rate_formula() {
+    use forge_qsound::QSOUND_SAMPLE_RATE;
+
+    // 64-byte single-cycle sine wave in bank 0 at 0x0100..0x0140.
+    let mut rom = vec![0u8; 0x1000];
+    for i in 0..64 {
+        let s = ((i as f64) * std::f64::consts::TAU / 64.0).sin();
+        rom[0x0100 + i] = ((s * 100.0).round() as i8) as u8;
+    }
+
+    // At rate = 0x1000 (1.0 byte/sample), 64-byte loop -> QSOUND_SAMPLE_RATE / 64 = 375.60 Hz.
+    // At rate = 0x12BC (~1.1709 bytes/sample), 64-byte loop -> ~439.8 Hz.
+    for &(rate, expected_hz) in &[
+        (0x1000u16, QSOUND_SAMPLE_RATE / 64.0),
+        (0x12BCu16, QSOUND_SAMPLE_RATE * (0x12BC as f64 / 4096.0) / 64.0),
+        (0x0800u16, QSOUND_SAMPLE_RATE * 0.5 / 64.0),
+    ] {
+        let mut qs = QSoundHle::new();
+        boot_ready(&mut qs, &rom);
+        host_write_reg(&mut qs, 0x78, 0x8000); // voice 0 bank 0
+        host_write_reg(&mut qs, 0x01, 0x0100);
+        host_write_reg(&mut qs, 0x02, rate);
+        host_write_reg(&mut qs, 0x04, 0x0040); // loop_len = 64
+        host_write_reg(&mut qs, 0x05, 0x0140);
+        host_write_reg(&mut qs, 0x06, 0x3000);
+        host_write_reg(&mut qs, 0x80, PAN_TABLE_BASE + 16);
+
+        let samples: Vec<i16> = (0..4096).map(|_| qs.step_sample(&rom).0).collect();
+        let mut crossings = Vec::new();
+        for i in 65..samples.len() {
+            if samples[i - 1] <= 0 && samples[i] > 0 {
+                let frac = f64::from(-samples[i - 1])
+                    / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 10, "too few crossings for rate 0x{rate:04X}");
+        let measured = ((crossings.len() - 1) as f64) * QSOUND_SAMPLE_RATE
+            / (crossings.last().unwrap() - crossings[0]);
+        assert!(
+            (measured - expected_hz).abs() / expected_hz < 0.01,
+            "QSound rate 0x{rate:04X}: measured {measured:.2} Hz, expected {expected_hz:.2} Hz"
+        );
+    }
+}

@@ -77,6 +77,9 @@ cargo test --workspace --locked
 | [`forge-m68000`](crates/forge-m68000) | the Motorola 68000 CPU, written from public Motorola manuals and verified against SingleStepTests, lifted from ngemu |
 | [`forge-m6809`](crates/forge-m6809) | the Motorola MC6809 / MC68A09 8-bit CPU, exact to each E-clock bus cycle, lifted from vexemu |
 | [`forge-ym2610`](crates/forge-ym2610) | Yamaha's YM2610 (OPNB) audio synthesizer (4 FM, 3 SSG via `forge-ym2149`, 6 ADPCM-A, 1 ADPCM-B, timers A/B), lifted from ngemu |
+| [`forge-ym2151`](crates/forge-ym2151) | Yamaha's YM2151 (OPM) 8-channel, 4-operator stereo FM synthesizer with LFO, channel 7 noise, timers A/B, and CT1/CT2 |
+| [`forge-oki6295`](crates/forge-oki6295) | OKI MSM6295 4-channel 4-bit ADPCM voice synthesizer with phrase table ROM reads, 9-level attenuation, and Pin 7 clock divider |
+| [`forge-ym2203`](crates/forge-ym2203) | Yamaha's YM2203 (OPN) 3-channel, 4-operator FM synthesizer with 3-channel SSG via `forge-ym2149`, timers A/B, and prescaler registers (`$2D`/`$2E`/`$2F`) |
 | [`forge-ng-video`](crates/forge-ng-video) | SNK Neo Geo LSPC / LSPC2 video processor, palette RAM, and generated L0 shrink table, lifted from ngemu |
 | [`forge-ng-bios`](crates/forge-ng-bios) | open-source built-in Neo Geo MVS/AES and CD BIOS, SFIX font, and SM1 Z80 sound driver replacements, lifted from ngemu |
 | [`forge-eeprom`](crates/forge-eeprom) | serial EEPROMs that cartridges keep saves in: the 24C02 and X24C01 (two wires) and the 93C66 (Microwire), from the makers' data sheets. No published emulator uses them yet |

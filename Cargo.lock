@@ -789,6 +789,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-i8080"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
 dependencies = [
@@ -852,6 +859,13 @@ version = "0.1.0"
 
 [[package]]
 name = "forge-ng-video"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-oki6295"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -951,6 +965,21 @@ name = "forge-ym2149"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+]
+
+[[package]]
+name = "forge-ym2151"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-ym2203"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+ "forge-ym2149",
 ]
 
 [[package]]

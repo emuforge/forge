@@ -324,11 +324,11 @@ jobs:
           path: emulator/target/release-wasm/dist/*
           if-no-files-found: ignore
           retention-days: 7
-  macos:
-    name: macOS / ${{ inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal' }}
-    if: ${{ inputs.macos }}
+  apple:
+    name: ${{ inputs.macos && inputs.ios && format('Apple / macOS {0} + iOS arm64', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || inputs.macos && format('macOS / {0}', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || 'iOS / arm64' }}
+    if: ${{ inputs.macos || inputs.ios }}
     needs: label
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       CARGO_NET_RETRY: 10
     steps:
@@ -341,32 +341,40 @@ jobs:
           repository: emuforge/forge
           path: forge
           persist-credentials: false
-      - name: Install MoltenVK
-        if: ${{ inputs.macos_moltenvk }}
+      - name: Install Rust Apple targets
+        env:
+          BUILD_MACOS: ${{ inputs.macos }}
+          ARCHS: ${{ inputs.macos_archs }}
+          BUILD_IOS: ${{ inputs.ios }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=release/retry.sh
+          . forge/release/retry.sh
+          targets=()
+          if [ "$BUILD_MACOS" = "true" ]; then
+            read -r -a archs <<<"$ARCHS"
+            for arch in "${archs[@]}"; do
+              case "$arch" in
+                arm64) targets+=(aarch64-apple-darwin) ;;
+                x86_64) targets+=(x86_64-apple-darwin) ;;
+                *) echo "emulator-release: '$arch' is not arm64 or x86_64" >&2; exit 1 ;;
+              esac
+            done
+          fi
+          if [ "$BUILD_IOS" = "true" ]; then
+            targets+=(aarch64-apple-ios)
+          fi
+          (cd emulator && retry rustup target add "${targets[@]}")
+      - name: Install MoltenVK for macOS
+        if: ${{ inputs.macos && inputs.macos_moltenvk }}
         run: |
           set -euo pipefail
           # shellcheck source=release/retry.sh
           . forge/release/retry.sh
           retry brew install molten-vk
           brew list --versions molten-vk
-      - name: Install Rust targets
-        env:
-          ARCHS: ${{ inputs.macos_archs }}
-        run: |
-          set -euo pipefail
-          # shellcheck source=release/retry.sh
-          . forge/release/retry.sh
-          read -r -a archs <<<"$ARCHS"
-          targets=()
-          for arch in "${archs[@]}"; do
-            case "$arch" in
-              arm64) targets+=(aarch64-apple-darwin) ;;
-              x86_64) targets+=(x86_64-apple-darwin) ;;
-              *) echo "emulator-release: '$arch' is not arm64 or x86_64" >&2; exit 1 ;;
-            esac
-          done
-          (cd emulator && retry rustup target add "${targets[@]}")
-      - name: Build and package
+      - name: Build and package macOS
+        if: ${{ inputs.macos }}
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
@@ -374,7 +382,8 @@ jobs:
           ARCHS: ${{ inputs.macos_archs }}
           MOLTENVK: ${{ inputs.macos_moltenvk && 'brew' || '' }}
         run: forge/release/build-macos.sh emulator "$LABEL"
-      - name: Start the packaged app
+      - name: Start the packaged macOS app
+        if: ${{ inputs.macos }}
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
@@ -402,38 +411,17 @@ jobs:
             cmp "$stage/$ID.app/Contents/MacOS/lib${ID}_libretro.dylib" "$cores/${ID}_libretro.dylib"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.macos }}
         with:
           name: dist-macos
           path: emulator/target/release-macos/dist/*.zip
           if-no-files-found: error
           retention-days: 7
-  ios:
-    name: iOS / arm64
-    if: ${{ inputs.ios }}
-    needs: label
-    runs-on: macos-15
-    env:
-      CARGO_NET_RETRY: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: emulator
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: emuforge/forge
-          path: forge
-          persist-credentials: false
-      - name: Install Rust iOS target
-        run: |
-          set -euo pipefail
-          # shellcheck source=release/retry.sh
-          . forge/release/retry.sh
-          (cd emulator && retry rustup target add aarch64-apple-ios)
       - name: Fetch MoltenVK for iOS
-        if: ${{ inputs.ios_moltenvk }}
+        if: ${{ inputs.ios && inputs.ios_moltenvk }}
         run: forge/release/fetch-ios-moltenvk.sh moltenvk-ios
-      - name: Build and package IPA
+      - name: Build and package iOS IPA
+        if: ${{ inputs.ios }}
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
@@ -442,6 +430,7 @@ jobs:
           IOS_MOLTENVK_LICENSE: ${{ inputs.ios_moltenvk && format('{0}/moltenvk-ios/LICENSE', github.workspace) || '' }}
         run: forge/release/build-ios.sh emulator "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.ios }}
         with:
           name: dist-ios
           path: |
@@ -534,7 +523,7 @@ jobs:
           retention-days: 7
   publish:
     name: ${{ needs.label.outputs.stable == 'true' && 'Publish the release' || 'Publish the pre-release' }}
-    needs: [label, linux, linux-arm64, linux-musl, linux-arm64-musl, android, wasm, macos, ios, windows]
+    needs: [label, linux, linux-arm64, linux-musl, linux-arm64-musl, android, wasm, apple, windows]
     if: >-
       !cancelled() &&
       github.event_name == 'push' &&
@@ -546,8 +535,7 @@ jobs:
       (needs.linux-arm64-musl.result == 'success' || needs.linux-arm64-musl.result == 'skipped') &&
       needs.android.result == 'success' &&
       needs.wasm.result == 'success' &&
-      (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
-      (needs.ios.result == 'success' || needs.ios.result == 'skipped') &&
+      (needs.apple.result == 'success' || needs.apple.result == 'skipped') &&
       (needs.windows.result == 'success' || needs.windows.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:

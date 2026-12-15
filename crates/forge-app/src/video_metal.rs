@@ -244,8 +244,12 @@ fragment float4 ui_frag(UiOut in [[stage_in]], texture2d<float> tex [[texture(0)
             float2 half_sz = in.rect.zw * 0.5;
             float d = ui_rounded_sdf(in.local - half_sz, half_sz, in.params.x);
             cov = clamp(0.5 - d, 0.0, 1.0);
-            if (cov <= 0.001) discard_fragment();
         }
+        if (in.color1.x > 0.001) cov *= smoothstep(0.0, in.color1.x, in.t.x);
+        if (in.color1.y > 0.001) cov *= smoothstep(0.0, in.color1.y, 1.0 - in.t.x);
+        if (in.color1.z > 0.001) cov *= smoothstep(0.0, in.color1.z, in.t.y);
+        if (in.color1.w > 0.001) cov *= smoothstep(0.0, in.color1.w, 1.0 - in.t.y);
+        if (cov <= 0.001) discard_fragment();
         return float4(s.rgb * in.color0.rgb, s.a * in.color0.a * cov);
     } else {
         float2 uv = mix(in.uv.xy, in.uv.zw, in.t);

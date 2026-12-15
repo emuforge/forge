@@ -126,7 +126,7 @@ void main() {
         if (m.x >= 1.0 || m.y >= 1.0) discard;
         o_color = v_color0;
     } else if (kind == 4) {
-        // Textured RGBA image with optional rounded-corner clip.
+        // Textured RGBA image with optional rounded-corner clip and per-edge alpha feathering.
         vec2 uv = mix(v_uv.xy, v_uv.zw, v_t);
         vec4 s = texture(u_tex, uv);
         float cov = 1.0;
@@ -134,8 +134,12 @@ void main() {
             vec2 half_sz = v_rect.zw * 0.5;
             float d = rounded_sdf(v_local - half_sz, half_sz, v_params.x);
             cov = clamp(0.5 - d, 0.0, 1.0);
-            if (cov <= 0.001) discard;
         }
+        if (v_color1.x > 0.001) cov *= smoothstep(0.0, v_color1.x, v_t.x);
+        if (v_color1.y > 0.001) cov *= smoothstep(0.0, v_color1.y, 1.0 - v_t.x);
+        if (v_color1.z > 0.001) cov *= smoothstep(0.0, v_color1.z, v_t.y);
+        if (v_color1.w > 0.001) cov *= smoothstep(0.0, v_color1.w, 1.0 - v_t.y);
+        if (cov <= 0.001) discard;
         o_color = vec4(s.rgb * v_color0.rgb, s.a * v_color0.a * cov);
     } else {
         // Single-channel R8 font glyph atlas mask.

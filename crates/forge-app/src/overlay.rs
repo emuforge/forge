@@ -34,19 +34,23 @@ impl Overlay {
     /// Draws the menu if it is open, or else this line, when that or the image's size has
     /// changed since the last time.
     pub fn update(&mut self, menu: &mut Menu, line: &str, size: (u32, u32)) -> Change<'_> {
-        let what = if menu.is_open() {
+        let is_menu = menu.is_open();
+        let dirty = is_menu && menu.take_dirty();
+        let same_what = match &self.what {
+            What::Menu => is_menu,
+            What::Nothing => !is_menu && line.is_empty(),
+            What::Line(prev) => !is_menu && prev == line,
+        };
+        if same_what && !dirty && (size == self.size || matches!(self.what, What::Nothing)) {
+            return Change::None;
+        }
+        self.what = if is_menu {
             What::Menu
         } else if line.is_empty() {
             What::Nothing
         } else {
             What::Line(line.to_owned())
         };
-        let dirty = what == What::Menu && menu.take_dirty();
-        let same = what == self.what && (size == self.size || what == What::Nothing);
-        if same && !dirty {
-            return Change::None;
-        }
-        self.what = what;
         self.size = size;
         if self.what == What::Nothing {
             return Change::Hide;

@@ -206,9 +206,16 @@ pub(crate) fn read_game_named_with_companions(
 }
 
 /// Like [`read_game`], also returning the game's filename (or the inner entry's name when unpacked
-/// from a `.zip`).
+/// from a `.zip`). Does not decompress sibling companion entries from `.zip` archives.
 pub(crate) fn read_game_named(path: &Path, kinds: &[&str]) -> Result<(Vec<u8>, String), String> {
-    read_game_named_with_companions(path, kinds).map(|(rom, name, _)| (rom, name))
+    let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+    let mut file = forge_disc::opened::open(path).map_err(|e| wrong(&e))?;
+    let bytes = read(&mut file).map_err(|e| wrong(&e))?;
+    let fallback = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) || wants_raw_zip(kinds) {
+        return Ok((bytes, fallback));
+    }
+    unpack_zip(&bytes, kinds, false).map_err(|e| wrong(&e))
 }
 
 /// Reads a game from bytes in memory. When `data` is a `.zip` archive and `"zip"` is not itself in

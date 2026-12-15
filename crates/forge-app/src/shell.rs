@@ -37,8 +37,12 @@ use crate::standalone::{App, Core, PLAYERS, PortTuning, Waker};
 const DELAY: Duration = Duration::from_millis(400);
 const INTERVAL: Duration = Duration::from_millis(90);
 
-/// How often the gamepads are looked at while there are any.
+/// How often the gamepads are looked at while at least one is connected.
 pub(crate) const PAD_TURN: Duration = Duration::from_millis(16);
+
+/// How often desktop/iOS checks for newly plugged-in gamepads while zero are connected (2 Hz
+/// instead of 62.5 Hz so idle CPU stays near 0%).
+pub(crate) const PAD_HOTPLUG: Duration = Duration::from_millis(500);
 
 /// How far a finger moves before a touch is a drag and not a tap, in pixels.
 const SLOP: f64 = 24.0;
@@ -1030,6 +1034,7 @@ mod desktop {
             failed: None,
             menu: MenuHost::default(),
             chrome: GameChrome::default(),
+            last_cursor: None,
         };
         events.run_app(&mut shell).map_err(|e| e.to_string())?;
         shell.failed.map_or(Ok(()), Err)
@@ -1076,6 +1081,7 @@ mod desktop {
         menu: MenuHost,
         /// Hover top titlebar overlay for borderless CSD windows while a game runs.
         chrome: GameChrome,
+        last_cursor: Option<winit::window::CursorIcon>,
     }
 
     /// Top sliver height that triggers the floating in-game CSD titlebar on mouse hover.
@@ -1308,6 +1314,11 @@ mod desktop {
             let (Some(app), Some(menu)) = (&mut self.playing, self.view.game_menu()) else {
                 return;
             };
+            // Do not poll Shell's duplicate Gilrs instance on every gameplay frame while the
+            // pause menu is closed.
+            if !self.menu.open && !app.host_menu_open() {
+                return;
+            }
             let capturing = menu.capturing_input();
             let wants_pads = menu.wants_pads();
             let mut captured_pad: Option<&'static str> = None;
@@ -1943,7 +1954,11 @@ mod desktop {
                                             )
                                         })
                                         .flatten();
-                                    app.set_cursor_icon(resize_cursor(edge));
+                                    let icon = resize_cursor(edge);
+                                    if self.last_cursor != Some(icon) {
+                                        self.last_cursor = Some(icon);
+                                        app.set_cursor_icon(icon);
+                                    }
                                 }
                             }
                             WindowEvent::MouseInput {
@@ -1990,7 +2005,11 @@ mod desktop {
                                         resize_edge((position.x, position.y), app.window_pixels())
                                     })
                                     .flatten();
-                                app.set_cursor_icon(resize_cursor(edge));
+                                let icon = resize_cursor(edge);
+                                if self.last_cursor != Some(icon) {
+                                    self.last_cursor = Some(icon);
+                                    app.set_cursor_icon(icon);
+                                }
                             }
                             self.sync_game_chrome();
                         }
@@ -2124,7 +2143,11 @@ mod desktop {
                         let edge = (!self.fullscreen && !video.is_maximized())
                             .then(|| resize_edge((position.x, position.y), video.window_pixels()))
                             .flatten();
-                        video.set_cursor_icon(resize_cursor(edge));
+                        let icon = resize_cursor(edge);
+                        if self.last_cursor != Some(icon) {
+                            self.last_cursor = Some(icon);
+                            video.set_cursor_icon(icon);
+                        }
                     }
                 }
                 WindowEvent::CursorLeft { .. } => {
@@ -2259,8 +2282,13 @@ mod desktop {
                     Turn::Until(next) => {
                         self.game_menu();
                         // The view's menu looks at the gamepads and animations as the view does.
-                        let pads =
-                            (self.menu.open && self.pads.any()).then(|| Instant::now() + PAD_TURN);
+                        let pads = if self.menu.open && self.pads.connected_any() {
+                            Some(Instant::now() + PAD_TURN)
+                        } else if self.menu.open && self.pads.any() {
+                            Some(Instant::now() + super::PAD_HOTPLUG)
+                        } else {
+                            None
+                        };
                         let menu_anim = self
                             .menu
                             .open
@@ -2286,8 +2314,15 @@ mod desktop {
                 }
             }
             self.draw(false);
-            // Gamepads are only read, so they are looked at while there are any.
-            let pads = self.pads.any().then(|| Instant::now() + PAD_TURN);
+            // Poll at 60 Hz only when a gamepad is actually connected; otherwise check at 2 Hz
+            // for hot-plug on desktop/iOS, or sleep indefinitely when no pad subsystem exists.
+            let pads = if self.pads.connected_any() {
+                Some(Instant::now() + PAD_TURN)
+            } else if self.pads.any() {
+                Some(Instant::now() + super::PAD_HOTPLUG)
+            } else {
+                None
+            };
             let next = [pads, self.view.next()].into_iter().flatten().min();
             events.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }

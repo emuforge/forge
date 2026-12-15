@@ -1190,11 +1190,30 @@ impl App {
         let Some(video) = &mut self.video else { return false };
         let fps = self.session.settings.is_on(SHOW_FPS).then_some(self.rate.fps);
         let now = Instant::now();
-        let line = match &self.session.stopped {
-            Some(why) if !self.line.is_saying(now) => format!("Stopped: {why}"),
-            _ => self.line.text(now, fps),
+        // Fast stack-formatted FPS path avoids two heap String allocations every single frame.
+        let mut stack_buf = [0u8; 24];
+        let owned_line: String;
+        let line: &str = match &self.session.stopped {
+            Some(why) if !self.line.is_saying(now) => {
+                owned_line = format!("Stopped: {why}");
+                &owned_line
+            }
+            _ => match (self.line.is_saying(now), fps) {
+                (true, _) => {
+                    owned_line = self.line.text(now, fps);
+                    &owned_line
+                }
+                (false, Some(fps)) => {
+                    use std::io::Write;
+                    let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                    let _ = write!(cur, "{fps} FPS");
+                    let len = cur.position() as usize;
+                    std::str::from_utf8(&stack_buf[..len]).unwrap_or("")
+                }
+                (false, None) => "",
+            },
         };
-        match self.overlay.update(&mut self.menu, &line, video.overlay_size()) {
+        match self.overlay.update(&mut self.menu, line, video.overlay_size()) {
             Change::None => return false,
             Change::Hide => video.set_overlay(None),
             Change::Show(pixels, size) => video.set_overlay(Some((pixels, size))),

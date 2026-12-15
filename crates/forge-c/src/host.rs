@@ -228,6 +228,8 @@ pub struct Found {
     /// Raw JSON returned by `emuforge_hello()`.
     pub hello: Value,
     loaded: Arc<LoadedLib>,
+    /// Cached [`Core`] built on first [`Found::core`] call so repeated calls never re-leak.
+    core_cache: Arc<std::sync::OnceLock<Core>>,
 }
 
 impl std::fmt::Debug for Found {
@@ -350,6 +352,7 @@ impl Found {
             icon_png,
             hello,
             loaded,
+            core_cache: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -430,33 +433,41 @@ impl Found {
         }
     }
 
-    /// Builds a [`forge_app::standalone::Core`] backed by this dynamically loaded core library.
+    /// Builds (and caches) a [`forge_app::standalone::Core`] backed by this dynamically loaded
+    /// core library. Repeated calls reuse the cached `Core` with zero additional allocations.
     ///
     /// # Errors
     /// The core's `hello` metadata could not be parsed into an [`Emulator`].
     pub fn core(&self) -> Result<Core, String> {
-        let name = leak_str(self.name.clone());
-        let version = leak_str(self.version.clone());
-        let commit = self.commit.clone().map(leak_str);
-        let files: &'static [&'static str] = Box::leak(
-            self.files.iter().map(|s| leak_str(s.clone())).collect::<Vec<_>>().into_boxed_slice(),
-        );
-        let buttons = parse_buttons(&self.hello);
-        let settings = parse_settings(&self.hello);
-        let emulator: &'static Emulator = Box::leak(Box::new(Emulator {
-            name,
-            version,
-            commit,
-            files,
-            buttons,
-            own_screen: self.own_screen,
-            settings,
-            help: "",
-            load: |_, _| Err("dynamic forge-c cores open games by path".into()),
-        }));
-        let loader: &'static dyn LoadPaths =
-            Box::leak(Box::new(DynamicLoader { loaded: Arc::clone(&self.loaded), settings }));
-        Ok(Core { emulator, opens: Opens::Loaded(loader) })
+        let core = self.core_cache.get_or_init(|| {
+            let name = leak_str(self.name.clone());
+            let version = leak_str(self.version.clone());
+            let commit = self.commit.clone().map(leak_str);
+            let files: &'static [&'static str] = Box::leak(
+                self.files
+                    .iter()
+                    .map(|s| leak_str(s.clone()))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let buttons = parse_buttons(&self.hello);
+            let settings = parse_settings(&self.hello);
+            let emulator: &'static Emulator = Box::leak(Box::new(Emulator {
+                name,
+                version,
+                commit,
+                files,
+                buttons,
+                own_screen: self.own_screen,
+                settings,
+                help: "",
+                load: |_, _| Err("dynamic forge-c cores open games by path".into()),
+            }));
+            let loader: &'static dyn LoadPaths =
+                Box::leak(Box::new(DynamicLoader { loaded: Arc::clone(&self.loaded), settings }));
+            Core { emulator, opens: Opens::Loaded(loader) }
+        });
+        Ok(*core)
     }
 }
 

@@ -25,12 +25,17 @@ const MOST: f64 = 0.005;
 /// A sample for each side: left and right. They are the same for sound with one channel.
 type Sample = [i16; 2];
 
+/// Cache-line-aligned wrapper preventing false sharing between producer (`put`) and consumer
+/// (`taken`) ring indices across cores.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 /// Samples on their way to the device. One thread puts them in, and one takes them out. Both
 /// sides of a sample are one number, so that they always stay together.
 struct Ring {
     samples: Box<[AtomicU32]>,
-    put: AtomicUsize,
-    taken: AtomicUsize,
+    put: CachePadded<AtomicUsize>,
+    taken: CachePadded<AtomicUsize>,
     /// How many samples the device takes at once.
     period: AtomicUsize,
     /// How many times there were too few.
@@ -48,8 +53,8 @@ impl Ring {
     fn new() -> Self {
         Self {
             samples: (0..16384).map(|_| AtomicU32::new(0)).collect(),
-            put: AtomicUsize::new(0),
-            taken: AtomicUsize::new(0),
+            put: CachePadded(AtomicUsize::new(0)),
+            taken: CachePadded(AtomicUsize::new(0)),
             period: AtomicUsize::new(PERIOD as usize),
             short: AtomicU64::new(0),
             volume: AtomicU32::new(1.0f32.to_bits()),
@@ -68,26 +73,83 @@ impl Ring {
     }
 
     fn len(&self) -> usize {
-        self.put.load(Acquire).wrapping_sub(self.taken.load(Acquire))
+        self.put.0.load(Acquire).wrapping_sub(self.taken.0.load(Acquire))
     }
 
-    /// Puts a sample in, or drops it when there is no room.
-    fn put(&self, [left, right]: Sample) {
-        let sample = u32::from(left as u16) << 16 | u32::from(right as u16);
-        let at = self.put.load(Relaxed);
-        if self.len() < self.samples.len() {
-            self.samples[at % self.samples.len()].store(sample, Relaxed);
-            self.put.store(at.wrapping_add(1), Release);
+    /// Batches multiple sample writes and publishes `put` with a single `Release` store.
+    fn put_batch(&self, f: impl FnOnce(&mut RingWriter<'_>)) {
+        let cap = self.samples.len();
+        let mask = cap - 1;
+        let put = self.put.0.load(Relaxed);
+        let taken = self.taken.0.load(Acquire);
+        let mut writer = RingWriter { samples: &self.samples, mask, cap, put, taken };
+        f(&mut writer);
+        if writer.put != put {
+            self.put.0.store(writer.put, Release);
         }
     }
 
+    /// Batches multiple sample reads and publishes `taken` with a single `Release` store.
+    fn take_batch(&self, f: impl FnOnce(&mut RingReader<'_>)) -> usize {
+        let cap = self.samples.len();
+        let mask = cap - 1;
+        let taken = self.taken.0.load(Relaxed);
+        let put = self.put.0.load(Acquire);
+        let mut reader = RingReader { samples: &self.samples, mask, taken, put };
+        f(&mut reader);
+        if reader.taken != taken {
+            self.taken.0.store(reader.taken, Release);
+        }
+        put.wrapping_sub(reader.taken)
+    }
+
+    #[cfg(test)]
+    fn put(&self, sample: Sample) {
+        self.put_batch(|w| w.push(sample));
+    }
+
+    #[cfg(test)]
     fn take(&self) -> Option<Sample> {
-        let at = self.taken.load(Relaxed);
-        if at == self.put.load(Acquire) {
+        let mut out = None;
+        self.take_batch(|r| out = r.pop());
+        out
+    }
+}
+
+struct RingWriter<'a> {
+    samples: &'a [AtomicU32],
+    mask: usize,
+    cap: usize,
+    put: usize,
+    taken: usize,
+}
+
+impl RingWriter<'_> {
+    #[inline]
+    fn push(&mut self, [left, right]: Sample) {
+        if self.put.wrapping_sub(self.taken) < self.cap {
+            let sample = u32::from(left as u16) << 16 | u32::from(right as u16);
+            self.samples[self.put & self.mask].store(sample, Relaxed);
+            self.put = self.put.wrapping_add(1);
+        }
+    }
+}
+
+struct RingReader<'a> {
+    samples: &'a [AtomicU32],
+    mask: usize,
+    taken: usize,
+    put: usize,
+}
+
+impl RingReader<'_> {
+    #[inline]
+    fn pop(&mut self) -> Option<Sample> {
+        if self.taken == self.put {
             return None;
         }
-        let sample = self.samples[at % self.samples.len()].load(Relaxed);
-        self.taken.store(at.wrapping_add(1), Release);
+        let sample = self.samples[self.taken & self.mask].load(Relaxed);
+        self.taken = self.taken.wrapping_add(1);
         Some([(sample >> 16) as u16 as i16, sample as u16 as i16])
     }
 }
@@ -199,13 +261,16 @@ impl Audio {
             self.ring.period.load(Relaxed) as f64 + READY as f64 * self.rate / f64::from(RATE);
         let off = (self.ring.len() as f64 - ready) / ready;
         let step = self.from / self.rate * (1.0 + off.clamp(-1.0, 1.0) * MOST);
-        let (ring, volume) = (&self.ring, self.volume);
-        let put = |sample: [f64; 2]| ring.put(sample.map(|side| (side * volume) as i16));
-        if self.stereo {
-            self.resampler.run(samples.as_chunks::<2>().0.iter().copied(), step, put);
-        } else {
-            self.resampler.run(samples.iter().map(|&sample| [sample; 2]), step, put);
-        }
+        let (ring, volume, stereo, resampler) =
+            (&self.ring, self.volume, self.stereo, &mut self.resampler);
+        ring.put_batch(|writer| {
+            let put = |sample: [f64; 2]| writer.push(sample.map(|side| (side * volume) as i16));
+            if stereo {
+                resampler.run(samples.as_chunks::<2>().0.iter().copied(), step, put);
+            } else {
+                resampler.run(samples.iter().map(|&sample| [sample; 2]), step, put);
+            }
+        });
     }
 
     /// Sets the volume, from 0 to 100.
@@ -309,14 +374,22 @@ fn filler<T: SizedSample + FromSample<i16>>(
         let period = out.len() / channels;
         ring.period.store(period, Relaxed);
         // It starts, and starts again, only when there is enough to go on.
-        started = started && ring.len() >= period || ring.len() >= period + READY / 2;
-        for frame in out.chunks_mut(channels) {
-            let sample = if started { ring.take() } else { None };
-            spread(sample.unwrap_or_default(), frame);
-        }
-        if started && ring.len() == 0 {
-            started = false;
-            ring.short.fetch_add(1, Relaxed);
+        let queued = ring.len();
+        started = started && queued >= period || queued >= period + READY / 2;
+        if started {
+            let remaining = ring.take_batch(|reader| {
+                for frame in out.chunks_mut(channels) {
+                    spread(reader.pop().unwrap_or_default(), frame);
+                }
+            });
+            if remaining == 0 {
+                started = false;
+                ring.short.fetch_add(1, Relaxed);
+            }
+        } else {
+            for frame in out.chunks_mut(channels) {
+                spread([0, 0], frame);
+            }
         }
         ring.tell_drained();
     }
@@ -368,13 +441,16 @@ impl SoundFeed {
         match &self.inner {
             FeedInner::Ring { ring, step, stereo, resampler } => {
                 let volume = f64::from(f32::from_bits(ring.volume.load(Relaxed)));
-                let put = |sample: [f64; 2]| ring.put(sample.map(|side| (side * volume) as i16));
                 let mut resampler = resampler.lock().unwrap_or_else(PoisonError::into_inner);
-                if *stereo {
-                    resampler.run(samples.as_chunks::<2>().0.iter().copied(), *step, put);
-                } else {
-                    resampler.run(samples.iter().map(|&sample| [sample; 2]), *step, put);
-                }
+                ring.put_batch(|writer| {
+                    let put =
+                        |sample: [f64; 2]| writer.push(sample.map(|side| (side * volume) as i16));
+                    if *stereo {
+                        resampler.run(samples.as_chunks::<2>().0.iter().copied(), *step, put);
+                    } else {
+                        resampler.run(samples.iter().map(|&sample| [sample; 2]), *step, put);
+                    }
+                });
             }
             FeedInner::Sink(sink) => sink.push(samples),
         }

@@ -145,7 +145,7 @@ impl Gamepads {
         }
     }
 
-    /// Whether there are gamepads to read: gilrs', or mobile's once one is connected.
+    /// Whether there is a gamepad subsystem to check (including hot-plug detection on desktop/iOS).
     pub(crate) fn any(&self) -> bool {
         #[cfg(target_os = "android")]
         if !self.android.pads.is_empty() {
@@ -157,6 +157,21 @@ impl Gamepads {
         }
         #[cfg(not(target_os = "ios"))]
         self.gilrs.is_some()
+    }
+
+    /// Whether at least one physical gamepad is currently connected (needs 60 Hz polling).
+    /// When `false` on desktop/iOS, the UI shell drops from 62.5 Hz to slow hot-plug polling so
+    /// idle CPU stays near 0%.
+    pub(crate) fn connected_any(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if !self.android.pads.is_empty() {
+            return true;
+        }
+        #[cfg(target_os = "ios")]
+        if !self.ios.pads.is_empty() {
+            return true;
+        }
+        self.gilrs.as_ref().is_some_and(|g| g.gamepads().any(|(_, pad)| pad.is_connected()))
     }
 
     /// The gilrs ones, for rumble.

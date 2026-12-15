@@ -745,6 +745,8 @@ impl Activity {
         let mut last_zero_insets_poll = Instant::now();
         // Cached CPU backbuffer so `View::draw` never reads write-combining GPU PBO memory!
         let mut frame_buf: Vec<u8> = Vec::new();
+        // Reused GPU 2D UI display list buffer across frames (zero per-frame heap churn).
+        let mut ui_frame = crate::ui_gpu::UiFrame::default();
         loop {
             let mut flows = Vec::new();
             let mut redraw = force_draw;
@@ -966,20 +968,22 @@ impl Activity {
                     force_draw = false;
                     let gpu_on = video.is_gpu_accelerated();
                     view.set_gpu_accelerated(gpu_on);
+                    let mut drew_gpu = false;
                     if gpu_on {
-                        let mut ui_frame = crate::ui_gpu::UiFrame::default();
                         ui_frame.begin(size, video.gpu_epoch());
                         if view.draw_gpu(&mut ui_frame) && video.draw_ui(&ui_frame) {
-                            continue;
+                            drew_gpu = true;
                         }
                     }
-                    let len = size.0 as usize * size.1 as usize * 4;
-                    if frame_buf.len() != len {
-                        frame_buf.resize(len, 0);
+                    if !drew_gpu {
+                        let len = size.0 as usize * size.1 as usize * 4;
+                        if frame_buf.len() != len {
+                            frame_buf.resize(len, 0);
+                        }
+                        view.draw(&mut frame_buf, size);
+                        video.set_pixels(size, &frame_buf);
+                        video.show();
                     }
-                    view.draw(&mut frame_buf, size);
-                    video.set_pixels(size, &frame_buf);
-                    video.show();
                 }
             }
             if flows.contains(&Flow::Leave) {

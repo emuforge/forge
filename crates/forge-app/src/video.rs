@@ -94,6 +94,10 @@ void main() {
     vec2 high = centre + 0.5 * per_pixel;
     ivec2 first = ivec2(floor(low));
     ivec2 last = min(ivec2(floor(high)), first + (MOST - 1));
+    if (first == last) {
+        color = vec4(fetch(clamp(first, ivec2(0), size - 1)).rgb, 1.0);
+        return;
+    }
     vec3 sum = vec3(0.0);
     float total = 0.0;
     for (int y = first.y; y <= last.y; y++) {
@@ -205,6 +209,7 @@ impl Drop for GlState {
 struct SoftState {
     _context: softbuffer::Context<Arc<Window>>,
     surface: RefCell<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    surface_size: std::cell::Cell<(u32, u32)>,
     mapped_size: Option<(u32, u32)>,
     overlay_rgba: Vec<u8>,
     overlay_size: (u32, u32),
@@ -341,6 +346,7 @@ impl Video {
             backend: Backend::Soft(Box::new(SoftState {
                 _context: context,
                 surface: RefCell::new(surface),
+                surface_size: std::cell::Cell::new((0, 0)),
                 mapped_size: None,
                 overlay_rgba: Vec::new(),
                 overlay_size: (0, 0),
@@ -546,12 +552,88 @@ impl Video {
         // SAFETY: the GL context is current on this thread.
         unsafe {
             gl.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            ui_gl.draw(&gl.gl, frame, (win.width, win.height));
+            ui_gl.draw(&gl.gl, frame, (win.width, win.height), true);
         }
         #[cfg(not(target_os = "android"))]
         self.window.pre_present_notify();
         if let Err(e) = gl.surface.swap_buffers(&gl.context) {
             log::error!(target: "video", "cannot present GPU UI frame: {e}");
+        }
+        true
+    }
+
+    /// Renders the paused game picture and composites a GPU 2D UI display list directly on top
+    /// with zero full-window CPU rasterization or RGBA texture upload.
+    pub fn draw_ui_over(&mut self, frame: &UiFrame) -> bool {
+        let win = self.window_size();
+        if win.width == 0 || win.height == 0 {
+            return true;
+        }
+        let place = self.picture_place(win.width, win.height);
+        let size = self.size;
+        let source = self.source;
+        let Backend::Gl(gl_state) = &mut self.backend else {
+            return false;
+        };
+        if !gl_state.gpu_accelerated {
+            return false;
+        }
+        if gl_state.ui_gl.is_none() {
+            return false;
+        }
+        let gl = &gl_state.gl;
+        // SAFETY: the GL context is current and all objects belong to it.
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            let (width, height) = size;
+            let [x, y, w, h] = place;
+            if width > 0 && height > 0 && w > 0 && h > 0 {
+                let program = match source {
+                    Source::Pixels => {
+                        gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.pixels));
+                        gl.use_program(Some(gl_state.from_texture.program));
+                        Some(&gl_state.from_texture)
+                    }
+                    #[cfg(unix)]
+                    Source::Shared { at, first, stride } => {
+                        if let Some(program) = &gl_state.from_buffer {
+                            gl.bind_texture(
+                                glow::TEXTURE_BUFFER,
+                                Some(gl_state.imported[at].texture),
+                            );
+                            gl.use_program(Some(program.program));
+                            gl.uniform_1_i32(program.first.as_ref(), first);
+                            gl.uniform_1_i32(program.stride.as_ref(), stride);
+                            Some(program)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(program) = program {
+                    gl.viewport(x, y, w, h);
+                    gl.uniform_2_i32(program.size.as_ref(), width as i32, height as i32);
+                    gl.uniform_4_f32(
+                        program.place.as_ref(),
+                        x as f32,
+                        y as f32,
+                        w as f32,
+                        h as f32,
+                    );
+                    gl.bind_vertex_array(Some(gl_state.vertices));
+                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                }
+            }
+            if let Some(ui_gl) = &mut gl_state.ui_gl {
+                ui_gl.draw(&gl_state.gl, frame, (win.width, win.height), false);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        self.window.pre_present_notify();
+        if let Err(e) = gl_state.surface.swap_buffers(&gl_state.context) {
+            log::error!(target: "video", "cannot present GPU UI overlay: {e}");
         }
         true
     }
@@ -1148,8 +1230,12 @@ impl Video {
             return;
         }
         let mut surface = soft.surface.borrow_mut();
-        if surface.resize(at_least_one(win.width), at_least_one(win.height)).is_err() {
-            return;
+        let target_size = (win.width, win.height);
+        if soft.surface_size.get() != target_size {
+            if surface.resize(at_least_one(win.width), at_least_one(win.height)).is_err() {
+                return;
+            }
+            soft.surface_size.set(target_size);
         }
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
@@ -1166,18 +1252,23 @@ impl Video {
             if sw > 0 && sh > 0 && self.spare.len() >= sw * sh * 4 {
                 let [px, py_gl, pw, ph] = self.picture_place(win.width, win.height);
                 let py = win.height as i32 - (py_gl + ph);
-                let x0 = px.max(0) as usize;
-                let y0 = py.max(0) as usize;
+                let px0 = px.max(0) as usize;
+                let py0 = py.max(0) as usize;
                 let x1 = (px + pw).min(win.width as i32).max(0) as usize;
                 let y1 = (py + ph).min(win.height as i32).max(0) as usize;
                 let pw_u = pw.max(1) as usize;
                 let ph_u = ph.max(1) as usize;
-                for y in y0..y1 {
-                    let sy = ((y - py.max(0) as usize) * sh / ph_u).min(sh - 1);
+                // 16.16 fixed-point horizontal stepping eliminates per-pixel integer division.
+                let x_step = (((sw as u64) << 16) / pw_u as u64) as usize;
+                let max_sx = sw - 1;
+                for y in py0..y1 {
+                    let sy = ((y - py0) * sh / ph_u).min(sh - 1);
                     let src_row = &self.spare[sy * sw * 4..];
                     let dst_row = &mut buf[y * ww..];
-                    for (x, pixel) in dst_row.iter_mut().enumerate().take(x1).skip(x0) {
-                        let sx = ((x - px.max(0) as usize) * sw / pw_u).min(sw - 1) * 4;
+                    let mut sx_fp = 0usize;
+                    for pixel in dst_row.iter_mut().take(x1).skip(px0) {
+                        let sx = (sx_fp >> 16).min(max_sx) * 4;
+                        sx_fp += x_step;
                         *pixel = (u32::from(src_row[sx]) << 16)
                             | (u32::from(src_row[sx + 1]) << 8)
                             | u32::from(src_row[sx + 2]);
@@ -1190,18 +1281,27 @@ impl Video {
             if ow > 0 && oh > 0 && soft.overlay_rgba.len() >= ow * oh * 4 {
                 let [ox, oy_gl, odw, odh] = self.overlay_place(win.width, win.height);
                 let oy = win.height as i32 - (oy_gl + odh);
-                let x0 = ox.max(0) as usize;
-                let y0 = oy.max(0) as usize;
+                let ox0 = ox.max(0) as usize;
+                let oy0 = oy.max(0) as usize;
                 let x1 = (ox + odw).min(win.width as i32).max(0) as usize;
                 let y1 = (oy + odh).min(win.height as i32).max(0) as usize;
                 let odw_u = odw.max(1) as usize;
                 let odh_u = odh.max(1) as usize;
-                for y in y0..y1 {
-                    let sy = ((y - oy.max(0) as usize) * oh / odh_u).min(oh - 1);
+                let x_step = (((ow as u64) << 16) / odw_u as u64) as usize;
+                let max_sx = ow - 1;
+                #[inline(always)]
+                fn div255(v: u32) -> u32 {
+                    let t = v + 128;
+                    (t + (t >> 8)) >> 8
+                }
+                for y in oy0..y1 {
+                    let sy = ((y - oy0) * oh / odh_u).min(oh - 1);
                     let src_row = &soft.overlay_rgba[sy * ow * 4..];
                     let dst_row = &mut buf[y * ww..];
-                    for (x, pixel) in dst_row.iter_mut().enumerate().take(x1).skip(x0) {
-                        let sx = ((x - ox.max(0) as usize) * ow / odw_u).min(ow - 1) * 4;
+                    let mut sx_fp = 0usize;
+                    for pixel in dst_row.iter_mut().take(x1).skip(ox0) {
+                        let sx = (sx_fp >> 16).min(max_sx) * 4;
+                        sx_fp += x_step;
                         let a = u32::from(src_row[sx + 3]);
                         if a == 0 {
                             continue;
@@ -1213,10 +1313,11 @@ impl Video {
                         } else {
                             let inv = 255 - a;
                             let d = *pixel;
-                            let dr = ((d >> 16) & 0xff) * inv + u32::from(src_row[sx]) * a;
-                            let dg = ((d >> 8) & 0xff) * inv + u32::from(src_row[sx + 1]) * a;
-                            let db = (d & 0xff) * inv + u32::from(src_row[sx + 2]) * a;
-                            *pixel = ((dr / 255) << 16) | ((dg / 255) << 8) | (db / 255);
+                            let dr = div255(((d >> 16) & 0xff) * inv + u32::from(src_row[sx]) * a);
+                            let dg =
+                                div255(((d >> 8) & 0xff) * inv + u32::from(src_row[sx + 1]) * a);
+                            let db = div255((d & 0xff) * inv + u32::from(src_row[sx + 2]) * a);
+                            *pixel = (dr << 16) | (dg << 8) | db;
                         }
                     }
                 }

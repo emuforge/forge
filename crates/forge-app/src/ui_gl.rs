@@ -21,11 +21,11 @@ uniform vec2 u_viewport;
 out vec2 v_pos;
 out vec2 v_local;
 out vec2 v_t;
-out vec4 v_rect;
-out vec4 v_uv;
-out vec4 v_color0;
-out vec4 v_color1;
-out vec4 v_params;
+flat out vec4 v_rect;
+flat out vec4 v_uv;
+flat out vec4 v_color0;
+flat out vec4 v_color1;
+flat out vec4 v_params;
 
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
@@ -48,11 +48,11 @@ const UI_FRAG: &str = "
 in vec2 v_pos;
 in vec2 v_local;
 in vec2 v_t;
-in vec4 v_rect;
-in vec4 v_uv;
-in vec4 v_color0;
-in vec4 v_color1;
-in vec4 v_params;
+flat in vec4 v_rect;
+flat in vec4 v_uv;
+flat in vec4 v_color0;
+flat in vec4 v_color1;
+flat in vec4 v_params;
 
 uniform sampler2D u_tex;
 
@@ -237,10 +237,18 @@ impl UiGl {
     }
 
     /// Applies queued texture releases and uploads, then executes all batched UI draw commands.
+    /// When `clear` is `false`, composites directly over the existing framebuffer contents (used
+    /// for GPU-accelerated in-game pause menus).
     ///
     /// # Safety
     /// The OpenGL context `gl` must be current on the calling thread.
-    pub(crate) unsafe fn draw(&mut self, gl: &glow::Context, frame: &UiFrame, vp: (u32, u32)) {
+    pub(crate) unsafe fn draw(
+        &mut self,
+        gl: &glow::Context,
+        frame: &UiFrame,
+        vp: (u32, u32),
+        clear: bool,
+    ) {
         if vp.0 == 0 || vp.1 == 0 {
             return;
         }
@@ -384,6 +392,9 @@ impl UiGl {
             }
 
             // 3. Batch commands by `(clip, tex_id)` into contiguous instance ranges.
+            // Untextured primitives (`tex_id == None`: rects, outlines, shadows, glows, dot grids)
+            // never sample `u_tex`, so they merge seamlessly into an adjacent textured batch with
+            // the same clip, collapsing interleaved widget shapes and glyph runs into one draw.
             self.instances.clear();
             self.batches.clear();
             let mut cur_clip: Option<[i32; 4]> = None;
@@ -397,8 +408,11 @@ impl UiGl {
                         self.instances.push(inst);
                         if let Some(last) = self.batches.last_mut()
                             && last.clip == cur_clip
-                            && (last.tex_id == tex_id || tex_id.is_none() && last.tex_id.is_none())
+                            && (tex_id.is_none() || last.tex_id.is_none() || last.tex_id == tex_id)
                         {
+                            if last.tex_id.is_none() {
+                                last.tex_id = tex_id;
+                            }
                             last.count += 1;
                         } else {
                             self.batches.push(DrawBatch {
@@ -415,13 +429,15 @@ impl UiGl {
             // 4. Upload instance buffer once and render all batches.
             gl.viewport(0, 0, vp.0 as i32, vp.1 as i32);
             gl.disable(glow::SCISSOR_TEST);
-            gl.clear_color(
-                f32::from(frame.clear[0]) / 255.0,
-                f32::from(frame.clear[1]) / 255.0,
-                f32::from(frame.clear[2]) / 255.0,
-                1.0,
-            );
-            gl.clear(glow::COLOR_BUFFER_BIT);
+            if clear {
+                gl.clear_color(
+                    f32::from(frame.clear[0]) / 255.0,
+                    f32::from(frame.clear[1]) / 255.0,
+                    f32::from(frame.clear[2]) / 255.0,
+                    1.0,
+                );
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
             if self.instances.is_empty() {
                 return;
             }

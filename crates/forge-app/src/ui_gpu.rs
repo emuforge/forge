@@ -3,6 +3,23 @@
 //! software renderers (`llvmpipe`, `swrast`, etc.) so GPU-less machines cleanly fall back to the
 //! CPU painter without needing `llvmpipe`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide override toggled by `--cpu` / `--software` CLI flags to force CPU-only rendering
+/// (skipping OpenGL/GPU UI initialization cleanly without mutating process environment variables).
+static FORCE_SOFTWARE_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Forces pure-CPU software rendering for the process (skipping OpenGL/GPU UI acceleration).
+pub fn set_software_only(on: bool) {
+    FORCE_SOFTWARE_ONLY.store(on, Ordering::Release);
+}
+
+/// Returns `true` when [`set_software_only`] was enabled.
+#[must_use]
+pub fn is_software_only() -> bool {
+    FORCE_SOFTWARE_ONLY.load(Ordering::Acquire)
+}
+
 /// Pixel format for a UI texture uploaded to the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiTextureFormat {
@@ -168,10 +185,13 @@ impl UiFrame {
     }
 }
 
-/// Returns `true` when the user explicitly requested software UI fallback (`EMUFORGE_SOFTWARE_UI=1`)
-/// or disabled OpenGL (`EMUFORGE_NO_GL=1`).
+/// Returns `true` when the user explicitly requested CPU-only software UI (`--cpu`,
+/// `EMUFORGE_SOFTWARE_UI=1`, or `EMUFORGE_NO_GL=1`).
 #[must_use]
 pub fn env_forces_software_ui() -> bool {
+    if is_software_only() {
+        return true;
+    }
     let flag = |name: &str| {
         std::env::var(name)
             .ok()

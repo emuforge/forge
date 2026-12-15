@@ -45,9 +45,13 @@ if [ ${#want[@]} -gt 0 ]; then
     retry "$sdkmanager" --install "${want[@]}" > /dev/null
 fi
 export ANDROID_NDK_HOME=$sdk/ndk/$ndk_version
+export ANDROID_NDK_ROOT=$ANDROID_NDK_HOME
 
 cd "$dir"
 rustup target add aarch64-linux-android
+if ! cargo ndk --version 2>/dev/null | grep -q "$cargo_ndk"; then
+    "$forge/release/install-ci-tools.sh" cargo-ndk || true
+fi
 if ! cargo ndk --version 2>/dev/null | grep -q "$cargo_ndk"; then
     retry cargo install cargo-ndk --version "$cargo_ndk" --locked
 fi

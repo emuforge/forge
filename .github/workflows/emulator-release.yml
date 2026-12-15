@@ -79,11 +79,15 @@ jobs:
       release: ${{ steps.name.outputs.release }}
       stable: ${{ steps.name.outputs.stable }}
       title: ${{ steps.name.outputs.title }}
+      skip_nightly: ${{ steps.name.outputs.skip_nightly }}
     steps:
       - id: name
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           id=${GITHUB_REPOSITORY##*/}
           sha=${GITHUB_SHA::7}
+          skip_nightly=false
           echo "id=$id" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" =~ ^refs/tags/(v?[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?)$ ]]; then
             tag=${BASH_REMATCH[1]}
@@ -103,9 +107,30 @@ jobs:
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "stable=false" >> "$GITHUB_OUTPUT"
             echo "title=$sha" >> "$GITHUB_OUTPUT"
+            # When main and a version tag are pushed together for the same commit, let the tag
+            # workflow build and publish once instead of running a duplicate nightly build.
+            if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              if refs_json=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags" 2>/dev/null); then
+                while IFS=$'\t' read -r ref_name obj_type obj_sha; do
+                  tag_name=${ref_name#refs/tags/}
+                  [[ "$tag_name" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?$ ]] || continue
+                  target_sha=$obj_sha
+                  if [ "$obj_type" = "tag" ]; then
+                    target_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq '.object.sha // ""' 2>/dev/null || true)
+                  fi
+                  if [ "$target_sha" = "$GITHUB_SHA" ]; then
+                    echo "Version tag '$tag_name' already points at $sha; skipping duplicate nightly release."
+                    skip_nightly=true
+                    break
+                  fi
+                done < <(jq -r '.[] | [.ref, .object.type, .object.sha] | @tsv' <<<"$refs_json")
+              fi
+            fi
           fi
+          echo "skip_nightly=$skip_nightly" >> "$GITHUB_OUTPUT"
   linux:
     name: Linux / x86_64, glibc
+    if: ${{ needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: ubuntu-latest
     steps:
@@ -148,7 +173,7 @@ jobs:
           retention-days: 7
   linux-arm64:
     name: Linux / arm64, glibc
-    if: ${{ inputs.linux_arm64 }}
+    if: ${{ inputs.linux_arm64 && needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: ubuntu-24.04-arm
     steps:
@@ -185,7 +210,7 @@ jobs:
           retention-days: 7
   linux-musl:
     name: Linux / x86_64, musl
-    if: ${{ inputs.linux_musl }}
+    if: ${{ inputs.linux_musl && needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: ubuntu-latest
     steps:
@@ -222,7 +247,7 @@ jobs:
           retention-days: 7
   linux-arm64-musl:
     name: Linux / arm64, musl
-    if: ${{ inputs.linux_arm64 && inputs.linux_musl }}
+    if: ${{ inputs.linux_arm64 && inputs.linux_musl && needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: ubuntu-24.04-arm
     steps:
@@ -259,6 +284,7 @@ jobs:
           retention-days: 7
   android:
     name: Android / arm64
+    if: ${{ needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: ubuntu-latest
     steps:
@@ -293,6 +319,7 @@ jobs:
           retention-days: 7
   wasm:
     name: WebAssembly / wasm32
+    if: ${{ needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: ubuntu-latest
     steps:
@@ -326,7 +353,7 @@ jobs:
           retention-days: 7
   apple:
     name: ${{ inputs.macos && inputs.ios && format('Apple / macOS {0} + iOS arm64', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || inputs.macos && format('macOS / {0}', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || 'iOS / arm64' }}
-    if: ${{ inputs.macos || inputs.ios }}
+    if: ${{ (inputs.macos || inputs.ios) && needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: macos-26
     env:
@@ -381,6 +408,7 @@ jobs:
           FILE_PREFIX: ${{ needs.label.outputs.prefix }}
           ARCHS: ${{ inputs.macos_archs }}
           MOLTENVK: ${{ inputs.macos_moltenvk && 'brew' || '' }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/emulator/target/release-apple
         run: forge/release/build-macos.sh emulator "$LABEL"
       - name: Start the packaged macOS app
         if: ${{ inputs.macos }}
@@ -428,6 +456,7 @@ jobs:
           FILE_PREFIX: ${{ needs.label.outputs.prefix }}
           IOS_MOLTENVK: ${{ inputs.ios_moltenvk && format('{0}/moltenvk-ios/MoltenVK.framework', github.workspace) || '' }}
           IOS_MOLTENVK_LICENSE: ${{ inputs.ios_moltenvk && format('{0}/moltenvk-ios/LICENSE', github.workspace) || '' }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/emulator/target/release-apple
         run: forge/release/build-ios.sh emulator "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ inputs.ios }}
@@ -440,7 +469,7 @@ jobs:
           retention-days: 7
   windows:
     name: Windows / ${{ inputs.windows_archs }}
-    if: ${{ inputs.windows }}
+    if: ${{ inputs.windows && needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: windows-latest
     defaults:
@@ -527,6 +556,7 @@ jobs:
     if: >-
       !cancelled() &&
       github.event_name == 'push' &&
+      needs.label.outputs.skip_nightly != 'true' &&
       (github.ref == 'refs/heads/main' || needs.label.outputs.release == 'true') &&
       needs.label.result == 'success' &&
       needs.linux.result == 'success' &&

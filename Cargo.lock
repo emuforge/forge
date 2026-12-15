@@ -729,6 +729,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-deco16"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-disc"
 version = "0.1.0"
 dependencies = [
@@ -796,7 +803,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-hd6309"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-huc6280"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-i8080"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-ics2115"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-irem-ga20"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -812,6 +847,13 @@ dependencies = [
 [[package]]
 name = "forge-keypad"
 version = "0.1.0"
+
+[[package]]
+name = "forge-konami-snd"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
 
 [[package]]
 name = "forge-lab"
@@ -925,6 +967,21 @@ name = "forge-opll-patches"
 version = "0.1.0"
 
 [[package]]
+name = "forge-pgm-bios"
+version = "0.1.0"
+dependencies = [
+ "forge-m68000",
+ "forge-state",
+]
+
+[[package]]
+name = "forge-pic16c5x"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-planar"
 version = "0.1.0"
 
@@ -1021,6 +1078,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-tlcs90"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-tms9918"
 version = "0.1.0"
 dependencies = [
@@ -1036,12 +1100,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-v30"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-vlm5030"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-wasm"
 version = "0.1.0"
 dependencies = [
  "forge-app",
  "log",
  "serde_json",
+]
+
+[[package]]
+name = "forge-x1-010"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
 ]
 
 [[package]]

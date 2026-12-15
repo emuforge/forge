@@ -1,0 +1,19 @@
+[package]
+name = "forge-irem-ga20"
+description = "Irem GA20 4-channel unsigned 8-bit PCM sample player (Irem M92 and M107 arcade hardware)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+forge-state = { path = "../forge-state" }

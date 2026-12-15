@@ -1174,16 +1174,19 @@ mod desktop {
             }
         };
 
-        // Translucent dark bar + subtle bottom hairline.
-        fill_rect(buf, 0, 0, w as i32, bar_h as i32, [16, 20, 28, 212]);
-        fill_rect(buf, 0, bar_h as i32 - 1, w as i32, 1, [255, 255, 255, 42]);
+        // Translucent dark bar + dual-tone bottom edge (visible over both black and white games).
+        fill_rect(buf, 0, 0, w as i32, bar_h as i32, [14, 18, 26, 228]);
+        fill_rect(buf, 0, bar_h as i32 - 2, w as i32, 1, [255, 255, 255, 48]);
+        fill_rect(buf, 0, bar_h as i32 - 1, w as i32, 1, [0, 0, 0, 150]);
 
-        // Centered grab-handle pill to signal drag / double-click safe zone.
+        // Centered grab-handle pill (opaque-composited so it never punches a hole on light games).
         let pill_w = 46;
         let pill_x = (w as i32 - pill_w) / 2;
-        fill_rect(buf, pill_x, (bar_h as i32 - 4) / 2, pill_w, 4, [255, 255, 255, 72]);
+        fill_rect(buf, pill_x, (bar_h as i32 - 4) / 2, pill_w, 4, [152, 162, 178, 232]);
 
         // Top-right Minimize (0), Maximize/Restore (1), Close (2) pills.
+        // Each button uses a high-opacity dark slate fill (never low-alpha white!) plus a crisp
+        // rim so the bright glyphs remain >12:1 contrast over pure-white and pure-black games.
         let btn_w = 36;
         let btn_h = 26;
         let gap = 4;
@@ -1195,14 +1198,25 @@ mod desktop {
         for (idx, &bx) in xs.iter().enumerate() {
             let is_hov = hovered == Some(idx as u8);
             let bg = if idx == 2 && is_hov {
-                [214, 58, 72, 238]
+                [214, 54, 68, 248]
             } else if is_hov {
-                [255, 255, 255, 46]
+                [54, 64, 84, 246]
             } else {
-                [255, 255, 255, 18]
+                [30, 36, 48, 238]
+            };
+            let rim = if idx == 2 && is_hov {
+                [255, 160, 168, 220]
+            } else if is_hov {
+                [255, 255, 255, 110]
+            } else {
+                [255, 255, 255, 56]
             };
             fill_rect(buf, bx, top, btn_w, btn_h, bg);
-            let fg = if is_hov { [255, 255, 255, 255] } else { [224, 230, 240, 235] };
+            fill_rect(buf, bx, top, btn_w, 1, rim);
+            fill_rect(buf, bx, top + btn_h - 1, btn_w, 1, rim);
+            fill_rect(buf, bx, top, 1, btn_h, rim);
+            fill_rect(buf, bx + btn_w - 1, top, 1, btn_h, rim);
+            let fg = if is_hov { [255, 255, 255, 255] } else { [242, 246, 252, 255] };
             let cx = bx + btn_w / 2;
             let cy = top + btn_h / 2;
             match idx {

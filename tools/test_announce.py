@@ -328,6 +328,48 @@ class RunnerRetry(unittest.TestCase):
             self.assertFalse((Path(tmp) / "message.json").exists())
             self.assertFalse((Path(tmp) / "report.json").exists())
 
+    def test_tagged_main_run_with_no_nightly_release_is_silent(self):
+        run = {
+            "id": 43,
+            "event": "push",
+            "head_branch": "main",
+            "head_sha": "c" * 40,
+            "conclusion": "success",
+            "run_attempt": 1,
+            "html_url": "https://example.invalid/runs/43",
+            "created_at": "2026-12-15T12:00:00Z",
+            "updated_at": "2026-12-15T12:02:00Z",
+            "head_commit": {"message": "Bump forge pin for 0.1.0"},
+        }
+
+        def fake_api(path):
+            if path.endswith("/actions/runs/43"):
+                return run
+            if path == "repos/emuforge/ps1emu":
+                return {"default_branch": "main"}
+            raise AssertionError(f"unexpected api call: {path}")
+
+        def fake_maybe(path):
+            if "/releases/tags/" in path:
+                return None
+            if path.endswith("/git/matching-refs/tags"):
+                return [{"ref": "refs/tags/0.1.0", "object": {"type": "tag", "sha": "d" * 40}}]
+            if path.endswith(f"/git/tags/{'d' * 40}"):
+                return {"object": {"type": "commit", "sha": "c" * 40}}
+            raise AssertionError(f"unexpected maybe call: {path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            said = io.StringIO()
+            with redirect_stdout(said), \
+                    mock.patch.object(announce, "api", side_effect=fake_api), \
+                    mock.patch.object(announce, "maybe", side_effect=fake_maybe), \
+                    mock.patch.object(announce, "pages") as paged:
+                announce.cmd_build("emuforge/ps1emu", 43, tmp)
+            paged.assert_not_called()
+            self.assertIn("version tag release", said.getvalue())
+            self.assertFalse((Path(tmp) / "message.json").exists())
+            self.assertFalse((Path(tmp) / "report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

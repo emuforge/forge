@@ -79,6 +79,7 @@ if [[ -n ${MOLTENVK:-} ]]; then
 fi
 
 out=$emulator/target/release-macos
+cargo_target=${CARGO_TARGET_DIR:-$out}
 mkdir -p "$out/dist"
 # Files of other builds are not this build's.
 find "$out/dist" -maxdepth 1 -type f \( -name "$id-*" -o -name SHA256SUMS \) -delete
@@ -96,7 +97,7 @@ fi
 cd "$emulator"
 for target in "${targets[@]}"; do
   retry cargo fetch --locked --target "$target" --target host-tuple
-  MACOSX_DEPLOYMENT_TARGET=$floor EMUFORGE_BUILD_COMMIT=$label CARGO_TARGET_DIR=$out \
+  MACOSX_DEPLOYMENT_TARGET=$floor EMUFORGE_BUILD_COMMIT=$label CARGO_TARGET_DIR=$cargo_target \
     cargo build --release --locked --offline --target "$target" "${packages[@]}"
 done
 
@@ -105,7 +106,7 @@ trap 'rm -rf "$work"' EXIT
 # One program (and library) for all the architectures.
 join() {
   local file=$1 into=$2 parts=()
-  for target in "${targets[@]}"; do parts+=("$out/$target/release/$file"); done
+  for target in "${targets[@]}"; do parts+=("$cargo_target/$target/release/$file"); done
   lipo -create "${parts[@]}" -output "$into"
 }
 app=$work/$id.app

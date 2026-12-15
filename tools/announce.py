@@ -363,6 +363,9 @@ def cmd_build(repository, number, out):
     if run.get("conclusion") == "cancelled" and not release and not is_tag and is_superseded(repository, run):
         print("This run was cancelled after a newer commit was pushed: nothing to report.")
         return
+    if run.get("conclusion") == "success" and not release and not is_tag and is_tagged_release(repository, run["head_sha"]):
+        print("This commit already has a version tag release: skipping duplicate nightly report.")
+        return
     jobs = pages(f"repos/{repository}/actions/runs/{int(number)}/jobs?filter=latest", "jobs")
     if release and kind == "stable" and release["prerelease"]:
         kind = "pre-release"
@@ -539,6 +542,27 @@ def is_superseded(repository, run):
     ref = maybe(f"repos/{repository}/git/ref/heads/{quoted}")
     tip = (ref or {}).get("object", {}).get("sha")
     return bool(tip and tip != sha)
+
+
+def is_tagged_release(repository, sha):
+    """Whether any version tag already points (directly or via an annotated tag) at `sha`."""
+    if not sha:
+        return False
+    refs = maybe(f"repos/{repository}/git/matching-refs/tags")
+    if not isinstance(refs, list):
+        return False
+    for ref in refs:
+        tag = (ref.get("ref") or "").removeprefix("refs/tags/")
+        if not VERSION_TAG.fullmatch(tag):
+            continue
+        obj = ref.get("object") or {}
+        target = obj.get("sha")
+        if obj.get("type") == "tag" and target:
+            annotated = maybe(f"repos/{repository}/git/tags/{target}") or {}
+            target = (annotated.get("object") or {}).get("sha")
+        if target == sha:
+            return True
+    return False
 
 
 def cmd_retry(repository, number):

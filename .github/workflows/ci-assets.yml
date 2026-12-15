@@ -1,0 +1,278 @@
+# Builds and publishes forge's shared CI infrastructure for all downstream emulators and frontend:
+#   1. Multi-arch (x86_64 + aarch64) GHCR build containers:
+#        - ghcr.io/emuforge/build-glibc:<toolchain> (and :latest)
+#        - ghcr.io/emuforge/build-musl:<toolchain>  (and :latest)
+#   2. Rolling `ci-tools` GitHub Release bundle (`forge-ci-tools-x86_64-linux.tar.gz` + SHA256SUMS,
+#      built inside build-glibc so binaries run on glibc 2.28+ and attested with build provenance):
+#        - forge-docs
+#        - cargo-deny
+#        - cargo-ndk (matching release/build-android.sh)
+#
+# Downstream jobs automatically pull these prebuilt images and tools when available and fall back
+# cleanly to local `docker build` / `cargo install --locked` during toolchain bumps or offline runs.
+name: CI assets
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: Rust toolchain tag to publish (defaults to rust-toolchain.toml)
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - rust-toolchain.toml
+      - release/Dockerfile
+      - release/Dockerfile.musl
+      - release/build-android.sh
+      - crates/forge-docs/**
+      - .github/workflows/ci-assets.yml
+
+concurrency:
+  group: ci-assets-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_RETRY: 10
+
+jobs:
+  meta:
+    name: Resolve toolchain and tool versions
+    runs-on: ubuntu-latest
+    outputs:
+      toolchain: ${{ steps.info.outputs.toolchain }}
+      cargo_ndk: ${{ steps.info.outputs.cargo_ndk }}
+      owner_lc: ${{ steps.info.outputs.owner_lc }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: info
+        env:
+          INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          set -euo pipefail
+          toolchain="$INPUT_TOOLCHAIN"
+          if [ -z "$toolchain" ]; then
+            toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          fi
+          [ -n "$toolchain" ] || { echo "Could not resolve Rust toolchain" >&2; exit 1; }
+          cargo_ndk=$(sed -n 's/^cargo_ndk=\(.*\)/\1/p' release/build-android.sh)
+          [ -n "$cargo_ndk" ] || { echo "Could not resolve cargo_ndk version from release/build-android.sh" >&2; exit 1; }
+          owner_lc=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "cargo_ndk=$cargo_ndk" >> "$GITHUB_OUTPUT"
+          echo "owner_lc=$owner_lc" >> "$GITHUB_OUTPUT"
+          echo "Toolchain: $toolchain | cargo-ndk: $cargo_ndk | GHCR owner: $owner_lc"
+
+  build-glibc:
+    name: Image / build-glibc (${{ matrix.arch }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push arch image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          OWNER: ${{ needs.meta.outputs.owner_lc }}
+          TOOLCHAIN: ${{ needs.meta.outputs.toolchain }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/$OWNER/build-glibc"
+          tag="$image:${TOOLCHAIN}-${ARCH}"
+          docker build \
+            --file release/Dockerfile \
+            --build-arg "RUST_TOOLCHAIN=$TOOLCHAIN" \
+            --build-arg "BASE_ARCH=$ARCH" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$tag" \
+            release
+          docker push "$tag"
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$tag")
+          mkdir -p digests
+          printf '%s\n' "$digest" > "digests/glibc-${ARCH}.txt"
+          echo "Pushed $digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-glibc-${{ matrix.arch }}
+          path: digests/glibc-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  build-musl:
+    name: Image / build-musl (${{ matrix.arch }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push arch image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          OWNER: ${{ needs.meta.outputs.owner_lc }}
+          TOOLCHAIN: ${{ needs.meta.outputs.toolchain }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/$OWNER/build-musl"
+          tag="$image:${TOOLCHAIN}-${ARCH}"
+          docker build \
+            --file release/Dockerfile.musl \
+            --build-arg "RUST_TOOLCHAIN=$TOOLCHAIN" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$tag" \
+            release
+          docker push "$tag"
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$tag")
+          mkdir -p digests
+          printf '%s\n' "$digest" > "digests/musl-${ARCH}.txt"
+          echo "Pushed $digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-musl-${{ matrix.arch }}
+          path: digests/musl-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-manifests:
+    name: Publish multi-arch GHCR manifests
+    needs: [meta, build-glibc, build-musl]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Create multi-arch manifest lists
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          OWNER: ${{ needs.meta.outputs.owner_lc }}
+          TOOLCHAIN: ${{ needs.meta.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for libc in glibc musl; do
+            x64=$(cat "digests/${libc}-x86_64.txt")
+            arm64=$(cat "digests/${libc}-aarch64.txt")
+            image="ghcr.io/$OWNER/build-${libc}"
+            docker buildx imagetools create \
+              -t "${image}:${TOOLCHAIN}" \
+              -t "${image}:latest" \
+              "$x64" "$arm64"
+            docker buildx imagetools inspect "${image}:${TOOLCHAIN}"
+          done
+
+  ci-tools:
+    name: Build and publish ci-tools bundle
+    needs: [meta, publish-manifests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build tools inside build-glibc container (glibc 2.28+)
+        env:
+          OWNER: ${{ needs.meta.outputs.owner_lc }}
+          TOOLCHAIN: ${{ needs.meta.outputs.toolchain }}
+          CARGO_NDK_VERSION: ${{ needs.meta.outputs.cargo_ndk }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$OWNER/build-glibc:${TOOLCHAIN}"
+          docker pull "$image"
+          mkdir -p dist/bin target/ci-tools-cargo
+          docker run --rm -u "$(id -u):$(id -g)" \
+            -v "$PWD:/src" -w /src \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/src/target/ci-tools-cargo \
+            -e CARGO_TARGET_DIR=/src/target/ci-tools \
+            -e CARGO_NET_RETRY=10 \
+            -e CARGO_NDK_VERSION="$CARGO_NDK_VERSION" \
+            "$image" bash -euo pipefail -c '
+              cargo build --release --locked -p forge-docs
+              install -m755 /src/target/ci-tools/release/forge-docs /src/dist/bin/forge-docs
+              cargo install --locked --root /src/dist cargo-deny
+              cargo install --locked --root /src/dist --version "$CARGO_NDK_VERSION" cargo-ndk
+              rm -f /src/dist/.crates.toml /src/dist/.crates2.json
+              strip /src/dist/bin/* || true
+              ls -lh /src/dist/bin
+            '
+      - name: Smoke-test and package ci-tools tarball
+        env:
+          TOOLCHAIN: ${{ needs.meta.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (./dist/bin/forge-docs 2>&1 || true) | grep -q 'usage: forge-docs'
+          deny_ver=$(PATH="$PWD/dist/bin:$PATH" cargo deny --version)
+          ndk_ver=$(PATH="$PWD/dist/bin:$PATH" cargo ndk --version)
+          echo "Verified: $deny_ver | $ndk_ver | forge-docs"
+          (cd dist/bin && tar -czf "$OLDPWD/out/forge-ci-tools-x86_64-linux.tar.gz" *)
+          tar -tzf out/forge-ci-tools-x86_64-linux.tar.gz
+          (cd out && sha256sum forge-ci-tools-x86_64-linux.tar.gz > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          cat > out/notes.md <<EOF
+          Prebuilt Linux x86_64 CI tools (glibc 2.28+, Rust \`${TOOLCHAIN}\`, commit \`${GITHUB_SHA::7}\`):
+
+          - \`forge-docs\` (from \`emuforge/forge\` \`${GITHUB_SHA::7}\`)
+          - \`${deny_ver}\`
+          - \`${ndk_ver}\`
+
+          Accompanying multi-arch GHCR build images:
+          - \`ghcr.io/emuforge/build-glibc:${TOOLCHAIN}\`
+          - \`ghcr.io/emuforge/build-musl:${TOOLCHAIN}\`
+          EOF
+          cat out/notes.md
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/forge-ci-tools-x86_64-linux.tar.gz
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        with:
+          tag_name: ci-tools
+          name: CI tools
+          target_commitish: ${{ github.sha }}
+          body_path: out/notes.md
+          prerelease: true
+          make_latest: false
+          files: |
+            out/forge-ci-tools-x86_64-linux.tar.gz
+            out/SHA256SUMS

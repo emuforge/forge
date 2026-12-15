@@ -55,7 +55,8 @@ esac
 arch=$(uname -m)
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$emulator/rust-toolchain.toml")
 engine=${CONTAINER_ENGINE:-docker}
-image=${BUILD_IMAGE:-emuforge-build-${libc}-${arch}:${toolchain}}
+local_image=emuforge-build-${libc}-${arch}:${toolchain}
+remote_image=${BUILD_REGISTRY:-ghcr.io/emuforge}/build-${libc}:${toolchain}
 # The image only has what is fetched. Its log is shown when that fails, as it has the reason.
 make_image() {
   local log code=0
@@ -70,7 +71,17 @@ make_image() {
   return "$code"
 }
 if [[ -z ${BUILD_IMAGE:-} ]]; then
+  if "$engine" image inspect "$remote_image" >/dev/null 2>&1 || "$engine" pull -q "$remote_image" >/dev/null 2>&1; then
+    image=$remote_image
+  else
+    image=$local_image
+    retry make_image
+  fi
+elif [[ $BUILD_IMAGE == local ]]; then
+  image=$local_image
   retry make_image
+else
+  image=$BUILD_IMAGE
 fi
 out=$emulator/$rel_dir
 mkdir -p "$out/dist" "$out/cargo-home"

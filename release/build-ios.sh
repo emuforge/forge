@@ -79,6 +79,7 @@ sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path 2>/dev/null || true)
 sdk_ver=$(xcrun --sdk "$sdk" --show-sdk-version)
 
 out=$emulator/target/$out_dir_name
+cargo_target=${CARGO_TARGET_DIR:-$out}
 mkdir -p "$out/dist"
 find "$out/dist" -maxdepth 1 \( -name "$id-*" -o -name "$prefix-*" -o -name "$id.app" -o -name "${id}_core.framework" -o -name SHA256SUMS \) -exec rm -rf {} +
 
@@ -141,7 +142,7 @@ env \
   "CFLAGS_${target_env}=-isysroot $sdk_path $min_flag" \
   "CARGO_TARGET_${target_env_upper}_LINKER=$cc_bin" \
   EMUFORGE_BUILD_COMMIT="$label" \
-  CARGO_TARGET_DIR="$out" \
+  CARGO_TARGET_DIR="$cargo_target" \
   cargo build --release ${locked_flag[@]+"${locked_flag[@]}"} ${offline_flag[@]+"${offline_flag[@]}"} --target "$target" "${packages[@]}"
 
 work=$(mktemp -d)
@@ -150,7 +151,7 @@ trap 'rm -rf "$work"' EXIT
 app=$work/Payload/$id.app
 mkdir -p "$app/Frameworks"
 
-bin_src=$out/$target/release/$id
+bin_src=$cargo_target/$target/release/$id
 [[ -f $bin_src ]] || { echo "build-ios: expected binary $bin_src not found" >&2; exit 1; }
 install -m755 "$bin_src" "$app/$id"
 # Ensure @rpath resolves bundled Frameworks (cores, MoltenVK, etc.).
@@ -381,18 +382,18 @@ codesign --force --sign "$sign_id" --timestamp=none ${entitlements_args[@]+"${en
 
 if [[ $is_sim == 1 ]]; then
   cp -R "$app" "$out/dist/$id.app"
-  if [[ -n $core_dylib && -f $out/$target/release/$core_dylib ]]; then
-    make_framework "$out/$target/release/$core_dylib" "${id}_core" "$out/dist" "org.emuforge.core.$id"
+  if [[ -n $core_dylib && -f $cargo_target/$target/release/$core_dylib ]]; then
+    make_framework "$cargo_target/$target/release/$core_dylib" "${id}_core" "$out/dist" "org.emuforge.core.$id"
     codesign --force --sign "$sign_id" --timestamp=none "$out/dist/${id}_core.framework"
   fi
   echo "build-ios: $out/dist/$id.app (iOS Simulator $floor+)"
 else
   ipa=$out/dist/$prefix-arm64-ios.ipa
   (cd "$work" && ditto -c -k --keepParent --norsrc Payload "$ipa")
-  if [[ -n $core_dylib && -f $out/$target/release/$core_dylib ]]; then
+  if [[ -n $core_dylib && -f $cargo_target/$target/release/$core_dylib ]]; then
     core_stage=$work/core
     mkdir -p "$core_stage"
-    make_framework "$out/$target/release/$core_dylib" "${id}_core" "$core_stage" "org.emuforge.core.$id"
+    make_framework "$cargo_target/$target/release/$core_dylib" "${id}_core" "$core_stage" "org.emuforge.core.$id"
     codesign --force --sign "$sign_id" --timestamp=none "$core_stage/${id}_core.framework"
     (cd "$core_stage" && ditto -c -k --keepParent --norsrc "${id}_core.framework" "$out/dist/$prefix-arm64-ios-core.zip")
   fi

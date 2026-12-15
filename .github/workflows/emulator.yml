@@ -31,7 +31,21 @@ jobs:
         run: tools/check.sh tests
       - name: Markdown for the site
         run: |
-          cargo install --quiet --locked --git https://github.com/emuforge/forge forge-docs
+          set -euo pipefail
+          install_ci_tool() {
+            local base="https://github.com/emuforge/forge/releases/download/ci-tools"
+            local archive="forge-ci-tools-x86_64-linux.tar.gz"
+            local tmp
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' RETURN
+            curl -fsSL -o "$tmp/$archive" "$base/$archive" &&
+              curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" &&
+              (cd "$tmp" && sha256sum --check --strict SHA256SUMS >/dev/null) &&
+              tar -xzf "$tmp/$archive" -C "$tmp" forge-docs &&
+              mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin" &&
+              install -m755 "$tmp/forge-docs" "${CARGO_HOME:-$HOME/.cargo}/bin/forge-docs"
+          }
+          install_ci_tool || cargo install --quiet --locked --git https://github.com/emuforge/forge forge-docs
           tools/check.sh markdown
   licenses:
     name: Licenses and advisories
@@ -41,6 +55,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-deny
-        run: cargo install --quiet --locked cargo-deny
+        run: |
+          set -euo pipefail
+          install_ci_tool() {
+            local base="https://github.com/emuforge/forge/releases/download/ci-tools"
+            local archive="forge-ci-tools-x86_64-linux.tar.gz"
+            local tmp
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' RETURN
+            curl -fsSL -o "$tmp/$archive" "$base/$archive" &&
+              curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" &&
+              (cd "$tmp" && sha256sum --check --strict SHA256SUMS >/dev/null) &&
+              tar -xzf "$tmp/$archive" -C "$tmp" cargo-deny &&
+              mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin" &&
+              install -m755 "$tmp/cargo-deny" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-deny"
+          }
+          install_ci_tool || cargo install --quiet --locked cargo-deny
       - name: Licenses and advisories
         run: tools/check.sh licenses

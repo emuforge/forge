@@ -151,6 +151,9 @@ pub enum UiCmd {
         tex_id: u64,
         /// `true` for single-channel [`UiTextureFormat::Alpha8`] glyph masks.
         mask: bool,
+        /// Optional per-edge alpha feather fractions `[left, right, top, bottom]` (`0.0..=1.0`),
+        /// melting the image smoothly to `alpha = 0` at each specified edge with zero scrim seam.
+        fade: [f32; 4],
     },
 }
 
@@ -321,7 +324,7 @@ pub(crate) fn pack_cmd(cmd: UiCmd) -> Option<(GpuInstance, Option<u64>)> {
                 None,
             ))
         }
-        UiCmd::Image { rect, uv, radius, tint, tex_id, mask } => {
+        UiCmd::Image { rect, uv, radius, tint, tex_id, mask, fade } => {
             if tint[3] == 0 || rect[2] <= 0.0 || rect[3] <= 0.0 {
                 return None;
             }
@@ -330,7 +333,7 @@ pub(crate) fn pack_cmd(cmd: UiCmd) -> Option<(GpuInstance, Option<u64>)> {
                     rect,
                     uv,
                     color0: rgba_f32(tint),
-                    color1: [0.0; 4],
+                    color1: fade,
                     params: [radius, 0.0, 0.0, if mask { KIND_GLYPH } else { KIND_IMAGE }],
                 },
                 Some(tex_id),
@@ -378,6 +381,7 @@ mod tests {
             tint: [255, 255, 255, 255],
             tex_id: 1,
             mask: true,
+            fade: [0.0; 4],
         })
         .expect("glyph");
         assert_eq!(gtex, Some(1));

@@ -175,3 +175,72 @@ fn state_roundtrip_all_variants_and_layout_hash() {
     NamcoWsg::default().state(&mut probe);
     assert_eq!(probe.shape_hash(), 16_561_113_869_762_529_621, "{}", probe.shape());
 }
+
+fn measure_zero_crossing_hz(samples: &[i16], sample_rate: f64) -> f64 {
+    let mut crossings = Vec::new();
+    for i in 1..samples.len() {
+        if samples[i - 1] <= 0 && samples[i] > 0 {
+            let frac = f64::from(-samples[i - 1])
+                / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+            crossings.push((i - 1) as f64 + frac);
+        }
+    }
+    assert!(crossings.len() >= 4, "too few rising crossings: {}", crossings.len());
+    let span = crossings.last().unwrap() - crossings.first().unwrap();
+    ((crossings.len() - 1) as f64) * sample_rate / span
+}
+
+#[test]
+fn measured_pitch_and_chunked_upsampling_match_datasheet() {
+    let prom = test_unpacked_prom();
+
+    // 1. Wsg3 (96 kHz): f_out = freq * 96_000 / 2^20. freq = 4806 -> 440.00 Hz.
+    let mut wsg3 = NamcoWsg::new_3voice(&prom);
+    let freq3: u32 = 4806;
+    wsg3.write_reg(0x05, 0x00); // square wave
+    wsg3.write_reg(0x10, (freq3 & 0xF) as u8);
+    wsg3.write_reg(0x11, ((freq3 >> 4) & 0xF) as u8);
+    wsg3.write_reg(0x12, ((freq3 >> 8) & 0xF) as u8);
+    wsg3.write_reg(0x13, ((freq3 >> 12) & 0xF) as u8);
+    wsg3.write_reg(0x14, ((freq3 >> 16) & 0xF) as u8);
+    wsg3.write_reg(0x15, 0x0F);
+    let mut buf3 = vec![0i16; 4096];
+    wsg3.render_mono(44_100, &mut buf3);
+    let hz3 = measure_zero_crossing_hz(&buf3[64..], 44_100.0);
+    let exp3 = f64::from(freq3) * f64::from(NAMCO_WSG_CLOCK_HZ) / 1_048_576.0;
+    assert!((hz3 - exp3).abs() / exp3 < 0.01, "Wsg3 pitch: {hz3:.2} vs {exp3:.2} Hz");
+
+    // 2. Namco15xx (24 kHz): f_out = freq * 24_000 / 2^20. freq = 19224 -> 440.00 Hz.
+    // Also verify chunked 1-sample render_mono upsampling never inserts zero clicks!
+    let mut wsg15 = NamcoWsg::new_15xx(&prom);
+    let freq15: u32 = 19224;
+    wsg15.write_reg(0x03, 0x0F);
+    wsg15.write_reg(0x04, (freq15 & 0xFF) as u8);
+    wsg15.write_reg(0x05, ((freq15 >> 8) & 0xFF) as u8);
+    wsg15.write_reg(0x06, ((freq15 >> 16) & 0x0F) as u8);
+    let mut buf15 = vec![0i16; 4096];
+    for slot in &mut buf15 {
+        wsg15.render_mono(44_100, std::slice::from_mut(slot));
+    }
+    assert!(buf15.iter().all(|&s| s != 0), "chunked 24->44.1 kHz upsampling dropped to zero");
+    let hz15 = measure_zero_crossing_hz(&buf15[64..], 44_100.0);
+    let exp15 = f64::from(freq15) * f64::from(NAMCO_WSG_8VOICE_CLOCK_HZ) / 1_048_576.0;
+    assert!((hz15 - exp15).abs() / exp15 < 0.01, "15XX pitch: {hz15:.2} vs {exp15:.2} Hz");
+
+    // 3. Cus30 (24 kHz stereo): f_out = freq * 24_000 / 2^20.
+    let mut cus = NamcoWsg::new_cus30();
+    cus.load_unpacked_prom_into_cus30(&prom);
+    cus.write_cus30(0x100, 0x0F);
+    cus.write_cus30(0x101, ((freq15 >> 16) & 0x0F) as u8);
+    cus.write_cus30(0x102, ((freq15 >> 8) & 0xFF) as u8);
+    cus.write_cus30(0x103, (freq15 & 0xFF) as u8);
+    cus.write_cus30(0x104, 0x0F);
+    let mut buf_cus = vec![(0i16, 0i16); 4096];
+    for slot in &mut buf_cus {
+        cus.render_stereo(44_100, std::slice::from_mut(slot));
+    }
+    assert!(buf_cus.iter().all(|&(l, r)| l != 0 && l == r), "chunked CUS30 dropped to zero");
+    let mono_cus: Vec<i16> = buf_cus.iter().map(|&(l, _)| l).collect();
+    let hz_cus = measure_zero_crossing_hz(&mono_cus[64..], 44_100.0);
+    assert!((hz_cus - exp15).abs() / exp15 < 0.01, "CUS30 pitch: {hz_cus:.2} vs {exp15:.2} Hz");
+}

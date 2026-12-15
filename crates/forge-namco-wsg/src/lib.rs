@@ -458,12 +458,83 @@ impl NamcoWsg {
         (raw * gain).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
     }
 
+    /// Evaluates the current instantaneous `(left, right)` mix without advancing phase counters.
+    ///
+    /// Used to initialize the hold value at the start of [`Self::render_mono`] and
+    /// [`Self::render_stereo`] so upsampling (`24 kHz -> 44.1 kHz`) never inserts a zero click
+    /// at chunk boundaries when the first output sample requires zero internal ticks.
+    fn current_stereo(&self) -> (i32, i32) {
+        if !self.enabled {
+            return (0, 0);
+        }
+        match self.variant {
+            Variant::Wsg3 => {
+                let mut sum = 0i32;
+                for voice in 0..3 {
+                    let freq = self.wsg3_freq(voice);
+                    let vol = self.wsg3_volume(voice);
+                    if vol > 0 && freq > 0 {
+                        let wave = self.wsg3_wave(voice);
+                        let pos = ((self.counter[voice] >> 15) & 0x1F) as usize;
+                        sum += self.sample_unpacked_wave(wave, pos) * vol;
+                    }
+                }
+                (sum, sum)
+            }
+            Variant::Namco15xx => {
+                let mut sum = 0i32;
+                for voice in 0..8 {
+                    let base = voice * 8;
+                    let vol = i32::from(self.regs[base + 3] & 0x0F);
+                    let freq = u32::from(self.regs[base + 4])
+                        | (u32::from(self.regs[base + 5]) << 8)
+                        | (u32::from(self.regs[base + 6] & 0x0F) << 16);
+                    if vol > 0 && freq > 0 {
+                        let wave = usize::from((self.regs[base + 6] >> 4) & 0x07);
+                        let pos = ((self.counter[voice] >> 15) & 0x1F) as usize;
+                        sum += self.sample_unpacked_wave(wave, pos) * vol;
+                    }
+                }
+                (sum, sum)
+            }
+            Variant::Cus30 => {
+                let mut sum_l = 0i32;
+                let mut sum_r = 0i32;
+                for voice in 0..8 {
+                    let base = voice * 8;
+                    let r0 = self.regs[base];
+                    let r1 = self.regs[base + 1];
+                    let r2 = self.regs[base + 2];
+                    let r3 = self.regs[base + 3];
+                    let r4 = self.regs[base + 4];
+                    let vol_l = i32::from(r0 & 0x0F);
+                    let vol_r = i32::from(r4 & 0x0F);
+                    let noise = ((r0 | r4) & 0x80) != 0;
+                    let freq = (u32::from(r1 & 0x0F) << 16) | (u32::from(r2) << 8) | u32::from(r3);
+                    if (vol_l > 0 || vol_r > 0) && freq > 0 {
+                        let raw = if noise {
+                            if (self.noise_lfsr[voice] & 1) != 0 { 7 } else { -8 }
+                        } else {
+                            let wave = usize::from((r1 >> 4) & 0x0F);
+                            let pos = ((self.counter[voice] >> 15) & 0x1F) as usize;
+                            self.sample_cus30_wave(wave, pos)
+                        };
+                        sum_l += raw * vol_l;
+                        sum_r += raw * vol_r;
+                    }
+                }
+                (sum_l, sum_r)
+            }
+        }
+    }
+
     /// Generates mono `i16` samples at `output_rate_hz` into `dst` without allocating, box-averaging
     /// internal ticks when downsampling or holding when upsampling.
     pub fn render_mono(&mut self, output_rate_hz: u32, dst: &mut [i16]) {
         let rate = output_rate_hz.max(8_000);
         let clock = self.variant.native_clock_hz();
-        let mut last = 0i32;
+        let (init_l, init_r) = self.current_stereo();
+        let mut last = if self.variant.is_stereo() { (init_l + init_r) >> 1 } else { init_l };
         for slot in dst.iter_mut() {
             self.step_accum += clock;
             let mut ticks = 0i32;
@@ -485,7 +556,7 @@ impl NamcoWsg {
     pub fn render_stereo(&mut self, output_rate_hz: u32, dst: &mut [(i16, i16)]) {
         let rate = output_rate_hz.max(8_000);
         let clock = self.variant.native_clock_hz();
-        let mut last = (0i32, 0i32);
+        let mut last = self.current_stereo();
         for slot in dst.iter_mut() {
             self.step_accum += clock;
             let mut ticks = 0i32;

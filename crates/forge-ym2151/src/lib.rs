@@ -111,7 +111,7 @@ impl Ym2151 {
     /// Creates a freshly reset Yamaha YM2151.
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut ym = Self {
             addr: 0,
             status: 0,
             test_reg: 0,
@@ -138,7 +138,9 @@ impl Ym2151 {
             eg_clock: 0,
             channels: std::array::from_fn(|_| FmChannel::new()),
             tables: Arc::new(FmTables::build()),
-        }
+        };
+        ym.recompute_all_phase_incs();
+        ym
     }
 
     /// Resets all registers, timers, LFO, noise, and channel states to power-on defaults.
@@ -168,6 +170,7 @@ impl Ym2151 {
         self.eg_prescale = 0;
         self.eg_clock = 0;
         self.channels = std::array::from_fn(|_| FmChannel::new());
+        self.recompute_all_phase_incs();
     }
 
     /// Returns `true` if Timer A or Timer B has raised `/IRQ`.
@@ -815,5 +818,47 @@ mod tests {
             peak = peak.max(i32::from(l).abs());
         }
         assert!(peak > 1000, "CSM mode did not trigger sound: peak={peak}");
+    }
+
+    #[test]
+    fn new_and_reset_save_load_state_bytes_stay_bit_exact_on_untouched_channels() {
+        let save_bytes = |ym: &mut Ym2151| {
+            let mut io = StateIo::save();
+            ym.state(&mut io);
+            io.into_bytes()
+        };
+
+        for do_reset in [false, true] {
+            let mut continuous = Ym2151::new();
+            if do_reset {
+                setup_simple_tone(&mut continuous, 0, 0xC0);
+                continuous.step_sample();
+                continuous.reset();
+            }
+            // Touch only channel 0, leaving channels 1..=7 at power-on kc=0/kf=0.
+            setup_simple_tone(&mut continuous, 0, 0xC0);
+            for _ in 0..32 {
+                continuous.step_sample();
+            }
+
+            let snap = save_bytes(&mut continuous);
+            let mut reloaded = Ym2151::new();
+            let mut load = StateIo::load(snap);
+            reloaded.state(&mut load);
+            assert!(load.failed().is_none());
+
+            for i in 0..64 {
+                assert_eq!(
+                    continuous.step_sample(),
+                    reloaded.step_sample(),
+                    "sample {i} diverged (reset={do_reset})"
+                );
+            }
+            assert_eq!(
+                save_bytes(&mut continuous),
+                save_bytes(&mut reloaded),
+                "serialized state diverged on untouched channels (reset={do_reset})"
+            );
+        }
     }
 }

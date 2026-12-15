@@ -931,4 +931,60 @@ mod tests {
         Ym2612::new().state(&mut io);
         assert_eq!(io.shape_hash(), 12_557_390_221_903_576_602, "{}", io.shape());
     }
+
+    fn measure_zero_crossing_hz(samples: &[i16], sample_rate: f64) -> f64 {
+        let mut crossings = Vec::new();
+        for i in 1..samples.len() {
+            if samples[i - 1] <= 0 && samples[i] > 0 {
+                let frac = f64::from(-samples[i - 1])
+                    / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 4, "too few rising crossings: {}", crossings.len());
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        ((crossings.len() - 1) as f64) * sample_rate / span
+    }
+
+    #[test]
+    fn ym2612_pitch_and_high_rate_eg_match_datasheet() {
+        // NTSC YM2612: fs = 7,670,454 / 144 = 53,267.04 Hz.
+        // block=4, fnum=1083, mul=1 -> 440.14 Hz.
+        let mut ym = Ym2612::new_ym3438();
+        let fnum = 1083u16;
+        let block = 4u8;
+        setup_fm_channel(&mut ym, 0, block, fnum);
+        let samples: Vec<i16> = (0..4096).map(|_| ym.step_sample_stereo().0).collect();
+        let measured = measure_zero_crossing_hz(&samples[64..], NATIVE_SAMPLE_RATE_NTSC);
+        let expected = f64::from(fnum) * 16.0 * NATIVE_SAMPLE_RATE_NTSC / 2_097_152.0;
+        assert!(
+            (measured - expected).abs() / expected < 0.005,
+            "YM2612 FM pitch: measured {measured:.2} Hz, expected {expected:.2} Hz"
+        );
+
+        // High-rate EG decay: DR=24 (eff_rate=48 -> 3072 samples = 57.67 ms) through DR=30 (384 samples = 7.21 ms).
+        for &(dr, expected_samples) in &[(24u8, 3072u32), (26, 1536), (28, 768), (30, 384)] {
+            let mut eg_ym = Ym2612::new_ym3438();
+            eg_ym.write_reg(0, 0x30, 0x01);
+            eg_ym.write_reg(0, 0x40, 0x00);
+            eg_ym.write_reg(0, 0x50, 0x1F); // AR=31 (instant)
+            eg_ym.write_reg(0, 0x60, dr);
+            eg_ym.write_reg(0, 0x80, 0xF0); // SL=15 (992), RR=0
+            eg_ym.write_reg(0, 0xB0, 0x07);
+            eg_ym.write_reg(0, 0x28, 0x10);
+            let mut n = 0u32;
+            while eg_ym.fm[0].ops[0].env_level < 992 && n < 20_000 {
+                eg_ym.step_sample_stereo();
+                n += 1;
+            }
+            assert!(
+                eg_ym.fm[0].ops[0].env_level >= 992,
+                "YM2612 DR={dr} stuck at env={}",
+                eg_ym.fm[0].ops[0].env_level
+            );
+            let rel =
+                (f64::from(n) - f64::from(expected_samples)).abs() / f64::from(expected_samples);
+            assert!(rel < 0.05, "YM2612 DR={dr}: took {n} samples, expected ~{expected_samples}");
+        }
+    }
 }

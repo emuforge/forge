@@ -864,4 +864,85 @@ mod tests {
         }
         assert!(peak > 1000, "CSM mode did not trigger Channel 3 audio: peak={peak}");
     }
+
+    fn measure_zero_crossing_hz(samples: &[i16], sample_rate: f64) -> f64 {
+        let mut crossings = Vec::new();
+        for i in 1..samples.len() {
+            if samples[i - 1] <= 0 && samples[i] > 0 {
+                let frac = f64::from(-samples[i - 1])
+                    / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 4, "too few rising crossings: {}", crossings.len());
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        ((crossings.len() - 1) as f64) * sample_rate / span
+    }
+
+    #[test]
+    fn ym2203_fm_pitch_ssg_pitch_and_high_rate_eg_match_datasheet() {
+        // At 3.0 MHz, Div6 (72 clocks/sample -> fs = 41,666.67 Hz):
+        // FM pitch: f_out = (fnum * fs / 2^21) * 2^block * mul.
+        // block=4, fnum=1384, mul=1 -> 439.96 Hz.
+        let fs = 3_000_000.0 / 72.0;
+        let mut ym = Ym2203::new();
+        let fnum = 1384u16;
+        let block = 4u8;
+        setup_fm_channel(&mut ym, 0, block, fnum);
+        let samples: Vec<i16> = (0..4096).map(|_| ym.step_sample_parts().0).collect();
+        let measured = measure_zero_crossing_hz(&samples[64..], fs);
+        let expected = f64::from(fnum) * 16.0 * fs / 2_097_152.0;
+        assert!(
+            (measured - expected).abs() / expected < 0.005,
+            "YM2203 FM pitch: measured {measured:.2} Hz, expected {expected:.2} Hz"
+        );
+
+        // SSG pitch at 3.0 MHz, Div6 (SSG clock = 750 kHz): f_tone = 750,000 / (16 * TP) = 46,875 / TP Hz.
+        // TP = 106 -> 442.22 Hz.
+        let mut ssg_ym = Ym2203::new();
+        let tp = 106u16;
+        ssg_ym.write_reg(0x00, (tp & 0xFF) as u8);
+        ssg_ym.write_reg(0x01, (tp >> 8) as u8);
+        ssg_ym.write_reg(0x07, 0x3E);
+        ssg_ym.write_reg(0x08, 0x0F);
+        let ssg_samples: Vec<i16> = (0..4096).map(|_| ssg_ym.step_sample_parts().1).collect();
+        let mut rises = Vec::new();
+        for i in 1..ssg_samples.len() {
+            if ssg_samples[i - 1] < 1000 && ssg_samples[i] >= 1000 {
+                rises.push(i as f64);
+            }
+        }
+        assert!(rises.len() >= 10, "too few SSG edges: {}", rises.len());
+        let measured_ssg = ((rises.len() - 1) as f64) * fs / (rises.last().unwrap() - rises[0]);
+        let expected_ssg = 46_875.0 / f64::from(tp);
+        assert!(
+            (measured_ssg - expected_ssg).abs() / expected_ssg < 0.01,
+            "YM2203 SSG pitch: measured {measured_ssg:.2} Hz, expected {expected_ssg:.2} Hz"
+        );
+
+        // High-rate EG decay: DR=24 (eff_rate=48 -> 1 step/EG tick = 3072 samples) through DR=30 (384 samples).
+        for &(dr, expected_samples) in &[(24u8, 3072u32), (26, 1536), (28, 768), (30, 384)] {
+            let mut eg_ym = Ym2203::new();
+            eg_ym.write_reg(0x30, 0x01);
+            eg_ym.write_reg(0x40, 0x00);
+            eg_ym.write_reg(0x50, 0x1F); // AR=31 (instant)
+            eg_ym.write_reg(0x60, dr);
+            eg_ym.write_reg(0x80, 0xF0); // SL=15 (992), RR=0
+            eg_ym.write_reg(0xB0, 0x07);
+            eg_ym.write_reg(0x28, 0x10);
+            let mut n = 0u32;
+            while eg_ym.fm[0].ops[0].env_level < 992 && n < 20_000 {
+                eg_ym.step_sample();
+                n += 1;
+            }
+            assert!(
+                eg_ym.fm[0].ops[0].env_level >= 992,
+                "YM2203 DR={dr} stuck at env={}",
+                eg_ym.fm[0].ops[0].env_level
+            );
+            let rel =
+                (f64::from(n) - f64::from(expected_samples)).abs() / f64::from(expected_samples);
+            assert!(rel < 0.05, "YM2203 DR={dr}: took {n} samples, expected ~{expected_samples}");
+        }
+    }
 }

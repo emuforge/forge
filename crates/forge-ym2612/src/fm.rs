@@ -258,15 +258,13 @@ const DT_TABLE: [[u8; 32]; 4] = [
 ];
 
 /// Envelope generator increment pattern (indexed by `(row, eg_cycle_mod_8)`).
-const EG_INC: [[u8; 8]; 16] = [
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 1, 0, 1, 0, 1, 0, 1],
-    [0, 1, 0, 1, 0, 1, 0, 1],
-    [0, 1, 0, 1, 0, 1, 0, 1],
-    [0, 1, 0, 1, 0, 1, 1, 1],
-    [0, 1, 1, 1, 0, 1, 1, 1],
-    [0, 1, 1, 1, 0, 1, 1, 1],
+///
+/// - Rows `0..=3`: `eff_rate < 48` (`hi <= 11`, `lo = 0..=3`), averages `0.50, 0.625, 0.75, 0.875`.
+/// - Rows `4..=7`: `eff_rate = 48..=51` (`hi = 12`, `lo = 0..=3`), averages `1.00, 1.25, 1.50, 1.75`.
+/// - Rows `8..=11`: `eff_rate = 52..=55` (`hi = 13`, `lo = 0..=3`), averages `2.00, 2.50, 3.00, 3.50`.
+/// - Rows `12..=15`: `eff_rate = 56..=59` (`hi = 14`, `lo = 0..=3`), averages `4.00, 5.00, 6.00, 7.00`.
+/// - Row `16`: `eff_rate = 60..=63` (`hi = 15`), constant `8` steps/EG tick.
+const EG_INC: [[u8; 8]; 17] = [
     [0, 1, 0, 1, 0, 1, 0, 1],
     [0, 1, 0, 1, 1, 1, 0, 1],
     [0, 1, 1, 1, 0, 1, 1, 1],
@@ -275,6 +273,15 @@ const EG_INC: [[u8; 8]; 16] = [
     [1, 1, 1, 2, 1, 1, 1, 2],
     [1, 2, 1, 2, 1, 2, 1, 2],
     [1, 2, 2, 2, 1, 2, 2, 2],
+    [2, 2, 2, 2, 2, 2, 2, 2],
+    [2, 2, 2, 4, 2, 2, 2, 4],
+    [2, 4, 2, 4, 2, 4, 2, 4],
+    [2, 4, 4, 4, 2, 4, 4, 4],
+    [4, 4, 4, 4, 4, 4, 4, 4],
+    [4, 4, 4, 8, 4, 4, 4, 8],
+    [4, 8, 4, 8, 4, 8, 4, 8],
+    [4, 8, 8, 8, 4, 8, 8, 8],
+    [8, 8, 8, 8, 8, 8, 8, 8],
 ];
 
 /// Quarter-wave LFO phase modulation depth table indexed by `[pms][quarter_step]`.
@@ -497,6 +504,12 @@ fn step_fm_eg(ch: &mut FmChannel, ch_slot_fnums: Option<([u16; 3], [u8; 3])>, eg
         } else {
             ch_kc
         };
+        if op.env_state == EnvState::Decay {
+            let sl_target = if op.sl == 15 { 992 } else { u16::from(op.sl) << 5 };
+            if op.env_level >= sl_target {
+                op.env_state = EnvState::Sustain;
+            }
+        }
         let ksr = keycode >> (3 - (op.ks & 3));
         let raw_rate = match op.env_state {
             EnvState::Attack => op.ar * 2,
@@ -507,13 +520,18 @@ fn step_fm_eg(ch: &mut FmChannel, ch_slot_fnums: Option<([u16; 3], [u8; 3])>, eg
         };
         if raw_rate > 0 {
             let eff_rate = (raw_rate + ksr).min(63);
-            let shift = (11u8.saturating_sub(eff_rate >> 2)) as u32;
+            let hi = eff_rate >> 2;
+            let lo = eff_rate & 3;
+            let shift = u32::from(11u8.saturating_sub(hi));
             if (eg_clock & ((1u32 << shift) - 1)) == 0 {
                 let step_idx = ((eg_clock >> shift) & 7) as usize;
-                let row = if eff_rate >= 48 {
-                    usize::from(eff_rate - 48).min(15)
-                } else {
-                    usize::from((eff_rate & 3) + 8)
+                let row = match hi {
+                    0 => 0,
+                    1..=11 => usize::from(lo),
+                    12 => usize::from(4 + lo),
+                    13 => usize::from(8 + lo),
+                    14 => usize::from(12 + lo),
+                    _ => 16,
                 };
                 let mut delta = u16::from(EG_INC[row][step_idx]);
                 if (op.ssg_eg & 0x08 != 0)

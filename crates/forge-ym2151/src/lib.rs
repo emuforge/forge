@@ -861,4 +861,61 @@ mod tests {
             );
         }
     }
+
+    fn measure_zero_crossing_hz(samples: &[i16], sample_rate: f64) -> f64 {
+        let mut crossings = Vec::new();
+        for i in 1..samples.len() {
+            if samples[i - 1] <= 0 && samples[i] > 0 {
+                let frac = f64::from(-samples[i - 1])
+                    / f64::from(i32::from(samples[i]) - i32::from(samples[i - 1]));
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 4, "too few rising crossings: {}", crossings.len());
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        ((crossings.len() - 1) as f64) * sample_rate / span
+    }
+
+    #[test]
+    fn ym2151_pitch_and_high_rate_eg_match_datasheet() {
+        // KC = 0x4A (A4 = 440.0 Hz) and KC = 0x3E (C4 = 261.63 Hz) at 3,579,545 / 64 Hz.
+        for &(kc, expected_hz) in &[(0x4Au8, 440.0f64), (0x3E, 261.6256), (0x5A, 880.0)] {
+            let mut ym = Ym2151::new();
+            setup_simple_tone(&mut ym, 0, 0xC0);
+            ym.write_reg(0x28, kc);
+            let samples: Vec<i16> = (0..4096).map(|_| ym.step_sample().0).collect();
+            let measured = measure_zero_crossing_hz(&samples[64..], DEFAULT_SAMPLE_RATE);
+            assert!(
+                (measured - expected_hz).abs() / expected_hz < 0.005,
+                "YM2151 KC=0x{kc:02X}: measured {measured:.2} Hz, expected {expected_hz:.2} Hz"
+            );
+        }
+
+        // High-rate EG decay: D1R=24 (eff_rate=48 -> 3072 samples) through D1R=30 (384 samples).
+        for &(d1r, expected_samples) in &[(24u8, 3072u32), (26, 1536), (28, 768), (30, 384)] {
+            let mut ym = Ym2151::new();
+            ym.write_reg(0x20, 0xC7);
+            ym.write_reg(0x28, 0x00); // KC=0 (ksr=0)
+            ym.write_reg(0x40 + 0x18, 0x01);
+            ym.write_reg(0x60 + 0x18, 0x00);
+            ym.write_reg(0x80 + 0x18, 0x1F); // AR=31 (instant)
+            ym.write_reg(0xA0 + 0x18, d1r);
+            ym.write_reg(0xE0 + 0x18, 0xF0); // D1L=15 (992), RR=0
+            ym.write_reg(0x08, 0x40); // key on C2 ch 0
+
+            let mut n = 0u32;
+            while ym.channels[0].ops[3].env_level < 992 && n < 20_000 {
+                ym.step_sample();
+                n += 1;
+            }
+            assert!(
+                ym.channels[0].ops[3].env_level >= 992,
+                "YM2151 D1R={d1r} stuck at env={}",
+                ym.channels[0].ops[3].env_level
+            );
+            let rel =
+                (f64::from(n) - f64::from(expected_samples)).abs() / f64::from(expected_samples);
+            assert!(rel < 0.05, "YM2151 D1R={d1r}: took {n} samples, expected ~{expected_samples}");
+        }
+    }
 }

@@ -244,8 +244,8 @@ jobs:
           set -euo pipefail
           mkdir -p out
           (./dist/bin/forge-docs 2>&1 || true) | grep -q 'usage: forge-docs'
-          deny_ver=$(./dist/bin/cargo-deny --version)
-          ndk_ver=$(./dist/bin/cargo-ndk --version)
+          deny_ver=$(PATH="$PWD/dist/bin:$PATH" cargo deny --version)
+          ndk_ver=$(PATH="$PWD/dist/bin:$PATH" cargo ndk --version)
           echo "Verified: $deny_ver | $ndk_ver | forge-docs"
           (cd dist/bin && tar -czf "$OLDPWD/out/forge-ci-tools-x86_64-linux.tar.gz" *)
           tar -tzf out/forge-ci-tools-x86_64-linux.tar.gz

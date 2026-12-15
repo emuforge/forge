@@ -105,10 +105,8 @@ use crate::overlay::{Change, Overlay};
 use crate::screen::Screen;
 #[cfg(not(target_family = "wasm"))]
 use crate::video::Video;
-#[cfg(not(any(target_os = "android", target_family = "wasm")))]
-use args::Command;
 #[cfg(not(target_family = "wasm"))]
-use args::{Games, Options};
+use args::{Command, Games, Options};
 #[cfg(not(target_family = "wasm"))]
 use controls::CHOOSE;
 #[cfg(not(target_family = "wasm"))]

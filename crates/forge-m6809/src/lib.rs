@@ -128,6 +128,8 @@ pub struct Cpu {
     cwai: bool,
     /// Waiting in `SYNC` for any interrupt edge/level.
     sync: bool,
+    /// E-clock cycles since power on.
+    cycles: u64,
 }
 
 impl Default for Cpu {
@@ -138,7 +140,7 @@ impl Default for Cpu {
 
 impl Stateful for Cpu {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"6809", 1, |io, _| {
+        io.section(*b"6809", 2, |io, version| {
             self.a.state(io);
             self.b.state(io);
             self.x.state(io);
@@ -155,6 +157,9 @@ impl Stateful for Cpu {
             self.firq_line.state(io);
             self.cwai.state(io);
             self.sync.state(io);
+            if version >= 2 {
+                self.cycles.state(io);
+            }
         });
     }
 }
@@ -187,6 +192,7 @@ impl Cpu {
             firq_line: false,
             cwai: false,
             sync: false,
+            cycles: 0,
         }
     }
 
@@ -259,10 +265,22 @@ impl Cpu {
         #[cfg(feature = "dyn-bus")]
         {
             let mut bus: &mut dyn Bus = bus;
-            self.step_body(&mut bus)
+            let ran = self.step_body(&mut bus);
+            self.cycles = self.cycles.wrapping_add(u64::from(ran));
+            ran
         }
         #[cfg(not(feature = "dyn-bus"))]
-        self.step_body(bus)
+        {
+            let ran = self.step_body(bus);
+            self.cycles = self.cycles.wrapping_add(u64::from(ran));
+            ran
+        }
+    }
+
+    /// E-clock cycles run since power on ([`Cpu::step`]'s results added up).
+    #[must_use]
+    pub const fn cycles(&self) -> u64 {
+        self.cycles
     }
 
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]

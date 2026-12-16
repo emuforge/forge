@@ -1171,9 +1171,9 @@ mod tests {
         // Program:
         //   $10 $55 -> LDA #$55 (only opcode $10 is scrambled with ^0xA5; immediate $55 is raw!)
         //   $38 $07 -> SETLINE #$07
-        //   $39 $05 $20 $00 -> SETLINE >$2000 (extended addressing postbyte $05)
+        //   $39 $07 $20 $00 -> SETLINE >$2000 (extended addressing postbyte $07)
         bus.mem[0x2000] = 0x1B;
-        bus.load(0x1000, &[0x10 ^ 0xA5, 0x55, 0x38 ^ 0xA5, 0x07, 0x39 ^ 0xA5, 0x05, 0x20, 0x00]);
+        bus.load(0x1000, &[0x10 ^ 0xA5, 0x55, 0x38 ^ 0xA5, 0x07, 0x39 ^ 0xA5, 0x07, 0x20, 0x00]);
 
         let mut cpu = Cpu::with_variant(Variant::Konami052001);
         cpu.reset(&mut bus);
@@ -1196,17 +1196,37 @@ mod tests {
         bus.load(
             0x1000,
             &[
-                0xB3, // LMUL: X * Y -> X:Y
-                0xB4, // DIVX: X / B -> X=quot, B=rem
-                0xB6, // MOVE: 1 byte [Y++] -> [X++], U--
-                0xB5, // BMOVE: U bytes [Y++] -> [X++]
-                0xCE, // BSET: fill U bytes at [X++] with A
-                0xCF, // BSET2: fill U words at [X+=2] with D
+                0xB0, // ABX: X += B
+                0xB2, // SEX: sign-extend B into A
+                0xB3, // MUL: D = A * B
+                0xB4, // LMUL: X * Y -> X:Y
+                0xB5, // DIVX: X / B -> X=quot, B=rem
+                0xB7, // MOVE: 1 byte [Y++] -> [X++], U--
+                0xB6, // BMOVE: U bytes [Y++] -> [X++]
+                0xCF, // BSET: fill U bytes at [X++] with A
+                0xD0, // BSETW: fill U words at [X+=2] with D
             ],
         );
 
         let mut cpu = Cpu::with_variant(Variant::Konami052001);
         cpu.reset(&mut bus);
+
+        // ABX
+        cpu.x = 0x1000;
+        cpu.b = 0x23;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.x, 0x1023);
+
+        // SEX
+        cpu.b = 0x80;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.a, 0xFF);
+
+        // MUL
+        cpu.a = 0x10;
+        cpu.b = 0x20;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.d(), 0x0200);
 
         // LMUL: 0x1234 * 0x5678 = 0x0626_0060
         cpu.x = 0x1234;
@@ -1240,7 +1260,7 @@ mod tests {
         cpu.step(&mut bus);
         assert_eq!(&bus.mem[0x2200..0x2203], &[0x5A, 0x5A, 0x5A]);
 
-        // BSET2: fill 2 words at 0x2300 with 0xBEEF
+        // BSETW: fill 2 words at 0x2300 with 0xBEEF
         cpu.x = 0x2300;
         cpu.u = 2;
         cpu.set_d(0xBEEF);
@@ -1252,16 +1272,27 @@ mod tests {
     fn konami_052001_shifts_loops_and_abs() {
         let mut bus = TestBus::new();
         bus.set_vec(vector::RESET, 0x1000);
-        // BD 04 -> ASLD #4
-        // B7 02 -> LSRD #2
-        // CD    -> ABSD
-        // AC FE -> DECBJNZ -2 (loops until B == 0)
-        bus.load(0x1000, &[0xBD, 0x04, 0xB7, 0x02, 0xCD, 0xAC, 0xFE]);
+        bus.mem[0x2500] = 0x00;
+        bus.mem[0x2501] = 0x05;
+        // BE 04       -> ASLD #4
+        // B8 02       -> LSRD #2
+        // BF 07 25 00 -> ASLW >$2500, A (indexed shifts memory word by A & 0x0F)
+        // CC          -> ABSA
+        // CD          -> ABSB
+        // CE          -> ABSD
+        // AC FE       -> DECBJNZ -2 (loops until B == 0)
+        // AD FE       -> DECXJNZ -2 (loops until X == 0)
+        bus.load(
+            0x1000,
+            &[
+                0xBE, 0x04, 0xB8, 0x02, 0xBF, 0x07, 0x25, 0x00, 0xCC, 0xCD, 0xCE, 0xAC, 0xFE, 0xAD,
+                0xFE,
+            ],
+        );
 
         let mut cpu = Cpu::with_variant(Variant::Konami052001);
         cpu.reset(&mut bus);
         cpu.set_d(0x0015);
-        cpu.b = 0x15;
 
         cpu.step(&mut bus); // ASLD #4 -> 0x0150
         assert_eq!(cpu.d(), 0x0150);
@@ -1269,18 +1300,37 @@ mod tests {
         cpu.step(&mut bus); // LSRD #2 -> 0x0054
         assert_eq!(cpu.d(), 0x0054);
 
+        cpu.a = 0x13; // masked to 3 bits: 0x0005 << 3 = 0x0028
+        cpu.step(&mut bus); // ASLW >$2500, A
+        assert_eq!((bus.mem[0x2500], bus.mem[0x2501]), (0x00, 0x28));
+
+        cpu.a = (-42i8) as u8;
+        cpu.step(&mut bus); // ABSA -> 42
+        assert_eq!(cpu.a, 42);
+
+        cpu.b = (-17i8) as u8;
+        cpu.step(&mut bus); // ABSB -> 17
+        assert_eq!(cpu.b, 17);
+
         cpu.set_d((-1234i16) as u16);
         cpu.step(&mut bus); // ABSD -> 1234
         assert_eq!(cpu.d(), 1234);
 
         cpu.b = 3;
         cpu.step(&mut bus); // B=2, loops back
-        assert_eq!(cpu.pc, 0x1005);
+        assert_eq!(cpu.pc, 0x100B);
         cpu.step(&mut bus); // B=1, loops back
-        assert_eq!(cpu.pc, 0x1005);
+        assert_eq!(cpu.pc, 0x100B);
         cpu.step(&mut bus); // B=0, falls through
-        assert_eq!(cpu.pc, 0x1007);
+        assert_eq!(cpu.pc, 0x100D);
         assert_eq!(cpu.b, 0);
+
+        cpu.x = 2;
+        cpu.step(&mut bus); // X=1, loops back
+        assert_eq!(cpu.pc, 0x100D);
+        cpu.step(&mut bus); // X=0, falls through
+        assert_eq!(cpu.pc, 0x100F);
+        assert_eq!(cpu.x, 0);
     }
 
     #[test]
@@ -1550,23 +1600,29 @@ mod tests {
         // Pointer at 0x3100 -> 0x3000
         bus.mem[0x3100] = 0x30;
         bus.mem[0x3101] = 0x00;
+        // Direct-page pointer at DP=0x08, offset 0x63 -> 0x0863 -> 0x3001
+        bus.mem[0x0863] = 0x30;
+        bus.mem[0x0864] = 0x01;
         bus.load(
             0x1000,
             &[
-                // $12 $09 -> LDA ,X+ (post=$09: bit3=1, mode=1, rr=0=X)
-                0x12, 0x09,
-                // $13 $85 $31 $00 -> LDB [$3100] (post=$85: indirect=1, extended=5) -> reads [0x3000]=0x12
-                0x13, 0x85, 0x31, 0x00,
-                // $A6 $05 $30 $00 -> ASLW >$3000 (0x1234 << 1 = 0x2468)
-                0xA6, 0x05, 0x30, 0x00, // $C6 $05 $30 $00 -> INCW >$3000 (0x2469)
-                0xC6, 0x05, 0x30, 0x00, // $B4 -> DIVX with B=0 -> X=0xFFFF, B=0, C=1
-                0xB4,
+                // $12 $20 -> LDA ,X+ (post=$20: reg=X, auto-inc 1)
+                0x12, 0x20,
+                // $13 $0F $31 $00 -> LDB [$3100] (post=$0F: extended $07 | indirect $08)
+                0x13, 0x0F, 0x31, 0x00,
+                // $A6 $07 $30 $00 -> ASLW >$3000 (0x1234 << 1 = 0x2468)
+                0xA6, 0x07, 0x30, 0x00, // $C7 $07 $30 $00 -> INCW >$3000 (0x2469)
+                0xC7, 0x07, 0x30, 0x00,
+                // $12 $CC $63 -> LDA [<$63] (direct $C4 | indirect $08 -> [0x0863] = [0x3001] = 0x69)
+                0x12, 0xCC, 0x63, // $B5 -> DIVX with B=0 -> X=0xFFFF, B=0, C=1
+                0xB5,
             ],
         );
 
         let mut cpu = Cpu::with_variant(Variant::Konami052001);
         cpu.reset(&mut bus);
         cpu.x = 0x3000;
+        cpu.dp = 0x08;
 
         cpu.step(&mut bus);
         assert_eq!(cpu.a, 0x12);
@@ -1581,9 +1637,160 @@ mod tests {
         cpu.step(&mut bus);
         assert_eq!((bus.mem[0x3000], bus.mem[0x3001]), (0x24, 0x69));
 
+        cpu.step(&mut bus);
+        assert_eq!(cpu.a, 0x69);
+
         cpu.b = 0;
         cpu.step(&mut bus);
         assert_eq!((cpu.x, cpu.b), (0xFFFF, 0));
         assert_ne!(cpu.cc & cc::C, 0);
+    }
+
+    #[test]
+    fn konami_052001_all_indexed_postbytes_and_real_rom_traces() {
+        let mut bus = TestBus::new();
+        bus.set_vec(vector::RESET, 0x8000);
+        // Real traces from Aliens & Haunted Castle reset sequences + PC-relative & accum offsets:
+        // $8000: 10 11          -> LDA #$11
+        // $8002: 3A 07 7C 00    -> STA >$7C00 (extended $07)
+        // $8006: 3A C4 63       -> STA <$63   (direct $C4, DP=$08 -> $0863)
+        // $8009: 3A 50          -> STA ,U+    (U auto-inc $50)
+        // $800B: 08 24 FF       -> LEAX -1,X  (n8,X $24)
+        // $800E: 3A 26          -> STA ,X     (zero offset ,X $26)
+        // $8010: 36 20          -> CMPA ,X+   (auto-inc ,X+ $20)
+        // $8012: 3A 22          -> STA ,-X    (pre-dec ,-X $22)
+        // $8014: 09 35 01 00    -> LEAY $0100,Y (n16,Y $35)
+        // $8018: 08 74 08       -> LEAX 8,PC  (PC-rel n8: base PC is $801A before fetching $08 -> $8022)
+        // $801B: 09 75 00 10    -> LEAY $10,PC (PC-rel n16: base PC is $801D before fetching $0010 -> $802D)
+        // $801F: 12 A0          -> LDA A,X    (signed A offset from X: $A0)
+        // $8021: 13 B1          -> LDB B,Y    (signed B offset from Y: $B1)
+        // $8023: 12 D7          -> LDA D,U    (16-bit D offset from U: $D7)
+        // $8025: 13 61          -> LDB ,S++   (S double auto-inc $61)
+        // $8027: 12 63          -> LDA ,--S   (S double pre-dec $63)
+        bus.load(
+            0x8000,
+            &[
+                0x10, 0x11, 0x3A, 0x07, 0x7C, 0x00, 0x3A, 0xC4, 0x63, 0x3A, 0x50, 0x08, 0x24, 0xFF,
+                0x3A, 0x26, 0x36, 0x20, 0x3A, 0x22, 0x09, 0x35, 0x01, 0x00, 0x08, 0x74, 0x08, 0x09,
+                0x75, 0x00, 0x10, 0x12, 0xA0, 0x13, 0xB1, 0x12, 0xD7, 0x13, 0x61, 0x12, 0x63,
+            ],
+        );
+
+        let mut cpu = Cpu::with_variant(Variant::Konami052001);
+        cpu.reset(&mut bus);
+        cpu.dp = 0x08;
+        cpu.u = 0x2000;
+        cpu.x = 0x2101;
+        cpu.y = 0x3000;
+        cpu.s = 0x4000;
+
+        cpu.step(&mut bus); // LDA #$11
+        assert_eq!(cpu.a, 0x11);
+        cpu.step(&mut bus); // STA >$7C00
+        assert_eq!(bus.mem[0x7C00], 0x11);
+        cpu.step(&mut bus); // STA <$63
+        assert_eq!(bus.mem[0x0863], 0x11);
+        cpu.step(&mut bus); // STA ,U+
+        assert_eq!(bus.mem[0x2000], 0x11);
+        assert_eq!(cpu.u, 0x2001);
+        cpu.step(&mut bus); // LEAX -1,X
+        assert_eq!(cpu.x, 0x2100);
+        cpu.step(&mut bus); // STA ,X
+        assert_eq!(bus.mem[0x2100], 0x11);
+        cpu.step(&mut bus); // CMPA ,X+
+        assert_ne!(cpu.cc & cc::Z, 0);
+        assert_eq!(cpu.x, 0x2101);
+        cpu.a = 0x22;
+        cpu.step(&mut bus); // STA ,-X
+        assert_eq!(cpu.x, 0x2100);
+        assert_eq!(bus.mem[0x2100], 0x22);
+        cpu.step(&mut bus); // LEAY $0100,Y
+        assert_eq!(cpu.y, 0x3100);
+        cpu.step(&mut bus); // LEAX 8,PC (base $801A + 8 = $8022)
+        assert_eq!(cpu.x, 0x8022);
+        cpu.step(&mut bus); // LEAY $10,PC (base $801D + $10 = $802D)
+        assert_eq!(cpu.y, 0x802D);
+
+        // Accumulator offsets A,X / B,Y / D,U
+        cpu.x = 0x5000;
+        cpu.a = (-2i8) as u8;
+        bus.mem[0x4FFE] = 0x05;
+        cpu.step(&mut bus); // LDA A,X
+        assert_eq!(cpu.a, 0x05);
+
+        cpu.y = 0x5100;
+        cpu.b = 0x04;
+        bus.mem[0x5104] = 0x03;
+        cpu.step(&mut bus); // LDB B,Y
+        assert_eq!(cpu.b, 0x03);
+
+        // Now D = 0x0503, U = 0x2001 -> U + D = 0x2504
+        bus.mem[0x2504] = 0x99;
+        cpu.step(&mut bus); // LDA D,U
+        assert_eq!(cpu.a, 0x99);
+
+        // ,S++ and ,--S
+        bus.mem[0x4000] = 0x77;
+        cpu.step(&mut bus); // LDB ,S++
+        assert_eq!(cpu.b, 0x77);
+        assert_eq!(cpu.s, 0x4002);
+        cpu.step(&mut bus); // LDA ,--S
+        assert_eq!(cpu.a, 0x77);
+        assert_eq!(cpu.s, 0x4000);
+    }
+
+    #[test]
+    fn konami_052001_exg_tfr_register_encoding() {
+        let mut bus = TestBus::new();
+        bus.set_vec(vector::RESET, 0x1000);
+        // Konami EXG/TFR: bit7=0 is EXG, bit7=1 is TFR; low nibble=src, high nibble=dst.
+        // Regs: 0=A (reads 0x1000|A), 1=D(read)/B(write), 2=X, 3=Y, 4=DP, 5=U, 6=S, 7=PC.
+        bus.load(
+            0x1000,
+            &[
+                0x3F, 0xA1, // TFR D, X (bit7=1, src=1(D), dst=2(X)) -> X = D
+                0x3F, 0x92, // TFR X, B (bit7=1, src=2(X), dst=1(B)) -> B = X as u8
+                0x3E, 0x32, // EXG X, Y (bit7=0, r1=2(X), r2=3(Y)) -> swap X and Y
+                0x3E, 0x10, // EXG A, B (bit7=0, r1=0(A), r2=1(B)) -> swap A and B
+                0x3F, 0xE5, // TFR U, S (bit7=1, src=5(U), dst=6(S)) -> S = U
+                0x3F, 0xA0, // TFR A, X (bit7=1, src=0(A), dst=2(X)) -> X = 0x1000 | A
+                0x3F, 0xC0, // TFR A, DP (bit7=1, src=0(A), dst=4(DP)) -> DP = A
+                0x3F, 0xF3, // TFR Y, PC (bit7=1, src=3(Y), dst=7(PC)) -> PC = Y
+            ],
+        );
+
+        let mut cpu = Cpu::with_variant(Variant::Konami052001);
+        cpu.reset(&mut bus);
+        cpu.a = 0x12;
+        cpu.b = 0x34;
+        cpu.y = 0x5678;
+        cpu.u = 0x9ABC;
+
+        cpu.step(&mut bus); // TFR D, X
+        assert_eq!(cpu.x, 0x1234);
+
+        cpu.x = 0xAA55;
+        cpu.step(&mut bus); // TFR X, B
+        assert_eq!(cpu.b, 0x55);
+        assert_eq!(cpu.a, 0x12);
+
+        cpu.step(&mut bus); // EXG X, Y
+        assert_eq!((cpu.x, cpu.y), (0x5678, 0xAA55));
+
+        cpu.step(&mut bus); // EXG A, B
+        assert_eq!((cpu.a, cpu.b), (0x55, 0x12));
+
+        cpu.step(&mut bus); // TFR U, S
+        assert_eq!(cpu.s, 0x9ABC);
+        assert!(cpu.nmi_armed);
+
+        cpu.step(&mut bus); // TFR A, X -> 0x1055
+        assert_eq!(cpu.x, 0x1055);
+
+        cpu.step(&mut bus); // TFR A, DP -> DP = 0x55
+        assert_eq!(cpu.dp, 0x55);
+
+        cpu.step(&mut bus); // TFR Y, PC -> PC = 0xAA55
+        assert_eq!(cpu.pc, 0xAA55);
     }
 }

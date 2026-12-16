@@ -123,6 +123,15 @@ pub trait Bus {
     fn next_nmi(&mut self, _at: u64) -> u64 {
         u64::MAX
     }
+    /// `/BUSREQ`: for how many cycles from `at` a device holds the bus, asked at the end of
+    /// each instruction. The Z80 finishes the machine cycle in which it samples the pin, floats
+    /// its buses and does nothing until the pin goes high again (the manual, "Bus
+    /// Request/Acknowledge Cycle"). Asking only between instructions is coarser than the
+    /// machine cycle; a device that asks for the bus in the last cycle of an instruction, as a
+    /// DMA that a write starts, gets it at the same point. The default never asks.
+    fn bus_request(&mut self, _at: u64) -> u64 {
+        0
+    }
 }
 
 /// A bus that notes each access that can change when `/INT` goes low: a write, an I/O access or
@@ -176,6 +185,10 @@ impl<B: Bus> Bus for Watched<'_, B> {
     #[inline(always)]
     fn next_nmi(&mut self, at: u64) -> u64 {
         self.bus.next_nmi(at)
+    }
+    #[inline(always)]
+    fn bus_request(&mut self, at: u64) -> u64 {
+        self.bus.bus_request(at)
     }
 }
 
@@ -414,6 +427,11 @@ impl Cpu {
             self.start_instruction();
             self.index_prefixed(bus, index);
             return;
+        }
+        // A device that holds `/BUSREQ` has the bus first; the CPU waits.
+        let held = bus.bus_request(self.cycles);
+        if held > 0 {
+            self.cycles += held;
         }
         // The inputs are sampled in the last T-state of the instruction before (the manual,
         // "Interrupt Request/Acknowledge Cycle"); NMI comes first (Young, 5).

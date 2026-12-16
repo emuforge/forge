@@ -172,21 +172,24 @@ pub trait Bus {
         self.write_u8((addr + 1) & 0xF_FFFF, hi);
     }
 
-    /// Fetch an instruction operand byte (ModR/M, displacement, immediate, far pointer) from the
-    /// 20-bit physical address space.
+    /// Fetch an instruction operand byte (ModR/M, displacement, immediate, far pointer, `0x0F`
+    /// secondary opcode byte, or 8080 emulation mode byte) from the 20-bit physical address space.
     ///
-    /// Defaults to [`Bus::read_u8`]. Opcode and prefix bytes use [`Bus::fetch_op_u8`], which
-    /// defaults to calling this method.
+    /// Defaults to [`Bus::read_u8`]. Primary native opcode and prefix bytes use
+    /// [`Bus::fetch_op_u8`], which defaults to calling this method.
     fn fetch_u8(&mut self, addr: u32) -> u8 {
         self.read_u8(addr)
     }
 
-    /// Fetch an instruction opcode or prefix byte from the 20-bit physical address space.
+    /// Fetch a primary native instruction opcode or prefix byte from the 20-bit physical address
+    /// space.
     ///
-    /// Defaults to [`Bus::fetch_u8`]. Encrypted V25/V35 arcade boards (e.g. Irem M90/M92/M107,
-    /// Toaplan V25) decrypt only primary opcodes, `0x0F` secondary opcodes, and prefix bytes
-    /// (`0x26`/`0x2E`/`0x36`/`0x3E`/`0x64`/`0x65`/`0xF0`/`0xF2`/`0xF3`), while ModR/M,
-    /// displacements, and immediate operands remain unencrypted (fetched via [`Bus::fetch_u8`]).
+    /// Defaults to [`Bus::fetch_u8`]. Called ONLY for primary native opcodes and prefix bytes
+    /// (`0x26`/`0x2E`/`0x36`/`0x3E`/`0x64`/`0x65`/`0xF0`/`0xF2`/`0xF3`). NEC V25/V35 hardware
+    /// Software Guard (e.g. Irem M90/M92/M107, Toaplan V25) encrypts only these primary opcode and
+    /// prefix bytes; `0x0F` secondary bytes (such as `FINT`/`BTCLR`), ModR/M bytes, displacements,
+    /// immediate operands, and 8080 emulation mode (`MD=0`) fetches all remain unencrypted and use
+    /// [`Bus::fetch_u8`].
     fn fetch_op_u8(&mut self, addr: u32) -> u8 {
         self.fetch_u8(addr)
     }

@@ -1005,7 +1005,9 @@ impl V30 {
     // ------------------------------------------------------------------------
 
     fn exec_nec_0f<B: Bus>(&mut self, bus: &mut B, seg_override: Option<usize>) -> u32 {
-        let sub = self.fetch_op_u8(bus);
+        // V25/V35 Software Guard encrypts only the primary opcode/prefix byte,
+        // not the secondary byte after 0x0F (e.g. FINT 0x0F 0x92, BTCLR 0x0F 0x9C).
+        let sub = self.fetch_u8(bus);
         let is_v25 = self.model.is_v25_family();
         match sub {
             // TEST1 / CLR1 / SET1 / NOT1 with CL (0x10..=0x17) or imm8 (0x18..=0x1F)
@@ -1301,11 +1303,12 @@ impl V30 {
 
     /// Fallback decoder when in 8080 emulation mode (`MD == 0`) and `Bus::step_8080` returns
     /// `None`: handles `RETEM` (`0xED 0xFD`), `CALLN` (`0xED 0xED imm8`), and `HLT` (`0x76`).
+    /// V25/V35 8080 emulation mode runs unencrypted, so fetches use `fetch_u8`.
     pub(crate) fn exec_8080_fallback<B: Bus>(&mut self, bus: &mut B) -> u32 {
-        let op = self.fetch_op_u8(bus);
+        let op = self.fetch_u8(bus);
         match op {
             0xED => {
-                let sub = self.fetch_op_u8(bus);
+                let sub = self.fetch_u8(bus);
                 match sub {
                     0xFD => self.retem(bus),
                     0xED => {

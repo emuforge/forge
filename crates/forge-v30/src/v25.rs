@@ -1256,10 +1256,11 @@ mod tests {
         // Data at ES:[BX+0x04] = 0x10024 -> 0xBEEF
         bus.load(0x10024, &[0xEF, 0xBE]);
 
-        // Program at 0x0100 (only prefixes, primary opcodes, and 0x0F second byte are XORed):
+        // Program at 0x0100 (only prefixes and primary native opcodes are XORed;
+        // 0x0F secondary bytes, operands, and 8080-mode fetches stay unencrypted):
         // 0x0100: ES: (0x26^k) MOV AX, [BX+0x04] (0x8B^k, modrm 0x47, disp8 0x04)
         // 0x0104: MOV CX, 0x1234 (0xB9^k, imm16 0x34, 0x12)
-        // 0x0107: BTCLR FLAG, 3, +2 (0x0F^k, 0x9C^k, sfr 0xEA, bit 0x03, disp8 0x02)
+        // 0x0107: BTCLR FLAG, 3, +2 (0x0F^k, 0x9C, sfr 0xEA, bit 0x03, disp8 0x02)
         // 0x010C: NOP (skipped by BTCLR)
         // 0x010D: NOP (skipped by BTCLR)
         // 0x010E: JMP FAR 0x2000:0x0050 (0xEA^k, ip 0x50,0x00, cs 0x00,0x20)
@@ -1274,7 +1275,7 @@ mod tests {
                 0x34,
                 0x12,
                 0x0F ^ key,
-                0x9C ^ key,
+                0x9C,
                 sfr::FLAG,
                 0x03,
                 0x02,
@@ -1303,15 +1304,44 @@ mod tests {
         assert_eq!(cpu.sreg[seg::CS], 0x2000);
         assert_eq!(cpu.ip, 0x0050);
 
-        // Verify exact opcode vs operand address separation.
-        assert_eq!(bus.op_fetches, vec![0x0100, 0x0101, 0x0104, 0x0107, 0x0108, 0x010E]);
+        // Verify exact opcode vs operand address separation (0x0108 = 0x0F secondary byte
+        // goes through fetch_u8, NOT fetch_op_u8).
+        assert_eq!(bus.op_fetches, vec![0x0100, 0x0101, 0x0104, 0x0107, 0x010E]);
         assert_eq!(
             bus.operand_fetches,
             vec![
-                0x0102, 0x0103, 0x0105, 0x0106, 0x0109, 0x010A, 0x010B, 0x010F, 0x0110, 0x0111,
-                0x0112
+                0x0102, 0x0103, 0x0105, 0x0106, 0x0108, 0x0109, 0x010A, 0x010B, 0x010F, 0x0110,
+                0x0111, 0x0112
             ]
         );
+
+        // Also verify 8080 emulation mode (MD=0) fallback fetches go through fetch_u8
+        // (unencrypted), not fetch_op_u8.
+        bus.op_fetches.clear();
+        bus.operand_fetches.clear();
+        cpu.sreg[seg::SS] = 0x0000;
+        cpu.gpr[reg16::SP] = 0x0400;
+        // Vector 0x40 -> 0x0000:0x0200
+        bus.load(0x0100, &[0x00, 0x02, 0x00, 0x00]);
+        // At 0x2000:0x0050: BRKEM 0x40 (0x0F^k, 0xFF, 0x40)
+        bus.load(0x20050, &[0x0F ^ key, 0xFF, 0x40]);
+        // At 0x0000:0x0200 (8080 mode, unencrypted): RETEM (0xED, 0xFD)
+        bus.load(0x0200, &[0xED, 0xFD]);
+
+        cpu.step(&mut bus); // BRKEM 0x40 enters 8080 mode (MD=0)
+        assert_eq!(cpu.flags & flag::MD, 0);
+        assert_eq!(cpu.sreg[seg::CS], 0x0000);
+        assert_eq!(cpu.ip, 0x0200);
+
+        cpu.step(&mut bus); // RETEM returns to native mode (MD=1)
+        assert_ne!(cpu.flags & flag::MD, 0);
+        assert_eq!(cpu.sreg[seg::CS], 0x2000);
+        assert_eq!(cpu.ip, 0x0053);
+
+        // Only BRKEM's primary 0x0F used fetch_op_u8; 0xFF, 0x40, and 8080 RETEM (0xED, 0xFD)
+        // all used fetch_u8.
+        assert_eq!(bus.op_fetches, vec![0x20050]);
+        assert_eq!(bus.operand_fetches, vec![0x20051, 0x20052, 0x0200, 0x0201]);
     }
 
     #[test]

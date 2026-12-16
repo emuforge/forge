@@ -10,18 +10,19 @@
 //!   - `+0x02` / `+0x03`: 16-bit end address word (low / high shifted by 8), shifted left by 4
 //!     bits;
 //!   - `+0x04`: 8-bit playback rate divider (period = `256 - rate` native ticks at `clock / 4`);
-//!   - `+0x05`: 8-bit linear channel volume (`0..=255`);
-//!   - `+0x06`: play/stop control (`0` stops playback, non-zero starts playback from start);
+//!   - `+0x05`: 8-bit volume, a gain of `v * 256 / (v + 10)`;
+//!   - `+0x06`: control: bit 1 set starts playback from the start address, clear stops it;
 //!   - `+0x07`: channel active status readback (`1` while playing, `0` when stopped);
-//! - Unsigned 8-bit PCM decoding (`sample - 128`) with hardware `0x00` sample terminator
-//!   auto-stop and end-address stop;
+//! - Unsigned 8-bit PCM decoding (`sample - 128`); a `0x00` sample byte ends playback (the end
+//!   address registers are kept but do not stop it);
 //! - Native `clock / 4` tick stepping (`894,886.25 Hz` at the standard `3.579545 MHz` clock) and
 //!   fractional-accumulator resampling to arbitrary host output sample rates;
 //! - Safe Rust (`#![forbid(unsafe_code)]`), zero per-sample heap allocations, and `forge-state`
 //!   serialization (`GA20` v1).
 //!
 //! Sources (facts only): Irem M92 / M107 arcade hardware documentation and Nanao GA20 register
-//! map specifications.
+//! map specifications. The volume curve, the key-on bit and the end of playback follow MAME
+//! 0.289's `iremga20.cpp` (BSD-3-Clause; Acho A. Tang, R. Belmont, Valley Bell).
 
 #![forbid(unsafe_code)]
 
@@ -59,7 +60,7 @@ pub struct Ga20Channel {
     pub pos: u32,
     /// 8-bit rate register (`period = 256 - rate` native ticks).
     pub rate: u8,
-    /// 8-bit linear volume register (`0..=255`).
+    /// The gain the volume register gives: `v * 256 / (v + 10)` (`0..=246`).
     pub volume: u8,
     /// Native ticks remaining until the next ROM byte fetch (`0` triggers immediate fetch).
     pub counter: u16,
@@ -204,8 +205,8 @@ impl IremGa20 {
     /// - `2`: End address low byte (bits `11..4` of 20-bit ROM address);
     /// - `3`: End address high byte (bits `19..12` of 20-bit ROM address);
     /// - `4`: Rate divider (`period = 256 - rate` native ticks);
-    /// - `5`: Linear volume (`0..=255`);
-    /// - `6`: Play/stop trigger (`0` stops channel; non-zero starts playback from `start`);
+    /// - `5`: Volume (gain `v * 256 / (v + 10)`);
+    /// - `6`: Control (bit 1 set starts playback from `start`, clear stops it);
     /// - `7`: Read-only status slot (writes are latched in `regs` without side effects).
     pub fn write_reg(&mut self, addr: u8, val: u8) {
         let offset = usize::from(addr & 0x1F);
@@ -231,10 +232,10 @@ impl IremGa20 {
                 channel.rate = val;
             }
             5 => {
-                channel.volume = val;
+                channel.volume = (u32::from(val) * 256 / (u32::from(val) + 10)) as u8;
             }
             6 => {
-                if val == 0 {
+                if val & 0x02 == 0 {
                     channel.playing = false;
                     channel.sample = SAMPLE_CENTER;
                 } else {
@@ -300,10 +301,6 @@ impl IremGa20 {
             mix += pcm * i32::from(ch.volume);
 
             ch.counter -= 1;
-            if ch.counter == 0 && ch.pos == ch.end {
-                ch.playing = false;
-                ch.sample = SAMPLE_CENTER;
-            }
         }
 
         // 4 channels * (-128..=127) * (0..=255) = [-130560, 129540]; >> 2 fits in i16 without
@@ -460,7 +457,7 @@ mod tests {
             }
 
             let mut chip = IremGa20::default();
-            configure_channel(&mut chip, 1, 0x0001, 0x0010, rate, 255, 0x01);
+            configure_channel(&mut chip, 1, 0x0001, 0x0010, rate, 255, 0x02);
 
             // First byte (0xC0 -> positive) must hold for exactly `expected_period` ticks.
             for tick in 0..expected_period {
@@ -507,30 +504,24 @@ mod tests {
     }
 
     #[test]
-    fn end_address_stops_channel_after_final_byte_period() {
-        let mut rom = vec![0xC0u8; 0x0200];
+    fn end_address_does_not_stop_and_key_on_needs_bit_1() {
+        let rom = vec![0xC0u8; 0x0200];
         let mut chip = IremGa20::default();
-        // start = 0x0010, end = 0x0020 -> 16 bytes; rate = 254 -> period = 2 ticks/byte.
-        configure_channel(&mut chip, 3, 0x0001, 0x0002, 254, 255, 0x01);
-
-        // 16 bytes * 2 ticks = 32 ticks total.
-        for tick in 0..31 {
-            let s = chip.step_tick(&rom);
-            assert!(s > 0, "tick {tick} expected active output");
-            assert_eq!(chip.read_reg(3 * 8 + 7), 1);
+        // start = 0x0010, end = 0x0020; rate = 254 -> period = 2 ticks/byte. Only a 0x00 byte
+        // ends playback (MAME `iremga20.cpp`), so it plays on past the end address.
+        configure_channel(&mut chip, 3, 0x0001, 0x0002, 254, 255, 0x02);
+        for tick in 0..64 {
+            assert!(chip.step_tick(&rom) > 0, "tick {tick} expected active output");
         }
-        // Tick 31 is the final tick of the 16th byte: still outputs sample, then stops channel.
-        let last_active = chip.step_tick(&rom);
-        assert!(last_active > 0);
+        assert_eq!(chip.read_reg(3 * 8 + 7), 1);
+        // A control value without bit 1 stops it.
+        chip.write_reg(3 * 8 + 6, 0x01);
         assert_eq!(chip.read_reg(3 * 8 + 7), 0);
-
-        // Subsequent ticks produce silence.
         assert_eq!(chip.step_tick(&rom), 0);
-        rom[0] = 0x80;
     }
 
     #[test]
-    fn volume_scaling_is_linear_and_register_stop_halts_immediately() {
+    fn volume_scaling_follows_the_register_curve_and_register_stop_halts_immediately() {
         let mut rom = vec![0x80u8; 0x0100];
         // Constant +100 amplitude (0x80 + 100 = 0xE4)
         rom[0x0010..0x0040].fill(0xE4);
@@ -540,7 +531,8 @@ mod tests {
             let mut chip = IremGa20::default();
             configure_channel(&mut chip, 0, 0x0001, 0x0004, 255, vol, 0x02);
             let s = chip.step_tick(&rom);
-            let expected = ((100i32 * i32::from(vol)) >> 2) as i16;
+            let gain = i32::from(vol) * 256 / (i32::from(vol) + 10);
+            let expected = ((100 * gain) >> 2) as i16;
             assert_eq!(s, expected, "vol={vol}");
             samples.push(s);
         }
@@ -568,15 +560,15 @@ mod tests {
         }
         assert_eq!(chip.active_channel_mask(), 0b1111);
         let peak_pos = chip.step_tick(&rom);
-        // 4 * 127 * 255 >> 2 = 32385
-        assert_eq!(peak_pos, 32_385);
+        // 4 * 127 * 246 >> 2 = 31242 (volume 255 is a gain of 246)
+        assert_eq!(peak_pos, 31_242);
 
         for ch in 0..4u8 {
             configure_channel(&mut chip, ch, 0x0010, 0x0020, 255, 255, 0x02);
         }
         let peak_neg = chip.step_tick(&rom);
-        // 4 * (-127) * 255 >> 2 = -32385
-        assert_eq!(peak_neg, -32_385);
+        // 4 * (-127) * 246 >> 2 = -31242
+        assert_eq!(peak_neg, -31_242);
     }
 
     #[test]

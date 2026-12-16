@@ -30,6 +30,42 @@ impl Cpu {
         }
     }
 
+    /// Reads one byte of the current instruction's memory operand (`ea_bank` applied).
+    #[inline]
+    fn read_ea8(&mut self, addr: u16, bus: &mut impl Bus) -> u8 {
+        if self.ea_bank == 0 {
+            self.read8(addr, bus)
+        } else {
+            bus.read_far((u32::from(self.ea_bank) << 16) | u32::from(addr))
+        }
+    }
+
+    /// Writes one byte of the current instruction's memory operand (`ea_bank` applied).
+    #[inline]
+    fn write_ea8(&mut self, addr: u16, val: u8, bus: &mut impl Bus) {
+        if self.ea_bank == 0 {
+            self.write8(addr, val, bus);
+        } else {
+            bus.write_far((u32::from(self.ea_bank) << 16) | u32::from(addr), val);
+        }
+    }
+
+    /// Reads a little-endian 16-bit memory operand; its second byte stays in the same bank.
+    #[inline]
+    fn read_ea16(&mut self, addr: u16, bus: &mut impl Bus) -> u16 {
+        let lo = self.read_ea8(addr, bus);
+        let hi = self.read_ea8(addr.wrapping_add(1), bus);
+        u16::from_le_bytes([lo, hi])
+    }
+
+    /// Writes a little-endian 16-bit memory operand; its second byte stays in the same bank.
+    #[inline]
+    fn write_ea16(&mut self, addr: u16, val: u16, bus: &mut impl Bus) {
+        let [lo, hi] = val.to_le_bytes();
+        self.write_ea8(addr, lo, bus);
+        self.write_ea8(addr.wrapping_add(1), hi, bus);
+    }
+
     /// Fetches one instruction/immediate byte at `self.pc` and increments `self.pc`.
     #[inline]
     fn fetch8(&mut self, bus: &mut impl Bus) -> u8 {
@@ -713,6 +749,19 @@ impl Cpu {
                     (self.f & !(flag::H | flag::N | flag::C)) | if new_c { flag::C } else { 0 };
                 2
             }
+            0xA4..=0xA7 => {
+                // SLAA, SRAA, SLLA, SRLA: C takes the bit shifted out; SLA and SLL both clear bit 0,
+                // SRA keeps bit 7, SRL clears it.
+                let a = self.a;
+                let (res, c) = match op {
+                    0xA4 | 0xA6 => (a << 1, a & 0x80 != 0),
+                    0xA5 => ((a & 0x80) | (a >> 1), a & 0x01 != 0),
+                    _ => (a >> 1, a & 0x01 != 0),
+                };
+                self.a = res;
+                self.f = (self.f & !(flag::H | flag::N | flag::C)) | if c { flag::C } else { 0 };
+                2
+            }
             0xA8..=0xAF => {
                 // BIT b, (0xFF00+n)
                 let n = self.fetch8(bus);
@@ -753,6 +802,11 @@ impl Cpu {
             // --- 0xE0..=0xE7, 0xF0..=0xF3: Source memory prefixes ---
             0xE0..=0xE7 | 0xF0..=0xF3 => {
                 let (ea, extra) = self.resolve_src_ea(op, bus);
+                self.ea_bank = match op {
+                    0xE4 | 0xF0 => self.bx,
+                    0xE5 | 0xF1 => self.by,
+                    _ => 0,
+                };
                 let op2 = self.fetch8(bus);
                 extra + self.exec_src(ea, op2, bus)
             }
@@ -760,6 +814,11 @@ impl Cpu {
             // --- 0xE8..=0xEF, 0xF4..=0xF7: Destination / address memory prefixes ---
             0xE8..=0xEF | 0xF4..=0xF7 => {
                 let (ea, extra) = self.resolve_dst_ea(op, bus);
+                self.ea_bank = match op {
+                    0xEC | 0xF4 => self.bx,
+                    0xED | 0xF5 => self.by,
+                    _ => 0,
+                };
                 let op2 = self.fetch8(bus);
                 extra + self.exec_dst(ea, op2, bus)
             }
@@ -844,37 +903,37 @@ impl Cpu {
         match op2 {
             0x10 => {
                 // RLD (ea)
-                let old = self.read8(ea, bus);
+                let old = self.read_ea8(ea, bus);
                 let new_mem = (old << 4) | (self.a & 0x0F);
                 self.a = (self.a & 0xF0) | (old >> 4);
-                self.write8(ea, new_mem, bus);
+                self.write_ea8(ea, new_mem, bus);
                 self.set_rld_rrd_flags();
                 12
             }
             0x11 => {
                 // RRD (ea)
-                let old = self.read8(ea, bus);
+                let old = self.read_ea8(ea, bus);
                 let new_mem = (old >> 4) | ((self.a & 0x0F) << 4);
                 self.a = (self.a & 0xF0) | (old & 0x0F);
-                self.write8(ea, new_mem, bus);
+                self.write_ea8(ea, new_mem, bus);
                 self.set_rld_rrd_flags();
                 12
             }
             0x12 => {
                 // MUL HL, (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 self.exec_mul(val);
                 18
             }
             0x13 => {
                 // DIV HL, (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 self.exec_div(val);
                 24
             }
             0x14 => {
                 // ADD IX, (ea)
-                let val = self.read16(ea, bus);
+                let val = self.read_ea16(ea, bus);
                 let (res, new_f) = alu::add16(self.ix, val, self.f);
                 self.ix = res;
                 self.f = new_f;
@@ -882,7 +941,7 @@ impl Cpu {
             }
             0x15 => {
                 // ADD IY, (ea)
-                let val = self.read16(ea, bus);
+                let val = self.read_ea16(ea, bus);
                 let (res, new_f) = alu::add16(self.iy, val, self.f);
                 self.iy = res;
                 self.f = new_f;
@@ -890,7 +949,7 @@ impl Cpu {
             }
             0x16 => {
                 // ADD SP, (ea)
-                let val = self.read16(ea, bus);
+                let val = self.read_ea16(ea, bus);
                 let (res, new_f) = alu::add16(self.sp, val, self.f);
                 self.sp = res;
                 self.f = new_f;
@@ -899,34 +958,34 @@ impl Cpu {
             0x18..=0x1F => {
                 // TSET b, (ea): test bit b -> Z, then set bit b
                 let b = op2 & 7;
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 self.f = alu::bit_flags(b, val, self.f);
-                self.write8(ea, val | (1u8 << b), bus);
+                self.write_ea8(ea, val | (1u8 << b), bus);
                 10
             }
             0x28..=0x2E => {
                 // LD r, (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 self.set_r8(op2, val);
                 6
             }
             0x48..=0x4A | 0x4C..=0x4E => {
                 // LD rr, (ea)
-                let val = self.read16(ea, bus);
+                let val = self.read_ea16(ea, bus);
                 self.set_r16(op2, val);
                 8
             }
             0x50..=0x52 | 0x54..=0x56 => {
                 // EX (ea), rr
-                let mem_val = self.read16(ea, bus);
+                let mem_val = self.read_ea16(ea, bus);
                 let reg_val = self.get_r16(op2);
-                self.write16(ea, reg_val, bus);
+                self.write_ea16(ea, reg_val, bus);
                 self.set_r16(op2, mem_val);
                 14
             }
             0x60..=0x67 => {
                 // ALU A, (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 let (res, new_f, wb) = alu::alu8(op2, self.a, val, self.f);
                 self.f = new_f;
                 if wb {
@@ -937,11 +996,11 @@ impl Cpu {
             0x68..=0x6F => {
                 // ALU (ea), n
                 let n = self.fetch8(bus);
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 let (res, new_f, wb) = alu::alu8(op2, val, n, self.f);
                 self.f = new_f;
                 if wb {
-                    self.write8(ea, res, bus);
+                    self.write_ea8(ea, res, bus);
                     10
                 } else {
                     8
@@ -949,7 +1008,7 @@ impl Cpu {
             }
             0x70..=0x77 => {
                 // ALU HL, (ea)
-                let val = self.read16(ea, bus);
+                let val = self.read_ea16(ea, bus);
                 let (res, new_f, wb) = alu::alu16(op2, self.hl(), val, self.f);
                 self.f = new_f;
                 if wb {
@@ -959,60 +1018,60 @@ impl Cpu {
             }
             0x87 => {
                 // INC (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 let (res, new_f) = alu::inc8(val, self.f);
                 self.f = new_f;
-                self.write8(ea, res, bus);
+                self.write_ea8(ea, res, bus);
                 8
             }
             0x8F => {
                 // DEC (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 let (res, new_f) = alu::dec8(val, self.f);
                 self.f = new_f;
-                self.write8(ea, res, bus);
+                self.write_ea8(ea, res, bus);
                 8
             }
             0x97 => {
                 // INCW (ea)
-                let val = self.read16(ea, bus);
+                let val = self.read_ea16(ea, bus);
                 let (res, new_f) = alu::inc16_mem(val, self.f);
                 self.f = new_f;
-                self.write16(ea, res, bus);
+                self.write_ea16(ea, res, bus);
                 12
             }
             0x9F => {
                 // DECW (ea)
-                let val = self.read16(ea, bus);
+                let val = self.read_ea16(ea, bus);
                 let (res, new_f) = alu::dec16_mem(val, self.f);
                 self.f = new_f;
-                self.write16(ea, res, bus);
+                self.write_ea16(ea, res, bus);
                 12
             }
             0xA0..=0xA7 => {
                 // RLC/RRC/RL/RR/SLA/SRA/SLL/SRL (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 let (res, new_f) = alu::shift_rot(op2, val, self.f);
                 self.f = new_f;
-                self.write8(ea, res, bus);
+                self.write_ea8(ea, res, bus);
                 8
             }
             0xA8..=0xAF => {
                 // BIT b, (ea)
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 self.f = alu::bit_flags(op2 & 7, val, self.f);
                 6
             }
             0xB0..=0xB7 => {
                 // RES b, (ea)
-                let val = self.read8(ea, bus) & !(1u8 << (op2 & 7));
-                self.write8(ea, val, bus);
+                let val = self.read_ea8(ea, bus) & !(1u8 << (op2 & 7));
+                self.write_ea8(ea, val, bus);
                 8
             }
             0xB8..=0xBF => {
                 // SET b, (ea)
-                let val = self.read8(ea, bus) | (1u8 << (op2 & 7));
-                self.write8(ea, val, bus);
+                let val = self.read_ea8(ea, bus) | (1u8 << (op2 & 7));
+                self.write_ea8(ea, val, bus);
                 8
             }
             _ => 4,
@@ -1025,13 +1084,13 @@ impl Cpu {
             0x20..=0x26 => {
                 // LD (ea), r
                 let val = self.get_r8(op2);
-                self.write8(ea, val, bus);
+                self.write_ea8(ea, val, bus);
                 6
             }
             0x37 => {
                 // LD (ea), n
                 let n = self.fetch8(bus);
-                self.write8(ea, n, bus);
+                self.write_ea8(ea, n, bus);
                 8
             }
             0x38..=0x3A | 0x3C..=0x3E => {
@@ -1042,23 +1101,23 @@ impl Cpu {
             0x3F => {
                 // LDW (ea), mn
                 let mn = self.fetch16(bus);
-                self.write16(ea, mn, bus);
+                self.write_ea16(ea, mn, bus);
                 12
             }
             0x40..=0x42 | 0x44..=0x46 => {
                 // LD (ea), rr
                 let val = self.get_r16(op2);
-                self.write16(ea, val, bus);
+                self.write_ea16(ea, val, bus);
                 8
             }
             0x68..=0x6F => {
                 // ALU (ea), n
                 let n = self.fetch8(bus);
-                let val = self.read8(ea, bus);
+                let val = self.read_ea8(ea, bus);
                 let (res, new_f, wb) = alu::alu8(op2, val, n, self.f);
                 self.f = new_f;
                 if wb {
-                    self.write8(ea, res, bus);
+                    self.write_ea8(ea, res, bus);
                     10
                 } else {
                     8

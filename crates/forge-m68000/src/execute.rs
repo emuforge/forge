@@ -701,22 +701,22 @@ impl Cpu {
                 },
                 2 => {
                     // JSR <ea>
-                    let Some((addr, ea_cyc)) = self.resolve_control_ea(bus, mode, reg)? else {
+                    let Some((addr, _)) = self.resolve_control_ea(bus, mode, reg)? else {
                         return self.illegal(bus);
                     };
                     let ret = self.pc;
                     self.push_long(bus, ret)?;
                     self.pc = addr;
-                    self.add_cycles(12 + ea_cyc);
+                    self.add_cycles(8 + jump_cycles(mode, reg));
                     Ok(false)
                 }
                 3 => {
                     // JMP <ea>
-                    let Some((addr, ea_cyc)) = self.resolve_control_ea(bus, mode, reg)? else {
+                    let Some((addr, _)) = self.resolve_control_ea(bus, mode, reg)? else {
                         return self.illegal(bus);
                     };
                     self.pc = addr;
-                    self.add_cycles(4 + ea_cyc);
+                    self.add_cycles(jump_cycles(mode, reg));
                     Ok(false)
                 }
                 _ => self.illegal(bus),
@@ -1463,5 +1463,17 @@ fn unary_cycles(ea: ResolvedEa, size: Size) -> u64 {
         (true, _) => 4,
         (false, Size::Long) => 12,
         (false, _) => 8,
+    }
+}
+
+/// `JMP`'s cycles for control addressing mode `mode`/`reg` (M68000 User's Manual, JMP/JSR
+/// timing table): (An) 8; (d16,An), (xxx).W and (d16,PC) 10; (xxx).L 12; (d8,An,Xn) and
+/// (d8,PC,Xn) 14. `JSR` takes 8 more.
+const fn jump_cycles(mode: u8, reg: u8) -> u64 {
+    match (mode & 7, reg & 7) {
+        (2, _) => 8,
+        (6, _) | (7, 3) => 14,
+        (7, 1) => 12,
+        _ => 10,
     }
 }

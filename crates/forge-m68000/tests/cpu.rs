@@ -696,3 +696,30 @@ fn program_space_routing_for_reset_pc_relative_and_movem() {
     cpu.step(&mut bus);
     assert_eq!(cpu.d[0] & 0xFF, 0xEE);
 }
+
+#[test]
+fn jmp_and_jsr_take_the_manuals_cycles_for_each_addressing_mode() {
+    // (opcode words, JMP cycles); JSR is the same with bit 6 set and takes 8 more.
+    let cases: [(&[u16], u64); 7] = [
+        (&[0x4ED0], 8),                  // JMP (A0)
+        (&[0x4EE8, 0x0010], 10),         // JMP (16,A0)
+        (&[0x4EF0, 0x0010], 14),         // JMP (16,A0,D0.W)
+        (&[0x4EF8, 0x0600], 10),         // JMP ($0600).W
+        (&[0x4EF9, 0x0000, 0x0600], 12), // JMP ($00000600).L
+        (&[0x4EFA, 0x0100], 10),         // JMP (256,PC)
+        (&[0x4EFB, 0x0010], 14),         // JMP (16,PC,D0.W)
+    ];
+    for (words, jmp) in cases {
+        for (op, extra) in [(0x0000u16, 0u64), (0xFFBF, 8)] {
+            let mut w = words.to_vec();
+            if extra != 0 {
+                w[0] &= op; // JMP 4EC0 -> JSR 4E80
+            }
+            let (mut cpu, mut bus) = setup_cpu(&w);
+            cpu.set_a(0, 0x0600);
+            let before = cpu.cycles();
+            cpu.step(&mut bus);
+            assert_eq!(cpu.cycles() - before, jmp + extra, "opcode {:04X}", w[0]);
+        }
+    }
+}

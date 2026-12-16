@@ -295,13 +295,31 @@ impl V25Irq {
             Self::TimeBase => sfr::TBIC,
         }
     }
+
+    /// SFR offset whose `PR2..PR0` bits control this interrupt's priority group,
+    /// or `None` for `TimeBase` (fixed priority 7).
+    pub(crate) const fn priority_sfr_offset(self) -> Option<u8> {
+        match self {
+            Self::Intp0 => Some(sfr::EXIC0),
+            Self::Intp1 => Some(sfr::EXIC1),
+            Self::Intp2 => Some(sfr::EXIC2),
+            Self::Timer0 | Self::Timer1 | Self::Timer2 => Some(sfr::TMIC0),
+            Self::Dma0 | Self::Dma1 => Some(sfr::DIC0),
+            Self::SerErr0 | Self::SerRx0 | Self::SerTx0 => Some(sfr::SEIC0),
+            Self::SerErr1 | Self::SerRx1 | Self::SerTx1 => Some(sfr::SEIC1),
+            Self::TimeBase => None,
+        }
+    }
 }
 
 /// Register offsets within each 32-byte V25/V35 register bank inside internal RAM.
+///
+/// Per the NEC uPD70320/uPD70330 manual, `+0x00` is reserved, `+0x02` is the
+/// bank-switch vector PC, `+0x04` is the saved PSW, and `+0x06` is the saved PC.
 mod bank_off {
-    pub const VECTOR_PC: usize = 0x00;
-    pub const SAVE_PC: usize = 0x02;
+    pub const VECTOR_PC: usize = 0x02;
     pub const SAVE_PSW: usize = 0x04;
+    pub const SAVE_PC: usize = 0x06;
     pub const DS0: usize = 0x08;
     pub const SS: usize = 0x0A;
     pub const PS: usize = 0x0C;
@@ -1108,7 +1126,10 @@ impl V30 {
             if (ic & ic_bit::IF) == 0 || (ic & ic_bit::MK) != 0 {
                 continue;
             }
-            let prio = if matches!(irq, V25Irq::TimeBase) { 7 } else { ic & ic_bit::PR_MASK };
+            let prio = match irq.priority_sfr_offset() {
+                Some(off) => self.v25.sfr[off as usize] & ic_bit::PR_MASK,
+                None => 7,
+            };
             if prio >= min_in_service {
                 continue;
             }
@@ -1413,8 +1434,8 @@ mod tests {
         cpu.set_flags(flag::IF | flag::CF | flag::F0 | flag::F1);
 
         // Configure Bank 2 in internal RAM (offset 2*32 = 0x40 -> 0xFFE40..=0xFFE5F):
-        // Vector PC (+0x00) = 0x0200, PS (+0x0C) = 0x0000, DS0 (+0x08) = 0x2222, AW (+0x1E) = 0xCAFE
-        cpu.mem_write_u16(&mut bus, seg::DS, 0x0E40, 0x0200);
+        // Vector PC (+0x02) = 0x0200, PS (+0x0C) = 0x0000, DS0 (+0x08) = 0x2222, AW (+0x1E) = 0xCAFE
+        cpu.mem_write_u16(&mut bus, seg::DS, 0x0E42, 0x0200);
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E48, 0x2222);
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E4C, 0x0000);
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E5E, 0xCAFE);
@@ -1470,9 +1491,9 @@ mod tests {
 
         // Test TSKSW to Bank 1 and back.
         cpu.sreg[seg::DS] = 0xFF00;
-        // Bank 1 (offset 0x20): Save PC (+0x02) = 0x0300, Save PSW (+0x04) = 0x9002, PS (+0x0C) = 0, AW = 0x7777
-        cpu.mem_write_u16(&mut bus, seg::DS, 0x0E22, 0x0300);
+        // Bank 1 (offset 0x20): Save PSW (+0x04) = 0x9042, Save PC (+0x06) = 0x0300, PS (+0x0C) = 0, AW = 0x7777
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E24, flag::MD | flag::IBRK | flag::ZF);
+        cpu.mem_write_u16(&mut bus, seg::DS, 0x0E26, 0x0300);
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E2C, 0x0000);
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E3E, 0x7777);
         cpu.gpr[reg16::CX] = 1;
@@ -1523,33 +1544,30 @@ mod tests {
         cpu.set_flags(flag::IF);
 
         // IVT entries:
-        // Vector 28 (INTTU0 / TM0, priority 2) -> 0x0000:0x0200
+        // Vector 25 (INTP1, priority 2)        -> 0x0000:0x0200
         // Vector 30 (INTTU2 / TM1, priority 5) -> 0x0000:0x0300
         // Vector 24 (INTP0, priority 6)        -> 0x0000:0x0400
-        bus.set_ivt(V25Irq::Timer0.vector(), 0x0000, 0x0200);
+        bus.set_ivt(V25Irq::Intp1.vector(), 0x0000, 0x0200);
         bus.set_ivt(V25Irq::Timer2.vector(), 0x0000, 0x0300);
         bus.set_ivt(V25Irq::Intp0.vector(), 0x0000, 0x0400);
 
         // Main loop: NOPs at 0x0100..0x0140
         bus.load(0x0100, &[0x90; 64]);
-        // ISR 28 (TM0, prio 2): INC AX (0x40), FINT (0F 92), IRET (0xCF)
+        // ISR 25 (INTP1, prio 2): INC AX (0x40), FINT (0F 92), IRET (0xCF)
         bus.load(0x0200, &[0x40, 0x0F, 0x92, 0xCF]);
-        // ISR 30 (TM1, prio 5): STI (0xFB), NOPs (allow TM0 prio 2 to nest!), FINT (0F 92), IRET (0xCF)
+        // ISR 30 (TM1, prio 5): STI (0xFB), NOPs (allow INTP1 prio 2 to nest!), FINT (0F 92), IRET (0xCF)
         bus.load(0x0300, &[0xFB, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x0F, 0x92, 0xCF]);
         // ISR 24 (INTP0, prio 6): INC BX (0x43), FINT (0F 92), IRET (0xCF)
         bus.load(0x0400, &[0x43, 0x0F, 0x92, 0xCF]);
 
-        // Program TM1 (4 ticks * 6 = 24 cycles, prio 5) and TM0 (10 ticks * 6 = 60 cycles, prio 2).
+        // Program TM1 (4 ticks * 6 = 24 cycles); timer group priority 5 comes from TMIC0.
         cpu.write_v25_sfr(&mut bus, sfr::MD1_LO, 4);
         cpu.write_v25_sfr(&mut bus, sfr::MD1_HI, 0);
-        cpu.write_v25_sfr(&mut bus, sfr::TMIC2, 5); // unmasked, priority 5
+        cpu.write_v25_sfr(&mut bus, sfr::TMIC0, ic_bit::MK | 5); // timer group priority 5
+        cpu.write_v25_sfr(&mut bus, sfr::TMIC2, 0x07); // unmasked (inherits prio 5 from TMIC0)
         cpu.write_v25_sfr(&mut bus, sfr::TMC1, 0x80); // start TM1, fclk/6
 
-        cpu.write_v25_sfr(&mut bus, sfr::MD0_LO, 10);
-        cpu.write_v25_sfr(&mut bus, sfr::MD0_HI, 0);
-        cpu.write_v25_sfr(&mut bus, sfr::TMIC0, 2); // unmasked, priority 2
-        cpu.write_v25_sfr(&mut bus, sfr::TMC0, 0x80); // start TM0, fclk/6
-
+        cpu.write_v25_sfr(&mut bus, sfr::EXIC1, 2); // unmasked, priority 2
         cpu.write_v25_sfr(&mut bus, sfr::EXIC0, 6); // unmasked, priority 6
 
         // Run until TM1 (prio 5) fires.
@@ -1562,14 +1580,15 @@ mod tests {
         assert_eq!(cpu.ip, 0x0300);
         assert_eq!(cpu.ispr(), 1 << 5);
 
-        // Queue lower-priority INTP0 (prio 6): must remain blocked while ISPR bit 5 is set.
+        // Queue lower-priority INTP0 (prio 6) and higher-priority INTP1 (prio 2).
         cpu.raise_v25_irq(V25Irq::Intp0);
+        cpu.raise_v25_irq(V25Irq::Intp1);
 
-        // Execute STI inside ISR 30; TM0 (prio 2) has already fired during the 32-cycle ISR entry
-        // and MUST preempt ISR 30 immediately after the 1-instruction STI shadow!
+        // Execute STI inside ISR 30; INTP1 (prio 2) MUST preempt ISR 30 after the 1-instruction
+        // STI shadow, while INTP0 (prio 6) stays blocked until ISPR bit 5 clears.
         cpu.step(&mut bus); // STI
         cpu.step(&mut bus); // NOP (shadow)
-        cpu.step(&mut bus); // Preempted by TM0 (prio 2)!
+        cpu.step(&mut bus); // Preempted by INTP1 (prio 2)!
         assert_eq!(cpu.ip, 0x0200);
         assert_eq!(cpu.ispr(), (1 << 5) | (1 << 2));
         assert_eq!(cpu.gpr[reg16::BX], 0); // prio 6 still blocked!
@@ -1580,12 +1599,9 @@ mod tests {
         assert_eq!(cpu.ispr(), 1 << 5);
         cpu.step(&mut bus); // IRET back to ISR 30
 
-        // Stop timers and clear any second TM0/TM1 reload pending flags so we can cleanly finish
-        // ISR 30 and observe the lower-priority (prio 6) INTP0 fire once ISPR bit 5 clears.
-        cpu.write_v25_sfr(&mut bus, sfr::TMC0, 0x00);
+        // Stop TM1 and mask TMIC2 so we cleanly finish ISR 30 and observe INTP0 (prio 6).
         cpu.write_v25_sfr(&mut bus, sfr::TMC1, 0x00);
-        cpu.write_v25_sfr(&mut bus, sfr::TMIC0, ic_bit::MK | 2);
-        cpu.write_v25_sfr(&mut bus, sfr::TMIC2, ic_bit::MK | 5);
+        cpu.write_v25_sfr(&mut bus, sfr::TMIC2, ic_bit::MK | 7);
 
         for _ in 0..16 {
             cpu.step(&mut bus);
@@ -1635,7 +1651,7 @@ mod tests {
         bus.load(0x0100, &[0x90, 0x90]);
 
         // Set up Bank 3 (offset 3*32 = 0x60) for register-bank-switching INTP0 (priority 3).
-        cpu.mem_write_u16(&mut bus, seg::DS, 0x0E60, 0x0250); // Vector PC
+        cpu.mem_write_u16(&mut bus, seg::DS, 0x0E62, 0x0250); // Vector PC (+0x02)
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E6C, 0x0000); // PS
         cpu.mem_write_u16(&mut bus, seg::DS, 0x0E7E, 0x4444); // AW
         bus.load(0x0250, &[0x0F, 0x92, 0x0F, 0x91]); // FINT; RETRBI
@@ -1648,6 +1664,9 @@ mod tests {
         assert_eq!(cpu.ip, 0x0250);
         assert_eq!(cpu.gpr[reg16::AX], 0x4444);
         assert_eq!(cpu.ispr(), 1 << 3);
+        // Verify Save PSW (+0x04) and Save PC (+0x06) inside Bank 3 internal RAM.
+        assert_eq!(cpu.v25.read_ram_u16(0x60 + 0x06), 0x0100);
+        assert_ne!(cpu.v25.read_ram_u16(0x60 + 0x04) & flag::IF, 0);
 
         cpu.step(&mut bus); // FINT
         assert_eq!(cpu.ispr(), 0);
@@ -1655,6 +1674,40 @@ mod tests {
         assert_eq!(cpu.register_bank(), 7);
         assert_eq!(cpu.ip, 0x0100);
         assert!(cpu.has_flag(flag::IF));
+
+        // Verify shared group priority: TMIC0=0x43 (MK=1, PR=3) + TMIC2=0x17 (MK=0, BK=1, PR=7)
+        // must dispatch Timer2 at priority 3 (Bank 3), not Bank 7.
+        cpu.write_v25_sfr(&mut bus, sfr::TMIC0, 0x43);
+        cpu.write_v25_sfr(&mut bus, sfr::TMIC2, 0x17);
+        cpu.raise_v25_irq(V25Irq::Timer2);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.register_bank(), 3);
+        assert_eq!(cpu.ip, 0x0250);
+        assert_eq!(cpu.ispr(), 1 << 3);
+        cpu.step(&mut bus); // FINT
+        cpu.step(&mut bus); // RETRBI
+        assert_eq!(cpu.register_bank(), 7);
+        assert_eq!(cpu.ip, 0x0100);
+        assert_eq!(cpu.ispr(), 0);
+
+        // Verify secondary DMA and serial IRQs also inherit their primary group priority.
+        cpu.write_v25_sfr(&mut bus, sfr::DIC0, ic_bit::MK | 2);
+        cpu.write_v25_sfr(&mut bus, sfr::DIC1, 0x07);
+        cpu.raise_v25_irq(V25Irq::Dma1);
+        assert_eq!(cpu.v25_poll_pending_irq(), Some((V25Irq::Dma1, 2, false)));
+        cpu.write_v25_sfr(&mut bus, sfr::DIC1, ic_bit::MK | 7);
+
+        cpu.write_v25_sfr(&mut bus, sfr::SEIC0, ic_bit::MK | 4);
+        cpu.write_v25_sfr(&mut bus, sfr::SRIC0, 0x07);
+        cpu.raise_v25_irq(V25Irq::SerRx0);
+        assert_eq!(cpu.v25_poll_pending_irq(), Some((V25Irq::SerRx0, 4, false)));
+        cpu.write_v25_sfr(&mut bus, sfr::SRIC0, ic_bit::MK | 7);
+
+        cpu.write_v25_sfr(&mut bus, sfr::SEIC1, ic_bit::MK | 1);
+        cpu.write_v25_sfr(&mut bus, sfr::STIC1, 0x07);
+        cpu.raise_v25_irq(V25Irq::SerTx1);
+        assert_eq!(cpu.v25_poll_pending_irq(), Some((V25Irq::SerTx1, 1, false)));
+        cpu.write_v25_sfr(&mut bus, sfr::STIC1, ic_bit::MK | 7);
 
         // Verify both-edge detection on INTP1 via INTM bits 5..=4 = 0b11.
         cpu.write_v25_sfr(&mut bus, sfr::INTM, 0b0011_0000);

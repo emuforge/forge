@@ -210,9 +210,9 @@ pub mod sfr {
     pub const SCCR: u16 = 0xFFEA;
     /// Serial channel transmit/receive buffer register.
     pub const SCBUF: u16 = 0xFFEB;
-    /// Bank register X (4-bit external bank select for `0x8000..=0xBFFF`).
+    /// Bank register X: `A19..A16` of `IX`-indexed operands.
     pub const BX: u16 = 0xFFEC;
-    /// Bank register Y (4-bit external bank select for `0xC000..=0xFEBF`).
+    /// Bank register Y: `A19..A16` of `IY`-indexed operands.
     pub const BY: u16 = 0xFFED;
     /// A/D conversion result register.
     pub const ADREG: u16 = 0xFFEE;
@@ -321,9 +321,9 @@ impl Model {
 /// Bank register selector passed to [`Bus::write_bank`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bank {
-    /// Bank register `BX` (`0xFFEC`, external bank for `0x8000..=0xBFFF`).
+    /// Bank register `BX` (`0xFFEC`): `A19..A16` of `IX`-indexed operands.
     Bx,
-    /// Bank register `BY` (`0xFFED`, external bank for `0xC000..=0xFEBF`).
+    /// Bank register `BY` (`0xFFED`): `A19..A16` of `IY`-indexed operands.
     By,
 }
 
@@ -372,6 +372,21 @@ pub trait Bus {
 
     /// Writes one byte `val` to external memory at `addr`.
     fn write(&mut self, addr: u16, val: u8);
+
+    /// Reads one byte at a 20-bit address: an `IX`- or `IY`-indexed operand while its bank
+    /// register (`BX` or `BY`) is not zero gives `A19..A16` from it. Defaults to [`Bus::read`] of
+    /// the low 16 bits.
+    #[inline]
+    fn read_far(&mut self, addr: u32) -> u8 {
+        self.read(addr as u16)
+    }
+
+    /// Writes one byte at a 20-bit address, as [`Bus::read_far`]. Defaults to [`Bus::write`] of
+    /// the low 16 bits.
+    #[inline]
+    fn write_far(&mut self, addr: u32, val: u8) {
+        self.write(addr as u16, val);
+    }
 
     /// Reads the external pin levels of MCU I/O port `port` (`0..=8`). Defaults to `0xFF`.
     #[inline]
@@ -560,6 +575,9 @@ pub struct Cpu {
     pub(crate) bx: u8,
     /// Bank register `BY` (bits 3..0).
     pub(crate) by: u8,
+    /// `A19..A16` of the current instruction's memory operand: `BX` or `BY` for an `IX` or `IY`
+    /// index, else 0.
+    pub(crate) ea_bank: u8,
 
     /// A/D conversion result register (`ADREG`).
     pub(crate) adreg: u8,
@@ -660,6 +678,7 @@ impl Cpu {
             scbuf_tx: 0,
             bx: 0,
             by: 0,
+            ea_bank: 0,
             adreg: 0,
             admod: 0,
             cycles: 0,
@@ -984,6 +1003,7 @@ mod tests {
         by_writes: Vec<u8>,
         tx_bytes: Vec<u8>,
         adc_val: u8,
+        far_writes: Vec<(u32, u8)>,
     }
 
     impl TestBus {
@@ -996,6 +1016,7 @@ mod tests {
                 by_writes: Vec::new(),
                 tx_bytes: Vec::new(),
                 adc_val: 0,
+                far_writes: Vec::new(),
             }
         }
 
@@ -1012,6 +1033,10 @@ mod tests {
 
         fn write(&mut self, addr: u16, val: u8) {
             self.mem[usize::from(addr)] = val;
+        }
+
+        fn write_far(&mut self, addr: u32, val: u8) {
+            self.far_writes.push((addr, val));
         }
 
         fn read_port(&mut self, port: u8) -> u8 {
@@ -1036,6 +1061,43 @@ mod tests {
         fn read_adc(&mut self, _channel: u8) -> u8 {
             self.adc_val
         }
+    }
+
+    #[test]
+    fn accumulator_shifts() {
+        let mut bus = TestBus::new();
+        // LD A, 0x81; SLAA; LD A, 0x81; SRAA; LD A, 0x81; SLLA; LD A, 0x81; SRLA
+        bus.load(0x0000, &[0x36, 0x81, 0xA4, 0x36, 0x81, 0xA5, 0x36, 0x81, 0xA6, 0x36, 0x81, 0xA7]);
+        let mut cpu = Cpu::new();
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            cpu.step(&mut bus);
+            cpu.step(&mut bus);
+            out.push((cpu.a, cpu.f & flag::C != 0));
+        }
+        assert_eq!(out, vec![(0x02, true), (0xC0, true), (0x02, true), (0x40, true)]);
+    }
+
+    #[test]
+    fn index_registers_take_their_bank_register_as_a19_a16() {
+        let mut bus = TestBus::new();
+        bus.load(
+            0x0000,
+            &[
+                0x36, 0x0F, // LD A, 0x0F
+                0x2F, 0xEC, // LD (0xFFEC), A: BX = 0x0F
+                0x3C, 0x00, 0xEF, // LD IX, 0xEF00
+                0xEC, 0x37, 0x60, // LD (IX), 0x60
+                0xF4, 0x01, 0x37, 0xFE, // LD (IX+1), 0xFE
+                0xEA, 0x37, 0x55, // LD (HL), 0x55: not banked
+            ],
+        );
+        let mut cpu = Cpu::new();
+        for _ in 0..6 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(bus.far_writes, vec![(0x0F_EF00, 0x60), (0x0F_EF01, 0xFE)]);
+        assert_eq!(bus.mem[0x0000], 0x55);
     }
 
     #[test]

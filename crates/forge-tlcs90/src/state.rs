@@ -83,6 +83,7 @@ impl Stateful for Cpu {
                 scbuf_tx,
                 bx,
                 by,
+                ea_bank: _,
                 adreg,
                 admod,
                 cycles,

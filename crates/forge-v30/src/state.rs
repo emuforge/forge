@@ -33,7 +33,7 @@ impl Stateful for V30 {
         if !io.loading() && self.model.is_v25_family() {
             self.v25_flush_active_bank();
         }
-        io.section(*b"V30C", 2, |io, ver| {
+        io.section(*b"V30C", 3, |io, ver| {
             let mut model_tag = self.model.to_tag();
             model_tag.state(io);
             self.model = Model::from_tag(model_tag);
@@ -67,6 +67,20 @@ impl Stateful for V30 {
                 self.v25.stopped.state(io);
             } else {
                 self.v25 = V25State::new();
+            }
+            if ver >= 3 {
+                let mut pf_count = self.pf_count as u32;
+                pf_count.state(io);
+                self.pf_count = pf_count as i32;
+                self.pf_reset.state(io);
+                self.rep_op.state(io);
+                self.rep_mode.state(io);
+                self.rep_seg.state(io);
+                self.rep_ip.state(io);
+            } else {
+                self.pf_count = 0;
+                self.pf_reset = false;
+                self.rep_op = 0;
             }
         });
     }

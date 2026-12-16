@@ -177,6 +177,95 @@ pub trait Bus {
     }
 }
 
+/// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
+/// its code is built once rather than once for each bus.
+impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn read_byte(&mut self, addr: u32, at: u64) -> u8 {
+        (**self).read_byte(addr, at)
+    }
+
+    #[inline(always)]
+    fn fetch_byte(&mut self, addr: u32, at: u64) -> u8 {
+        (**self).fetch_byte(addr, at)
+    }
+
+    #[inline(always)]
+    fn read_word(&mut self, addr: u32, at: u64) -> u16 {
+        (**self).read_word(addr, at)
+    }
+
+    #[inline(always)]
+    fn fetch_word(&mut self, addr: u32, at: u64) -> u16 {
+        (**self).fetch_word(addr, at)
+    }
+
+    #[inline(always)]
+    fn write_byte(&mut self, addr: u32, val: u8, at: u64) {
+        (**self).write_byte(addr, val, at)
+    }
+
+    #[inline(always)]
+    fn write_word(&mut self, addr: u32, val: u16, at: u64) {
+        (**self).write_word(addr, val, at)
+    }
+
+    #[inline(always)]
+    fn read_long(&mut self, addr: u32, at: u64) -> u32 {
+        (**self).read_long(addr, at)
+    }
+
+    #[inline(always)]
+    fn fetch_long(&mut self, addr: u32, at: u64) -> u32 {
+        (**self).fetch_long(addr, at)
+    }
+
+    #[inline(always)]
+    fn write_long(&mut self, addr: u32, val: u32, at: u64) {
+        (**self).write_long(addr, val, at)
+    }
+
+    #[inline(always)]
+    fn ipl(&mut self, at: u64) -> u8 {
+        (**self).ipl(at)
+    }
+
+    #[inline(always)]
+    fn next_interrupt(&mut self, at: u64) -> u64 {
+        (**self).next_interrupt(at)
+    }
+
+    #[inline(always)]
+    fn acknowledge_interrupt(&mut self, level: u8, at: u64) -> Option<u8> {
+        (**self).acknowledge_interrupt(level, at)
+    }
+
+    #[inline(always)]
+    fn reset_peripherals(&mut self, at: u64) {
+        (**self).reset_peripherals(at)
+    }
+
+    #[inline(always)]
+    fn wait_cycles(&mut self, addr: u32, at: u64) -> u64 {
+        (**self).wait_cycles(addr, at)
+    }
+
+    #[inline(always)]
+    fn write_may_affect_ipl(&self, addr: u32) -> bool {
+        (**self).write_may_affect_ipl(addr)
+    }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u32) -> bool {
+        (**self).read_is_pure(addr)
+    }
+
+    #[inline(always)]
+    fn write_byte_is_nop(&self, addr: u32, val: u8) -> bool {
+        (**self).write_byte_is_nop(addr, val)
+    }
+}
+
 /// Operand size for 68000 instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Size {
@@ -285,6 +374,18 @@ impl Cpu {
     /// Perform a hardware reset: enter supervisor mode with IPL mask 7, load
     /// `SSP` from `$000000` and `PC` from `$000004` (MC68000 User's Manual 6.3.9.1).
     pub fn reset<B: Bus>(&mut self, bus: &mut B) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.reset_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.reset_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn reset_body<B: Bus>(&mut self, bus: &mut B) {
         self.sr = SR_S | SR_IPM_MASK;
         self.stopped = false;
         self.prev_ipl = 0;
@@ -387,12 +488,41 @@ impl Cpu {
 
     /// Execute instructions until `self.cycles() >= until`.
     pub fn run<B: Bus>(&mut self, bus: &mut B, until: u64) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.run_body(&mut bus, until)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.run_body(bus, until)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn run_body<B: Bus>(&mut self, bus: &mut B, until: u64) {
         self.run_while(bus, until, |_| true);
     }
 
     /// Execute instructions until `self.cycles() >= until` or `keep_running(self)` returns false.
     #[inline]
     pub fn run_while<B: Bus, F: Fn(&Self) -> bool>(
+        &mut self,
+        bus: &mut B,
+        until: u64,
+        keep_running: F,
+    ) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.run_while_body::<_, F>(&mut bus, until, keep_running)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.run_while_body::<_, F>(bus, until, keep_running)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn run_while_body<B: Bus, F: Fn(&Self) -> bool>(
         &mut self,
         bus: &mut B,
         until: u64,
@@ -503,6 +633,18 @@ impl Cpu {
     /// Execute one instruction (or take a pending interrupt if one is active).
     /// Returns the number of clock cycles consumed.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u64 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_body<B: Bus>(&mut self, bus: &mut B) -> u64 {
         let start = self.cycles;
 
         if self.cycles >= self.next_irq_check && self.check_interrupt(bus) {

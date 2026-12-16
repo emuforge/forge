@@ -331,6 +331,85 @@ pub trait Bus {
     }
 }
 
+/// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
+/// its code is built once rather than once for each bus.
+impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn program(&mut self, address: u16, at: u64) -> u8 {
+        (**self).program(address, at)
+    }
+
+    #[inline(always)]
+    fn program_data(&mut self, address: u16, at: u64) -> u8 {
+        (**self).program_data(address, at)
+    }
+
+    #[inline(always)]
+    fn read_external(&mut self, address: u16, at: u64) -> u8 {
+        (**self).read_external(address, at)
+    }
+
+    #[inline(always)]
+    fn write_external(&mut self, address: u16, value: u8, at: u64) {
+        (**self).write_external(address, value, at)
+    }
+
+    #[inline(always)]
+    fn read_external_r(&mut self, address: u8, p2_latch: u8, at: u64) -> u8 {
+        (**self).read_external_r(address, p2_latch, at)
+    }
+
+    #[inline(always)]
+    fn write_external_r(&mut self, address: u8, p2_latch: u8, value: u8, at: u64) {
+        (**self).write_external_r(address, p2_latch, value, at)
+    }
+
+    #[inline(always)]
+    fn read_port(&mut self, port: u8, latch: u8, at: u64) -> u8 {
+        (**self).read_port(port, latch, at)
+    }
+
+    #[inline(always)]
+    fn write_port(&mut self, port: u8, value: u8, at: u64) {
+        (**self).write_port(port, value, at)
+    }
+
+    #[inline(always)]
+    fn int0(&mut self, at: u64) -> bool {
+        (**self).int0(at)
+    }
+
+    #[inline(always)]
+    fn int1(&mut self, at: u64) -> bool {
+        (**self).int1(at)
+    }
+
+    #[inline(always)]
+    fn t0(&mut self, at: u64) -> bool {
+        (**self).t0(at)
+    }
+
+    #[inline(always)]
+    fn t1(&mut self, at: u64) -> bool {
+        (**self).t1(at)
+    }
+
+    #[inline(always)]
+    fn t2(&mut self, at: u64) -> bool {
+        (**self).t2(at)
+    }
+
+    #[inline(always)]
+    fn t2ex(&mut self, at: u64) -> bool {
+        (**self).t2ex(at)
+    }
+
+    #[inline(always)]
+    fn serial_tx(&mut self, value: u8, at: u64) {
+        (**self).serial_tx(value, at)
+    }
+}
+
 /// Which MCS-51 family device is being emulated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -645,6 +724,18 @@ impl Cpu {
 
     /// Runs instructions until [`Cpu::cycles`] reaches or exceeds `until`.
     pub fn run(&mut self, bus: &mut impl Bus, until: u64) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.run_body(&mut bus, until)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.run_body(bus, until)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn run_body(&mut self, bus: &mut impl Bus, until: u64) {
         while self.cycles < until {
             self.step(bus);
         }
@@ -654,6 +745,18 @@ impl Cpu {
     /// external pins for each elapsed machine cycle. Returns the machine cycles consumed
     /// (`1`, `2`, or `4`).
     pub fn step(&mut self, bus: &mut impl Bus) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_body(&mut self, bus: &mut impl Bus) -> u32 {
         let before = self.cycles;
 
         if !self.int_inhibit {

@@ -17,3 +17,8 @@ all = { level = "deny", priority = -1 }
 
 [dependencies]
 forge-state = { path = "../forge-state" }
+
+[features]
+# Development only: the CPU runs on `&mut dyn Bus`, built once for all buses. Quicker
+# builds, the same results, slower; never in a published or measured build.
+dyn-bus = []

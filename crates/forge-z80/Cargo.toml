@@ -21,3 +21,8 @@ forge-state = { path = "../forge-state" }
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+# Development only: the CPU runs on `&mut dyn Bus`, built once for all buses. Quicker
+# builds, the same results, slower; never in a published or measured build.
+dyn-bus = []

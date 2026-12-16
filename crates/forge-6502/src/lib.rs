@@ -102,6 +102,40 @@ pub trait Bus {
     }
 }
 
+/// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
+/// its code is built once rather than once for each bus.
+impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn read(&mut self, address: u16) -> u8 {
+        (**self).read(address)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, address: u16, value: u8) {
+        (**self).write(address, value)
+    }
+
+    #[inline(always)]
+    fn nmi(&mut self) -> bool {
+        (**self).nmi()
+    }
+
+    #[inline(always)]
+    fn irq(&mut self) -> bool {
+        (**self).irq()
+    }
+
+    #[inline(always)]
+    fn program(&mut self, address: u16) -> Option<[u8; 3]> {
+        (**self).program(address)
+    }
+
+    #[inline(always)]
+    fn read_known(&mut self, address: u16, value: u8) -> u8 {
+        (**self).read_known(address, value)
+    }
+}
+
 /// The bus for one instruction, with the bytes that [`Bus::program`] gave at its start: reads of
 /// them in the instruction are [`Bus::read_known`]. Only writes below $4020 can come before such a
 /// read in an instruction (the pushes of `JSR` and `BRK`); the operands are fetched before any
@@ -284,6 +318,18 @@ impl Cpu {
     /// Runs one instruction, or one interrupt or reset sequence, cycle by cycle. While the
     /// processor is jammed, it runs one cycle ([`Cpu::halted`]).
     pub fn step(&mut self, bus: &mut impl Bus) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_body(&mut self, bus: &mut impl Bus) {
         if self.resetting {
             self.run_reset(bus);
         } else if self.jammed {

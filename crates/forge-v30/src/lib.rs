@@ -302,6 +302,130 @@ pub trait Bus {
     }
 }
 
+/// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
+/// its code is built once rather than once for each bus.
+impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn read_u8(&mut self, addr: u32) -> u8 {
+        (**self).read_u8(addr)
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        (**self).write_u8(addr, val)
+    }
+
+    #[inline(always)]
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        (**self).read_u16(addr)
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        (**self).write_u16(addr, val)
+    }
+
+    #[inline(always)]
+    fn fetch_u8(&mut self, addr: u32) -> u8 {
+        (**self).fetch_u8(addr)
+    }
+
+    #[inline(always)]
+    fn fetch_op_u8(&mut self, addr: u32) -> u8 {
+        (**self).fetch_op_u8(addr)
+    }
+
+    #[inline(always)]
+    fn fetch_u16(&mut self, addr: u32) -> u16 {
+        (**self).fetch_u16(addr)
+    }
+
+    #[inline(always)]
+    fn read_port(&mut self, port: u8) -> u8 {
+        (**self).read_port(port)
+    }
+
+    #[inline(always)]
+    fn write_port(&mut self, port: u8, val: u8) {
+        (**self).write_port(port, val)
+    }
+
+    #[inline(always)]
+    fn in_u8(&mut self, port: u16) -> u8 {
+        (**self).in_u8(port)
+    }
+
+    #[inline(always)]
+    fn out_u8(&mut self, port: u16, val: u8) {
+        (**self).out_u8(port, val)
+    }
+
+    #[inline(always)]
+    fn in_u16(&mut self, port: u16) -> u16 {
+        (**self).in_u16(port)
+    }
+
+    #[inline(always)]
+    fn out_u16(&mut self, port: u16, val: u16) {
+        (**self).out_u16(port, val)
+    }
+
+    #[inline(always)]
+    fn poll_irq(&mut self) -> Option<u8> {
+        (**self).poll_irq()
+    }
+
+    #[inline(always)]
+    fn ack_irq(&mut self, vec: u8) {
+        (**self).ack_irq(vec)
+    }
+
+    #[inline(always)]
+    fn poll_nmi(&mut self) -> bool {
+        (**self).poll_nmi()
+    }
+
+    #[inline(always)]
+    fn ack_nmi(&mut self) {
+        (**self).ack_nmi()
+    }
+
+    #[inline(always)]
+    fn take_dma_cycles(&mut self) -> u32 {
+        (**self).take_dma_cycles()
+    }
+
+    #[inline(always)]
+    fn bus_hold(&mut self) -> bool {
+        (**self).bus_hold()
+    }
+
+    #[inline(always)]
+    fn fpo(&mut self, group: u8, op: u8, ea: Option<u32>) {
+        (**self).fpo(group, op, ea)
+    }
+
+    #[inline(always)]
+    fn step_8080(&mut self, cpu: &mut V30) -> Option<u32> {
+        (**self).step_8080(cpu)
+    }
+
+    #[inline(always)]
+    fn should_prefetch_on_out(&self, port: u16, is_word: bool, exec_phys: u32) -> bool {
+        (**self).should_prefetch_on_out(port, is_word, exec_phys)
+    }
+
+    #[inline(always)]
+    fn try_rep_stos(&mut self, dst_phys: u32, val: u16, word: bool, count: usize) -> bool {
+        (**self).try_rep_stos(dst_phys, val, word, count)
+    }
+
+    #[inline(always)]
+    fn try_rep_movs(&mut self, src_phys: u32, dst_phys: u32, word: bool, count: usize) -> bool {
+        (**self).try_rep_movs(src_phys, dst_phys, word, count)
+    }
+}
+
 /// Precomputed `SF | ZF | PF` flags for every 8-bit result `0..=255`.
 pub(crate) const SZP8_TABLE: [u16; 256] = {
     let mut table = [0u16; 256];
@@ -725,6 +849,18 @@ impl V30 {
     /// On NEC V20/V30/V33/V25, sets `MD = 1` so interrupt handlers execute in native mode even if
     /// triggered during 8080 emulation mode. Returns the interrupt entry cycle cost.
     pub fn interrupt<B: Bus>(&mut self, bus: &mut B, vec: u8) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.interrupt_body(&mut bus, vec)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.interrupt_body(bus, vec)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn interrupt_body<B: Bus>(&mut self, bus: &mut B, vec: u8) -> u32 {
         self.halted = false;
         self.v25.stopped = false;
         self.push(bus, self.flags);
@@ -740,6 +876,18 @@ impl V30 {
     /// Execute NEC `RETEM` (return from 8080 emulation mode, popping `IP`, `CS`, and `FLAGS`
     /// including the `MD` flag). Returns the cycle cost.
     pub fn retem<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.retem_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.retem_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn retem_body<B: Bus>(&mut self, bus: &mut B) -> u32 {
         self.ip = self.pop(bus);
         self.sreg[seg::CS] = self.pop(bus);
         let f = self.pop(bus);
@@ -750,6 +898,18 @@ impl V30 {
     /// Execute NEC `CALLN imm8` (call native interrupt handler `vec` from 8080 emulation mode,
     /// saving `FLAGS` with `MD = 0` and entering native mode with `MD = 1`). Returns the cycle cost.
     pub fn calln<B: Bus>(&mut self, bus: &mut B, vec: u8) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.calln_body(&mut bus, vec)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.calln_body(bus, vec)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn calln_body<B: Bus>(&mut self, bus: &mut B, vec: u8) -> u32 {
         self.interrupt(bus, vec);
         38
     }
@@ -757,6 +917,18 @@ impl V30 {
     /// Execute one instruction (or service a pending DMA stall / bus hold / interrupt / idle
     /// while halted) and return the number of CPU cycles elapsed.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_body<B: Bus>(&mut self, bus: &mut B) -> u32 {
         let ran = self.step_inner(bus, 0);
         if self.model.is_v25_family() {
             self.v25_tick_timers(ran);
@@ -768,6 +940,18 @@ impl V30 {
     /// Execute one instruction, allowing `REP MOVS`/`REP STOS` to batch multiple iterations
     /// strictly within `rep_budget` cycles when the bus confirms no side effects occur.
     pub fn step_batched<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_batched_body(&mut bus, rep_budget)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_batched_body(bus, rep_budget)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_batched_body<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
         let ran = self.step_inner(bus, rep_budget);
         if self.model.is_v25_family() {
             self.v25_tick_timers(ran);
@@ -779,6 +963,18 @@ impl V30 {
     /// Execute instructions until at least `budget` CPU cycles have elapsed, returning the actual
     /// number of cycles executed.
     pub fn run<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.run_body(&mut bus, budget)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.run_body(bus, budget)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn run_body<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
         let mut spent = 0u32;
         while spent < budget {
             spent += self.step(bus);

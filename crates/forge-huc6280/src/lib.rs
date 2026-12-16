@@ -123,6 +123,55 @@ pub trait Bus {
     fn advance_master(&mut self, _delta: u32) {}
 }
 
+/// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
+/// its code is built once rather than once for each bus.
+impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn read(&mut self, phys: u32) -> u8 {
+        (**self).read(phys)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, phys: u32, val: u8) {
+        (**self).write(phys, val)
+    }
+
+    #[inline(always)]
+    fn write_vdc(&mut self, port: u8, val: u8) {
+        (**self).write_vdc(port, val)
+    }
+
+    #[inline(always)]
+    fn dummy_read(&mut self, phys: u32) {
+        (**self).dummy_read(phys)
+    }
+
+    #[inline(always)]
+    fn take_stall_cycles(&mut self) -> u32 {
+        (**self).take_stall_cycles()
+    }
+
+    #[inline(always)]
+    fn irq_lines(&self) -> u8 {
+        (**self).irq_lines()
+    }
+
+    #[inline(always)]
+    fn program_ahead(&self, phys: u32) -> Option<&[u8; 4]> {
+        (**self).program_ahead(phys)
+    }
+
+    #[inline(always)]
+    fn read_is_pure(&self, phys: u32) -> bool {
+        (**self).read_is_pure(phys)
+    }
+
+    #[inline(always)]
+    fn advance_master(&mut self, delta: u32) {
+        (**self).advance_master(delta)
+    }
+}
+
 /// Internal bus adapter enabling zero-overhead instruction-stream prefetch and wait-loop tracking
 /// inside [`Huc6280::run_budget`] without changing the public [`Bus`] trait.
 pub(crate) trait ExecBus: Sized {
@@ -365,6 +414,18 @@ impl Huc6280 {
 
     /// Resets the CPU and loads `PC` from the reset vector (`$FFFE`-`$FFFF` in bank `0x00`).
     pub fn reset<B: Bus>(&mut self, bus: &mut B) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.reset_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.reset_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn reset_body<B: Bus>(&mut self, bus: &mut B) {
         self.a = 0;
         self.x = 0;
         self.y = 0;
@@ -541,6 +602,18 @@ impl Huc6280 {
     /// **master clock cycles** (21.47727 MHz), advancing the internal timer by that amount.
     #[inline(always)]
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_body<B: Bus>(&mut self, bus: &mut B) -> u32 {
         let (cpu_cycles, master_per, _) = self.step_raw(&mut Direct(bus));
         let stall = bus.take_stall_cycles();
         let master = (cpu_cycles + stall) * master_per;
@@ -552,6 +625,18 @@ impl Huc6280 {
     /// prefetch (`Bus::program_ahead`) and bit-exact wait-loop skipping. Calls
     /// [`Bus::advance_master`] in lockstep so lazy peripherals (such as the PSG) see exact times.
     pub fn run_budget<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.run_budget_body(&mut bus, budget)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.run_budget_body(bus, budget)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn run_budget_body<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
         self.run_budget_inner::<false, _, _>(bus, budget, 0, |_, _, _| None)
     }
 
@@ -671,6 +756,18 @@ impl Huc6280 {
     /// Executes a single opcode at `PC` without checking interrupts or advancing the timer,
     /// returning the CPU cycle count. Used by single-step instruction tests.
     pub fn step_instruction<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_instruction_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_instruction_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_instruction_body<B: Bus>(&mut self, bus: &mut B) -> u32 {
         self.execute_one(&mut Direct(bus)).0
     }
 

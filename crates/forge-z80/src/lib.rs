@@ -134,6 +134,65 @@ pub trait Bus {
     }
 }
 
+/// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
+/// its code is built once rather than once for each bus.
+impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn fetch(&mut self, address: u16, at: u64) -> u8 {
+        (**self).fetch(address, at)
+    }
+
+    #[inline(always)]
+    fn read(&mut self, address: u16, at: u64) -> u8 {
+        (**self).read(address, at)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, address: u16, value: u8, at: u64) {
+        (**self).write(address, value, at)
+    }
+
+    #[inline(always)]
+    fn input(&mut self, port: u16, at: u64) -> u8 {
+        (**self).input(port, at)
+    }
+
+    #[inline(always)]
+    fn output(&mut self, port: u16, value: u8, at: u64) -> u32 {
+        (**self).output(port, value, at)
+    }
+
+    #[inline(always)]
+    fn int(&mut self, at: u64) -> bool {
+        (**self).int(at)
+    }
+
+    #[inline(always)]
+    fn next_interrupt(&mut self, at: u64) -> u64 {
+        (**self).next_interrupt(at)
+    }
+
+    #[inline(always)]
+    fn acknowledge(&mut self, at: u64) -> u8 {
+        (**self).acknowledge(at)
+    }
+
+    #[inline(always)]
+    fn nmi(&mut self, at: u64) -> bool {
+        (**self).nmi(at)
+    }
+
+    #[inline(always)]
+    fn next_nmi(&mut self, at: u64) -> u64 {
+        (**self).next_nmi(at)
+    }
+
+    #[inline(always)]
+    fn bus_request(&mut self, at: u64) -> u64 {
+        (**self).bus_request(at)
+    }
+}
+
 /// A bus that notes each access that can change when `/INT` goes low: a write, an I/O access or
 /// an acknowledge.
 struct Watched<'a, B: Bus> {
@@ -392,6 +451,18 @@ impl Cpu {
     /// acknowledge: before then the answers are known, so the result is the same as sampling at
     /// every instruction ([`Cpu::step`]). A test runs both ways and compares.
     pub fn run(&mut self, bus: &mut impl Bus, until: u64) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.run_body(&mut bus, until)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.run_body(bus, until)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn run_body(&mut self, bus: &mut impl Bus, until: u64) {
         let mut bus = Watched { bus, touched: false };
         let mut quiet = Quiet::default();
         while self.cycles < until {
@@ -412,6 +483,18 @@ impl Cpu {
     /// Runs one instruction, one interrupt's entry, or one NOP while halted. After a run of
     /// several `DD` and `FD` prefixes, it runs the opcode that the last one applies to.
     pub fn step(&mut self, bus: &mut impl Bus) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_body(&mut self, bus: &mut impl Bus) {
         self.step_ahead(bus, None);
     }
 

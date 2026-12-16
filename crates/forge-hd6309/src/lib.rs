@@ -112,6 +112,40 @@ pub trait Bus {
     fn set_line(&mut self, _val: u8) {}
 }
 
+/// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
+/// its code is built once rather than once for each bus.
+impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn read(&mut self, addr: u16) -> u8 {
+        (**self).read(addr)
+    }
+
+    #[inline(always)]
+    fn fetch(&mut self, addr: u16) -> u8 {
+        (**self).fetch(addr)
+    }
+
+    #[inline(always)]
+    fn fetch_opcode(&mut self, addr: u16) -> u8 {
+        (**self).fetch_opcode(addr)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, addr: u16, val: u8) {
+        (**self).write(addr, val)
+    }
+
+    #[inline(always)]
+    fn idle(&mut self, cycles: u32) {
+        (**self).idle(cycles)
+    }
+
+    #[inline(always)]
+    fn set_line(&mut self, val: u8) {
+        (**self).set_line(val)
+    }
+}
+
 /// Hitachi HD6309 / Konami `052001` processor state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cpu {
@@ -252,6 +286,18 @@ impl Cpu {
     /// Perform a hardware reset: clear `DP` and `MD`, mask `I` and `F`, disarm `NMI`, and fetch
     /// `PC` from `$FFFE-$FFFF`. `V` is preserved across reset per the HD6309 specification.
     pub fn reset(&mut self, bus: &mut impl Bus) {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.reset_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.reset_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn reset_body(&mut self, bus: &mut impl Bus) {
         self.dp = 0;
         self.md = 0;
         self.cc = cc::I | cc::F;
@@ -338,6 +384,18 @@ impl Cpu {
     /// Execute one instruction (or service a pending interrupt / waiting cycle) and return
     /// the exact number of E-clock cycles consumed.
     pub fn step(&mut self, bus: &mut impl Bus) -> u32 {
+        #[cfg(feature = "dyn-bus")]
+        {
+            let mut bus: &mut dyn Bus = bus;
+            self.step_body(&mut bus)
+        }
+        #[cfg(not(feature = "dyn-bus"))]
+        self.step_body(bus)
+    }
+
+    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
+    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    fn step_body(&mut self, bus: &mut impl Bus) -> u32 {
         // Handle pending interrupts in priority order: NMI > FIRQ > IRQ.
         if self.nmi_latched {
             self.nmi_latched = false;

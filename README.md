@@ -140,6 +140,13 @@ next emulator will need is made here, and not in an emulator's own repository.
 
 The repositories' own short workflows call them.
 
+The CPU cores (`forge-z80`, `forge-m68000`, `forge-6502`, `forge-m6809`, `forge-hd6309`,
+`forge-huc6280`, `forge-v30`, `forge-mcs51`) are generic over their `Bus`, so a machine's memory
+is inlined into the CPU: each bus gets its own copy of the core. Their development switch
+`dyn-bus` runs the core on `&mut dyn Bus` instead, built once for all buses, which an emulator
+with many boards rebuilds far quicker. The results are the same and it is slower, so it is off
+by default and in no published or measured build.
+
 ## Rules
 
 - Everything here knows no console. What does belongs to an adapter.

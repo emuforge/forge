@@ -104,6 +104,14 @@ macro_rules! export {
             $assets
         }
 
+        /// On Android, forge-app links `android-activity`'s `ANativeActivity_onCreate`, which
+        /// references `android_main`. A dynamic core library loaded via `dlopen` has no activity
+        /// of its own, so this stub is never called; defining it prevents `dlopen` from failing
+        /// with an unresolved `android_main` symbol.
+        #[cfg(target_os = "android")]
+        #[unsafe(no_mangle)]
+        fn android_main(_app: $crate::forge_app::standalone::AndroidApp) {}
+
         /// The version of the interface (`emuforge.h`).
         #[unsafe(no_mangle)]
         pub extern "C" fn emuforge_interface() -> u32 {

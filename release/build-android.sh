@@ -77,6 +77,10 @@ if [ -f "apps/$id-libretro/Cargo.toml" ]; then
     "$llvm/llvm-strip" --strip-unneeded \
         -o "target/release-android/libretro/${id}_libretro_android.so" \
         "target/aarch64-linux-android/release/lib${id}_libretro.so"
+    if "$llvm/llvm-nm" -D --undefined-only "target/release-android/libretro/${id}_libretro_android.so" | grep -qE '[[:space:]]android_main$'; then
+        echo "build-android: ${id}_libretro_android.so has an unresolved android_main symbol (dlopen would fail on Android)" >&2
+        exit 1
+    fi
     ls -l target/release-android/libretro
 elif [ -f "apps/$id-core/Cargo.toml" ]; then
     min_api=$(sed -n 's/^min_api=//p' "$forge/tools/android-apk.sh")
@@ -86,6 +90,10 @@ elif [ -f "apps/$id-core/Cargo.toml" ]; then
     "$llvm/llvm-strip" --strip-unneeded \
         -o "target/release-android/core/lib${id}_core.so" \
         "target/aarch64-linux-android/release/lib${id}_core.so"
+    if "$llvm/llvm-nm" -D --undefined-only "target/release-android/core/lib${id}_core.so" | grep -qE '[[:space:]]android_main$'; then
+        echo "build-android: lib${id}_core.so has an unresolved android_main symbol (dlopen would fail on Android)" >&2
+        exit 1
+    fi
     (cd target/release-android/core && python3 -m zipfile -c "../dist/$prefix-arm64-android-core.zip" "lib${id}_core.so")
     ls -l target/release-android/dist
 fi

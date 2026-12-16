@@ -27,6 +27,9 @@ impl Cpu {
     pub(crate) fn fetch_opcode(&mut self, bus: &mut impl Bus) -> u8 {
         let op = bus.fetch(self.pc, self.cycles + 1);
         self.pc = self.pc.wrapping_add(1);
+        if self.waits {
+            self.cycles += u64::from(bus.refresh(self.cycles + 3));
+        }
         self.cycles += 4;
         self.count_refresh(1);
         op
@@ -37,6 +40,9 @@ impl Cpu {
     pub(crate) fn read(&mut self, bus: &mut impl Bus, address: u16) -> u8 {
         let value = bus.read(address, self.cycles + 1);
         self.cycles += 3;
+        if self.waits {
+            self.cycles += u64::from(bus.memory_waits());
+        }
         value
     }
 
@@ -45,6 +51,9 @@ impl Cpu {
     pub(crate) fn write(&mut self, bus: &mut impl Bus, address: u16, value: u8) {
         bus.write(address, value, self.cycles + 1);
         self.cycles += 3;
+        if self.waits {
+            self.cycles += u64::from(bus.memory_waits());
+        }
     }
 
     /// An I/O read, 4 T-states with the automatic wait (the manual, "Input or Output Cycles").

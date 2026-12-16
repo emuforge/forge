@@ -25,6 +25,7 @@
 //! - On the desktop, [`run`] has the window until the view leaves or the window is closed. On
 //!   Android, `Activity::show` has it until the view leaves.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use forge_menu::stick_nav;
@@ -32,6 +33,39 @@ use gilrs::{Axis, Button as PadButton};
 
 use crate::control::Control;
 use crate::standalone::{App, Core, PLAYERS, PortTuning, Waker};
+
+/// Process-wide toggle that translates desktop left-mouse presses and drags into single-finger
+/// touch events (for testing mobile/touch layouts and on-screen touch controls without a phone).
+static MOUSE_AS_TOUCH: AtomicBool = AtomicBool::new(false);
+/// Optional initial logical window size `(width << 32) | height` (0 means default 960x720).
+static INITIAL_WINDOW_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Enables or disables desktop mouse-to-touch emulation across the shell, pause menu, and
+/// in-game touch controller overlay.
+pub fn set_mouse_as_touch(on: bool) {
+    MOUSE_AS_TOUCH.store(on, Ordering::Relaxed);
+}
+
+/// Returns `true` when desktop left-mouse input is translated into single-finger touch events.
+#[must_use]
+pub fn mouse_as_touch() -> bool {
+    MOUSE_AS_TOUCH.load(Ordering::Relaxed)
+}
+
+/// Sets an optional initial logical window size `(width, height)` for desktop windows opened by
+/// [`run`] (pass `None` to use the default 960x720 window).
+pub fn set_initial_window_size(size: Option<(u32, u32)>) {
+    let packed = size.map_or(0, |(w, h)| (u64::from(w.max(1)) << 32) | u64::from(h.max(1)));
+    INITIAL_WINDOW_SIZE.store(packed, Ordering::Relaxed);
+}
+
+/// Returns the configured initial logical window size, if set via [`set_initial_window_size`].
+#[cfg_attr(any(target_os = "android", target_os = "ios", target_family = "wasm"), allow(dead_code))]
+#[must_use]
+pub(crate) fn initial_window_size() -> Option<(u32, u32)> {
+    let packed = INITIAL_WINDOW_SIZE.load(Ordering::Relaxed);
+    (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
+}
 
 /// How long a button is held before it repeats, and how often it does then.
 const DELAY: Duration = Duration::from_millis(400);
@@ -883,7 +917,6 @@ pub(crate) fn trigger_pressure(
 }
 
 /// Which axis a touch drag locked onto once past slop.
-#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
     Vertical,
@@ -891,7 +924,6 @@ enum DragAxis {
 }
 
 /// A touch that may become a vertical or horizontal drag.
-#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct Touch {
     down: Option<(f64, f64)>,
@@ -901,7 +933,6 @@ pub(crate) struct Touch {
 }
 
 /// What a touch did.
-#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 pub(crate) enum Touched {
     Nothing,
     Scroll(f64),
@@ -910,7 +941,6 @@ pub(crate) enum Touched {
     Tap((f64, f64)),
 }
 
-#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 impl Touch {
     pub(crate) fn set_scale(&mut self, scale: f32) {
         self.slop = (f64::from(scale.max(1.0)) * 12.0).max(SLOP);
@@ -982,7 +1012,7 @@ mod desktop {
 
     use gilrs::{Axis, Gilrs};
     use winit::application::ApplicationHandler;
-    use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+    use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
     use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
     use winit::window::WindowId;
@@ -1031,16 +1061,13 @@ mod desktop {
             clicks: Clicks::default(),
             pointer: None,
             dragging: false,
-            #[cfg(target_os = "ios")]
             touch: super::Touch::default(),
-            #[cfg(target_os = "ios")]
             touch_id: None,
-            #[cfg(target_os = "ios")]
+            mouse_touch_down: false,
             menu_touch: super::Touch::default(),
-            #[cfg(target_os = "ios")]
             menu_touch_id: None,
-            #[cfg(target_os = "ios")]
             menu_dragging: false,
+            menu_mouse_touch_down: false,
             modifiers: ModifiersState::empty(),
             pending,
             proxy: game_proxy,
@@ -1073,16 +1100,13 @@ mod desktop {
         clicks: Clicks,
         pointer: Option<(f64, f64)>,
         dragging: bool,
-        #[cfg(target_os = "ios")]
         touch: super::Touch,
-        #[cfg(target_os = "ios")]
         touch_id: Option<u64>,
-        #[cfg(target_os = "ios")]
+        mouse_touch_down: bool,
         menu_touch: super::Touch,
-        #[cfg(target_os = "ios")]
         menu_touch_id: Option<u64>,
-        #[cfg(target_os = "ios")]
         menu_dragging: bool,
+        menu_mouse_touch_down: bool,
         modifiers: ModifiersState,
         pending: Arc<AtomicBool>,
         /// What a game's console wakes the app with.
@@ -1098,6 +1122,9 @@ mod desktop {
         chrome: GameChrome,
         last_cursor: Option<winit::window::CursorIcon>,
     }
+
+    /// Synthetic touch pointer ID used when desktop mouse-to-touch emulation is enabled.
+    const MOUSE_TOUCH_ID: u64 = u64::MAX;
 
     /// Top sliver height that triggers the floating in-game CSD titlebar on mouse hover.
     const CHROME_TRIGGER_H: f64 = 24.0;
@@ -1251,7 +1278,138 @@ mod desktop {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_menu_touch(
+        menu_touch: &mut super::Touch,
+        menu_touch_id: &mut Option<u64>,
+        menu_dragging: &mut bool,
+        phase: TouchPhase,
+        id: u64,
+        at: (f64, f64),
+        menu: &mut dyn super::GameMenu,
+        app: &mut App,
+    ) -> MenuFlow {
+        match phase {
+            TouchPhase::Started if menu_touch_id.is_none() => {
+                *menu_touch_id = Some(id);
+                menu.input_source(InputSource::MouseKeyboard);
+                if menu.drag(super::DragPhase::Start, at, app) {
+                    *menu_dragging = true;
+                } else {
+                    menu_touch.down(at);
+                }
+                MenuFlow::Stay
+            }
+            TouchPhase::Moved if *menu_touch_id == Some(id) => {
+                if *menu_dragging {
+                    let _ = menu.drag(super::DragPhase::Move, at, app);
+                    MenuFlow::Stay
+                } else {
+                    match menu_touch.moved(at) {
+                        super::Touched::Scroll(by) => menu.scroll(by, app),
+                        super::Touched::ScrollX(down, by) => menu.scroll_x(down, by, app),
+                        _ => MenuFlow::Stay,
+                    }
+                }
+            }
+            TouchPhase::Ended if *menu_touch_id == Some(id) => {
+                *menu_touch_id = None;
+                if *menu_dragging {
+                    *menu_dragging = false;
+                    let _ = menu.drag(super::DragPhase::End, at, app);
+                    MenuFlow::Stay
+                } else {
+                    match menu_touch.up(at) {
+                        super::Touched::Tap(pt) => menu.point(pt, Point::Touch, app),
+                        super::Touched::ScrollEnd => {
+                            menu.scroll_end();
+                            MenuFlow::Stay
+                        }
+                        _ => MenuFlow::Stay,
+                    }
+                }
+            }
+            TouchPhase::Cancelled if *menu_touch_id == Some(id) => {
+                *menu_touch_id = None;
+                if *menu_dragging {
+                    *menu_dragging = false;
+                    let _ = menu.drag(super::DragPhase::End, at, app);
+                } else if menu_touch.cancel() {
+                    menu.scroll_end();
+                }
+                MenuFlow::Stay
+            }
+            _ => MenuFlow::Stay,
+        }
+    }
+
     impl Shell<'_> {
+        /// Handles one touch phase (native touchscreen or mouse-to-touch emulation) on the active
+        /// front-end [`View`].
+        fn handle_view_touch(
+            &mut self,
+            events: &ActiveEventLoop,
+            phase: TouchPhase,
+            id: u64,
+            at: (f64, f64),
+        ) {
+            match phase {
+                TouchPhase::Started if self.touch_id.is_none() => {
+                    self.touch_id = Some(id);
+                    self.view.input_source(InputSource::MouseKeyboard);
+                    if self.view.drag(super::DragPhase::Start, at) {
+                        self.dragging = true;
+                    } else {
+                        self.touch.down(at);
+                    }
+                }
+                TouchPhase::Moved if self.touch_id == Some(id) => {
+                    if self.dragging {
+                        let _ = self.view.drag(super::DragPhase::Move, at);
+                    } else {
+                        match self.touch.moved(at) {
+                            super::Touched::Scroll(by) => {
+                                let flow = self.view.scroll(by);
+                                self.flow(events, flow);
+                            }
+                            super::Touched::ScrollX(down, by) => {
+                                let flow = self.view.scroll_x(down, by);
+                                self.flow(events, flow);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TouchPhase::Ended if self.touch_id == Some(id) => {
+                    self.touch_id = None;
+                    if self.dragging {
+                        self.dragging = false;
+                        let _ = self.view.drag(super::DragPhase::End, at);
+                    } else {
+                        match self.touch.up(at) {
+                            super::Touched::Tap(pt) => {
+                                let flow = self.view.point(pt, Point::Touch);
+                                self.flow(events, flow);
+                            }
+                            super::Touched::ScrollEnd => {
+                                self.view.scroll_end();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TouchPhase::Cancelled if self.touch_id == Some(id) => {
+                    self.touch_id = None;
+                    if self.dragging {
+                        self.dragging = false;
+                        let _ = self.view.drag(super::DragPhase::End, at);
+                    } else if self.touch.cancel() {
+                        self.view.scroll_end();
+                    }
+                }
+                _ => {}
+            }
+        }
         fn flow(&mut self, events: &ActiveEventLoop, flow: Flow) {
             if flow == Flow::Leave {
                 events.exit();
@@ -1487,26 +1645,111 @@ mod desktop {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     self.clicks.moved(position.x, position.y);
-                    self.pointer = Some((position.x, position.y));
-                    MenuFlow::Stay
+                    let at = (position.x, position.y);
+                    self.pointer = Some(at);
+                    if self.menu_mouse_touch_down {
+                        handle_menu_touch(
+                            &mut self.menu_touch,
+                            &mut self.menu_touch_id,
+                            &mut self.menu_dragging,
+                            TouchPhase::Moved,
+                            MOUSE_TOUCH_ID,
+                            at,
+                            menu,
+                            app,
+                        )
+                    } else {
+                        MenuFlow::Stay
+                    }
                 }
                 WindowEvent::CursorLeft { .. } => {
+                    let at = self.pointer.unwrap_or((0.0, 0.0));
                     self.pointer = None;
-                    MenuFlow::Stay
+                    if self.menu_mouse_touch_down {
+                        self.menu_mouse_touch_down = false;
+                        handle_menu_touch(
+                            &mut self.menu_touch,
+                            &mut self.menu_touch_id,
+                            &mut self.menu_dragging,
+                            TouchPhase::Cancelled,
+                            MOUSE_TOUCH_ID,
+                            at,
+                            menu,
+                            app,
+                        )
+                    } else {
+                        MenuFlow::Stay
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    app.on_window(WindowEvent::Focused(false));
+                    if self.menu_mouse_touch_down {
+                        let at = self.pointer.unwrap_or((0.0, 0.0));
+                        self.menu_mouse_touch_down = false;
+                        handle_menu_touch(
+                            &mut self.menu_touch,
+                            &mut self.menu_touch_id,
+                            &mut self.menu_dragging,
+                            TouchPhase::Cancelled,
+                            MOUSE_TOUCH_ID,
+                            at,
+                            menu,
+                            app,
+                        )
+                    } else {
+                        MenuFlow::Stay
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } if self.menu_mouse_touch_down => {
+                    self.menu_mouse_touch_down = false;
+                    let at = self.pointer.unwrap_or((0.0, 0.0));
+                    handle_menu_touch(
+                        &mut self.menu_touch,
+                        &mut self.menu_touch_id,
+                        &mut self.menu_dragging,
+                        TouchPhase::Ended,
+                        MOUSE_TOUCH_ID,
+                        at,
+                        menu,
+                        app,
+                    )
                 }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
-                    menu.input_source(InputSource::MouseKeyboard);
-                    match (self.pointer, button) {
-                        (Some(at), MouseButton::Left) => {
-                            let how = if self.clicks.pressed(Instant::now()) {
-                                Point::DoubleClick
-                            } else {
-                                Point::Click
-                            };
-                            menu.point(at, how, app)
+                    if button == MouseButton::Left
+                        && super::mouse_as_touch()
+                        && let Some(at) = self.pointer
+                    {
+                        self.menu_mouse_touch_down = true;
+                        handle_menu_touch(
+                            &mut self.menu_touch,
+                            &mut self.menu_touch_id,
+                            &mut self.menu_dragging,
+                            TouchPhase::Started,
+                            MOUSE_TOUCH_ID,
+                            at,
+                            menu,
+                            app,
+                        )
+                    } else {
+                        menu.input_source(InputSource::MouseKeyboard);
+                        match (self.pointer, button) {
+                            (Some(at), MouseButton::Left) => {
+                                let how = if self.clicks.pressed(Instant::now()) {
+                                    Point::DoubleClick
+                                } else {
+                                    Point::Click
+                                };
+                                menu.point(at, how, app)
+                            }
+                            (Some(at), MouseButton::Right) => {
+                                menu.point(at, Point::RightClick, app)
+                            }
+                            _ => MenuFlow::Stay,
                         }
-                        (Some(at), MouseButton::Right) => menu.point(at, Point::RightClick, app),
-                        _ => MenuFlow::Stay,
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
@@ -1516,62 +1759,16 @@ mod desktop {
                     };
                     menu.scroll(by, app)
                 }
-                #[cfg(target_os = "ios")]
-                WindowEvent::Touch(touch) => {
-                    use winit::event::TouchPhase;
-                    let at = (touch.location.x, touch.location.y);
-                    match touch.phase {
-                        TouchPhase::Started if self.menu_touch_id.is_none() => {
-                            self.menu_touch_id = Some(touch.id);
-                            menu.input_source(InputSource::MouseKeyboard);
-                            if menu.drag(super::DragPhase::Start, at, app) {
-                                self.menu_dragging = true;
-                            } else {
-                                self.menu_touch.down(at);
-                            }
-                            MenuFlow::Stay
-                        }
-                        TouchPhase::Moved if self.menu_touch_id == Some(touch.id) => {
-                            if self.menu_dragging {
-                                let _ = menu.drag(super::DragPhase::Move, at, app);
-                                MenuFlow::Stay
-                            } else {
-                                match self.menu_touch.moved(at) {
-                                    super::Touched::Scroll(by) => menu.scroll(by, app),
-                                    _ => MenuFlow::Stay,
-                                }
-                            }
-                        }
-                        TouchPhase::Ended if self.menu_touch_id == Some(touch.id) => {
-                            self.menu_touch_id = None;
-                            if self.menu_dragging {
-                                self.menu_dragging = false;
-                                let _ = menu.drag(super::DragPhase::End, at, app);
-                                MenuFlow::Stay
-                            } else {
-                                match self.menu_touch.up(at) {
-                                    super::Touched::Tap(pt) => menu.point(pt, Point::Touch, app),
-                                    super::Touched::ScrollEnd => {
-                                        menu.scroll_end();
-                                        MenuFlow::Stay
-                                    }
-                                    _ => MenuFlow::Stay,
-                                }
-                            }
-                        }
-                        TouchPhase::Cancelled if self.menu_touch_id == Some(touch.id) => {
-                            self.menu_touch_id = None;
-                            if self.menu_dragging {
-                                self.menu_dragging = false;
-                                let _ = menu.drag(super::DragPhase::End, at, app);
-                            } else if self.menu_touch.cancel() {
-                                menu.scroll_end();
-                            }
-                            MenuFlow::Stay
-                        }
-                        _ => MenuFlow::Stay,
-                    }
-                }
+                WindowEvent::Touch(touch) => handle_menu_touch(
+                    &mut self.menu_touch,
+                    &mut self.menu_touch_id,
+                    &mut self.menu_dragging,
+                    touch.phase,
+                    touch.id,
+                    (touch.location.x, touch.location.y),
+                    menu,
+                    app,
+                ),
                 WindowEvent::RedrawRequested => {
                     self.menu.drawn = (0, 0);
                     MenuFlow::Stay
@@ -1587,6 +1784,12 @@ mod desktop {
                 }
             };
             self.menu.flow(app, flow);
+            if !app.host_menu_open() {
+                self.menu_mouse_touch_down = false;
+                self.menu_touch_id = None;
+                self.menu_dragging = false;
+                let _ = self.menu_touch.cancel();
+            }
             self.game_menu();
         }
 
@@ -1657,6 +1860,14 @@ mod desktop {
             self.pad_held = held;
             let _ = self.held.update(held, Instant::now());
             self.keys_held = 0;
+            self.mouse_touch_down = false;
+            self.touch_id = None;
+            self.dragging = false;
+            let _ = self.touch.cancel();
+            self.menu_mouse_touch_down = false;
+            self.menu_touch_id = None;
+            self.menu_dragging = false;
+            let _ = self.menu_touch.cancel();
             self.view.ended(stopped.map_or(Ended::Quit, Ended::Failed));
             if std::mem::take(&mut self.woken_meanwhile) {
                 let _ = self.view.woken();
@@ -1951,11 +2162,8 @@ mod desktop {
                     video.set_vsync(true);
                     self.view.maximized_changed(video.is_maximized());
                     let metrics = video.display_metrics();
-                    #[cfg(target_os = "ios")]
-                    {
-                        self.touch.set_scale(metrics.scale);
-                        self.menu_touch.set_scale(metrics.scale);
-                    }
+                    self.touch.set_scale(metrics.scale);
+                    self.menu_touch.set_scale(metrics.scale);
                     self.view.display_metrics(metrics);
                     self.view.set_gpu_accelerated(video.is_gpu_accelerated());
                     self.video = Some(video);
@@ -2013,7 +2221,7 @@ mod desktop {
                                         app.drag_resize_window(dir);
                                         return;
                                     }
-                                    if at.1 <= 24.0 {
+                                    if !super::mouse_as_touch() && at.1 <= 24.0 {
                                         if self.clicks.pressed(Instant::now()) {
                                             let max = app.toggle_maximize();
                                             self.view.maximized_changed(max);
@@ -2143,11 +2351,8 @@ mod desktop {
                         video.resize(size.width, size.height);
                         self.view.maximized_changed(video.is_maximized());
                         let metrics = video.display_metrics();
-                        #[cfg(target_os = "ios")]
-                        {
-                            self.touch.set_scale(metrics.scale);
-                            self.menu_touch.set_scale(metrics.scale);
-                        }
+                        self.touch.set_scale(metrics.scale);
+                        self.menu_touch.set_scale(metrics.scale);
                         self.view.display_metrics(metrics);
                     }
                 }
@@ -2161,7 +2366,14 @@ mod desktop {
                 }
                 WindowEvent::RedrawRequested => self.draw(true),
                 WindowEvent::ModifiersChanged(new) => self.modifiers = new.state(),
-                WindowEvent::Focused(false) => self.keys_held = 0,
+                WindowEvent::Focused(false) => {
+                    self.keys_held = 0;
+                    if self.mouse_touch_down {
+                        self.mouse_touch_down = false;
+                        let at = self.pointer.unwrap_or((0.0, 0.0));
+                        self.handle_view_touch(events, TouchPhase::Cancelled, MOUSE_TOUCH_ID, at);
+                    }
+                }
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let PhysicalKey::Code(key) = event.physical_key {
                         let down = event.state == ElementState::Pressed;
@@ -2170,16 +2382,21 @@ mod desktop {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     self.clicks.moved(position.x, position.y);
-                    self.pointer = Some((position.x, position.y));
+                    let at = (position.x, position.y);
+                    self.pointer = Some(at);
+                    if self.mouse_touch_down {
+                        self.handle_view_touch(events, TouchPhase::Moved, MOUSE_TOUCH_ID, at);
+                        return;
+                    }
                     if self.dragging {
-                        let _ = self.view.drag(super::DragPhase::Move, (position.x, position.y));
+                        let _ = self.view.drag(super::DragPhase::Move, at);
                         return;
                     }
                     if self.view.custom_decorations()
                         && let Some(video) = &self.video
                     {
                         let edge = (!self.fullscreen && !video.is_maximized())
-                            .then(|| resize_edge((position.x, position.y), video.window_pixels()))
+                            .then(|| resize_edge(at, video.window_pixels()))
                             .flatten();
                         let icon = resize_cursor(edge);
                         if self.last_cursor != Some(icon) {
@@ -2189,7 +2406,11 @@ mod desktop {
                     }
                 }
                 WindowEvent::CursorLeft { .. } => {
-                    if self.dragging {
+                    if self.mouse_touch_down {
+                        self.mouse_touch_down = false;
+                        let at = self.pointer.unwrap_or((0.0, 0.0));
+                        self.handle_view_touch(events, TouchPhase::Cancelled, MOUSE_TOUCH_ID, at);
+                    } else if self.dragging {
                         if let Some(at) = self.pointer {
                             let _ = self.view.drag(super::DragPhase::End, at);
                         }
@@ -2202,7 +2423,11 @@ mod desktop {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    if self.dragging {
+                    if self.mouse_touch_down {
+                        self.mouse_touch_down = false;
+                        let at = self.pointer.unwrap_or((0.0, 0.0));
+                        self.handle_view_touch(events, TouchPhase::Ended, MOUSE_TOUCH_ID, at);
+                    } else if self.dragging {
                         if let Some(at) = self.pointer {
                             let _ = self.view.drag(super::DragPhase::End, at);
                         }
@@ -2220,6 +2445,11 @@ mod desktop {
                         && let Some(dir) = resize_edge(at, video.window_pixels())
                     {
                         video.drag_resize_window(dir);
+                        return;
+                    }
+                    if button == MouseButton::Left && super::mouse_as_touch() {
+                        self.mouse_touch_down = true;
+                        self.handle_view_touch(events, TouchPhase::Started, MOUSE_TOUCH_ID, at);
                         return;
                     }
                     if button == MouseButton::Left && self.view.drag(super::DragPhase::Start, at) {
@@ -2248,66 +2478,13 @@ mod desktop {
                     let flow = self.view.scroll(by);
                     self.flow(events, flow);
                 }
-                #[cfg(target_os = "ios")]
                 WindowEvent::Touch(touch) => {
-                    use winit::event::TouchPhase;
-                    let at = (touch.location.x, touch.location.y);
-                    match touch.phase {
-                        TouchPhase::Started if self.touch_id.is_none() => {
-                            self.touch_id = Some(touch.id);
-                            self.view.input_source(InputSource::MouseKeyboard);
-                            if self.view.drag(super::DragPhase::Start, at) {
-                                self.dragging = true;
-                            } else {
-                                self.touch.down(at);
-                            }
-                        }
-                        TouchPhase::Moved if self.touch_id == Some(touch.id) => {
-                            if self.dragging {
-                                let _ = self.view.drag(super::DragPhase::Move, at);
-                            } else {
-                                match self.touch.moved(at) {
-                                    super::Touched::Scroll(by) => {
-                                        let flow = self.view.scroll(by);
-                                        self.flow(events, flow);
-                                    }
-                                    super::Touched::ScrollX(down, by) => {
-                                        let flow = self.view.scroll_x(down, by);
-                                        self.flow(events, flow);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        TouchPhase::Ended if self.touch_id == Some(touch.id) => {
-                            self.touch_id = None;
-                            if self.dragging {
-                                self.dragging = false;
-                                let _ = self.view.drag(super::DragPhase::End, at);
-                            } else {
-                                match self.touch.up(at) {
-                                    super::Touched::Tap(pt) => {
-                                        let flow = self.view.point(pt, Point::Touch);
-                                        self.flow(events, flow);
-                                    }
-                                    super::Touched::ScrollEnd => {
-                                        self.view.scroll_end();
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        TouchPhase::Cancelled if self.touch_id == Some(touch.id) => {
-                            self.touch_id = None;
-                            if self.dragging {
-                                self.dragging = false;
-                                let _ = self.view.drag(super::DragPhase::End, at);
-                            } else if self.touch.cancel() {
-                                self.view.scroll_end();
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.handle_view_touch(
+                        events,
+                        touch.phase,
+                        touch.id,
+                        (touch.location.x, touch.location.y),
+                    );
                 }
                 _ => {}
             }
@@ -2397,5 +2574,23 @@ mod tests {
         assert!(matches!(touch.moved((100.0, 250.0)), Touched::Scroll(by) if by == 50.0));
         assert!(matches!(touch.moved((100.0, 240.0)), Touched::Scroll(by) if by == 10.0));
         assert!(matches!(touch.up((100.0, 240.0)), Touched::ScrollEnd));
+        touch.down((200.0, 300.0));
+        assert!(
+            matches!(touch.moved((150.0, 302.0)), Touched::ScrollX(orig, by) if orig == (200.0, 300.0) && by == 50.0)
+        );
+        assert!(touch.cancel());
+    }
+
+    #[test]
+    fn mouse_as_touch_and_initial_window_size_round_trip() {
+        set_mouse_as_touch(true);
+        assert!(mouse_as_touch());
+        set_mouse_as_touch(false);
+        assert!(!mouse_as_touch());
+
+        set_initial_window_size(Some((412, 915)));
+        assert_eq!(initial_window_size(), Some((412, 915)));
+        set_initial_window_size(None);
+        assert_eq!(initial_window_size(), None);
     }
 }

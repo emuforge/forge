@@ -806,7 +806,6 @@ pub(crate) struct App {
     /// Whether the desktop shell is currently showing its hover titlebar overlay.
     host_chrome: bool,
     /// Whether the mobile touch controller overlay owns the video overlay texture.
-    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
     pub(crate) touch_overlay: bool,
     /// Whether a call paused the game.
     paused: bool,
@@ -827,12 +826,13 @@ pub(crate) struct App {
     players: [Option<PadId>; PLAYERS],
     /// Optional per-port tuning from a front end (`shell::Game::ports`).
     ports: Option<[PortTuning; PLAYERS]>,
-    /// Live on-screen multi-touch controller state (Android and iOS).
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    /// Live on-screen multi-touch controller state (Android, iOS, PC touchscreens, and
+    /// `--mouse-touch` emulation).
     touch_pad: crate::touch_controls::TouchPadState,
-    /// iOS touch controller layout and overlay renderer.
-    #[cfg(target_os = "ios")]
-    ios_touch: IosTouch,
+    /// Winit window touch controller layout and overlay renderer (iOS, PC touchscreens, and
+    /// desktop `--mouse-touch`).
+    #[cfg(not(target_os = "android"))]
+    win_touch: WindowTouch,
     rumble: Rumble,
     /// Whether the console woke the app.
     woken: bool,
@@ -890,10 +890,7 @@ impl App {
         let p0_connected = self.ports.as_ref().is_none_or(|p| p[0].connected);
         if p0_connected {
             input[0] = controls.keyboard(&self.keys);
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            {
-                input[0] = input[0].with(controls.gamepad(&self.touch_pad));
-            }
+            input[0] = input[0].with(controls.gamepad(&self.touch_pad));
         }
         for (slot, (input, id)) in input.iter_mut().zip(self.players).enumerate() {
             if let Some(ports) = &self.ports
@@ -1442,8 +1439,10 @@ impl App {
         }
         self.overlay = Overlay::default();
         self.resume();
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        self.redraw();
+        #[cfg(not(target_os = "android"))]
+        if !self.win_touch.using_touch {
+            self.redraw();
+        }
     }
 
     /// Whether the active game window has hardware GPU acceleration for UI display lists.
@@ -2023,20 +2022,50 @@ impl App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.clicks.moved(position.x, position.y);
                 self.mouse.at = Some((position.x, position.y));
+                if self.win_touch.mouse_down {
+                    self.on_window_touch(
+                        winit::event::TouchPhase::Moved,
+                        0,
+                        (position.x as f32, position.y as f32),
+                    );
+                }
             }
-            WindowEvent::CursorLeft { .. } => self.mouse.at = None,
+            WindowEvent::CursorLeft { .. } => {
+                self.mouse.at = None;
+                if self.win_touch.mouse_down {
+                    self.win_touch.mouse_down = false;
+                    self.on_window_touch(winit::event::TouchPhase::Cancelled, 0, (0.0, 0.0));
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
-                match button {
-                    MouseButton::Left if !self.session.console.uses_mouse() => {
-                        if pressed && self.clicks.pressed(Instant::now()) {
-                            self.act(Action::Fullscreen);
+                if button == MouseButton::Left && crate::shell::mouse_as_touch() {
+                    if pressed {
+                        if let Some((x, y)) = self.mouse.at {
+                            self.win_touch.mouse_down = true;
+                            self.on_window_touch(
+                                winit::event::TouchPhase::Started,
+                                0,
+                                (x as f32, y as f32),
+                            );
                         }
+                    } else if self.win_touch.mouse_down {
+                        self.win_touch.mouse_down = false;
+                        let pos = self.mouse.at.map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
+                        self.on_window_touch(winit::event::TouchPhase::Ended, 0, pos);
                     }
-                    // A press in the menu is forgotten when it closes.
-                    MouseButton::Left => self.mouse.button(0, pressed),
-                    MouseButton::Right => self.mouse.button(1, pressed),
-                    _ => {}
+                } else {
+                    match button {
+                        MouseButton::Left if !self.session.console.uses_mouse() => {
+                            if pressed && self.clicks.pressed(Instant::now()) {
+                                self.act(Action::Fullscreen);
+                            }
+                        }
+                        // A press in the menu is forgotten when it closes.
+                        MouseButton::Left => self.mouse.button(0, pressed),
+                        MouseButton::Right => self.mouse.button(1, pressed),
+                        _ => {}
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(new) => self.modifiers = new.state(),
@@ -2045,6 +2074,10 @@ impl App {
                 self.keys.clear();
                 self.mouse.let_go();
                 self.fast = false;
+                if self.win_touch.mouse_down {
+                    self.win_touch.mouse_down = false;
+                    self.touch_pad.clear();
+                }
                 #[cfg(target_os = "ios")]
                 {
                     self.touch_pad.clear();
@@ -2061,9 +2094,12 @@ impl App {
                     self.key(key, event.state == ElementState::Pressed, event.repeat);
                 }
             }
-            #[cfg(target_os = "ios")]
             WindowEvent::Touch(touch) => {
-                self.on_ios_touch(touch);
+                self.on_window_touch(
+                    touch.phase,
+                    (touch.id & 0x7FFF_FFFF) as i32,
+                    (touch.location.x as f32, touch.location.y as f32),
+                );
             }
             _ => {}
         }
@@ -2115,9 +2151,10 @@ impl App {
     }
 }
 
-/// iOS on-screen multi-touch controller state, mirroring `standalone::android`.
-#[cfg(target_os = "ios")]
-struct IosTouch {
+/// Winit window on-screen multi-touch controller state (iOS, PC touchscreens, and desktop
+/// `--mouse-touch`), mirroring `standalone::android`.
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+struct WindowTouch {
     home: PathBuf,
     layout: crate::touch_controls::TouchLayout,
     renderer: crate::touch_controls::TouchOverlayRenderer,
@@ -2125,24 +2162,25 @@ struct IosTouch {
     overlay_on: bool,
     using_touch: bool,
     was_host_menu: bool,
+    mouse_down: bool,
 }
 
-#[cfg(target_os = "ios")]
-fn ios_touch_home(session_data_dir: &Path, emulator: &str) -> PathBuf {
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+fn window_touch_home(session_data_dir: &Path, emulator: &str) -> PathBuf {
     if crate::touch_controls::TouchLayout::path(session_data_dir, emulator).exists() {
         return session_data_dir.to_path_buf();
     }
     files::default_data_dir(emulator).unwrap_or_else(|| session_data_dir.to_path_buf())
 }
 
-#[cfg(target_os = "ios")]
-impl IosTouch {
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
+impl WindowTouch {
     fn new(
         session_data_dir: &Path,
         emulator: &str,
         override_layout: Option<&crate::touch_controls::TouchLayout>,
     ) -> Self {
-        let home = ios_touch_home(session_data_dir, emulator);
+        let home = window_touch_home(session_data_dir, emulator);
         let layout = override_layout
             .cloned()
             .unwrap_or_else(|| crate::touch_controls::TouchLayout::read(&home, emulator));
@@ -2152,44 +2190,44 @@ impl IosTouch {
             renderer: crate::touch_controls::TouchOverlayRenderer::default(),
             vp: None,
             overlay_on: false,
-            using_touch: true,
+            using_touch: cfg!(target_os = "ios") || crate::shell::mouse_as_touch(),
             was_host_menu: false,
+            mouse_down: false,
         }
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 impl App {
-    /// Routes a UIKit multi-touch event into the on-screen touch controller (or wakes touch mode
-    /// when a hardware gamepad was active).
-    fn on_ios_touch(&mut self, touch: winit::event::Touch) {
+    /// Routes a winit multi-touch event (or desktop mouse-to-touch press/drag) into the on-screen
+    /// touch controller, or wakes touch mode when a hardware gamepad was active.
+    fn on_window_touch(&mut self, phase: winit::event::TouchPhase, id: i32, pos: (f32, f32)) {
         use winit::event::TouchPhase;
 
-        if self.host_menu || !self.ios_touch.layout.enabled {
+        if self.host_menu || !self.win_touch.layout.enabled {
             return;
         }
-        let id = (touch.id & 0x7FFF_FFFF) as i32;
-        let pos = (touch.location.x as f32, touch.location.y as f32);
-        if !self.ios_touch.using_touch {
-            if touch.phase == TouchPhase::Started {
-                self.ios_touch.using_touch = true;
+        if !self.win_touch.using_touch {
+            if phase == TouchPhase::Started {
+                self.win_touch.using_touch = true;
                 self.touch_pad.mark_dirty();
             }
             return;
         }
-        let Some(vp) = self.ios_touch.vp.as_ref() else { return };
-        match touch.phase {
+        let Some(vp) = self.win_touch.vp.as_ref() else { return };
+        match phase {
             TouchPhase::Started => {
-                if self.touch_pad.pointer_down(id, pos, &self.ios_touch.layout, vp) {
+                if self.touch_pad.pointer_down(id, pos, &self.win_touch.layout, vp) {
                     self.touch_pad.clear();
+                    self.win_touch.mouse_down = false;
                     self.toggle_menu();
                 }
             }
             TouchPhase::Moved => {
-                self.touch_pad.pointer_move(id, pos, &self.ios_touch.layout, vp);
+                self.touch_pad.pointer_move(id, pos, &self.win_touch.layout, vp);
             }
             TouchPhase::Ended => {
-                self.touch_pad.pointer_up(id, &self.ios_touch.layout, vp);
+                self.touch_pad.pointer_up(id, &self.win_touch.layout, vp);
             }
             TouchPhase::Cancelled => {
                 self.touch_pad.clear();
@@ -2197,65 +2235,65 @@ impl App {
         }
     }
 
-    /// Synchronizes the iOS touch controller overlay texture and Bezel game viewport.
-    fn sync_ios_touch(&mut self, woken: bool, now: Instant) {
+    /// Synchronizes the on-screen touch controller overlay texture and Bezel game viewport.
+    fn sync_window_touch(&mut self, woken: bool, now: Instant) {
         use crate::touch_controls::{OverlayUpdate, compute_viewport_for, console_theme};
 
-        if self.ios_touch.was_host_menu && !self.host_menu {
-            self.ios_touch.home =
-                ios_touch_home(&self.session.data_dir, self.session.emulator.name);
-            self.ios_touch.layout = self.session.touch_override.clone().unwrap_or_else(|| {
+        if self.win_touch.was_host_menu && !self.host_menu {
+            self.win_touch.home =
+                window_touch_home(&self.session.data_dir, self.session.emulator.name);
+            self.win_touch.layout = self.session.touch_override.clone().unwrap_or_else(|| {
                 crate::touch_controls::TouchLayout::read(
-                    &self.ios_touch.home,
+                    &self.win_touch.home,
                     self.session.emulator.name,
                 )
             });
-            self.ios_touch.vp = None;
-            self.ios_touch.overlay_on = false;
+            self.win_touch.vp = None;
+            self.win_touch.overlay_on = false;
             self.touch_pad.mark_dirty();
         }
-        self.ios_touch.was_host_menu = self.host_menu;
+        self.win_touch.was_host_menu = self.host_menu;
 
-        if self.ios_touch.using_touch && !self.host_menu && !self.menu.is_open() {
+        if self.win_touch.using_touch && !self.host_menu && !self.menu.is_open() {
             let mut active_pad = 0u16;
             self.gamepads.each(|_, pad| active_pad |= crate::shell::pad_held(pad, 0));
             if active_pad != 0 {
-                self.ios_touch.using_touch = false;
+                self.win_touch.using_touch = false;
             }
         }
 
         let show_touch = !self.host_menu
             && !self.menu.is_open()
-            && self.ios_touch.layout.enabled
-            && self.ios_touch.using_touch;
+            && self.win_touch.layout.enabled
+            && self.win_touch.using_touch;
         if show_touch {
             let aspect = match self.current_shape() {
                 Some(shape) if shape.is_finite() && shape > 0.2 && shape < 5.0 => shape as f32,
-                _ => console_theme(&self.ios_touch.layout.system).aspect,
+                _ => console_theme(&self.win_touch.layout.system).aspect,
             };
             let frame_due = self.halted() || woken || now >= self.next;
             let mut redraw_now = false;
             if let Some(video) = &mut self.video {
                 let win = video.window_pixels();
                 if win.0 > 0 && win.1 > 0 {
-                    let insets = video.safe_area_insets();
-                    let vp = compute_viewport_for(win, insets, aspect, &self.ios_touch.layout);
-                    let vp_changed = self.ios_touch.vp != Some(vp);
+                    let insets = video.display_metrics().insets;
+                    let vp = compute_viewport_for(win, insets, aspect, &self.win_touch.layout);
+                    let vp_changed = self.win_touch.vp != Some(vp);
                     let need_sync = vp_changed
-                        || !self.ios_touch.overlay_on
+                        || !self.win_touch.overlay_on
                         || (frame_due && self.touch_pad.is_dirty());
                     if need_sync {
                         let _ = self.touch_pad.take_dirty();
-                        let was_off = !self.ios_touch.overlay_on;
+                        let was_off = !self.win_touch.overlay_on;
                         if vp_changed || was_off {
                             video.set_picture_bounds(vp.game_bounds);
                             video.set_overlay_whole(true);
                             if was_off {
-                                self.ios_touch.renderer.invalidate();
+                                self.win_touch.renderer.invalidate();
                             }
                         }
-                        let uploaded = match self.ios_touch.renderer.update(
-                            &self.ios_touch.layout,
+                        let uploaded = match self.win_touch.renderer.update(
+                            &self.win_touch.layout,
                             &vp,
                             &self.touch_pad,
                         ) {
@@ -2273,8 +2311,8 @@ impl App {
                                 true
                             }
                         };
-                        self.ios_touch.vp = Some(vp);
-                        self.ios_touch.overlay_on = true;
+                        self.win_touch.vp = Some(vp);
+                        self.win_touch.overlay_on = true;
                         self.touch_overlay = true;
                         redraw_now =
                             (uploaded || vp_changed || was_off) && (self.halted() || was_off);
@@ -2284,10 +2322,10 @@ impl App {
             if redraw_now {
                 self.redraw();
             }
-        } else if self.ios_touch.overlay_on {
+        } else if self.win_touch.overlay_on {
             self.touch_pad.clear();
             self.touch_overlay = false;
-            self.ios_touch.renderer.invalidate();
+            self.win_touch.renderer.invalidate();
             if let Some(video) = &mut self.video
                 && !self.host_menu
             {
@@ -2295,7 +2333,7 @@ impl App {
                 video.set_overlay_whole(false);
                 video.set_overlay(None);
             }
-            self.ios_touch.overlay_on = false;
+            self.win_touch.overlay_on = false;
             self.touch_pad.mark_dirty();
         }
     }
@@ -2394,8 +2432,8 @@ impl App {
         let now = Instant::now();
         let woken = std::mem::take(&mut self.woken);
         let own = self.session.pace == Pace::Own;
-        #[cfg(target_os = "ios")]
-        self.sync_ios_touch(woken, now);
+        #[cfg(not(target_os = "android"))]
+        self.sync_window_touch(woken, now);
         // A call wakes the app too, which is no frame of a stepped console's.
         if now >= self.next || (woken && own) {
             let frame = Duration::from_secs_f64(1.0 / self.session.console.frame_rate());
@@ -2531,9 +2569,9 @@ pub(crate) fn open(
     let listened = false;
     let now = Instant::now();
     let hotkeys = Hotkeys::load(&session.data_dir);
-    #[cfg(target_os = "ios")]
-    let ios_touch =
-        IosTouch::new(&session.data_dir, emulator.name, session.touch_override.as_ref());
+    #[cfg(not(target_os = "android"))]
+    let win_touch =
+        WindowTouch::new(&session.data_dir, emulator.name, session.touch_override.as_ref());
     let mut app = App {
         session,
         slot: 0,
@@ -2555,10 +2593,9 @@ pub(crate) fn open(
         gamepads,
         players: [None; PLAYERS],
         ports: None,
-        #[cfg(any(target_os = "android", target_os = "ios"))]
         touch_pad: crate::touch_controls::TouchPadState::default(),
-        #[cfg(target_os = "ios")]
-        ios_touch,
+        #[cfg(not(target_os = "android"))]
+        win_touch,
         rumble: Rumble::default(),
         woken: false,
         pending,

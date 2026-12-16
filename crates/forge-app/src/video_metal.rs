@@ -381,8 +381,9 @@ impl Video {
         let mut attributes = Window::default_attributes().with_title(title);
         #[cfg(target_os = "macos")]
         {
+            let (init_w, init_h) = crate::shell::initial_window_size().unwrap_or((960, 720));
             attributes = attributes
-                .with_inner_size(LogicalSize::new(960, 720))
+                .with_inner_size(LogicalSize::new(init_w, init_h))
                 .with_decorations(decorated)
                 .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
             // macOS shows the icon of the app's bundle, and winit's own does nothing here; it is

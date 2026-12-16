@@ -266,9 +266,10 @@ impl Video {
         fullscreen: bool,
         decorated: bool,
     ) -> Result<Self, Box<dyn Error>> {
+        let (init_w, init_h) = crate::shell::initial_window_size().unwrap_or((960, 720));
         let mut attributes = Window::default_attributes()
             .with_title(title)
-            .with_inner_size(LogicalSize::new(960, 720))
+            .with_inner_size(LogicalSize::new(init_w, init_h))
             .with_decorations(decorated)
             .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
         // The desktop knows the window by the app's id, and X11 and Windows show its icon.

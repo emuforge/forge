@@ -274,8 +274,7 @@ impl Cpu {
         let r16 = rem as u16;
         let res = (u32::from(r16) << 16) | u32::from(q16);
         self.set_nz_clear_vc(u32::from(q16), Size::Word);
-        // MC68000 DIVU takes up to 140 cycles (typically 76..=140).
-        Some((res, 140))
+        Some((res, divu_cycles(dividend, divisor)))
     }
 
     /// Signed 32 / 16 divide (`DIVS`). Returns `None` on divide-by-zero (caller traps),
@@ -290,20 +289,19 @@ impl Cpu {
         // Guard against i32::MIN / -1 panic in Rust.
         if dvd == i32::MIN && dvs == -1 {
             self.sr = (self.sr & !(SR_Z | SR_C)) | SR_V | SR_N;
-            return Some((dividend, 16));
+            return Some((dividend, divs_cycles(dvd, divisor as i16)));
         }
         let quot = dvd / dvs;
         let rem = dvd % dvs;
         if !(-32768..=32767).contains(&quot) {
             self.sr = (self.sr & !(SR_Z | SR_C)) | SR_V | SR_N;
-            return Some((dividend, 16));
+            return Some((dividend, divs_cycles(dvd, divisor as i16)));
         }
         let q16 = quot as i16 as u16;
         let r16 = rem as i16 as u16;
         let res = (u32::from(r16) << 16) | u32::from(q16);
         self.set_nz_clear_vc(u32::from(q16), Size::Word);
-        // MC68000 DIVS takes up to 158 cycles.
-        Some((res, 158))
+        Some((res, divs_cycles(dvd, divisor as i16)))
     }
 
     /// Arithmetic Shift Left (`ASL`) by `count` (`0..=63`).
@@ -553,4 +551,56 @@ impl Cpu {
         }
         res
     }
+}
+
+/// `DIVU`'s cycles before the operand's effective address, without overflow: the 68000 forms
+/// the quotient one bit at a time, and each bit's step takes longer when the partial remainder
+/// did not have its top bit set and when no subtraction happened (Jorge Cwik, "68000 division
+/// timing"). 76 to 136.
+fn divu_cycles(dividend: u32, divisor: u16) -> u64 {
+    let hdivisor = u32::from(divisor) << 16;
+    let mut dividend = dividend;
+    let mut mcycles: u64 = 38;
+    for _ in 0..15 {
+        let top = dividend & 0x8000_0000 != 0;
+        dividend <<= 1;
+        if top {
+            dividend = dividend.wrapping_sub(hdivisor);
+        } else {
+            mcycles += 2;
+            if dividend >= hdivisor {
+                dividend -= hdivisor;
+                mcycles -= 1;
+            }
+        }
+    }
+    mcycles * 2
+}
+
+/// `DIVS`'s cycles before the operand's effective address: 16 (18 for a negative dividend) when
+/// the magnitudes overflow at once, otherwise by the signs and the absolute quotient's bits
+/// (Jorge Cwik, "68000 division timing"). 120 to 156.
+fn divs_cycles(dividend: i32, divisor: i16) -> u64 {
+    let mut mcycles: u64 = if dividend < 0 { 7 } else { 6 };
+    let adividend = dividend.unsigned_abs();
+    let adivisor = u32::from(divisor.unsigned_abs());
+    if adividend >> 16 >= adivisor {
+        return (mcycles + 2) * 2;
+    }
+    let mut aquot = (adividend / adivisor) as u16;
+    mcycles += 55;
+    if divisor >= 0 {
+        if dividend >= 0 {
+            mcycles -= 1;
+        } else {
+            mcycles += 1;
+        }
+    }
+    for _ in 0..15 {
+        if aquot & 0x8000 == 0 {
+            mcycles += 1;
+        }
+        aquot <<= 1;
+    }
+    mcycles * 2
 }

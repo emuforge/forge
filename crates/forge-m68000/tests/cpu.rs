@@ -762,3 +762,25 @@ fn an_autovectored_interrupt_waits_for_the_e_clock() {
     assert_eq!(cpu.pc, 0x2800);
     assert_eq!(cpu.cycles() - at, 44 + vpa_wait(at + 10));
 }
+
+#[test]
+fn division_takes_cycles_by_its_operands() {
+    // (opcode with D1 as divisor and D0 as dividend, dividend, divisor, cycles).
+    let cases = [
+        (0x80C1u16, 0x0000_0000u32, 0x0001u32, 136u64), // DIVU: all quotient bits 0
+        (0x80C1, 0x0000_FFFF, 0x0001, 106),             // DIVU: all quotient bits 1
+        (0x80C1, 0x0001_0000, 0x0001, 10),              // DIVU overflow
+        (0x81C1, 0x0000_0000, 0x0001, 150),             // DIVS: quotient 0
+        (0x81C1, 0x0000_7FFF, 0x0001, 122),             // DIVS: quotient $7FFF
+        (0x81C1, 0x0001_0000, 0x0001, 16),              // DIVS overflow at once
+        (0x81C1, 0xFFFF_0000, 0x0001, 18),              // DIVS overflow, negative dividend
+    ];
+    for (op, dividend, divisor, cycles) in cases {
+        let (mut cpu, mut bus) = setup_cpu(&[op]);
+        cpu.d[0] = dividend;
+        cpu.d[1] = divisor;
+        let before = cpu.cycles();
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cycles() - before, cycles, "{op:04X} {dividend:08X}/{divisor:04X}");
+    }
+}

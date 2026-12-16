@@ -1063,6 +1063,18 @@ impl V30 {
         spent
     }
 
+    /// One step of [`V30::run`] with `left` clocks left in the run: the same instruction (or `REP`
+    /// part, interrupt or halted span) that `run` would take next, for a developer trace that
+    /// writes a line before each.
+    pub fn run_one<B: Bus>(&mut self, bus: &mut B, left: u32) -> u32 {
+        if self.nec_col().is_none() {
+            return self.step(bus);
+        }
+        let ran = self.step_inner(bus, 0, left);
+        self.cycles = self.cycles.wrapping_add(u64::from(ran));
+        ran
+    }
+
     /// Takes a pending interrupt, if one may be taken now, and returns its clocks.
     #[inline(always)]
     fn dispatch_interrupt<B: Bus>(&mut self, bus: &mut B) -> Option<u32> {

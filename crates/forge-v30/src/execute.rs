@@ -1,12 +1,15 @@
-//! Instruction decoding and execution for the NEC V20 / V30 / V33 / V25 / V30MZ family.
+//! Instruction decoding and execution for the NEC V20 / V30 / V33 / V25 / V35 / V30MZ family.
 //!
-//! Implements the full Intel 80186 / NEC V30MZ real-mode instruction set plus NEC V20/V30/V33/V25
-//! extensions:
+//! Implements the full Intel 80186 / NEC V30MZ real-mode instruction set plus NEC V20/V30/V33/
+//! V25/V35 extensions:
 //! - `0x0F 0x10..=0x1F`: `TEST1`, `CLR1`, `SET1`, `NOT1` (register `CL` and immediate bit index)
 //! - `0x0F 0x20`, `0x0F 0x22`, `0x0F 0x26`: packed BCD string ops `ADD4S`, `SUB4S`, `CMP4S`
 //! - `0x0F 0x28`, `0x0F 0x2A`: packed BCD nibble rotates `ROL4`, `ROR4`
 //! - `0x0F 0x31`, `0x0F 0x33`, `0x0F 0x39`, `0x0F 0x3B`: bitfield `INS` and `EXT`
 //! - `0x0F 0xFF`: `BRKEM` (enter 8080 emulation mode, clearing `MD`)
+//! - NEC V25 / V35 MCU extensions: `0x0F 0x25` (`MOVSPA`), `0x0F 0x2D` (`BRKCS`),
+//!   `0x0F 0x91` (`RETRBI`), `0x0F 0x92` (`FINT`), `0x0F 0x94` (`TSKSW`), `0x0F 0x95` (`MOVSPB`),
+//!   `0x0F 0x9C` (`BTCLR`), `0x0F 0x9E` (`STOP`)
 //! - `0x64` / `0x65`: `REPNC` / `REPC` string repeat prefixes
 //! - `0xD8..=0xDF` (`FPO1`) and `0x66` / `0x67` (`FPO2`) coprocessor escapes
 //! - 8080 emulation mode `RETEM` (`0xED 0xFD`) and `CALLN` (`0xED 0xED imm8`)
@@ -23,7 +26,7 @@ impl V30 {
 
         // Decode prefixes (capped to avoid infinite prefix loops on corrupt memory).
         let opcode = loop {
-            let op = self.fetch_u8(bus);
+            let op = self.fetch_op_u8(bus);
             match op {
                 0x26 => {
                     seg_override = Some(seg::ES);
@@ -511,7 +514,11 @@ impl V30 {
             0x9E => {
                 let ah = u16::from(self.r8(4));
                 let mask = flag::SF | flag::ZF | flag::AF | flag::PF | flag::CF;
-                self.flags = (self.flags & !mask) | (ah & mask) | flag::FIXED_ONE_NON_MD;
+                if self.model.is_v25_family() {
+                    self.flags = (self.flags & !mask) | (ah & mask);
+                } else {
+                    self.flags = (self.flags & !mask) | (ah & mask) | flag::FIXED_ONE_NON_MD;
+                }
                 4
             }
             0x9F => {
@@ -994,11 +1001,12 @@ impl V30 {
     }
 
     // ------------------------------------------------------------------------
-    // NEC V20 / V30 / V33 / V25 0x0F extended instructions
+    // NEC V20 / V30 / V33 / V25 / V35 0x0F extended instructions
     // ------------------------------------------------------------------------
 
     fn exec_nec_0f<B: Bus>(&mut self, bus: &mut B, seg_override: Option<usize>) -> u32 {
-        let sub = self.fetch_u8(bus);
+        let sub = self.fetch_op_u8(bus);
+        let is_v25 = self.model.is_v25_family();
         match sub {
             // TEST1 / CLR1 / SET1 / NOT1 with CL (0x10..=0x17) or imm8 (0x18..=0x1F)
             0x10..=0x1F => {
@@ -1093,6 +1101,47 @@ impl V30 {
                 let len_raw = if sub == 0x3B { self.fetch_u8(bus) } else { self.r8(reg) };
                 self.exec_bitfield_ext(bus, seg_override, rm, len_raw)
             }
+
+            // MOVSPA (V25/V35): Move SS:SP from previous register bank after bank switch
+            0x25 if is_v25 => self.v25_movspa(),
+
+            // BRKCS reg16 (V25/V35): Break with register-bank context switch
+            0x2D if is_v25 => {
+                let modrm = self.fetch_u8(bus);
+                let bank = (self.r16(usize::from(modrm & 7)) & 7) as u8;
+                self.v25_brkcs(bank)
+            }
+
+            // RETRBI (V25/V35): Return from register-bank interrupt / context switch
+            0x91 if is_v25 => self.v25_retrbi(),
+
+            // FINT (V25/V35): Finish interrupt (clear highest-priority bit in ISPR)
+            0x92 if is_v25 => self.v25_fint(),
+
+            // TSKSW reg16 (V25/V35): Task switch to register bank
+            0x94 if is_v25 => {
+                let modrm = self.fetch_u8(bus);
+                let bank = (self.r16(usize::from(modrm & 7)) & 7) as u8;
+                self.v25_tsksw(bank)
+            }
+
+            // MOVSPB reg16 (V25/V35): Move current SS:SP to target register bank before bank switch
+            0x95 if is_v25 => {
+                let modrm = self.fetch_u8(bus);
+                let bank = (self.r16(usize::from(modrm & 7)) & 7) as u8;
+                self.v25_movspb(bank)
+            }
+
+            // BTCLR sfr, bit, disp8 (V25/V35): Test bit in SFR; clear and branch if set
+            0x9C if is_v25 => {
+                let sfr_off = self.fetch_u8(bus);
+                let bit = self.fetch_u8(bus);
+                let disp = self.fetch_u8(bus) as i8;
+                self.v25_btclr(bus, sfr_off, bit, disp)
+            }
+
+            // STOP (V25/V35): Enter software standby / stop mode
+            0x9E if is_v25 => self.v25_stop(),
 
             // BRKEM imm8: Break to 8080 emulation mode (clears MD flag)
             0xFF => {
@@ -1253,10 +1302,10 @@ impl V30 {
     /// Fallback decoder when in 8080 emulation mode (`MD == 0`) and `Bus::step_8080` returns
     /// `None`: handles `RETEM` (`0xED 0xFD`), `CALLN` (`0xED 0xED imm8`), and `HLT` (`0x76`).
     pub(crate) fn exec_8080_fallback<B: Bus>(&mut self, bus: &mut B) -> u32 {
-        let op = self.fetch_u8(bus);
+        let op = self.fetch_op_u8(bus);
         match op {
             0xED => {
-                let sub = self.fetch_u8(bus);
+                let sub = self.fetch_op_u8(bus);
                 match sub {
                     0xFD => self.retem(bus),
                     0xED => {
@@ -2146,7 +2195,12 @@ impl V30 {
                 {
                     let src_phys = Self::phys(self.sreg[src_seg], si);
                     let dst_phys = Self::phys(self.sreg[seg::ES], di);
-                    if bus.try_rep_movs(src_phys, dst_phys, word, usize::from(count)) {
+                    let touches_v25_ida = self.model.is_v25_family()
+                        && (self.v25_range_overlaps_ida(src_phys, total_bytes as u32)
+                            || self.v25_range_overlaps_ida(dst_phys, total_bytes as u32));
+                    if !touches_v25_ida
+                        && bus.try_rep_movs(src_phys, dst_phys, word, usize::from(count))
+                    {
                         let rem = cx - count;
                         self.gpr[reg16::CX] = rem;
                         self.gpr[reg16::SI] = si.wrapping_add(total_bytes as u16);
@@ -2236,7 +2290,11 @@ impl V30 {
                 let total_bytes = usize::from(count) * if word { 2 } else { 1 };
                 if usize::from(di) + total_bytes <= 0x1_0000 {
                     let dst_phys = Self::phys(self.sreg[seg::ES], di);
-                    if bus.try_rep_stos(dst_phys, self.r16(reg16::AX), word, usize::from(count)) {
+                    let touches_v25_ida = self.model.is_v25_family()
+                        && self.v25_range_overlaps_ida(dst_phys, total_bytes as u32);
+                    if !touches_v25_ida
+                        && bus.try_rep_stos(dst_phys, self.r16(reg16::AX), word, usize::from(count))
+                    {
                         let rem = cx - count;
                         self.gpr[reg16::CX] = rem;
                         self.gpr[reg16::DI] = di.wrapping_add(total_bytes as u16);

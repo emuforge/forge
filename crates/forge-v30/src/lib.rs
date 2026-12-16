@@ -1,32 +1,47 @@
-//! NEC V20 / V30 / V33 / V25 / V30MZ 16-bit microprocessor family core.
+//! NEC V20 / V30 / V33 / V25 / V35 / V30MZ 16-bit microprocessor and microcontroller core.
 //!
-//! Written from public NEC uPD70108 / uPD70116 / uPD70136 / V30MZ and Intel 80186 programmer's
-//! reference manuals. Supports both:
-//! - Full NEC V20 / V30 / V33 / V25 ISA ([`Model::V20`], [`Model::V30`], [`Model::V33`],
-//!   [`Model::V25`]) including the `0x0F` extensions (`TEST1`/`SET1`/`CLR1`/`NOT1`, packed BCD
-//!   `ADD4S`/`SUB4S`/`CMP4S`/`ROL4`/`ROR4`, bitfields `INS`/`EXT`, `BRKEM`/`RETEM`/`CALLN` with
-//!   8080 emulation hook), `REPC`/`REPNC` (`0x65`/`0x64`), and `FPO1`/`FPO2` (`0xD8..=0xDF`,
-//!   `0x66`/`0x67`) coprocessor hooks, suitable for Irem M72/M90/M92/M107, Seibu Raiden 1/2, and
-//!   Toaplan V25/V30 arcade hardware.
+//! Written from public NEC uPD70108 / uPD70116 / uPD70136 / uPD70320 / uPD70330 / V30MZ and Intel
+//! 80186 programmer's reference manuals. Supports:
+//! - Full NEC V20 / V30 / V33 ISA ([`Model::V20`], [`Model::V30`], [`Model::V33`]) including the
+//!   `0x0F` extensions (`TEST1`/`SET1`/`CLR1`/`NOT1`, packed BCD `ADD4S`/`SUB4S`/`CMP4S`/`ROL4`/
+//!   `ROR4`, bitfields `INS`/`EXT`, `BRKEM`/`RETEM`/`CALLN` with 8080 emulation hook),
+//!   `REPC`/`REPNC` (`0x65`/`0x64`), and `FPO1`/`FPO2` (`0xD8..=0xDF`, `0x66`/`0x67`) coprocessor
+//!   hooks, suitable for Irem M72, Seibu Raiden 1/2, and Toaplan V30 arcade hardware.
+//! - NEC V25 / V35 single-chip microcontrollers ([`Model::V25`], [`Model::V35`]) adding
+//!   opcode-vs-operand fetch separation ([`Bus::fetch_op_u8`]), 256-byte internal RAM with 8
+//!   32-byte register banks, relocatable `IDB` internal data area, SFRs, parallel ports
+//!   (`P0`/`P1`/`P2`/`PT`), dual 16-bit timers (`TM0`/`MD0`/`TM1`/`MD1`), on-chip priority
+//!   interrupt controller (`EXIC0..2`, `TMIC0..2`, `DIC0..1`, `SEIC`/`SRIC`/`STIC`, `TBIC`,
+//!   `ISPR`), and V25/V35 extended instructions (`FINT`, `BTCLR`, `BRKCS`, `RETRBI`, `TSKSW`,
+//!   `MOVSPA`, `MOVSPB`, `STOP`), suitable for Irem M90/M92/M107 and Toaplan V25 arcade hardware.
 //! - NEC V30MZ ([`Model::V30mz`], Bandai WonderSwan / WonderSwan Color / SwanCrystal) implementing
 //!   the Intel 80186 real-mode instruction set without NEC `0x0F` / `0x64..0x67` extensions, plus
 //!   WonderSwan `HLT` wake-on-pending-IRQ semantics and optional `OUT` prefetch snapshot hook.
 //!
 //! Safe Rust (`#![forbid(unsafe_code)]`), zero per-step heap allocations, and full `forge-state`
-//! serialization (`V30C` v1).
+//! serialization (`V30C` v2, backward-compatible with v1).
 #![forbid(unsafe_code)]
 
 mod execute;
 mod state;
+pub mod v25;
+
+pub use v25::V25Irq;
 
 /// Bit positions in the 16-bit processor status word (`FLAGS`).
 pub mod flag {
     /// Carry flag (bit 0).
     pub const CF: u16 = 1 << 0;
+    /// I/O break / register-bank flag on NEC V25/V35 (bit 1; fixed 1 on V20/V30/V33/V30MZ).
+    pub const IBRK: u16 = 1 << 1;
     /// Parity flag (bit 2).
     pub const PF: u16 = 1 << 2;
+    /// User flag 0 on NEC V25/V35 (bit 3).
+    pub const F0: u16 = 1 << 3;
     /// Auxiliary carry flag (bit 4).
     pub const AF: u16 = 1 << 4;
+    /// User flag 1 on NEC V25/V35 (bit 5).
+    pub const F1: u16 = 1 << 5;
     /// Zero flag (bit 6).
     pub const ZF: u16 = 1 << 6;
     /// Sign flag (bit 7).
@@ -39,14 +54,19 @@ pub mod flag {
     pub const DF: u16 = 1 << 10;
     /// Overflow flag (bit 11).
     pub const OF: u16 = 1 << 11;
+    /// Register bank selector mask (`RB2..RB0`, bits 14..=12) on NEC V25/V35.
+    pub const RB_MASK: u16 = 0x7000;
     /// Mode flag (bit 15) on NEC V20/V30: `1` = native mode, `0` = 8080 emulation mode.
     pub const MD: u16 = 1 << 15;
     /// Fixed-one bits excluding `MD` (bits 12..=14 and bit 1).
     pub const FIXED_ONE_NON_MD: u16 = 0x7002;
     /// Bits forced to 1 in `FLAGS` on V30MZ / 80186 and native-mode V20/V30 (bits 12..=15 and 1).
     pub const FIXED_ONE: u16 = 0xF002;
-    /// Writable flag bits in `FLAGS` (`POPF`).
+    /// Writable flag bits in `FLAGS` (`POPF`) on V20/V30/V33/V30MZ.
     pub const WRITABLE: u16 = CF | PF | AF | ZF | SF | TF | IF | DF | OF;
+    /// Writable flag bits in `PSW` (`POPF`) on V25/V35 (includes user flags `F0` and `F1`,
+    /// excludes `RB2..RB0`, `IBRK`, and `MD`).
+    pub const V25_WRITABLE: u16 = WRITABLE | F0 | F1;
 }
 
 /// General-purpose 16-bit register indices matching ModR/M encoding.
@@ -91,8 +111,12 @@ pub enum Model {
     V30,
     /// NEC V33 / V33A (uPD70136): hardwired V30 with full NEC V-series extended ISA.
     V33,
-    /// NEC V25 / V35 (uPD70320 / uPD70330): microcontroller variant with V30 ISA.
+    /// NEC V25 (uPD70320): 8-bit external data bus microcontroller with V30 ISA, internal
+    /// RAM/register banks, SFRs, timers, parallel I/O ports, and V25/V35 extended instructions.
     V25,
+    /// NEC V35 (uPD70330): 16-bit external data bus microcontroller with V30 ISA, internal
+    /// RAM/register banks, SFRs, timers, parallel I/O ports, and V25/V35 extended instructions.
+    V35,
     /// NEC V30MZ (Bandai WonderSwan SoC): Intel 80186 ISA without NEC `0x0F` / `0x64..0x67`
     /// extensions, plus WonderSwan `HLT` wake-on-pending-IRQ semantics.
     V30mz,
@@ -105,6 +129,15 @@ impl Model {
     #[must_use]
     pub const fn has_nec_extensions(self) -> bool {
         !matches!(self, Self::V30mz)
+    }
+
+    /// Returns `true` if this model is a NEC V25 or V35 microcontroller (`uPD70320` / `uPD70330`)
+    /// with internal RAM/register banks, `IDB` SFR window, timers, parallel I/O ports, on-chip
+    /// interrupt controller, and V25/V35 extended instructions.
+    #[inline]
+    #[must_use]
+    pub const fn is_v25_family(self) -> bool {
+        matches!(self, Self::V25 | Self::V35)
     }
 
     /// Returns `true` if `HLT` wakes when a maskable IRQ is pending even while `IF == 0`
@@ -139,13 +172,23 @@ pub trait Bus {
         self.write_u8((addr + 1) & 0xF_FFFF, hi);
     }
 
-    /// Fetch an instruction byte from the 20-bit physical address space.
+    /// Fetch an instruction operand byte (ModR/M, displacement, immediate, far pointer) from the
+    /// 20-bit physical address space.
     ///
-    /// Defaults to [`Bus::read_u8`]. Arcade boards with opcode-only decryption (e.g. Irem M92/M107
-    /// or encrypted V25/V30 boards) may override this to decrypt code fetches separately from data
-    /// reads.
+    /// Defaults to [`Bus::read_u8`]. Opcode and prefix bytes use [`Bus::fetch_op_u8`], which
+    /// defaults to calling this method.
     fn fetch_u8(&mut self, addr: u32) -> u8 {
         self.read_u8(addr)
+    }
+
+    /// Fetch an instruction opcode or prefix byte from the 20-bit physical address space.
+    ///
+    /// Defaults to [`Bus::fetch_u8`]. Encrypted V25/V35 arcade boards (e.g. Irem M90/M92/M107,
+    /// Toaplan V25) decrypt only primary opcodes, `0x0F` secondary opcodes, and prefix bytes
+    /// (`0x26`/`0x2E`/`0x36`/`0x3E`/`0x64`/`0x65`/`0xF0`/`0xF2`/`0xF3`), while ModR/M,
+    /// displacements, and immediate operands remain unencrypted (fetched via [`Bus::fetch_u8`]).
+    fn fetch_op_u8(&mut self, addr: u32) -> u8 {
+        self.fetch_u8(addr)
     }
 
     /// Fetch a little-endian 16-bit instruction immediate/displacement at `addr`.
@@ -154,6 +197,16 @@ pub trait Bus {
         let hi = self.fetch_u8((addr + 1) & 0xF_FFFF);
         u16::from_le_bytes([lo, hi])
     }
+
+    /// Read one byte from a V25/V35 on-chip parallel I/O port (`0` = `P0`, `1` = `P1`, `2` = `P2`,
+    /// `3` = `PT`). Defaults to `0xFF`.
+    fn read_port(&mut self, _port: u8) -> u8 {
+        0xFF
+    }
+
+    /// Write one byte to a V25/V35 on-chip parallel I/O port (`0` = `P0`, `1` = `P1`, `2` = `P2`).
+    /// Defaults to a no-op.
+    fn write_port(&mut self, _port: u8, _val: u8) {}
 
     /// Read one byte from a 16-bit I/O port address. Defaults to `0xFF` (open bus).
     fn in_u8(&mut self, _port: u16) -> u8 {
@@ -287,7 +340,7 @@ pub(crate) enum RmLoc {
 /// Convenience alias for WonderSwan V30MZ consumers.
 pub type V30mz = V30;
 
-/// State of a NEC V20 / V30 / V33 / V25 / V30MZ 16-bit CPU.
+/// State of a NEC V20 / V30 / V33 / V25 / V35 / V30MZ 16-bit CPU/MCU.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct V30 {
     /// Selected NEC V-series CPU variant.
@@ -300,7 +353,7 @@ pub struct V30 {
     pub ip: u16,
     /// Processor status word (`FLAGS`), keeping fixed bits (`0xF002` in native mode).
     pub flags: u16,
-    /// True while halted by `HLT` waiting for an interrupt.
+    /// True while halted by `HLT` or `STOP` waiting for an interrupt.
     pub halted: bool,
     /// Interrupt-inhibition shadow (set after `STI`, `MOV SS`, `POP SS`).
     pub irq_inhibit: bool,
@@ -315,6 +368,8 @@ pub struct V30 {
     prefetch_ip: u16,
     prefetch_pos: u8,
     prefetch_len: u8,
+    /// On-chip NEC V25 / V35 microcontroller peripheral state (internal RAM, SFRs, timers, INTC).
+    pub(crate) v25: v25::V25State,
 }
 
 impl Default for V30 {
@@ -329,6 +384,18 @@ impl V30 {
     #[must_use]
     pub const fn new() -> Self {
         Self::with_model(Model::V30)
+    }
+
+    /// Create a new NEC V25 (`Model::V25`) microcontroller in hardware power-on reset state.
+    #[must_use]
+    pub const fn v25() -> Self {
+        Self::with_model(Model::V25)
+    }
+
+    /// Create a new NEC V35 (`Model::V35`) microcontroller in hardware power-on reset state.
+    #[must_use]
+    pub const fn v35() -> Self {
+        Self::with_model(Model::V35)
     }
 
     /// Create a new NEC V30MZ (`Model::V30mz`) in hardware power-on reset state.
@@ -356,6 +423,7 @@ impl V30 {
             prefetch_ip: 0,
             prefetch_pos: 0,
             prefetch_len: 0,
+            v25: v25::V25State::new(),
         }
     }
 
@@ -442,17 +510,27 @@ impl V30 {
         self.gpr[idx & 7] = val;
     }
 
-    /// Set `FLAGS` as performed by `POPF`, preserving fixed bits and the current `MD` mode bit.
+    /// Set `FLAGS` as performed by `POPF`, preserving fixed bits and the current `MD` mode bit
+    /// (and `RB2..RB0` / `IBRK` on NEC V25/V35).
     #[inline]
     pub fn set_flags(&mut self, val: u16) {
-        let md = if self.model.has_nec_extensions() { self.flags & flag::MD } else { flag::MD };
-        self.flags = (val & flag::WRITABLE) | flag::FIXED_ONE_NON_MD | md;
+        if self.model.is_v25_family() {
+            let keep = self.flags & (flag::MD | flag::RB_MASK | flag::IBRK);
+            self.flags = (val & flag::V25_WRITABLE) | keep;
+        } else {
+            let md = if self.model.has_nec_extensions() { self.flags & flag::MD } else { flag::MD };
+            self.flags = (val & flag::WRITABLE) | flag::FIXED_ONE_NON_MD | md;
+        }
     }
 
-    /// Set `FLAGS` as performed by `IRET` or `RETEM`, restoring `MD` on NEC V20/V30/V33/V25.
+    /// Set `FLAGS` as performed by `IRET` or `RETEM`, restoring `MD` on NEC V20/V30/V33/V25/V35
+    /// (while preserving `RB2..RB0` on V25/V35).
     #[inline]
     pub fn set_flags_iret(&mut self, val: u16) {
-        if self.model.has_nec_extensions() {
+        if self.model.is_v25_family() {
+            let rb = self.flags & flag::RB_MASK;
+            self.flags = (val & (flag::V25_WRITABLE | flag::IBRK | flag::MD)) | rb;
+        } else if self.model.has_nec_extensions() {
             self.flags = (val & (flag::WRITABLE | flag::MD)) | flag::FIXED_ONE_NON_MD;
         } else {
             self.flags = (val & flag::WRITABLE) | flag::FIXED_ONE;
@@ -485,12 +563,22 @@ impl V30 {
 
     #[inline]
     pub(crate) fn mem_read_u8<B: Bus>(&self, bus: &mut B, s: usize, off: u16) -> u8 {
-        bus.read_u8(Self::phys(self.sreg[s], off))
+        let phys = Self::phys(self.sreg[s], off);
+        if self.model.is_v25_family() {
+            self.v25_read_phys_u8(bus, phys)
+        } else {
+            bus.read_u8(phys)
+        }
     }
 
     #[inline]
-    pub(crate) fn mem_write_u8<B: Bus>(&self, bus: &mut B, s: usize, off: u16, val: u8) {
-        bus.write_u8(Self::phys(self.sreg[s], off), val);
+    pub(crate) fn mem_write_u8<B: Bus>(&mut self, bus: &mut B, s: usize, off: u16, val: u8) {
+        let phys = Self::phys(self.sreg[s], off);
+        if self.model.is_v25_family() {
+            self.v25_write_phys_u8(bus, phys, val);
+        } else {
+            bus.write_u8(phys, val);
+        }
     }
 
     #[inline]
@@ -500,19 +588,58 @@ impl V30 {
             let hi = self.mem_read_u8(bus, s, 0x0000);
             u16::from_le_bytes([lo, hi])
         } else {
-            bus.read_u16(Self::phys(self.sreg[s], off))
+            let phys = Self::phys(self.sreg[s], off);
+            if self.model.is_v25_family() {
+                let phys_hi = (phys + 1) & 0xF_FFFF;
+                if self.v25.in_ida_window(phys) || self.v25.in_ida_window(phys_hi) {
+                    let lo = self.v25_read_phys_u8(bus, phys);
+                    let hi = self.v25_read_phys_u8(bus, phys_hi);
+                    return u16::from_le_bytes([lo, hi]);
+                }
+            }
+            bus.read_u16(phys)
         }
     }
 
     #[inline]
-    pub(crate) fn mem_write_u16<B: Bus>(&self, bus: &mut B, s: usize, off: u16, val: u16) {
+    pub(crate) fn mem_write_u16<B: Bus>(&mut self, bus: &mut B, s: usize, off: u16, val: u16) {
         if off == 0xFFFF {
             let [lo, hi] = val.to_le_bytes();
             self.mem_write_u8(bus, s, 0xFFFF, lo);
             self.mem_write_u8(bus, s, 0x0000, hi);
         } else {
-            bus.write_u16(Self::phys(self.sreg[s], off), val);
+            let phys = Self::phys(self.sreg[s], off);
+            if self.model.is_v25_family() {
+                let phys_hi = (phys + 1) & 0xF_FFFF;
+                if self.v25.in_ida_window(phys) || self.v25.in_ida_window(phys_hi) {
+                    let [lo, hi] = val.to_le_bytes();
+                    self.v25_write_phys_u8(bus, phys, lo);
+                    self.v25_write_phys_u8(bus, phys_hi, hi);
+                    return;
+                }
+            }
+            bus.write_u16(phys, val);
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn fetch_op_u8<B: Bus>(&mut self, bus: &mut B) -> u8 {
+        if self.prefetch_len != 0 {
+            if self.sreg[seg::CS] == self.prefetch_cs && self.ip == self.prefetch_ip {
+                let v = self.prefetch[usize::from(self.prefetch_pos)];
+                self.prefetch_pos += 1;
+                self.prefetch_ip = self.prefetch_ip.wrapping_add(1);
+                self.ip = self.ip.wrapping_add(1);
+                if self.prefetch_pos >= self.prefetch_len {
+                    self.clear_prefetch();
+                }
+                return v;
+            }
+            self.clear_prefetch();
+        }
+        let v = bus.fetch_op_u8(Self::phys(self.sreg[seg::CS], self.ip));
+        self.ip = self.ip.wrapping_add(1);
+        v
     }
 
     #[inline(always)]
@@ -596,6 +723,7 @@ impl V30 {
     /// triggered during 8080 emulation mode. Returns the interrupt entry cycle cost.
     pub fn interrupt<B: Bus>(&mut self, bus: &mut B, vec: u8) -> u32 {
         self.halted = false;
+        self.v25.stopped = false;
         self.push(bus, self.flags);
         self.push(bus, self.sreg[seg::CS]);
         self.push(bus, self.ip);
@@ -627,6 +755,9 @@ impl V30 {
     /// while halted) and return the number of CPU cycles elapsed.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
         let ran = self.step_inner(bus, 0);
+        if self.model.is_v25_family() {
+            self.v25_tick_timers(ran);
+        }
         self.cycles = self.cycles.wrapping_add(u64::from(ran));
         ran
     }
@@ -635,6 +766,9 @@ impl V30 {
     /// strictly within `rep_budget` cycles when the bus confirms no side effects occur.
     pub fn step_batched<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
         let ran = self.step_inner(bus, rep_budget);
+        if self.model.is_v25_family() {
+            self.v25_tick_timers(ran);
+        }
         self.cycles = self.cycles.wrapping_add(u64::from(ran));
         ran
     }
@@ -676,6 +810,11 @@ impl V30 {
                 if let Some(vec) = bus.poll_irq() {
                     bus.ack_irq(vec);
                     return self.interrupt(bus, vec);
+                }
+                if self.model.is_v25_family()
+                    && let Some((irq, prio, bank_switch)) = self.v25_poll_pending_irq()
+                {
+                    return self.v25_service_irq(bus, irq, prio, bank_switch);
                 }
             } else if self.model.hlt_wakes_on_masked_irq()
                 && self.halted

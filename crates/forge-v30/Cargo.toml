@@ -1,6 +1,6 @@
 [package]
 name = "forge-v30"
-description = "NEC V20 / V30 / V33 / V25 / V30MZ (Intel 80186 + NEC extended ISA) 16-bit CPU core."
+description = "NEC V20 / V30 / V33 / V25 / V35 / V30MZ (Intel 80186 + NEC extended ISA) 16-bit CPU/MCU core."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"

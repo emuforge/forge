@@ -132,6 +132,22 @@ pub trait Bus {
     fn bus_request(&mut self, _at: u64) -> u64 {
         0
     }
+    /// The refresh that ends an M1 cycle (an opcode or prefix fetch, or a NOP while halted): the
+    /// wait states the board adds to that cycle, as a clock that `/M1` slows does. Asked only
+    /// when [`Bus::has_waits`] says so. The default adds none.
+    fn refresh(&mut self, _at: u64) -> u32 {
+        0
+    }
+    /// The wait states for the memory read or write just made, that the device holds `/WAIT`
+    /// low for. Asked only when [`Bus::has_waits`] says so. The default adds none.
+    fn memory_waits(&mut self) -> u32 {
+        0
+    }
+    /// Whether [`Bus::refresh`] and [`Bus::memory_waits`] are asked; a halted CPU then passes
+    /// its NOPs one at a time. Asked as each run or step starts. The default is false.
+    fn has_waits(&self) -> bool {
+        false
+    }
 }
 
 /// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
@@ -191,6 +207,21 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     fn bus_request(&mut self, at: u64) -> u64 {
         (**self).bus_request(at)
     }
+
+    #[inline(always)]
+    fn refresh(&mut self, at: u64) -> u32 {
+        (**self).refresh(at)
+    }
+
+    #[inline(always)]
+    fn memory_waits(&mut self) -> u32 {
+        (**self).memory_waits()
+    }
+
+    #[inline(always)]
+    fn has_waits(&self) -> bool {
+        (**self).has_waits()
+    }
 }
 
 /// A bus that notes each access that can change when `/INT` goes low: a write, an I/O access or
@@ -248,6 +279,18 @@ impl<B: Bus> Bus for Watched<'_, B> {
     #[inline(always)]
     fn bus_request(&mut self, at: u64) -> u64 {
         self.bus.bus_request(at)
+    }
+    #[inline(always)]
+    fn refresh(&mut self, at: u64) -> u32 {
+        self.bus.refresh(at)
+    }
+    #[inline(always)]
+    fn memory_waits(&mut self) -> u32 {
+        self.bus.memory_waits()
+    }
+    #[inline(always)]
+    fn has_waits(&self) -> bool {
+        self.bus.has_waits()
     }
 }
 
@@ -344,6 +387,8 @@ pub struct Cpu {
     /// Enables Zilog Z180 / Hitachi HD64180 extended `ED` instructions (`IN0`, `OUT0`, `OTIM`,
     /// `OTDM`, `OTIMR`, `OTDMR`, `TST`, `TSTIO`, `MLT`, `SLP`). False by default (standard Z80).
     pub(crate) z180: bool,
+    /// The bus adds wait states ([`Bus::has_waits`]), as the current run or step found.
+    pub(crate) waits: bool,
     cycles: u64,
 }
 
@@ -386,6 +431,7 @@ impl Cpu {
             nmi_pending: false,
             prefix: 0,
             z180: false,
+            waits: false,
             cycles: 0,
         }
     }
@@ -463,6 +509,7 @@ impl Cpu {
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn run_body(&mut self, bus: &mut impl Bus, until: u64) {
+        self.waits = bus.has_waits();
         let mut bus = Watched { bus, touched: false };
         let mut quiet = Quiet::default();
         while self.cycles < until {
@@ -495,6 +542,7 @@ impl Cpu {
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn step_body(&mut self, bus: &mut impl Bus) {
+        self.waits = bus.has_waits();
         self.step_ahead(bus, None);
     }
 
@@ -548,8 +596,12 @@ impl Cpu {
         }
         let q = self.start_instruction();
         if self.halted {
-            // A NOP: an M1 cycle whose data is ignored (the manual, "HALT Exit"). The bus is not
-            // told of it, so that skipping it gives the same calls.
+            // A NOP: an M1 cycle whose data is ignored (the manual, "HALT Exit"). The bus is told
+            // only of its refresh, and only when it adds waits, so that skipping it gives the same
+            // calls.
+            if self.waits {
+                self.cycles += u64::from(bus.refresh(self.cycles + 3));
+            }
             self.cycles += 4;
             self.count_refresh(1);
             return;
@@ -586,7 +638,7 @@ impl Cpu {
     /// start before `until`, sample `/INT` before [`Bus::next_interrupt`] and `/NMI` before
     /// [`Bus::next_nmi`].
     fn skip_halted(&mut self, bus: &mut impl Bus, until: u64) {
-        if self.nmi_pending || self.prefix != 0 {
+        if self.nmi_pending || self.prefix != 0 || self.waits {
             return;
         }
         let start = self.cycles;

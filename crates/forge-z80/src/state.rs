@@ -37,6 +37,7 @@ impl Stateful for Cpu {
                 nmi_pending,
                 prefix,
                 z180,
+                waits: _,
                 cycles,
             } = self;
             a.state(io);

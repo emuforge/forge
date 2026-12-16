@@ -407,7 +407,8 @@ impl V30 {
             0x70..=0x7F => {
                 // `JMP`: the queue is emptied whether or not the branch is taken.
                 self.pf_reset = true;
-                [4, 4, 3][col] + if self.t_taken { [10, 10, 3][col] } else { 0 }
+                // A taken branch returns before `CLKS(4,4,3)`: it costs the table alone.
+                if self.t_taken { [10, 10, 3][col] } else { [4, 4, 3][col] }
             }
             0x80 | 0x82 => {
                 if self.t_is_reg() {
@@ -798,9 +799,9 @@ mod tests {
     #[test]
     fn branches_calls_and_multiplies_follow_mame() {
         let jz = [0x74, 0x10];
-        assert_eq!(clocks(Model::V30, &jz, |c| c.flags |= flag::ZF), 14);
+        assert_eq!(clocks(Model::V30, &jz, |c| c.flags |= flag::ZF), 10);
         assert_eq!(clocks(Model::V30, &jz, |c| c.flags &= !flag::ZF), 4);
-        assert_eq!(clocks(Model::V33, &jz, |c| c.flags |= flag::ZF), 6);
+        assert_eq!(clocks(Model::V33, &jz, |c| c.flags |= flag::ZF), 3);
         assert_eq!(clocks(Model::V30, &[0xE8, 0x00, 0x01], |_| {}), 24);
         assert_eq!(clocks(Model::V30, &[0xF6, 0xE1], |_| {}), 30); // MULU CL
         assert_eq!(clocks(Model::V30, &[0xD3, 0xE0], |c| c.set_r8(1, 5)), 7 + 5); // SHL AW,CL

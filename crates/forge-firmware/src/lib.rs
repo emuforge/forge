@@ -126,6 +126,15 @@ pub trait Watched: Clone {
     /// After a step from `from`: the call, when the game went into the console's program. Not a
     /// return into it, and not an interrupt that it passes on to the game.
     fn entered(&self, from: u32) -> Option<Call>;
+    /// Whether `call` has returned control to the game.
+    ///
+    /// The default checks that the program counter left the console's program and the stack
+    /// pointer is at or above `call.back`. Consoles whose firmware can switch threads (returning
+    /// with a lower stack pointer) or invoke a game-registered callback while still in exception
+    /// context override this.
+    fn returned(&self, call: &Call) -> bool {
+        !self.in_firmware(self.pc()) && self.sp() >= call.back
+    }
     /// The registers that a call is given and gives back. Not those that count instructions or
     /// refresh memory.
     fn registers(&self) -> Vec<Register>;
@@ -216,7 +225,7 @@ struct Ran {
 }
 
 /// Runs the call that has just entered the console's program until the game has its place again.
-fn run_call<W: Watched>(machine: &mut W, back: u32, budget: u64) -> Ran {
+fn run_call<W: Watched>(machine: &mut W, call: &Call, budget: u64) -> Ran {
     let start = machine.cycles();
     let (mut interrupts, mut lowest_sp) = (0, machine.sp());
     machine.note_writes();
@@ -224,7 +233,7 @@ fn run_call<W: Watched>(machine: &mut W, back: u32, budget: u64) -> Ran {
         interrupts += u32::from(machine.step());
         lowest_sp = lowest_sp.min(machine.sp());
         let cycles = machine.cycles() - start;
-        let returned = !machine.in_firmware(machine.pc()) && machine.sp() >= back;
+        let returned = machine.returned(call);
         if returned || cycles > budget {
             let writes = machine.take_writes();
             return Ran { returned, cycles, interrupts, lowest_sp, writes };
@@ -626,10 +635,10 @@ pub fn compare<W: Watched>(
         let mut other = machine.clone();
         other.use_ours();
         machine.note_reads();
-        let real_ran = run_call(machine, call.back, budget);
+        let real_ran = run_call(machine, &call, budget);
         let read: BTreeSet<u32> = machine.take_reads().into_iter().collect();
         let elsewhere: BTreeSet<u32> = machine.take_other_reads().into_iter().collect();
-        let our_ran = run_call(&mut other, call.back, budget);
+        let our_ran = run_call(&mut other, &call, budget);
         let mask = Mask {
             bulk: read.len() >= options.bulk,
             values: read.iter().chain(&elsewhere).map(|&at| machine.firmware_byte(at)).collect(),
@@ -763,6 +772,10 @@ mod tests {
         /// The original writes A to a port $40, and ours does not.
         ports: bool,
         writes: Option<Vec<Write>>,
+        /// Simulates a firmware call that switches to another thread with a lower stack pointer.
+        thread_switch: bool,
+        /// Whether the CPU is currently inside an exception/firmware level.
+        in_exception: bool,
     }
 
     const ROM_BYTE: u8 = 0x42;
@@ -783,6 +796,8 @@ mod tests {
                 other_reads: None,
                 ports: false,
                 writes: None,
+                thread_switch: false,
+                in_exception: false,
             }
         }
 
@@ -798,8 +813,9 @@ mod tests {
         fn end_frame(&mut self) {}
         fn step(&mut self) -> bool {
             if self.pc >= 0x100 {
-                self.sp -= 2;
+                self.sp = self.sp.saturating_sub(2);
                 self.pc = 0x10;
+                self.in_exception = true;
                 self.cycles += 10;
             } else {
                 self.ram[0] = self.ram[0].wrapping_add(if self.ours { 1 } else { 2 });
@@ -819,8 +835,14 @@ mod tests {
                         writes.push(Write { address: 0x40, value: self.a.into(), bytes: 1 });
                     }
                 }
-                self.sp += 2;
+                if self.thread_switch {
+                    // Return to user code on another thread's lower stack.
+                    self.sp = 0x40;
+                } else {
+                    self.sp += 2;
+                }
                 self.pc = 0x100;
+                self.in_exception = false;
                 self.cycles += if self.ours { 15 } else { 20 };
             }
             false
@@ -989,5 +1011,80 @@ mod tests {
         let known = [Known { sha1: "da39a3ee5e6b4b0d3255bfef95601890afd80709", name: "nothing" }];
         assert_eq!(identify(b"", &known), Ok("nothing"));
         assert_eq!(identify(b"a", &known), Err("86f7e437faa5a7fce15d1ddcb9eaeaea377667b8".into()));
+    }
+
+    #[derive(Clone, Debug)]
+    struct ThreadSwitchToy(Toy);
+
+    impl Watched for ThreadSwitchToy {
+        fn begin_frame(&mut self, input: u32) -> u64 {
+            self.0.begin_frame(input)
+        }
+        fn end_frame(&mut self) {
+            self.0.end_frame();
+        }
+        fn step(&mut self) -> bool {
+            self.0.step()
+        }
+        fn cycles(&self) -> u64 {
+            self.0.cycles()
+        }
+        fn frame_cycles(&self) -> u64 {
+            self.0.frame_cycles()
+        }
+        fn pc(&self) -> u32 {
+            self.0.pc()
+        }
+        fn sp(&self) -> u32 {
+            self.0.sp()
+        }
+        fn in_firmware(&self, address: u32) -> bool {
+            self.0.in_firmware(address)
+        }
+        fn entered(&self, from: u32) -> Option<Call> {
+            self.0.entered(from)
+        }
+        fn returned(&self, _call: &Call) -> bool {
+            !self.0.in_firmware(self.0.pc()) && !self.0.in_exception
+        }
+        fn registers(&self) -> Vec<Register> {
+            self.0.registers()
+        }
+        fn take_registers(&mut self, from: &Self) {
+            self.0.take_registers(&from.0);
+        }
+        fn memories(&self) -> Vec<Memory<'_>> {
+            self.0.memories()
+        }
+        fn take_memory(&mut self, name: &str, from: &Self) {
+            self.0.take_memory(name, &from.0);
+        }
+        fn note_reads(&mut self) {
+            self.0.note_reads();
+        }
+        fn take_reads(&mut self) -> Vec<u32> {
+            self.0.take_reads()
+        }
+        fn firmware_byte(&self, address: u32) -> u8 {
+            self.0.firmware_byte(address)
+        }
+        fn use_ours(&mut self) {
+            self.0.use_ours();
+        }
+    }
+
+    #[test]
+    fn custom_returned_handles_lower_stack_pointer_after_thread_switch() {
+        let mut toy = ThreadSwitchToy(Toy { thread_switch: true, ..Toy::new() });
+        let report = compare(&mut toy, &|_| 0, &Options { frames: 1, ..Options::default() });
+        let entry = &report.entries[&0x10];
+        assert!(entry.calls > 0, "expected at least one call");
+        assert!(
+            !entry.kinds.contains_key("long") && !entry.kinds.contains_key("return"),
+            "call should return cleanly despite lower stack pointer: {}",
+            report.text()
+        );
+        let first = entry.first.as_deref().unwrap_or_default();
+        assert!(first.contains("A 02 ours 01"), "{first}");
     }
 }

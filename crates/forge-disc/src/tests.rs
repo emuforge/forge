@@ -449,3 +449,386 @@ fn opening_a_cue_or_chd_automatically_loads_a_matching_sbi_sidecar() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Writes an ECMA-119 Primary Volume Descriptor with the given volume space size into `sector`.
+fn write_iso9660_pvd(sector: &mut [u8], volume_sectors: u32) {
+    sector[0] = 0x01;
+    sector[1..6].copy_from_slice(b"CD001");
+    sector[6] = 0x01;
+    sector[80..84].copy_from_slice(&volume_sectors.to_le_bytes());
+    sector[84..88].copy_from_slice(&volume_sectors.to_be_bytes());
+}
+
+/// Stamps an ECMA-167 Descriptor Tag (Part 3/4, clause 7.2) into `buf[0..16]`.
+fn stamp_udf_tag(buf: &mut [u8], id: u16, location: u32, crc_len: u16) {
+    buf[0..2].copy_from_slice(&id.to_le_bytes());
+    buf[2..4].copy_from_slice(&2u16.to_le_bytes()); // Descriptor Version 2 (UDF 1.02)
+    buf[5] = 0;
+    buf[6..8].copy_from_slice(&1u16.to_le_bytes()); // Tag Serial Number
+    let crc = if crc_len > 0 { udf::crc_itu_t(&buf[16..16 + usize::from(crc_len)]) } else { 0 };
+    buf[8..10].copy_from_slice(&crc.to_le_bytes());
+    buf[10..12].copy_from_slice(&crc_len.to_le_bytes());
+    buf[12..16].copy_from_slice(&location.to_le_bytes());
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&buf[..16]);
+    buf[4] = udf::tag_checksum(&tag);
+}
+
+/// Writes an OSTA CS0 8-bit `dstring` into a fixed-length field.
+fn write_udf_dstring(field: &mut [u8], text: &str) {
+    field.fill(0);
+    field[0] = 8;
+    let bytes = text.as_bytes();
+    field[1..1 + bytes.len()].copy_from_slice(bytes);
+    *field.last_mut().unwrap() = (1 + bytes.len()) as u8;
+}
+
+/// Encodes one ECMA-167 File Identifier Descriptor (tag 257).
+fn build_udf_fid(
+    location: u32,
+    characteristics: u8,
+    icb_block: u32,
+    icb_part: u16,
+    name: Option<&str>,
+) -> Vec<u8> {
+    let mut fi = Vec::new();
+    if let Some(name) = name {
+        fi.push(8u8); // OSTA CS0 8-bit
+        fi.extend_from_slice(name.as_bytes());
+    }
+    let total = (38 + fi.len() + 3) & !3;
+    let mut buf = vec![0u8; total];
+    buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // File Version Number = 1
+    buf[18] = characteristics;
+    buf[19] = fi.len() as u8;
+    // ICB long_ad (BP 20..36)
+    buf[20..24].copy_from_slice(&(DVD_SECTOR as u32).to_le_bytes());
+    buf[24..28].copy_from_slice(&icb_block.to_le_bytes());
+    buf[28..30].copy_from_slice(&icb_part.to_le_bytes());
+    // L_IU = 0 at BP 36..38
+    buf[38..38 + fi.len()].copy_from_slice(&fi);
+    stamp_udf_tag(&mut buf, udf::TAG_FILE_IDENTIFIER, location, (total - 16) as u16);
+    buf
+}
+
+/// Builds a minimal valid ECMA-167 / OSTA UDF 1.02 DVD image with:
+/// - `/SYSTEM.CNF` (regular file via short_ad)
+/// - `/DATA/NOTE.TXT` (inside a subdirectory, Extended File Entry tag 266, inline data)
+/// - `/MULTI.BIN` (multi-sector file spanning 2 sectors via long_ad)
+fn build_udf_dvd_iso() -> Vec<u8> {
+    const TOTAL_SECTORS: usize = 300;
+    const PART_START: u32 = 260;
+    const PART_LEN: u32 = 40;
+    let mut image = vec![0u8; TOTAL_SECTORS * DVD_SECTOR];
+    fn sec(img: &mut [u8], lba: u32) -> &mut [u8] {
+        let start = lba as usize * DVD_SECTOR;
+        &mut img[start..start + DVD_SECTOR]
+    }
+
+    // VRS (ECMA-167 Part 2): ISO 9660 PVD at 16, BEA01 at 17, NSR02 at 18, TEA01 at 19.
+    write_iso9660_pvd(sec(&mut image, 16), TOTAL_SECTORS as u32);
+    sec(&mut image, 17)[1..6].copy_from_slice(b"BEA01");
+    sec(&mut image, 17)[6] = 1;
+    sec(&mut image, 18)[1..6].copy_from_slice(b"NSR02");
+    sec(&mut image, 18)[6] = 1;
+    sec(&mut image, 19)[1..6].copy_from_slice(b"TEA01");
+    sec(&mut image, 19)[6] = 1;
+
+    // Main VDS at sectors 32..36 (Partition Descriptor at 32, LVD at 33, Terminating at 34).
+    {
+        let pd = sec(&mut image, 32);
+        pd[20..22].copy_from_slice(&1u16.to_le_bytes()); // Allocated
+        pd[22..24].copy_from_slice(&0u16.to_le_bytes()); // Partition Number 0
+        pd[188..192].copy_from_slice(&PART_START.to_le_bytes());
+        pd[192..196].copy_from_slice(&PART_LEN.to_le_bytes());
+        stamp_udf_tag(pd, udf::TAG_PARTITION, 32, 496);
+    }
+    {
+        let lvd = sec(&mut image, 33);
+        write_udf_dstring(&mut lvd[84..212], "DVD_UDF_TEST");
+        lvd[212..216].copy_from_slice(&(DVD_SECTOR as u32).to_le_bytes());
+        // Logical Volume Contents Use (BP 248..264): FSD long_ad at block 0, part ref 0.
+        lvd[248..252].copy_from_slice(&(DVD_SECTOR as u32).to_le_bytes());
+        lvd[252..256].copy_from_slice(&0u32.to_le_bytes());
+        lvd[256..258].copy_from_slice(&0u16.to_le_bytes());
+        // Type 1 Partition Map (6 bytes at BP 440..446).
+        lvd[264..268].copy_from_slice(&6u32.to_le_bytes()); // MT_L
+        lvd[268..272].copy_from_slice(&1u32.to_le_bytes()); // N_PM
+        lvd[440] = 1; // Type 1
+        lvd[441] = 6; // Length
+        lvd[442..444].copy_from_slice(&1u16.to_le_bytes()); // Volume Sequence Number
+        lvd[444..446].copy_from_slice(&0u16.to_le_bytes()); // Partition Number 0
+        stamp_udf_tag(lvd, udf::TAG_LOGICAL_VOLUME, 33, 446 - 16);
+    }
+    {
+        let term = sec(&mut image, 34);
+        stamp_udf_tag(term, udf::TAG_TERMINATING, 34, 496);
+    }
+
+    // AVDP at sector 256 pointing to Main VDS at sector 32 (4 sectors).
+    {
+        let avdp = sec(&mut image, 256);
+        avdp[16..20].copy_from_slice(&(4 * DVD_SECTOR as u32).to_le_bytes());
+        avdp[20..24].copy_from_slice(&32u32.to_le_bytes());
+        stamp_udf_tag(avdp, udf::TAG_ANCHOR_VOLUME_DESCRIPTOR_POINTER, 256, 496);
+    }
+
+    // Partition blocks:
+    // 0: File Set Descriptor (root ICB = block 1)
+    // 1: Root Directory File Entry (short_ad -> block 2)
+    // 2: Root Directory FIDs (parent, SYSTEM.CNF -> 3, DATA -> 5, MULTI.BIN -> 8)
+    // 3: SYSTEM.CNF File Entry (short_ad -> block 4)
+    // 4: SYSTEM.CNF data
+    // 5: DATA Directory File Entry (inline FIDs: parent, NOTE.TXT -> 6)
+    // 6: NOTE.TXT Extended File Entry (tag 266, inline data)
+    // 8: MULTI.BIN File Entry (long_ad -> blocks 9..11, 2500 bytes)
+    // 9..11: MULTI.BIN data
+    {
+        let fsd = sec(&mut image, PART_START);
+        fsd[400..404].copy_from_slice(&(DVD_SECTOR as u32).to_le_bytes());
+        fsd[404..408].copy_from_slice(&1u32.to_le_bytes());
+        fsd[408..410].copy_from_slice(&0u16.to_le_bytes());
+        stamp_udf_tag(fsd, udf::TAG_FILE_SET, 0, 496);
+    }
+
+    // Root directory FIDs at block 2.
+    let mut root_dir = Vec::new();
+    root_dir.extend(build_udf_fid(2, 0x0A, 1, 0, None)); // parent (bit 3 | bit 1)
+    root_dir.extend(build_udf_fid(2, 0x04, 1, 0, Some("DELETED.TXT"))); // deleted (bit 2)
+    root_dir.extend(build_udf_fid(2, 0x00, 3, 0, Some("SYSTEM.CNF")));
+    root_dir.extend(build_udf_fid(2, 0x02, 5, 0, Some("DATA")));
+    root_dir.extend(build_udf_fid(2, 0x00, 8, 0, Some("MULTI.BIN")));
+    sec(&mut image, PART_START + 2)[..root_dir.len()].copy_from_slice(&root_dir);
+
+    // Root Directory FE at block 1 (short_ad -> block 2).
+    {
+        let fe = sec(&mut image, PART_START + 1);
+        fe[27] = 4; // Directory
+        fe[34..36].copy_from_slice(&0u16.to_le_bytes()); // short_ad
+        fe[56..64].copy_from_slice(&(root_dir.len() as u64).to_le_bytes());
+        fe[172..176].copy_from_slice(&8u32.to_le_bytes()); // L_AD = 8
+        fe[176..180].copy_from_slice(&(root_dir.len() as u32).to_le_bytes());
+        fe[180..184].copy_from_slice(&2u32.to_le_bytes());
+        stamp_udf_tag(fe, udf::TAG_FILE_ENTRY, 1, 184 - 16);
+    }
+
+    // SYSTEM.CNF at blocks 3 (FE) and 4 (data).
+    let sys_cnf = b"BOOT = disc0:\\APP.BIN\r\nVER = 1.00\r\n";
+    sec(&mut image, PART_START + 4)[..sys_cnf.len()].copy_from_slice(sys_cnf);
+    {
+        let fe = sec(&mut image, PART_START + 3);
+        fe[27] = 5; // Regular file
+        fe[34..36].copy_from_slice(&0u16.to_le_bytes()); // short_ad
+        fe[56..64].copy_from_slice(&(sys_cnf.len() as u64).to_le_bytes());
+        fe[172..176].copy_from_slice(&8u32.to_le_bytes());
+        fe[176..180].copy_from_slice(&(sys_cnf.len() as u32).to_le_bytes());
+        fe[180..184].copy_from_slice(&4u32.to_le_bytes());
+        stamp_udf_tag(fe, udf::TAG_FILE_ENTRY, 3, 184 - 16);
+    }
+
+    // DATA directory at block 5 with inline FIDs (AD type 3).
+    let mut sub_dir = Vec::new();
+    sub_dir.extend(build_udf_fid(5, 0x0A, 1, 0, None));
+    sub_dir.extend(build_udf_fid(5, 0x01, 6, 0, Some("NOTE.TXT"))); // hidden regular file
+    {
+        let fe = sec(&mut image, PART_START + 5);
+        fe[27] = 4; // Directory
+        fe[34..36].copy_from_slice(&3u16.to_le_bytes()); // inline data
+        fe[56..64].copy_from_slice(&(sub_dir.len() as u64).to_le_bytes());
+        fe[172..176].copy_from_slice(&(sub_dir.len() as u32).to_le_bytes());
+        fe[176..176 + sub_dir.len()].copy_from_slice(&sub_dir);
+        stamp_udf_tag(fe, udf::TAG_FILE_ENTRY, 5, (176 + sub_dir.len() - 16) as u16);
+    }
+
+    // NOTE.TXT Extended File Entry (tag 266) at block 6 with inline data.
+    let note = b"Hello from ECMA-167 Extended File Entry!";
+    {
+        let efe = sec(&mut image, PART_START + 6);
+        efe[27] = 5; // Regular file
+        efe[34..36].copy_from_slice(&3u16.to_le_bytes()); // inline
+        efe[56..64].copy_from_slice(&(note.len() as u64).to_le_bytes());
+        efe[212..216].copy_from_slice(&(note.len() as u32).to_le_bytes());
+        efe[216..216 + note.len()].copy_from_slice(note);
+        stamp_udf_tag(efe, udf::TAG_EXTENDED_FILE_ENTRY, 6, (216 + note.len() - 16) as u16);
+    }
+
+    // MULTI.BIN at block 8 (long_ad -> blocks 9..11, 2500 bytes).
+    let multi: Vec<u8> = (0..2500usize).map(|i| ((i * 37) ^ (i >> 3)) as u8).collect();
+    sec(&mut image, PART_START + 9).copy_from_slice(&multi[..DVD_SECTOR]);
+    sec(&mut image, PART_START + 10)[..2500 - DVD_SECTOR].copy_from_slice(&multi[DVD_SECTOR..]);
+    {
+        let fe = sec(&mut image, PART_START + 8);
+        fe[27] = 5;
+        fe[34..36].copy_from_slice(&1u16.to_le_bytes()); // long_ad
+        fe[56..64].copy_from_slice(&(multi.len() as u64).to_le_bytes());
+        fe[172..176].copy_from_slice(&16u32.to_le_bytes()); // L_AD = 16
+        fe[176..180].copy_from_slice(&(multi.len() as u32).to_le_bytes());
+        fe[180..184].copy_from_slice(&9u32.to_le_bytes());
+        fe[184..186].copy_from_slice(&0u16.to_le_bytes());
+        stamp_udf_tag(fe, udf::TAG_FILE_ENTRY, 8, 192 - 16);
+    }
+
+    image
+}
+
+#[test]
+fn ecma267_single_and_dual_layer_iso_images_format_data_frames_correctly() {
+    // Single-layer DVD image (64 sectors).
+    let mut sl = sectors(7, 64, DVD_SECTOR);
+    write_iso9660_pvd(&mut sl[16 * DVD_SECTOR..17 * DVD_SECTOR], 64);
+    let mut disc = Disc::from_iso_bytes(sl.clone()).unwrap();
+    assert_eq!(disc.kind(), DiscKind::DvdSingleLayer);
+    assert!(disc.is_dvd());
+    assert_eq!(disc.layer_break(), None);
+    assert_eq!(disc.sectors(), 64);
+
+    let mut user = [0u8; DVD_SECTOR];
+    disc.read_user_sector(5, &mut user).unwrap();
+    assert_eq!(&user[..], &sl[5 * DVD_SECTOR..6 * DVD_SECTOR]);
+
+    let mut frame = [0u8; DVD_DATA_FRAME];
+    disc.read_dvd_frame(5, &mut frame).unwrap();
+    // ECMA-267 clause 13.1 & 16.1: layer 0 info 0x20, PSN = 0x030005.
+    assert_eq!(&frame[..4], &[0x20, 0x03, 0x00, 0x05]);
+    assert_eq!(&frame[4..12], &[0u8; 8]);
+    assert_eq!(&frame[12..12 + DVD_SECTOR], &user[..]);
+    assert_eq!(&frame[12 + DVD_SECTOR..], &[0u8; 4]);
+
+    // Dual-layer DVD image: Layer 0 = 40 sectors, Layer 1 = 40 sectors (PVDs at 16 and 56).
+    let mut dl = sectors(9, 80, DVD_SECTOR);
+    write_iso9660_pvd(&mut dl[16 * DVD_SECTOR..17 * DVD_SECTOR], 40);
+    write_iso9660_pvd(&mut dl[56 * DVD_SECTOR..57 * DVD_SECTOR], 40);
+    let mut dl_disc = Disc::from_iso_bytes(dl).unwrap();
+    assert_eq!(dl_disc.kind(), DiscKind::DvdDualLayer { layer1_start: 40 });
+    assert_eq!(dl_disc.layer_break(), Some(40));
+
+    dl_disc.read_dvd_frame(39, &mut frame).unwrap();
+    assert_eq!(&frame[..4], &[0x20, 0x03, 0x00, 39]);
+
+    dl_disc.read_dvd_frame(40, &mut frame).unwrap();
+    assert_eq!(&frame[..4], &[0x21, 0x03, 0x00, 0x00]);
+
+    dl_disc.read_dvd_frame(45, &mut frame).unwrap();
+    assert_eq!(&frame[..4], &[0x21, 0x03, 0x00, 5]);
+
+    // Malformed ISO images are rejected cleanly.
+    assert!(Disc::from_iso_bytes(Vec::new()).is_err());
+    assert!(Disc::from_iso_bytes(vec![0u8; 100]).is_err());
+    assert!(
+        Disc::from_iso_with_layer_break(Box::new(Cursor::new(vec![0u8; 4 * DVD_SECTOR])), Some(4))
+            .is_err()
+    );
+}
+
+#[test]
+fn ecma167_crc_and_osta_cs0_match_the_standard_vectors() {
+    // ECMA-167 Part 3 clause 7.2.6 Note 4 official test vector.
+    assert_eq!(udf::crc_itu_t(&[0x70, 0x6A, 0x77]), 0x3299);
+
+    // OSTA UDF CS0 8-bit and 16-bit compressed Unicode decoding.
+    assert_eq!(udf::decode_cs0(&[]).unwrap(), "");
+    assert_eq!(udf::decode_cs0(&[8, b'U', b'D', b'F']).unwrap(), "UDF");
+    assert_eq!(udf::decode_cs0(&[16, 0x00, b'A', 0x30, 0x42]).unwrap(), "A\u{3042}");
+    assert!(udf::decode_cs0(&[16, 0x00]).is_err());
+    assert!(udf::decode_cs0(&[9, b'X']).is_err());
+
+    let mut dstr = [0u8; 16];
+    write_udf_dstring(&mut dstr, "DISC");
+    assert_eq!(udf::decode_dstring(&dstr).unwrap(), "DISC");
+    assert_eq!(udf::decode_dstring(&[0u8; 16]).unwrap(), "");
+}
+
+#[test]
+fn ecma167_udf_volume_reads_directories_files_inline_data_and_extended_file_entries() {
+    let image = build_udf_dvd_iso();
+    let mut disc = Disc::from_iso_bytes(image.clone()).unwrap();
+    assert!(udf::has_udf(&mut disc));
+
+    let vol = udf::Volume::open(&mut disc).unwrap();
+    assert_eq!(vol.logical_volume_id(), "DVD_UDF_TEST");
+    assert_eq!(vol.block_size(), DVD_SECTOR as u32);
+    assert_eq!(vol.partition_start(0), Some(260));
+    assert_eq!(vol.partition_length(0), Some(40));
+
+    let root = vol.list_dir(&mut disc, "/").unwrap();
+    let names: Vec<&str> = root.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["SYSTEM.CNF", "DATA", "MULTI.BIN"]);
+
+    // Case-insensitive lookup and short_ad file read.
+    let cnf = vol.find_ignore_ascii_case(&mut disc, "/system.cnf").unwrap().unwrap();
+    assert_eq!(cnf.kind, udf::EntryKind::File);
+    let cnf_bytes = vol.read_file(&mut disc, &cnf).unwrap();
+    assert_eq!(cnf_bytes, b"BOOT = disc0:\\APP.BIN\r\nVER = 1.00\r\n");
+
+    // Subdirectory with inline FIDs and Extended File Entry (tag 266) with inline file data.
+    let note_entry = vol.find(&mut disc, "/DATA/NOTE.TXT").unwrap().unwrap();
+    assert!(note_entry.hidden);
+    let note_bytes = vol.read_path(&mut disc, "/DATA/NOTE.TXT").unwrap();
+    assert_eq!(note_bytes, b"Hello from ECMA-167 Extended File Entry!");
+
+    // Multi-sector file via long_ad.
+    let multi = vol.read_path(&mut disc, "MULTI.BIN").unwrap();
+    assert_eq!(multi.len(), 2500);
+    let expected: Vec<u8> = (0..2500usize).map(|i| ((i * 37) ^ (i >> 3)) as u8).collect();
+    assert_eq!(multi, expected);
+
+    // Corrupting a descriptor payload invalidates its ECMA-167 CRC.
+    let mut damaged = image;
+    damaged[256 * DVD_SECTOR + 20] ^= 0xFF;
+    let mut bad_disc = Disc::from_iso_bytes(damaged).unwrap();
+    assert!(udf::Volume::open(&mut bad_disc).is_err());
+}
+
+#[test]
+fn a_dvd_iso_can_be_opened_from_disk() {
+    let dir = std::env::temp_dir().join(format!("forge-disc-dvd-iso-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let iso = build_udf_dvd_iso();
+    let iso_path = dir.join("game.iso");
+    std::fs::write(&iso_path, &iso).unwrap();
+
+    let mut disc = Disc::open(&iso_path).unwrap();
+    assert!(disc.is_dvd());
+    let vol = udf::Volume::open(&mut disc).unwrap();
+    assert_eq!(vol.logical_volume_id(), "DVD_UDF_TEST");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_udf_partition_count_and_info_length_return_err_without_oom() {
+    // 1. Corrupt LVD N_PM = u32::MAX (re-stamped with valid CRC) must be rejected before alloc.
+    let mut bad_npm = build_udf_dvd_iso();
+    {
+        let lvd = &mut bad_npm[33 * DVD_SECTOR..34 * DVD_SECTOR];
+        lvd[268..272].copy_from_slice(&u32::MAX.to_le_bytes());
+        stamp_udf_tag(lvd, udf::TAG_LOGICAL_VOLUME, 33, 446 - 16);
+    }
+    let mut disc_npm = Disc::from_iso_bytes(bad_npm).unwrap();
+    assert!(udf::Volume::open(&mut disc_npm).is_err());
+
+    // 2. Corrupt inline Extended File Entry info_length > inline data length must return Err.
+    let mut bad_inline = build_udf_dvd_iso();
+    {
+        let efe = &mut bad_inline[266 * DVD_SECTOR..267 * DVD_SECTOR];
+        efe[56..64].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        let crc_len = u16::from_le_bytes([efe[10], efe[11]]);
+        stamp_udf_tag(efe, udf::TAG_EXTENDED_FILE_ENTRY, 6, crc_len);
+    }
+    let mut disc_inline = Disc::from_iso_bytes(bad_inline).unwrap();
+    let vol_inline = udf::Volume::open(&mut disc_inline).unwrap();
+    assert!(vol_inline.read_path(&mut disc_inline, "/DATA/NOTE.TXT").is_err());
+
+    // 3. Corrupt extent-backed File Entry info_length > allocated extents must return Err.
+    let mut bad_ext = build_udf_dvd_iso();
+    {
+        let fe = &mut bad_ext[268 * DVD_SECTOR..269 * DVD_SECTOR];
+        fe[56..64].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        stamp_udf_tag(fe, udf::TAG_FILE_ENTRY, 8, 192 - 16);
+    }
+    let mut disc_ext = Disc::from_iso_bytes(bad_ext).unwrap();
+    let vol_ext = udf::Volume::open(&mut disc_ext).unwrap();
+    assert!(vol_ext.read_path(&mut disc_ext, "/MULTI.BIN").is_err());
+}

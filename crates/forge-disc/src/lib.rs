@@ -1,25 +1,33 @@
-//! CD images for any console, read a sector at a time, whatever kind of file they are in: a cue
-//! sheet with its files, or a CHD. Either can be in a ZIP, which is not unpacked as a whole.
+//! CD and DVD images for any console, read a sector at a time, whatever kind of file they are in:
+//! a cue sheet with its files, an `.iso`, or a CHD. Any of them can be in a ZIP, which is not
+//! unpacked as a whole.
 //!
-//! A [`Disc`] has tracks and raw sectors of [`SECTOR`] bytes. It knows no console. An emulator's
-//! core asks for sectors, and reads no files itself: its front end opens the disc and gives it to
-//! the core.
+//! A [`Disc`] has tracks and sectors: raw CD sectors of [`SECTOR`] bytes (ECMA-130) or DVD user
+//! sectors of [`DVD_SECTOR`] bytes and Data Frames of [`DVD_DATA_FRAME`] bytes (ECMA-267), plus an
+//! ECMA-167 / OSTA UDF file system reader ([`udf`]). It knows no console. An emulator's core asks
+//! for sectors, and reads no files itself: its front end opens the disc and gives it to the core.
 //!
-//! Sectors are counted from the first one after the disc's first two seconds (LBA). What an image
-//! leaves out is made again: silence where there is a pause, and the header of a data sector when
-//! only its 2,048 bytes are there. Their error correction is not, and is zeros.
+//! CD sectors are counted from the first one after the disc's first two seconds (LBA). What a CD
+//! image leaves out is made again: silence where there is a pause, and the header of a data sector
+//! when only its 2,048 bytes are there. Their error correction is not, and is zeros.
 #![forbid(unsafe_code)]
 
 mod chd;
 mod cue;
+mod dvd;
 pub mod opened;
 mod subq;
+pub mod udf;
 #[cfg(not(target_family = "wasm"))]
 mod zip;
 
 #[cfg(test)]
 mod tests;
 
+pub use dvd::{
+    DVD_DATA_FRAME, DVD_DATA_START_PSN, DVD_SECTOR, DiscKind, MAX_DVD_DUAL_LAYER_SECTORS,
+    MAX_DVD_SINGLE_LAYER_SECTORS,
+};
 pub use subq::{
     SUBCODE, SUBQ, encode_subq_interleaved, extract_subq_interleaved, subq_crc, subq_crc_valid,
 };
@@ -78,6 +86,8 @@ enum Format {
     Swapped,
     /// Only the 2,048 bytes of data of mode 1.
     Data,
+    /// 2,048 bytes of DVD-ROM main user data per sector (ECMA-267).
+    Dvd,
 }
 
 /// Sectors that follow each other, and where they are.
@@ -124,6 +134,7 @@ impl Files for Vec<Box<dyn Source>> {
 
 /// A disc's image.
 pub struct Disc {
+    kind: DiscKind,
     tracks: Vec<Track>,
     parts: Vec<Part>,
     files: Box<dyn Files>,
@@ -132,13 +143,16 @@ pub struct Disc {
 
 impl std::fmt::Debug for Disc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Disc").field("tracks", &self.tracks).finish_non_exhaustive()
+        f.debug_struct("Disc")
+            .field("kind", &self.kind)
+            .field("tracks", &self.tracks)
+            .finish_non_exhaustive()
     }
 }
 
 impl Disc {
-    /// Opens a `.cue` with its files, a `.chd`, or a `.zip` with one of them. A zip is read
-    /// through once, to check it and so that any place in it can be read quickly after that.
+    /// Opens a `.cue` with its files, an `.iso`, a `.chd`, or a `.zip` with one of them. A zip is
+    /// read through once, to check it and so that any place in it can be read quickly after that.
     ///
     /// # Errors
     ///
@@ -164,6 +178,9 @@ impl Disc {
         let disc = if extension == "chd" {
             let file = opened::open(path).map_err(|e| says(&e))?;
             Self::from_chd(Box::new(BufReader::new(file)))
+        } else if extension == "iso" {
+            let file = opened::open(path).map_err(|e| says(&e))?;
+            Self::from_iso(Box::new(BufReader::new(file)))
         } else if extension == "cue" {
             let mut sheet = Vec::new();
             opened::open(path)
@@ -185,7 +202,7 @@ impl Disc {
                 Err("zip discs are not supported on WebAssembly".into())
             }
         } else {
-            Err("it is not a .cue, a .chd or a .zip".into())
+            Err("it is not a .cue, an .iso, a .chd or a .zip".into())
         };
         let mut disc = disc.map_err(|e| says(&e))?;
         if whole
@@ -231,7 +248,7 @@ impl Disc {
         bytes.len() >= 8 && &bytes[..8] == b"MComprHD"
     }
 
-    /// Reads a CHD of a CD from an owned byte buffer in memory (such as on WebAssembly).
+    /// Reads a CHD of a CD or DVD from an owned byte buffer in memory (such as on WebAssembly).
     ///
     /// # Errors
     ///
@@ -240,13 +257,65 @@ impl Disc {
         Self::from_chd(Box::new(io::Cursor::new(bytes)))
     }
 
-    /// Reads a CHD of a CD.
+    /// Reads a CHD of a CD or DVD.
     ///
     /// # Errors
     ///
     /// Why it cannot be read, in words for the player.
     pub fn from_chd(file: Box<dyn Source>) -> Result<Self, String> {
         chd::read(file)?.checked()
+    }
+
+    /// Reads a plain 2,048-byte-per-sector DVD `.iso` image.
+    ///
+    /// Detects single-layer vs dual-layer automatically from the ECMA-119 Primary Volume
+    /// Descriptor(s) and total sector count.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn from_iso(file: Box<dyn Source>) -> Result<Self, String> {
+        dvd::read_iso(file, None)?.checked()
+    }
+
+    /// Reads a plain 2,048-byte-per-sector DVD `.iso` image with an explicit layer 1 starting
+    /// sector (`layer1_start`) for dual-layer images.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn from_iso_with_layer_break(
+        file: Box<dyn Source>,
+        layer1_start: Option<u32>,
+    ) -> Result<Self, String> {
+        dvd::read_iso(file, layer1_start)?.checked()
+    }
+
+    /// Reads a plain 2,048-byte-per-sector DVD `.iso` image from an owned byte buffer in memory.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn from_iso_bytes(bytes: impl AsRef<[u8]> + Send + 'static) -> Result<Self, String> {
+        Self::from_iso(Box::new(io::Cursor::new(bytes)))
+    }
+
+    /// What kind of optical medium this disc holds.
+    #[must_use]
+    pub const fn kind(&self) -> DiscKind {
+        self.kind
+    }
+
+    /// Whether this disc is a DVD (single-layer or dual-layer).
+    #[must_use]
+    pub const fn is_dvd(&self) -> bool {
+        self.kind.is_dvd()
+    }
+
+    /// First logical sector of layer 1 for a dual-layer DVD, if any.
+    #[must_use]
+    pub const fn layer_break(&self) -> Option<u32> {
+        self.kind.layer_break()
     }
 
     /// What every disc has to have, so that nothing after this has to check it.
@@ -267,7 +336,8 @@ impl Disc {
             }
             end = track.end;
         }
-        if end > MAX_SECTORS {
+        let max_sectors = if self.kind.is_dvd() { MAX_DVD_DUAL_LAYER_SECTORS } else { MAX_SECTORS };
+        if end > max_sectors {
             return Err("it is longer than a disc".into());
         }
         Ok(self)
@@ -374,14 +444,70 @@ impl Disc {
                 }
                 Ok(())
             }
-            Format::Data => {
+            Format::Data | Format::Dvd => {
                 bytes.fill(0);
                 bytes[1..11].fill(0xFF);
                 bytes[12..15].copy_from_slice(&time(sector));
                 bytes[15] = 1;
-                self.files.read(file, offset, &mut bytes[16..16 + 2048])
+                self.files.read(file, offset, &mut bytes[16..16 + DVD_SECTOR])
             }
         }
+    }
+
+    /// Reads the 2,048 bytes of user data from `sector`, for both CD data sectors (ECMA-130 Mode 1
+    /// at offset 16, Mode 2 Form 1 at offset 24) and DVD sectors (ECMA-267).
+    ///
+    /// # Errors
+    ///
+    /// When the sector is not on the disc, or its file cannot be read.
+    pub fn read_user_sector(
+        &mut self,
+        sector: u32,
+        bytes: &mut [u8; DVD_SECTOR],
+    ) -> io::Result<()> {
+        let after = self.parts.partition_point(|part| part.first <= sector);
+        let part = after.checked_sub(1).map(|i| self.parts[i]);
+        let Some(part) = part.filter(|part| sector - part.first < part.sectors) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the disc has no such sector"));
+        };
+        let Place::File { file, offset, stride, format, .. } = part.place else {
+            bytes.fill(0);
+            return Ok(());
+        };
+        let offset = offset + u64::from(sector - part.first) * stride;
+        match format {
+            Format::Data | Format::Dvd => self.files.read(file, offset, bytes),
+            Format::Raw | Format::Swapped => {
+                let mut raw = [0u8; SECTOR];
+                self.files.read(file, offset, &mut raw)?;
+                if format == Format::Swapped {
+                    for sample in raw.as_chunks_mut::<2>().0 {
+                        sample.swap(0, 1);
+                    }
+                }
+                // ECMA-130: Mode 1 user data begins at byte 16; Mode 2 Form 1 begins at byte 24
+                // (after the 8-byte subheader).
+                let start = if raw[15] == 2 { 24 } else { 16 };
+                bytes.copy_from_slice(&raw[start..start + DVD_SECTOR]);
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads a DVD sector formatted as a 2,064-byte ECMA-267 Data Frame.
+    ///
+    /// # Errors
+    ///
+    /// When the sector is not on the disc, or its file cannot be read.
+    pub fn read_dvd_frame(
+        &mut self,
+        sector: u32,
+        bytes: &mut [u8; DVD_DATA_FRAME],
+    ) -> io::Result<()> {
+        let mut user = [0u8; DVD_SECTOR];
+        self.read_user_sector(sector, &mut user)?;
+        dvd::format_data_frame(self.kind, sector, &user, bytes);
+        Ok(())
     }
 }
 
@@ -395,29 +521,40 @@ pub fn time(sector: u32) -> [u8; 3] {
     [digits(seconds / 60), digits(seconds % 60), digits(sector % SECTORS_PER_SECOND)]
 }
 
-/// Puts tracks one after another, for both kinds of image.
-#[derive(Default)]
+/// Puts tracks one after another, for every kind of image.
 struct Layout {
+    kind: DiscKind,
     tracks: Vec<Track>,
     parts: Vec<Part>,
     next: u32,
 }
 
+impl Default for Layout {
+    fn default() -> Self {
+        Self::for_kind(DiscKind::Cd)
+    }
+}
+
 impl Layout {
+    fn for_kind(kind: DiscKind) -> Self {
+        Self { kind, tracks: Vec::new(), parts: Vec::new(), next: 0 }
+    }
+
     fn add(&mut self, sectors: u32, place: Place) -> Result<(), String> {
+        let max_sectors = if self.kind.is_dvd() { MAX_DVD_DUAL_LAYER_SECTORS } else { MAX_SECTORS };
         if sectors != 0 {
             self.parts.push(Part { first: self.next, sectors, place });
         }
         self.next = self
             .next
             .checked_add(sectors)
-            .filter(|&next| next <= MAX_SECTORS)
+            .filter(|&next| next <= max_sectors)
             .ok_or("it is longer than a disc")?;
         Ok(())
     }
 
     fn disc(self, files: Box<dyn Files>) -> Disc {
-        Disc { tracks: self.tracks, parts: self.parts, files, sbi: None }
+        Disc { kind: self.kind, tracks: self.tracks, parts: self.parts, files, sbi: None }
     }
 }
 

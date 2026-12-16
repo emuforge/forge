@@ -78,7 +78,7 @@ impl Zip {
             let these = entries.iter().enumerate().filter(|(_, entry)| ends_with(&entry.name, end));
             these.min_by(|(_, a), (_, b)| a.name.cmp(&b.name)).map(|(i, _)| i)
         };
-        let disc = first("cue").or_else(|| first("chd"));
+        let disc = first("cue").or_else(|| first("chd")).or_else(|| first("iso"));
         Ok(Self { path: path.into(), entries, disc })
     }
 
@@ -129,11 +129,13 @@ fn find_sbi<'a>(zip: &'a Zip, disc: &Entry) -> Option<&'a Entry> {
 /// With `whole`, the disc's files are checked. Without it, only its start is to be read.
 pub fn read(path: &Path, whole: bool) -> Result<Disc, String> {
     let zip = Zip::open(path).map_err(|e| e.to_string())?;
-    let disc_entry = &zip.entries[zip.disc.ok_or("there is no .cue or .chd in it")?];
+    let disc_entry = &zip.entries[zip.disc.ok_or("there is no .cue, .chd or .iso in it")?];
     let mut disc = if ends_with(&disc_entry.name, "chd") {
         // Its index can be at its end, and a packed file has to be unpacked to get there
         let whole = whole || disc_entry.method != CompressionMethod::Stored;
         Disc::from_chd(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
+    } else if ends_with(&disc_entry.name, "iso") {
+        Disc::from_iso(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
     } else {
         let mut sheet = Vec::new();
         if disc_entry.size > LONGEST_SHEET {
@@ -650,5 +652,19 @@ mod tests {
         assert!(disc2.has_subchannel());
         assert!(crate::subq_crc_valid(&disc2.read_subq(6).unwrap()));
         assert!(!crate::subq_crc_valid(&disc2.read_subq(7).unwrap()));
+    }
+
+    #[test]
+    fn a_dvd_iso_in_a_zip_is_detected_and_read() {
+        let folder = Folder::new("dvd-iso");
+        let iso = made(32 * crate::DVD_SECTOR, 19);
+        let path = folder.zip("game.zip", &[("game.iso", &iso, PACKED)]);
+        assert!(Disc::is_in_zip(&path));
+        let mut disc = Disc::open(&path).unwrap();
+        assert!(disc.is_dvd());
+        assert_eq!(disc.sectors(), 32);
+        let mut user = [0u8; crate::DVD_SECTOR];
+        disc.read_user_sector(7, &mut user).unwrap();
+        assert_eq!(&user[..], &iso[7 * crate::DVD_SECTOR..8 * crate::DVD_SECTOR]);
     }
 }

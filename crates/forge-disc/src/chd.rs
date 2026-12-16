@@ -1,22 +1,30 @@
-//! CDs in MAME's CHD format, which the `chd` crate reads. It has the sectors of all tracks, each
-//! with 96 bytes of subcode after it (used when a track carries `SUBTYPE:RW` or `SUBTYPE:RW_RAW`).
-//! Each track is filled up to a whole number of four sectors. Its sound has the highest byte first.
+//! CDs and DVDs in MAME's CHD format, which the `chd` crate reads.
+//!
+//! CD CHDs store 2,352-byte sectors with 96 bytes of subcode after each (2,448-byte units), with
+//! each track padded to a multiple of four sectors and audio stored big-endian. DVD CHDs store
+//! 2,048-byte user sectors directly (`unit_bytes == 2048`).
 
+use crate::dvd;
 use crate::{
-    Disc, Files, Format, Layout, MAX_SECTORS, Place, SECTOR, Source, Subchannel, Track, TrackKind,
+    DVD_SECTOR, Disc, Files, Format, Layout, MAX_DVD_DUAL_LAYER_SECTORS, MAX_SECTORS, Place,
+    SECTOR, Source, Subchannel, Track, TrackKind,
 };
 use ::chd::Chd;
 use ::chd::metadata::{KnownMetadata, Metadata};
 use std::io::{self, SeekFrom};
 
-/// A sector with its subcode.
+/// A CD sector with its subcode.
 const STRIDE: u64 = SECTOR as u64 + 96;
-/// How many sectors a track is filled up to a multiple of.
+/// A DVD sector unit in a DVD CHD.
+const DVD_STRIDE: u64 = DVD_SECTOR as u64;
+/// How many sectors a CD track is filled up to a multiple of.
 const FILL: u32 = 4;
 /// More than any that are made. It is kept in memory.
 const MAX_HUNK: u64 = 16 * 1024 * 1024;
-/// More bytes than the sectors of 99 tracks have, with what they are filled up with.
+/// More bytes than the sectors of 99 CD tracks have, with what they are filled up with.
 const MAX_BYTES: u64 = (MAX_SECTORS as u64 + 99 * (FILL as u64 + 150)) * STRIDE;
+/// More bytes than a dual-layer DVD has.
+const MAX_DVD_BYTES: u64 = MAX_DVD_DUAL_LAYER_SECTORS as u64 * DVD_STRIDE;
 /// More than any disc has: a few for each track.
 const MAX_METADATA: usize = 1000;
 
@@ -54,7 +62,7 @@ impl Files for Hunks {
 /// says, and for as long a map, so a damaged file could take all memory and never end.
 ///
 /// It is as in MAME's `chd.h`, for version 5.
-fn check(file: &mut dyn Source) -> io::Result<Result<(), &'static str>> {
+fn check(file: &mut dyn Source) -> io::Result<Result<u64, &'static str>> {
     let length = file.seek(SeekFrom::End(0))?;
     file.seek(SeekFrom::Start(0))?;
     let mut header = [0; 124];
@@ -72,10 +80,15 @@ fn check(file: &mut dyn Source) -> io::Result<Result<(), &'static str>> {
         return Ok(Err("only version 5 can be read, which chdman has made since 2012"));
     }
     let (bytes, map, hunk, unit) = (number(32, 8), number(40, 8), number(56, 4), number(60, 4));
-    if unit != STRIDE || hunk == 0 || hunk > MAX_HUNK || !hunk.is_multiple_of(STRIDE) {
-        return Ok(Err("it is not of a CD"));
+    let max_bytes = match unit {
+        STRIDE => MAX_BYTES,
+        DVD_STRIDE => MAX_DVD_BYTES,
+        _ => return Ok(Err("it is not of a CD or DVD")),
+    };
+    if hunk == 0 || hunk > MAX_HUNK || !hunk.is_multiple_of(unit) {
+        return Ok(Err("it is not of a CD or DVD"));
     }
-    if bytes > MAX_BYTES {
+    if bytes > max_bytes {
         return Ok(Err("it is longer than a disc"));
     }
     // A map that is packed starts with its length. Without a way to pack hunks, it is not
@@ -91,15 +104,48 @@ fn check(file: &mut dyn Source) -> io::Result<Result<(), &'static str>> {
         }
     }
     file.seek(SeekFrom::Start(0))?;
-    Ok(Ok(()))
+    Ok(Ok(unit))
 }
 
 pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
     let wrong = |e: &dyn std::fmt::Display| format!("the CHD cannot be read: {e}");
-    check(&mut file).map_err(|e| wrong(&e))?.map_err(|e| wrong(&e))?;
+    let unit = check(&mut file).map_err(|e| wrong(&e))?.map_err(|e| wrong(&e))?;
     let mut chd = Chd::open(file, None).map_err(|e| wrong(&e))?;
     let size = chd.header().hunk_size() as usize;
     let bytes = chd.header().logical_bytes();
+
+    if unit == DVD_STRIDE {
+        if bytes == 0 || !bytes.is_multiple_of(DVD_STRIDE) {
+            return Err("the DVD CHD has an invalid length".into());
+        }
+        let sectors = u32::try_from(bytes / DVD_STRIDE)
+            .ok()
+            .filter(|&n| n <= MAX_DVD_DUAL_LAYER_SECTORS)
+            .ok_or("it is longer than a disc")?;
+        let mut hunks = Hunks { chd, hunk: vec![0; size], packed: Vec::new(), number: None };
+        let kind = dvd::detect_dvd_kind(sectors, |lba, buf| {
+            hunks.read(0, u64::from(lba) * DVD_STRIDE, buf)
+        })
+        .map_err(|e| wrong(&e))?;
+        let mut layout = Layout::for_kind(kind);
+        let place = Place::File {
+            file: 0,
+            offset: 0,
+            stride: DVD_STRIDE,
+            format: Format::Dvd,
+            subchannel: Subchannel::None,
+        };
+        layout.add(sectors, place)?;
+        layout.tracks.push(Track {
+            number: 1,
+            kind: TrackKind::Data,
+            pause: 0,
+            start: 0,
+            end: sectors,
+        });
+        return Ok(layout.disc(Box::new(hunks)));
+    }
+
     let refs: Result<Vec<_>, _> = chd.metadata_refs().take(MAX_METADATA).collect();
     let refs = refs.map_err(|e| wrong(&e))?;
     let all: Result<Vec<Metadata>, _> = refs.iter().map(|entry| entry.read(chd.inner())).collect();

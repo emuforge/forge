@@ -97,7 +97,7 @@ cargo test --workspace --locked
 | [`forge-s2650`](crates/forge-s2650) | Signetics 2650 / 2650A 8-bit CPU with 13-bit page-wrapped addressing, 15-bit memory space, banked registers, 8-level return stack, `PSU`/`PSL`, `DAR`, Sense/Flag I/O, and vectored interrupts |
 | [`forge-ng-video`](crates/forge-ng-video) | SNK Neo Geo LSPC / LSPC2 video processor, palette RAM, and generated L0 shrink table, lifted from ngemu |
 | [`forge-ng-bios`](crates/forge-ng-bios) | open-source built-in Neo Geo MVS/AES and CD BIOS, SFIX font, and SM1 Z80 sound driver replacements, lifted from ngemu |
-| [`forge-v30`](crates/forge-v30) | NEC V20 / V30 / V33 / V25 / V30MZ 16-bit CPU family (Intel 80186 + NEC `0x0F` bit/BCD/bitfield/`BRKEM`, `REPC`/`REPNC`, `FPO1`/`FPO2`, 8080 mode hook), lifted from wsemu |
+| [`forge-v30`](crates/forge-v30) | NEC V20 / V30 / V33 / V25 / V30MZ 16-bit CPU family (Intel 80186 + NEC `0x0F` bit/BCD/bitfield/`BRKEM`, `REPC`/`REPNC`, `FPO1`/`FPO2`, 8080 mode hook), lifted from wsemu; the V20, V30 and V33 count clocks as MAME does, with its prefetch queue and `REP` that stops at the end of a run |
 | [`forge-huc6280`](crates/forge-huc6280) | Hudson Soft HuC6280 CPU (65C02 superset, 8-bank MPR MMU, 7-bit timer, IRQ controller) and built-in 6-channel wavetable/DDA/noise PSG, lifted from pcemu |
 | [`forge-hd6309`](crates/forge-hd6309) | Hitachi HD6309 (native + 6809 emulation mode, E/F/W/Q/V/MD registers, `TFM`, `MULD`/`DIVD`/`DIVQ`, bit/inter-register ops) and Konami `052001` custom CPU mode |
 | [`forge-deco16`](crates/forge-deco16) | Data East DECO16 encrypted 6502 CPU with opcode/operand/data fetch separation, configurable decryptors, `VBL`, Rockwell bit ops, and custom I/O traps |
@@ -194,7 +194,9 @@ that. It is copyleft for each file, so that a core under any license that allows
 what is changed in forge's own files stays open. Emulators under the GPL can use it too: it has
 no "Incompatible With Secondary Licenses" notice.
 
-**No code in forge is known to be ported from another emulator,** and nothing under the GPL or LGPL can be put here.
+**Code ported from another emulator is named here,** and nothing under the GPL or LGPL can be put here.
+`forge-v30`'s clock counts and prefetch queue for the V20, V30 and V33 (`crates/forge-v30/src/nec_timing.rs`)
+are ported from MAME's NEC core, which is BSD-3-Clause (Bryan McPhail): its notice is kept in that file.
 Some of it was first written for xbemu, nesemu or mdemu, as their own code and not from the projects that they
 are ported from: the encoding of savestates, the menu, and the app. The menu's font is in the public
 domain (`crates/forge-menu/src/font.rs`). `forge-libretro` has libretro's types and numbers, written from

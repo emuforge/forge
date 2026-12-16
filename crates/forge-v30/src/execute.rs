@@ -17,12 +17,24 @@
 use crate::{Bus, RepMode, RmLoc, SZP8_TABLE, V30, flag, reg16, seg};
 
 impl V30 {
-    pub(crate) fn exec_instruction<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
+    /// Runs one instruction and returns its clocks. `icount` is the time left in the run on the
+    /// V20/V30/V33, which counts clocks as MAME does ([`V30::nec_op_clocks`]).
+    pub(crate) fn exec_instruction<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        rep_budget: u32,
+        icount: i64,
+    ) -> u32 {
         let start_ip = self.ip;
         let has_nec = self.model.has_nec_extensions();
+        let col = self.nec_col();
         let mut seg_override: Option<usize> = None;
         let mut rep = RepMode::None;
         let mut prefix_cycles: u32 = 0;
+        // MAME: 2 clocks for each segment prefix.
+        let mut nec_prefix: u32 = 0;
+        self.t_int = 0;
+        self.t_taken = false;
 
         // Decode prefixes (capped to avoid infinite prefix loops on corrupt memory).
         let opcode = loop {
@@ -31,18 +43,22 @@ impl V30 {
                 0x26 => {
                     seg_override = Some(seg::ES);
                     prefix_cycles += 1;
+                    nec_prefix += 2;
                 }
                 0x2E => {
                     seg_override = Some(seg::CS);
                     prefix_cycles += 1;
+                    nec_prefix += 2;
                 }
                 0x36 => {
                     seg_override = Some(seg::SS);
                     prefix_cycles += 1;
+                    nec_prefix += 2;
                 }
                 0x3E => {
                     seg_override = Some(seg::DS);
                     prefix_cycles += 1;
+                    nec_prefix += 2;
                 }
                 0x64 if has_nec => {
                     rep = RepMode::RepNc;
@@ -53,6 +69,11 @@ impl V30 {
                     prefix_cycles += 1;
                 }
                 0xF0 => {
+                    if col.is_some() {
+                        // MAME `i_lock`: an instruction of its own that holds interrupts off.
+                        self.irq_inhibit = true;
+                        return nec_prefix + 2;
+                    }
                     // LOCK prefix
                     prefix_cycles += 1;
                 }
@@ -71,6 +92,25 @@ impl V30 {
                 return prefix_cycles;
             }
         };
+
+        if let Some(col) = col {
+            if matches!(opcode, 0x6C..=0x6F | 0xA4..=0xA7 | 0xAA..=0xAF) {
+                return self.nec_string(
+                    bus,
+                    col,
+                    opcode,
+                    rep,
+                    seg_override,
+                    start_ip,
+                    nec_prefix,
+                    icount,
+                );
+            }
+            if matches!(opcode, 0x63 | 0xF1) {
+                // MAME `i_invalid`.
+                return nec_prefix + 10;
+            }
+        }
 
         let op_cycles = match opcode {
             // --- ALU r/m, r / r, r/m / acc, imm (0x00..=0x3F) ---
@@ -268,9 +308,14 @@ impl V30 {
                     let lo = self.mem_read_u16(bus, s, off) as i16;
                     let hi = self.mem_read_u16(bus, s, off.wrapping_add(2)) as i16;
                     if val < lo || val > hi {
-                        // On V30/80186, INT 5 pushes IP of the BOUND instruction.
-                        self.ip = start_ip;
-                        return prefix_cycles + 13 + ea_c + self.interrupt(bus, 5);
+                        if col.is_some() {
+                            // MAME `i_chkind`: INT 5 pushes the address after `CHKIND`.
+                            self.interrupt(bus, 5);
+                        } else {
+                            // On V30/80186, INT 5 pushes IP of the BOUND instruction.
+                            self.ip = start_ip;
+                            return prefix_cycles + 13 + ea_c + self.interrupt(bus, 5);
+                        }
                     }
                 }
                 13 + ea_c
@@ -345,6 +390,7 @@ impl V30 {
             0x70..=0x7F => {
                 let disp = self.fetch_u8(bus) as i8 as i16 as u16;
                 if self.eval_cc(opcode & 0x0F) {
+                    self.t_taken = true;
                     self.ip = self.ip.wrapping_add(disp);
                     4
                 } else {
@@ -529,6 +575,7 @@ impl V30 {
             // --- MOV AL/AX, moffs / moffs, AL/AX ---
             0xA0 => {
                 let off = self.fetch_u16(bus);
+                self.t_addr = off;
                 let s = seg_override.unwrap_or(seg::DS);
                 let v = self.mem_read_u8(bus, s, off);
                 self.set_r8(0, v);
@@ -536,6 +583,7 @@ impl V30 {
             }
             0xA1 => {
                 let off = self.fetch_u16(bus);
+                self.t_addr = off;
                 let s = seg_override.unwrap_or(seg::DS);
                 let v = self.mem_read_u16(bus, s, off);
                 self.set_r16(reg16::AX, v);
@@ -543,12 +591,14 @@ impl V30 {
             }
             0xA2 => {
                 let off = self.fetch_u16(bus);
+                self.t_addr = off;
                 let s = seg_override.unwrap_or(seg::DS);
                 self.mem_write_u8(bus, s, off, self.r8(0));
                 1
             }
             0xA3 => {
                 let off = self.fetch_u16(bus);
+                self.t_addr = off;
                 let s = seg_override.unwrap_or(seg::DS);
                 self.mem_write_u16(bus, s, off, self.r16(reg16::AX));
                 1
@@ -609,18 +659,26 @@ impl V30 {
             // --- Group 2 Shift/Rotate by imm8 (80186/V30) ---
             0xC0 => {
                 let (op, loc, ea_c) = self.decode_modrm(bus, seg_override);
-                let cnt = self.fetch_u8(bus) & 0x1F;
+                let raw = self.fetch_u8(bus);
+                self.t_count = u32::from(raw);
+                let cnt = raw & 0x1F;
                 let v = self.read_rm8(bus, loc);
-                let res = self.shift8(op as u8, v, cnt);
-                self.write_rm8(bus, loc, res);
+                if !self.nec_shla(op) {
+                    let res = self.shift8(op as u8, v, cnt);
+                    self.write_rm8(bus, loc, res);
+                }
                 3 + ea_c + u32::from(cnt)
             }
             0xC1 => {
                 let (op, loc, ea_c) = self.decode_modrm(bus, seg_override);
-                let cnt = self.fetch_u8(bus) & 0x1F;
+                let raw = self.fetch_u8(bus);
+                self.t_count = u32::from(raw);
+                let cnt = raw & 0x1F;
                 let v = self.read_rm16(bus, loc);
-                let res = self.shift16(op as u8, v, cnt);
-                self.write_rm16(bus, loc, res);
+                if !self.nec_shla(op) {
+                    let res = self.shift16(op as u8, v, cnt);
+                    self.write_rm16(bus, loc, res);
+                }
                 3 + ea_c + u32::from(cnt)
             }
 
@@ -673,7 +731,9 @@ impl V30 {
             // --- ENTER / LEAVE (80186/V30) ---
             0xC8 => {
                 let size = self.fetch_u16(bus);
-                let level = self.fetch_u8(bus) & 0x1F;
+                let raw_level = self.fetch_u8(bus);
+                self.t_count = u32::from(raw_level);
+                let level = raw_level & 0x1F;
                 self.push(bus, self.gpr[reg16::BP]);
                 let frame_ptr = self.gpr[reg16::SP];
                 if level > 0 {
@@ -731,37 +791,51 @@ impl V30 {
             0xD0 => {
                 let (op, loc, ea_c) = self.decode_modrm(bus, seg_override);
                 let v = self.read_rm8(bus, loc);
-                let res = self.shift8(op as u8, v, 1);
-                self.write_rm8(bus, loc, res);
+                if !self.nec_shla(op) {
+                    let res = self.shift8(op as u8, v, 1);
+                    self.write_rm8(bus, loc, res);
+                }
                 1 + ea_c
             }
             0xD1 => {
                 let (op, loc, ea_c) = self.decode_modrm(bus, seg_override);
                 let v = self.read_rm16(bus, loc);
-                let res = self.shift16(op as u8, v, 1);
-                self.write_rm16(bus, loc, res);
+                if !self.nec_shla(op) {
+                    let res = self.shift16(op as u8, v, 1);
+                    self.write_rm16(bus, loc, res);
+                }
                 1 + ea_c
             }
             0xD2 => {
                 let (op, loc, ea_c) = self.decode_modrm(bus, seg_override);
-                let cnt = self.r8(1) & 0x1F;
+                let raw = self.r8(1);
+                self.t_count = u32::from(raw);
+                let cnt = raw & 0x1F;
                 let v = self.read_rm8(bus, loc);
-                let res = self.shift8(op as u8, v, cnt);
-                self.write_rm8(bus, loc, res);
+                if !self.nec_shla(op) {
+                    let res = self.shift8(op as u8, v, cnt);
+                    self.write_rm8(bus, loc, res);
+                }
                 3 + ea_c + u32::from(cnt)
             }
             0xD3 => {
                 let (op, loc, ea_c) = self.decode_modrm(bus, seg_override);
-                let cnt = self.r8(1) & 0x1F;
+                let raw = self.r8(1);
+                self.t_count = u32::from(raw);
+                let cnt = raw & 0x1F;
                 let v = self.read_rm16(bus, loc);
-                let res = self.shift16(op as u8, v, cnt);
-                self.write_rm16(bus, loc, res);
+                if !self.nec_shla(op) {
+                    let res = self.shift16(op as u8, v, cnt);
+                    self.write_rm16(bus, loc, res);
+                }
                 3 + ea_c + u32::from(cnt)
             }
 
             // --- AAM / AAD / SALC / XLAT ---
             0xD4 => {
-                let base = self.fetch_u8(bus);
+                let imm = self.fetch_u8(bus);
+                // MAME `i_aam`: the V20/V30/V33 divide by 10 whatever the operand.
+                let base = if col.is_some() { 10 } else { imm };
                 if base == 0 {
                     // Divide error (#DE)
                     return prefix_cycles + self.interrupt(bus, 0);
@@ -771,23 +845,32 @@ impl V30 {
                 let rem = al % base;
                 self.set_r8(4, ah);
                 self.set_r8(0, rem);
-                self.set_szp8(rem);
-                self.put_flag(flag::CF, false);
-                self.put_flag(flag::OF, false);
-                self.put_flag(flag::AF, false);
+                if col.is_some() {
+                    // MAME: sign, zero and parity of AW; the other flags are kept.
+                    self.set_szp16(self.r16(reg16::AX));
+                } else {
+                    self.set_szp8(rem);
+                    self.put_flag(flag::CF, false);
+                    self.put_flag(flag::OF, false);
+                    self.put_flag(flag::AF, false);
+                }
                 17
             }
             0xD5 => {
-                let base = self.fetch_u8(bus);
+                let imm = self.fetch_u8(bus);
+                // MAME `i_aad`: the V20/V30/V33 multiply by 10 whatever the operand.
+                let base = if col.is_some() { 10 } else { imm };
                 let al = self.r8(0);
                 let ah = self.r8(4);
                 let res = al.wrapping_add(ah.wrapping_mul(base));
                 self.set_r8(0, res);
                 self.set_r8(4, 0);
                 self.set_szp8(res);
-                self.put_flag(flag::CF, false);
-                self.put_flag(flag::OF, false);
-                self.put_flag(flag::AF, false);
+                if col.is_none() {
+                    self.put_flag(flag::CF, false);
+                    self.put_flag(flag::OF, false);
+                    self.put_flag(flag::AF, false);
+                }
                 6
             }
             0xD6 => {
@@ -825,6 +908,7 @@ impl V30 {
                 let cx = self.gpr[reg16::CX].wrapping_sub(1);
                 self.gpr[reg16::CX] = cx;
                 if cx != 0 && !self.has_flag(flag::ZF) {
+                    self.t_taken = true;
                     self.ip = self.ip.wrapping_add(disp);
                     5
                 } else {
@@ -837,6 +921,7 @@ impl V30 {
                 let cx = self.gpr[reg16::CX].wrapping_sub(1);
                 self.gpr[reg16::CX] = cx;
                 if cx != 0 && self.has_flag(flag::ZF) {
+                    self.t_taken = true;
                     self.ip = self.ip.wrapping_add(disp);
                     5
                 } else {
@@ -849,6 +934,7 @@ impl V30 {
                 let cx = self.gpr[reg16::CX].wrapping_sub(1);
                 self.gpr[reg16::CX] = cx;
                 if cx != 0 {
+                    self.t_taken = true;
                     self.ip = self.ip.wrapping_add(disp);
                     5
                 } else {
@@ -859,6 +945,7 @@ impl V30 {
                 // JCXZ
                 let disp = self.fetch_u8(bus) as i8 as i16 as u16;
                 if self.gpr[reg16::CX] == 0 {
+                    self.t_taken = true;
                     self.ip = self.ip.wrapping_add(disp);
                     4
                 } else {
@@ -873,6 +960,7 @@ impl V30 {
             }
             0xE5 => {
                 let port = u16::from(self.fetch_u8(bus));
+                self.t_addr = port;
                 let v = bus.in_u16(port);
                 self.set_r16(reg16::AX, v);
                 6
@@ -885,6 +973,7 @@ impl V30 {
             }
             0xE7 => {
                 let port = u16::from(self.fetch_u8(bus));
+                self.t_addr = port;
                 self.maybe_capture_prefetch(bus, port, true);
                 bus.out_u16(port, self.r16(reg16::AX));
                 6
@@ -997,7 +1086,10 @@ impl V30 {
             0x26 | 0x2E | 0x36 | 0x3E | 0xF0 | 0xF2 | 0xF3 => unreachable!(),
         };
 
-        prefix_cycles + op_cycles
+        match col {
+            Some(col) => nec_prefix + self.nec_op_clocks(col, opcode),
+            None => prefix_cycles + op_cycles,
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1009,6 +1101,7 @@ impl V30 {
         // not the secondary byte after 0x0F (e.g. FINT 0x0F 0x92, BTCLR 0x0F 0x9C).
         let sub = self.fetch_u8(bus);
         let is_v25 = self.model.is_v25_family();
+        self.t_op2 = sub;
         match sub {
             // TEST1 / CLR1 / SET1 / NOT1 with CL (0x10..=0x17) or imm8 (0x18..=0x1F)
             0x10..=0x1F => {
@@ -1339,9 +1432,11 @@ impl V30 {
         let mode = modrm >> 6;
         let reg = usize::from((modrm >> 3) & 7);
         let rm = modrm & 7;
+        self.t_reg = reg as u8;
 
         if mode == 3 {
-            return (reg, RmLoc::Reg(usize::from(rm)), 0);
+            self.t_loc = RmLoc::Reg(usize::from(rm));
+            return (reg, self.t_loc, 0);
         }
 
         let (default_seg, base): (usize, u16) = match rm {
@@ -1354,7 +1449,8 @@ impl V30 {
             6 => {
                 if mode == 0 {
                     let off = self.fetch_u16(bus);
-                    return (reg, RmLoc::Mem { seg: seg_override.unwrap_or(seg::DS), off }, 1);
+                    self.t_loc = RmLoc::Mem { seg: seg_override.unwrap_or(seg::DS), off };
+                    return (reg, self.t_loc, 1);
                 }
                 (seg::SS, self.gpr[reg16::BP])
             }
@@ -1369,7 +1465,8 @@ impl V30 {
             _ => unreachable!(),
         };
         let s = seg_override.unwrap_or(default_seg);
-        (reg, RmLoc::Mem { seg: s, off: base.wrapping_add(disp) }, 1)
+        self.t_loc = RmLoc::Mem { seg: s, off: base.wrapping_add(disp) };
+        (reg, self.t_loc, 1)
     }
 
     #[inline]
@@ -1478,7 +1575,7 @@ impl V30 {
     }
 
     #[inline]
-    fn sub8(&mut self, a: u8, b: u8, borrow: u8) -> u8 {
+    pub(crate) fn sub8(&mut self, a: u8, b: u8, borrow: u8) -> u8 {
         let diff = i16::from(a) - i16::from(b) - i16::from(borrow);
         let res = diff as u8;
         let cf = if diff < 0 { flag::CF } else { 0 };
@@ -1498,7 +1595,7 @@ impl V30 {
     }
 
     #[inline]
-    fn sub16(&mut self, a: u16, b: u16, borrow: u16) -> u16 {
+    pub(crate) fn sub16(&mut self, a: u16, b: u16, borrow: u16) -> u16 {
         let diff = i32::from(a) - i32::from(b) - i32::from(borrow);
         let res = diff as u16;
         let zf = if res == 0 { flag::ZF } else { 0 };
@@ -1971,6 +2068,10 @@ impl V30 {
             6 => {
                 // DIV r/m8
                 let div = u16::from(self.read_rm8(bus, loc));
+                if let Some(col) = self.nec_col() {
+                    self.nec_div(bus, col, div, false, false);
+                    return 15 + ea_c;
+                }
                 if div == 0 {
                     return 15 + ea_c + self.interrupt(bus, 0);
                 }
@@ -1986,7 +2087,12 @@ impl V30 {
             }
             7 => {
                 // IDIV r/m8
-                let div = i16::from(self.read_rm8(bus, loc) as i8);
+                let raw = self.read_rm8(bus, loc);
+                if let Some(col) = self.nec_col() {
+                    self.nec_div(bus, col, u16::from(raw), false, true);
+                    return 17 + ea_c;
+                }
+                let div = i16::from(raw as i8);
                 if div == 0 {
                     return 17 + ea_c + self.interrupt(bus, 0);
                 }
@@ -2052,7 +2158,12 @@ impl V30 {
                 3 + ea_c
             }
             6 => {
-                let div = u32::from(self.read_rm16(bus, loc));
+                let raw = self.read_rm16(bus, loc);
+                if let Some(col) = self.nec_col() {
+                    self.nec_div(bus, col, raw, true, false);
+                    return 23 + ea_c;
+                }
+                let div = u32::from(raw);
                 if div == 0 {
                     return 23 + ea_c + self.interrupt(bus, 0);
                 }
@@ -2067,7 +2178,12 @@ impl V30 {
                 23 + ea_c
             }
             7 => {
-                let div = i32::from(self.read_rm16(bus, loc) as i16);
+                let raw = self.read_rm16(bus, loc);
+                if let Some(col) = self.nec_col() {
+                    self.nec_div(bus, col, raw, true, true);
+                    return 24 + ea_c;
+                }
+                let div = i32::from(raw as i16);
                 if div == 0 {
                     return 24 + ea_c + self.interrupt(bus, 0);
                 }

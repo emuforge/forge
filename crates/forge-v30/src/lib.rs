@@ -19,10 +19,15 @@
 //!   WonderSwan `HLT` wake-on-pending-IRQ semantics and optional `OUT` prefetch snapshot hook.
 //!
 //! Safe Rust (`#![forbid(unsafe_code)]`), zero per-step heap allocations, and full `forge-state`
-//! serialization (`V30C` v2, backward-compatible with v1).
+//! serialization (`V30C` v3, backward-compatible with v1 and v2).
+//!
+//! The V20, V30 and V33 count clocks as MAME 0.289 does (`nec_timing`, following MAME's
+//! BSD-3-Clause `src/devices/cpu/nec` by Bryan McPhail): per-instruction clocks, the
+//! prefetch queue, and `REP` instructions that stop at the end of a [`V30::run`].
 #![forbid(unsafe_code)]
 
 mod execute;
+mod nec_timing;
 mod state;
 pub mod v25;
 
@@ -458,7 +463,7 @@ pub(crate) enum RepMode {
 }
 
 /// Decoded ModR/M operand location.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RmLoc {
     Reg(usize),
     Mem { seg: usize, off: u16 },
@@ -495,6 +500,35 @@ pub struct V30 {
     prefetch_ip: u16,
     prefetch_pos: u8,
     prefetch_len: u8,
+    /// NEC V20/V30/V33 prefetch queue: bytes held (negative: fetched beyond it), as MAME's
+    /// `m_prefetch_count`.
+    pf_count: i32,
+    /// The queue is emptied after the instruction (a jump, call, return or interrupt).
+    pf_reset: bool,
+    /// String opcode of a NEC `REP` stopped at the end of a run (0: none), resumed next step.
+    rep_op: u8,
+    /// That `REP`'s mode (`RepMode` as 1..=4).
+    rep_mode: u8,
+    /// That `REP`'s segment override plus one (0: none).
+    rep_seg: u8,
+    /// Where that `REP` resumes: the offset after its string opcode.
+    rep_ip: u16,
+    /// Instruction bytes fetched by the instruction now running.
+    fetched: u32,
+    /// Operand the last ModR/M byte named, for the clock counts.
+    t_loc: RmLoc,
+    /// The last ModR/M byte's `reg` field.
+    t_reg: u8,
+    /// A conditional branch or loop of this instruction was taken.
+    t_taken: bool,
+    /// Shift or ENTER count as the instruction gave it.
+    t_count: u32,
+    /// Port or direct address of this instruction.
+    t_addr: u16,
+    /// Second opcode byte after `0x0F`.
+    t_op2: u8,
+    /// Clocks of interrupts this instruction raised.
+    t_int: u32,
     /// On-chip NEC V25 / V35 microcontroller peripheral state (internal RAM, SFRs, timers, INTC).
     pub(crate) v25: v25::V25State,
 }
@@ -550,6 +584,20 @@ impl V30 {
             prefetch_ip: 0,
             prefetch_pos: 0,
             prefetch_len: 0,
+            pf_count: 0,
+            pf_reset: false,
+            rep_op: 0,
+            rep_mode: 0,
+            rep_seg: 0,
+            rep_ip: 0,
+            fetched: 0,
+            t_loc: RmLoc::Reg(0),
+            t_reg: 0,
+            t_taken: false,
+            t_count: 0,
+            t_addr: 0,
+            t_op2: 0,
+            t_int: 0,
             v25: v25::V25State::new(),
         }
     }
@@ -751,6 +799,7 @@ impl V30 {
 
     #[inline(always)]
     pub(crate) fn fetch_op_u8<B: Bus>(&mut self, bus: &mut B) -> u8 {
+        self.fetched = self.fetched.wrapping_add(1);
         if self.prefetch_len != 0 {
             if self.sreg[seg::CS] == self.prefetch_cs && self.ip == self.prefetch_ip {
                 let v = self.prefetch[usize::from(self.prefetch_pos)];
@@ -771,6 +820,7 @@ impl V30 {
 
     #[inline(always)]
     pub(crate) fn fetch_u8<B: Bus>(&mut self, bus: &mut B) -> u8 {
+        self.fetched = self.fetched.wrapping_add(1);
         if self.prefetch_len != 0 {
             if self.sreg[seg::CS] == self.prefetch_cs && self.ip == self.prefetch_ip {
                 let v = self.prefetch[usize::from(self.prefetch_pos)];
@@ -796,6 +846,7 @@ impl V30 {
             let hi = self.fetch_u8(bus);
             return u16::from_le_bytes([lo, hi]);
         }
+        self.fetched = self.fetched.wrapping_add(2);
         if self.ip == 0xFFFF {
             let lo = bus.fetch_u8(Self::phys(self.sreg[seg::CS], 0xFFFF));
             let hi = bus.fetch_u8(Self::phys(self.sreg[seg::CS], 0x0000));
@@ -870,7 +921,17 @@ impl V30 {
         let ivt_addr = u32::from(vec) * 4;
         self.ip = bus.read_u16(ivt_addr);
         self.sreg[seg::CS] = bus.read_u16(ivt_addr + 2);
-        32
+        self.rep_op = 0;
+        match self.nec_col() {
+            Some(col) => {
+                // MAME `nec_interrupt`: only its `PUSHF` costs clocks; the queue is emptied.
+                let c = [12, 8, 3][col];
+                self.pf_reset = true;
+                self.t_int += c;
+                c
+            }
+            None => 32,
+        }
     }
 
     /// Execute NEC `RETEM` (return from 8080 emulation mode, popping `IP`, `CS`, and `FLAGS`
@@ -916,6 +977,10 @@ impl V30 {
 
     /// Execute one instruction (or service a pending DMA stall / bus hold / interrupt / idle
     /// while halted) and return the number of CPU cycles elapsed.
+    ///
+    /// On the V20, V30 and V33 an interrupt is taken together with the first instruction of its
+    /// handler, and a `REP` string instruction runs to its end, as MAME's `execute_run` does with
+    /// time to spare.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
         #[cfg(feature = "dyn-bus")]
         {
@@ -929,7 +994,7 @@ impl V30 {
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn step_body<B: Bus>(&mut self, bus: &mut B) -> u32 {
-        let ran = self.step_inner(bus, 0);
+        let ran = self.step_inner(bus, 0, u32::MAX);
         if self.model.is_v25_family() {
             self.v25_tick_timers(ran);
         }
@@ -939,6 +1004,9 @@ impl V30 {
 
     /// Execute one instruction, allowing `REP MOVS`/`REP STOS` to batch multiple iterations
     /// strictly within `rep_budget` cycles when the bus confirms no side effects occur.
+    ///
+    /// On the V20, V30 and V33, `rep_budget` is the time left (0: unlimited): a `REP` string
+    /// instruction stops when it is used up and goes on at the next step, as in [`V30::run`].
     pub fn step_batched<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
         #[cfg(feature = "dyn-bus")]
         {
@@ -952,7 +1020,8 @@ impl V30 {
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn step_batched_body<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
-        let ran = self.step_inner(bus, rep_budget);
+        let left = if rep_budget == 0 { u32::MAX } else { rep_budget };
+        let ran = self.step_inner(bus, rep_budget, left);
         if self.model.is_v25_family() {
             self.v25_tick_timers(ran);
         }
@@ -962,6 +1031,10 @@ impl V30 {
 
     /// Execute instructions until at least `budget` CPU cycles have elapsed, returning the actual
     /// number of cycles executed.
+    ///
+    /// On the V20, V30 and V33 this is MAME's `execute_run` with `budget` as its count: a `REP`
+    /// string instruction stops when the count runs out and goes on in the next run, and `HLT`
+    /// (or a halted CPU) uses up the rest of the run.
     pub fn run<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
         #[cfg(feature = "dyn-bus")]
         {
@@ -976,14 +1049,68 @@ impl V30 {
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn run_body<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
         let mut spent = 0u32;
+        if self.nec_col().is_some() {
+            while spent < budget {
+                let ran = self.step_inner(bus, 0, budget - spent);
+                self.cycles = self.cycles.wrapping_add(u64::from(ran));
+                spent = spent.saturating_add(ran);
+            }
+            return spent;
+        }
         while spent < budget {
             spent += self.step(bus);
         }
         spent
     }
 
+    /// One step of [`V30::run`] with `left` clocks left in the run: the same instruction (or `REP`
+    /// part, interrupt or halted span) that `run` would take next, for a developer trace that
+    /// writes a line before each.
+    pub fn run_one<B: Bus>(&mut self, bus: &mut B, left: u32) -> u32 {
+        if self.nec_col().is_none() {
+            return self.step(bus);
+        }
+        let ran = self.step_inner(bus, 0, left);
+        self.cycles = self.cycles.wrapping_add(u64::from(ran));
+        ran
+    }
+
+    /// Takes a pending interrupt, if one may be taken now, and returns its clocks.
     #[inline(always)]
-    fn step_inner<B: Bus>(&mut self, bus: &mut B, rep_budget: u32) -> u32 {
+    fn dispatch_interrupt<B: Bus>(&mut self, bus: &mut B) -> Option<u32> {
+        if self.nmi_pending {
+            self.nmi_pending = false;
+            return Some(self.interrupt(bus, 2));
+        }
+        if bus.poll_nmi() {
+            bus.ack_nmi();
+            return Some(self.interrupt(bus, 2));
+        }
+        if self.has_flag(flag::IF) {
+            if let Some(vec) = bus.poll_irq() {
+                bus.ack_irq(vec);
+                return Some(self.interrupt(bus, vec));
+            }
+            if self.model.is_v25_family()
+                && let Some((irq, prio, bank_switch)) = self.v25_poll_pending_irq()
+            {
+                return Some(self.v25_service_irq(bus, irq, prio, bank_switch));
+            }
+        } else if (self.model.hlt_wakes_on_masked_irq() || self.nec_col().is_some())
+            && self.halted
+            && bus.poll_irq().is_some()
+        {
+            // On WonderSwan V30MZ, any enabled pending interrupt wakes the CPU from HLT
+            // even when IF == 0 (resuming without acknowledging or entering the ISR); so does
+            // an asserted INT line on the V20/V30/V33 (MAME `set_int_line`).
+            self.halted = false;
+        }
+        None
+    }
+
+    /// One step; `left` is the time left in the run on the V20/V30/V33 (`u32::MAX`: unlimited).
+    #[inline(always)]
+    fn step_inner<B: Bus>(&mut self, bus: &mut B, rep_budget: u32, left: u32) -> u32 {
         let dma = bus.take_dma_cycles();
         if dma != 0 {
             return dma;
@@ -996,49 +1123,37 @@ impl V30 {
         let inhibit = self.irq_inhibit;
         self.irq_inhibit = false;
 
-        if !inhibit {
-            if self.nmi_pending {
-                self.nmi_pending = false;
-                return self.interrupt(bus, 2);
+        let col = self.nec_col();
+        let mut irq = 0;
+        if !inhibit && let Some(c) = self.dispatch_interrupt(bus) {
+            if col.is_none() {
+                return c;
             }
-            if bus.poll_nmi() {
-                bus.ack_nmi();
-                return self.interrupt(bus, 2);
-            }
-            if self.has_flag(flag::IF) {
-                if let Some(vec) = bus.poll_irq() {
-                    bus.ack_irq(vec);
-                    return self.interrupt(bus, vec);
-                }
-                if self.model.is_v25_family()
-                    && let Some((irq, prio, bank_switch)) = self.v25_poll_pending_irq()
-                {
-                    return self.v25_service_irq(bus, irq, prio, bank_switch);
-                }
-            } else if self.model.hlt_wakes_on_masked_irq()
-                && self.halted
-                && bus.poll_irq().is_some()
-            {
-                // On WonderSwan V30MZ, any enabled pending interrupt wakes the CPU from HLT
-                // even when IF == 0 (resuming without acknowledging or entering the ISR).
-                self.halted = false;
-            }
+            irq = c;
         }
 
         if self.halted {
-            return 1;
+            return match col {
+                Some(_) if left != u32::MAX => left.max(1),
+                _ => 1,
+            };
         }
 
         if self.is_8080_mode() {
             if let Some(c) = bus.step_8080(self) {
-                return c;
+                return irq + c;
             }
-            return self.exec_8080_fallback(bus);
+            return irq + self.exec_8080_fallback(bus);
         }
 
         let tf_before = self.has_flag(flag::TF);
-        let budget = if tf_before { 0 } else { rep_budget };
-        let cycles = self.exec_instruction(bus, budget);
+        let cycles = match col {
+            Some(col) => self.nec_step(bus, col, irq, left),
+            None => {
+                let budget = if tf_before { 0 } else { rep_budget };
+                self.exec_instruction(bus, budget, i64::MAX)
+            }
+        };
 
         // Single-step trap (INT 1) fires after an instruction if TF was set
         // before it and interrupts are not inhibited by MOV SS / POP SS / STI.
@@ -1046,6 +1161,26 @@ impl V30 {
             return cycles + self.interrupt(bus, 1);
         }
         cycles
+    }
+
+    /// One V20/V30/V33 instruction with MAME's clocks and prefetch queue (`nec.cpp`
+    /// `execute_run`): `irq` is the clocks of an interrupt just taken, `left` the time left in
+    /// the run before it. Returns all clocks, `irq` included.
+    #[inline(always)]
+    fn nec_step<B: Bus>(&mut self, bus: &mut B, col: usize, irq: u32, left: u32) -> u32 {
+        let icount = if left == u32::MAX { i64::MAX } else { i64::from(left) - i64::from(irq) };
+        self.fetched = 0;
+        let cycles = if self.rep_op != 0 {
+            self.nec_rep_resume(bus, col, icount)
+        } else {
+            self.exec_instruction(bus, 0, icount)
+        };
+        let extra = self.nec_prefetch(col, cycles);
+        if self.halted && left != u32::MAX {
+            // `HLT` ends the run (`m_icount = 0`); the queue is still charged after it.
+            return left.max(irq + cycles) + extra;
+        }
+        irq + cycles + extra
     }
 }
 
@@ -1221,9 +1356,8 @@ mod tests {
         cpu.gpr[reg16::CX] = 3;
         bus.load(0x0100, &[1, 2, 3, 4, 5, 6]);
         bus.load(0, &[0xF3, 0xA5]); // REP MOVSW
-        for _ in 0..3 {
-            cpu.step(&mut bus);
-        }
+        // The V30 runs the whole REP in one step when time is not limited.
+        cpu.step(&mut bus);
         assert_eq!(cpu.gpr[reg16::CX], 0);
         assert_eq!(cpu.ip, 2);
         assert_eq!(&bus.ram[0x0200..0x0206], &[1, 2, 3, 4, 5, 6]);
@@ -1232,7 +1366,8 @@ mod tests {
     #[test]
     fn sti_inhibits_hardware_interrupt_for_one_instruction_and_acks_irq() {
         let mut bus = FlatBus::new();
-        let mut cpu = V30::new();
+        // The V30MZ; the V20/V30/V33 take the interrupt right after `EI` (MAME `i_ei`).
+        let mut cpu = V30::v30mz();
         cpu.sreg[seg::CS] = 0;
         cpu.sreg[seg::SS] = 0;
         cpu.gpr[reg16::SP] = 0x1000;
@@ -1277,7 +1412,8 @@ mod tests {
         assert!(!cpu.has_flag(flag::IF));
         bus.pending_nmi = true;
         cpu.step(&mut bus);
-        assert_eq!(cpu.ip, 0x0600);
+        // The V30 runs the handler's first instruction (ADD [BW+IX],AL) with the NMI.
+        assert_eq!(cpu.ip, 0x0602);
         assert_eq!(bus.acked_nmis, 1);
     }
 
@@ -1313,8 +1449,8 @@ mod tests {
     }
 
     #[test]
-    fn hlt_wakes_differently_on_v30_vs_v30mz_when_if_is_clear() {
-        // On standard V30, masked IRQ (IF == 0) does NOT wake HLT.
+    fn hlt_wakes_on_masked_irq_on_v30_and_v30mz() {
+        // On the V30 an asserted INT wakes HLT even with IF == 0 (MAME `set_int_line`).
         let mut bus = FlatBus::new();
         let mut v30 = V30::with_model(Model::V30);
         v30.sreg[seg::CS] = 0;
@@ -1325,8 +1461,8 @@ mod tests {
         assert!(v30.halted);
         bus.pending_irq = Some(0x20);
         v30.step(&mut bus);
-        assert!(v30.halted);
-        assert_eq!(v30.ip, 1);
+        assert!(!v30.halted);
+        assert_eq!(v30.ip, 2);
         assert!(bus.acked_irqs.is_empty());
 
         // On WonderSwan V30MZ, pending IRQ wakes HLT even when IF == 0 without acking.
@@ -1511,9 +1647,7 @@ mod tests {
 
         // 64 AE (REPNC SCASB) ; D8 06 20 00 (FPO1 op=0, [0x0020]) ; 67 D0 (FPO2 op=10, reg)
         bus.load(0, &[0x64, 0xAE, 0xD8, 0x06, 0x20, 0x00, 0x67, 0xD0]);
-        cpu.step(&mut bus);
-        cpu.step(&mut bus);
-        cpu.step(&mut bus);
+        cpu.step(&mut bus); // the whole REPNC SCASB
         assert_eq!(cpu.gpr[reg16::DI], 0x0403);
         assert_eq!(cpu.gpr[reg16::CX], 1);
         assert!(cpu.has_flag(flag::CF));
@@ -1683,9 +1817,7 @@ mod tests {
         cpu.step(&mut bus);
         assert!(cpu.has_flag(flag::ZF));
 
-        // REPC CMPSB: 1<5 (CF=1, cont), 2<6 (CF=1, cont), 9>=3 (CF=0, stop!).
-        cpu.step(&mut bus);
-        cpu.step(&mut bus);
+        // REPC CMPSB: 1<5 (CF=1, cont), 2<6 (CF=1, cont), 9>=3 (CF=0, stop!), in one step.
         cpu.step(&mut bus);
         assert_eq!(cpu.gpr[reg16::CX], 0);
         assert!(!cpu.has_flag(flag::CF));

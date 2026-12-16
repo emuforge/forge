@@ -723,3 +723,42 @@ fn jmp_and_jsr_take_the_manuals_cycles_for_each_addressing_mode() {
         }
     }
 }
+
+#[test]
+fn bit_changes_on_a_data_register_take_two_more_cycles_for_the_high_word() {
+    // (opcode, D1 bit number, cycles): BSET/BCHG D1,D0 6 or 8; BCLR D1,D0 8 or 10; BTST 6.
+    let cases = [
+        (0x03C0u16, 0u32, 6u64),
+        (0x03C0, 16, 8),
+        (0x0340, 3, 6),
+        (0x0340, 31, 8),
+        (0x0380, 3, 8),
+        (0x0380, 20, 10),
+        (0x0300, 20, 6),
+    ];
+    for (op, bit, cycles) in cases {
+        let (mut cpu, mut bus) = setup_cpu(&[op]);
+        cpu.d[1] = bit;
+        let before = cpu.cycles();
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cycles() - before, cycles, "opcode {op:04X} bit {bit}");
+    }
+}
+
+#[test]
+fn an_autovectored_interrupt_waits_for_the_e_clock() {
+    use forge_m68000::vpa_wait;
+    // The acknowledge starts 10 cycles in; E periods start every 10 cycles from power on.
+    assert_eq!(vpa_wait(2_230_032), 9);
+    assert_eq!(vpa_wait(40), 11);
+    assert_eq!(vpa_wait(46), 5);
+    assert_eq!(vpa_wait(47), 14);
+    let (mut cpu, mut bus) = setup_cpu(&[0x4E71, 0x4E71]);
+    bus.write_long_at(usize::from(vector::AUTOVECTOR_BASE + 2) * 4, 0x0000_2800);
+    cpu.set_sr(0x2000);
+    bus.ipl = 2;
+    let at = cpu.cycles();
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x2800);
+    assert_eq!(cpu.cycles() - at, 44 + vpa_wait(at + 10));
+}

@@ -5,9 +5,9 @@ use forge_state::{StateIo, Stateful};
 use crate::{Cpu, SR_VALID_MASK};
 
 impl Stateful for Cpu {
-    /// Section `M68K`, version 1.
+    /// Section `M68K`, version 2 (version 1 has no interrupt sample point).
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"M68K", 1, |io, _| {
+        io.section(*b"M68K", 2, |io, v| {
             let Self {
                 d,
                 a,
@@ -22,6 +22,7 @@ impl Stateful for Cpu {
                 next_irq_check,
                 current_ir,
                 loop_dirty,
+                irq_sample,
             } = self;
             d.state(io);
             a.state(io);
@@ -34,7 +35,12 @@ impl Stateful for Cpu {
             nmi_pending.state(io);
             cycles.state(io);
             current_ir.state(io);
+            let mut sample = irq_sample.unwrap_or(u64::MAX);
+            if v >= 2 {
+                sample.state(io);
+            }
             if io.loading() {
+                *irq_sample = (sample != u64::MAX).then_some(sample);
                 if *sr & !SR_VALID_MASK != 0 {
                     io.fail("MC68000 status register has invalid bits set");
                 }

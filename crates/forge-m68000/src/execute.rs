@@ -232,11 +232,14 @@ impl Cpu {
         }
 
         let extra: u64 = if is_static { 4 } else { 0 };
+        // On a data register the manual gives maxima (marked *): BCHG and BSET take 6 and BCLR 8
+        // for bits 0-15, 2 more for bits 16-31 (YACHT, the 68000 cycle table).
+        let high: u64 = if bit >= 16 { 2 } else { 0 };
         let base: u64 = match (bit_op, is_reg) {
             (0, true) => 6,
             (0, false) => 4,
-            (2, true) => 10,
-            (_, true) => 8,
+            (2, true) => 8 + high,
+            (_, true) => 6 + high,
             (_, false) => 8,
         };
         self.add_cycles(base + extra + ea_cyc);
@@ -987,6 +990,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 match self.alu_divu(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         self.d[dn] = res;
@@ -1007,6 +1011,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 match self.alu_divs(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         self.d[dn] = res;
@@ -1278,6 +1283,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let src = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 let dst = self.d[rx] as u16;
                 let res = u32::from(dst) * u32::from(src);
                 self.d[rx] = res;
@@ -1293,6 +1299,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let src = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 let dst = self.d[rx] as i16;
                 let res = (i32::from(dst) * i32::from(src as i16)) as u32;
                 self.d[rx] = res;

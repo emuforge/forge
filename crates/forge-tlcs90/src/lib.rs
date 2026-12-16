@@ -103,18 +103,18 @@ pub mod vector {
     pub const INTT2: u16 = 0x0048;
     /// 8-bit Timer 3 match interrupt `INTT3` (`0x0050`).
     pub const INTT3: u16 = 0x0050;
-    /// 16-bit Timer 4 `TREG4` match interrupt `INTT4` (`0x0058`).
-    pub const INTT4: u16 = 0x0058;
-    /// External interrupt 1 `INT1` (`0x0060`).
-    pub const INT1: u16 = 0x0060;
+    /// External interrupt 1 `INT1` (`0x0058`).
+    pub const INT1: u16 = 0x0058;
+    /// 16-bit Timer 4 `TREG4` match interrupt `INTT4` (`0x0060`).
+    pub const INTT4: u16 = 0x0060;
     /// 16-bit Timer 4 `TREG5` match interrupt `INTT5` (`0x0068`).
     pub const INTT5: u16 = 0x0068;
     /// External interrupt 2 `INT2` (`0x0070`).
     pub const INT2: u16 = 0x0070;
     /// Serial receive complete interrupt `INTRX` (`0x0078`).
     pub const INTRX: u16 = 0x0078;
-    /// Serial transmit complete interrupt `INTTX` (`0x0080`).
-    pub const INTTX: u16 = 0x0080;
+    /// Serial transmit complete interrupt `INTTX` (`0x0078`, shared with `INTRX` on TMP90840).
+    pub const INTTX: u16 = 0x0078;
 }
 
 /// Internal Special Function Register (SFR) addresses (`0xFFC0..=0xFFEF`) for
@@ -198,9 +198,9 @@ pub mod sfr {
     pub const T4MOD: u16 = 0xFFE4;
     /// 16-bit Timer 4 flip-flop control register.
     pub const T4FFCR: u16 = 0xFFE5;
-    /// Interrupt enable register low (`INTT5`, `INT2`, `INTRX`, `INTTX`).
+    /// Interrupt enable register low (`INTAD`, `INTT2`, `INTT3`, `INT1`, `INTT4`, `INTT5`, `INT2`, `INTRX`/`INTTX`).
     pub const INTEL: u16 = 0xFFE6;
-    /// Interrupt enable register high (`INT0`, `INTT0`, `INTT1`, `INTAD`, `INTT2`, `INTT3`, `INTT4`, `INT1`).
+    /// Interrupt enable register high (`INT0`, `INTT0`, `INTT1` in bits 2..=0).
     pub const INTEH: u16 = 0xFFE7;
     /// Micro-DMA enable register.
     pub const DMAEH: u16 = 0xFFE8;
@@ -238,14 +238,16 @@ pub mod trun {
 
 /// Bit masks for [`sfr::TMOD`] (8-bit Timer Mode Register).
 pub mod tmod {
-    /// Timer 0/1 mode mask (`00`=8-bit, `01`=16-bit, `10`=PPG, `11`=PWM).
-    pub const T01M_MASK: u8 = 0x03;
-    /// Timer 0/1 16-bit cascaded mode.
-    pub const T01_16BIT: u8 = 0x01;
-    /// Timer 2/3 mode mask (`00`=8-bit, `01`=16-bit, `10`=PPG, `11`=PWM).
-    pub const T23M_MASK: u8 = 0x0C;
-    /// Timer 2/3 16-bit cascaded mode.
-    pub const T23_16BIT: u8 = 0x04;
+    /// PWM0 cycle select mask (bits `1..=0`).
+    pub const PWM0_MASK: u8 = 0x03;
+    /// Timer 0/1 mode mask (bits `3..=2`: `00`=8-bit, `01`=16-bit, `10`=PPG, `11`=PWM).
+    pub const T01M_MASK: u8 = 0x0C;
+    /// Timer 0/1 16-bit cascaded mode (`T01M = 01` in bits `3..=2`).
+    pub const T01_16BIT: u8 = 0x04;
+    /// Timer 2/3 mode mask (bits `5..=4`: `00`=8-bit, `01`=16-bit, `10`=PPG, `11`=PWM).
+    pub const T23M_MASK: u8 = 0x30;
+    /// Timer 2/3 16-bit cascaded mode (`T23M = 01` in bits `5..=4`).
+    pub const T23_16BIT: u8 = 0x10;
 }
 
 /// Bit masks for [`sfr::T4MOD`] (16-bit Timer 4 Mode Register).
@@ -258,36 +260,36 @@ pub mod t4mod {
     pub const CAP1IN: u8 = 0x20;
 }
 
-/// Bit masks for [`sfr::INTEH`] and [`sfr::IRFH`].
+/// Bit masks for [`sfr::INTEH`] (`0xFFE7`) and [`sfr::IRFH`] (`0xFFC3`).
 pub mod inteh {
-    /// External interrupt 0 (`INT0`, vector `0x0028`).
-    pub const INT0: u8 = 0x80;
-    /// Timer 0 interrupt (`INTT0`, vector `0x0030`).
-    pub const INTT0: u8 = 0x40;
-    /// Timer 1 interrupt (`INTT1`, vector `0x0038`).
-    pub const INTT1: u8 = 0x20;
-    /// A/D conversion interrupt (`INTAD`, vector `0x0040`).
-    pub const INTAD: u8 = 0x10;
-    /// Timer 2 interrupt (`INTT2`, vector `0x0048`).
-    pub const INTT2: u8 = 0x08;
-    /// Timer 3 interrupt (`INTT3`, vector `0x0050`).
-    pub const INTT3: u8 = 0x04;
-    /// Timer 4 `TREG4` interrupt (`INTT4`, vector `0x0058`).
-    pub const INTT4: u8 = 0x02;
-    /// External interrupt 1 (`INT1`, vector `0x0060`).
-    pub const INT1: u8 = 0x01;
+    /// External interrupt 0 (`INT0`, vector `0x0028`, bit 2).
+    pub const INT0: u8 = 0x04;
+    /// Timer 0 interrupt (`INTT0`, vector `0x0030`, bit 1).
+    pub const INTT0: u8 = 0x02;
+    /// Timer 1 interrupt (`INTT1`, vector `0x0038`, bit 0).
+    pub const INTT1: u8 = 0x01;
 }
 
-/// Bit masks for [`sfr::INTEL`] and [`sfr::IRFL`].
+/// Bit masks for [`sfr::INTEL`] (`0xFFE6`) and [`sfr::IRFL`] (`0xFFC2`).
 pub mod intel {
-    /// Timer 4 `TREG5` interrupt (`INTT5`, vector `0x0068`).
-    pub const INTT5: u8 = 0x80;
-    /// External interrupt 2 (`INT2`, vector `0x0070`).
-    pub const INT2: u8 = 0x40;
-    /// Serial receive interrupt (`INTRX`, vector `0x0078`).
-    pub const INTRX: u8 = 0x20;
-    /// Serial transmit interrupt (`INTTX`, vector `0x0080`).
-    pub const INTTX: u8 = 0x10;
+    /// A/D conversion interrupt (`INTAD`, vector `0x0040`, bit 7).
+    pub const INTAD: u8 = 0x80;
+    /// Timer 2 interrupt (`INTT2`, vector `0x0048`, bit 6).
+    pub const INTT2: u8 = 0x40;
+    /// Timer 3 interrupt (`INTT3`, vector `0x0050`, bit 5).
+    pub const INTT3: u8 = 0x20;
+    /// External interrupt 1 (`INT1`, vector `0x0058`, bit 4).
+    pub const INT1: u8 = 0x10;
+    /// Timer 4 `TREG4` interrupt (`INTT4`, vector `0x0060`, bit 3).
+    pub const INTT4: u8 = 0x08;
+    /// Timer 4 `TREG5` interrupt (`INTT5`, vector `0x0068`, bit 2).
+    pub const INTT5: u8 = 0x04;
+    /// External interrupt 2 (`INT2`, vector `0x0070`, bit 1).
+    pub const INT2: u8 = 0x02;
+    /// Serial receive interrupt (`INTRX`, vector `0x0078`, bit 0).
+    pub const INTRX: u8 = 0x01;
+    /// Serial transmit interrupt (`INTTX`, vector `0x0078`, bit 0, shared with `INTRX`).
+    pub const INTTX: u8 = 0x01;
 }
 
 /// Which Toshiba TLCS-90 chip variant is emulated.
@@ -328,29 +330,29 @@ pub enum Bank {
 /// Maskable interrupt sources managed by the TLCS-90 interrupt controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Irq {
-    /// External `INT0` (vector `0x0028`, `INTEH` bit 7).
+    /// External `INT0` (vector `0x0028`, `INTEH` bit 2).
     Int0,
-    /// 8-bit Timer 0 `INTT0` (vector `0x0030`, `INTEH` bit 6).
+    /// 8-bit Timer 0 `INTT0` (vector `0x0030`, `INTEH` bit 1).
     IntT0,
-    /// 8-bit Timer 1 `INTT1` (vector `0x0038`, `INTEH` bit 5).
+    /// 8-bit Timer 1 `INTT1` (vector `0x0038`, `INTEH` bit 0).
     IntT1,
-    /// A/D converter `INTAD` (vector `0x0040`, `INTEH` bit 4).
+    /// A/D converter `INTAD` (vector `0x0040`, `INTEL` bit 7).
     IntAd,
-    /// 8-bit Timer 2 `INTT2` (vector `0x0048`, `INTEH` bit 3).
+    /// 8-bit Timer 2 `INTT2` (vector `0x0048`, `INTEL` bit 6).
     IntT2,
-    /// 8-bit Timer 3 `INTT3` (vector `0x0050`, `INTEH` bit 2).
+    /// 8-bit Timer 3 `INTT3` (vector `0x0050`, `INTEL` bit 5).
     IntT3,
-    /// 16-bit Timer 4 `TREG4` match `INTT4` (vector `0x0058`, `INTEH` bit 1).
-    IntT4,
-    /// External `INT1` (vector `0x0060`, `INTEH` bit 0).
+    /// External `INT1` (vector `0x0058`, `INTEL` bit 4).
     Int1,
-    /// 16-bit Timer 4 `TREG5` match `INTT5` (vector `0x0068`, `INTEL` bit 7).
+    /// 16-bit Timer 4 `TREG4` match `INTT4` (vector `0x0060`, `INTEL` bit 3).
+    IntT4,
+    /// 16-bit Timer 4 `TREG5` match `INTT5` (vector `0x0068`, `INTEL` bit 2).
     IntT5,
-    /// External `INT2` (vector `0x0070`, `INTEL` bit 6).
+    /// External `INT2` (vector `0x0070`, `INTEL` bit 1).
     Int2,
-    /// Serial receive `INTRX` (vector `0x0078`, `INTEL` bit 5).
+    /// Serial receive `INTRX` (vector `0x0078`, `INTEL` bit 0).
     IntRx,
-    /// Serial transmit `INTTX` (vector `0x0080`, `INTEL` bit 4).
+    /// Serial transmit `INTTX` (vector `0x0078`, `INTEL` bit 0).
     IntTx,
 }
 
@@ -888,7 +890,7 @@ impl Cpu {
         self.int0_line = asserted;
     }
 
-    /// Drives the external `INT1` pin (`false -> true` latches `INT1` if enabled in `INTEH`).
+    /// Drives the external `INT1` pin (`false -> true` latches `INT1` if enabled in `INTEL`).
     #[inline]
     pub fn set_int1(&mut self, asserted: bool) {
         if asserted && !self.int1_line {
@@ -1463,13 +1465,13 @@ mod tests {
         cpu.reset();
         cpu.write_sfr(sfr::TREG2, 0x00, &mut bus);
         cpu.write_sfr(sfr::TCLK, 0x20, &mut bus); // T2CLK = phiT4 (10 << 4)
-        cpu.write_sfr(sfr::INTEH, inteh::INTT2, &mut bus);
+        cpu.write_sfr(sfr::INTEL, intel::INTT2, &mut bus);
         cpu.write_sfr(sfr::TRUN, trun::PRRUN | trun::T2RUN, &mut bus);
 
         cpu.run(&mut bus, 255 * 32);
-        assert_eq!(cpu.read_sfr(sfr::IRFH, &mut bus) & inteh::INTT2, 0);
+        assert_eq!(cpu.read_sfr(sfr::IRFL, &mut bus) & intel::INTT2, 0);
         cpu.run(&mut bus, 32);
-        assert_ne!(cpu.read_sfr(sfr::IRFH, &mut bus) & inteh::INTT2, 0);
+        assert_ne!(cpu.read_sfr(sfr::IRFL, &mut bus) & intel::INTT2, 0);
     }
 
     #[test]
@@ -1904,12 +1906,11 @@ mod tests {
         cpu.write_sfr(sfr::TREG5L, 4, &mut bus);
         cpu.write_sfr(sfr::TREG5H, 0, &mut bus);
         cpu.write_sfr(sfr::T4MOD, 0x01 | t4mod::CLE | t4mod::CAP1IN, &mut bus);
-        cpu.write_sfr(sfr::INTEH, inteh::INTT4, &mut bus);
-        cpu.write_sfr(sfr::INTEL, intel::INTT5, &mut bus);
+        cpu.write_sfr(sfr::INTEL, intel::INTT4 | intel::INTT5, &mut bus);
         cpu.write_sfr(sfr::TRUN, trun::PRRUN | trun::T4RUN, &mut bus);
 
         cpu.run(&mut bus, 16); // 2 ticks -> TREG4 match
-        assert_ne!(cpu.read_sfr(sfr::IRFH, &mut bus) & inteh::INTT4, 0);
+        assert_ne!(cpu.read_sfr(sfr::IRFL, &mut bus) & intel::INTT4, 0);
         assert_eq!(cpu.read_sfr(sfr::IRFL, &mut bus) & intel::INTT5, 0);
 
         cpu.capture_t4_2();
@@ -1990,6 +1991,95 @@ mod tests {
         restored.state(&mut load);
         assert!(load.failed().is_none());
         assert_eq!(restored, cpu);
+    }
+
+    #[test]
+    fn dst_and_reg_prefix_alu_immediate_ops() {
+        let mut bus = TestBus::new();
+        bus.mem[0x2000] = 0xFF;
+        bus.mem[0x2001] = 0x10;
+        // 0xEA 0x6F 0xFF -> CP (HL), 0xFF (dst prefix, no writeback, 8 states)
+        // 0xEA 0x68 0x05 -> ADD (HL), 0x05 (dst prefix, writeback, 10 states)
+        // 0xF8 0x68 0x07 -> ADD B, 0x07 (reg prefix g=0=B, 6 states)
+        // 0xF9 0x6F 0x42 -> CP C, 0x42 (reg prefix g=1=C, no writeback, 6 states)
+        bus.load(0x0100, &[0xEA, 0x6F, 0xFF, 0xEA, 0x68, 0x05, 0xF8, 0x68, 0x07, 0xF9, 0x6F, 0x42]);
+
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x0100;
+        cpu.set_hl(0x2000);
+        cpu.b = 0x20;
+        cpu.c = 0x42;
+
+        // CP (HL), 0xFF must consume 0xFF (not execute SWI) and set Z=1.
+        let s1 = cpu.step(&mut bus);
+        assert_eq!(s1, 8);
+        assert_eq!(cpu.pc, 0x0103);
+        assert_ne!(cpu.f & flag::Z, 0);
+        assert_eq!(bus.mem[0x2000], 0xFF);
+
+        // ADD (HL), 0x05 on 0x2001 -> 0x15
+        cpu.set_hl(0x2001);
+        let s2 = cpu.step(&mut bus);
+        assert_eq!(s2, 10);
+        assert_eq!(bus.mem[0x2001], 0x15);
+
+        // ADD B, 0x07 -> B = 0x27
+        let s3 = cpu.step(&mut bus);
+        assert_eq!(s3, 6);
+        assert_eq!(cpu.b, 0x27);
+
+        // CP C, 0x42 -> Z = 1, C unchanged
+        let s4 = cpu.step(&mut bus);
+        assert_eq!(s4, 6);
+        assert_ne!(cpu.f & flag::Z, 0);
+        assert_eq!(cpu.c, 0x42);
+    }
+
+    #[test]
+    fn inteh_intel_tmp90840_split_and_tmod_16bit_timer01() {
+        let mut bus = TestBus::new();
+        // Main loop: EI (0x03); NOP (0x00); JR -2 (0xC8, 0xFE)
+        bus.load(0x0100, &[0x03, 0x00, 0xC8, 0xFE]);
+        // INTT1 ISR at 0x0038: LD B, 0x38; RETI
+        bus.load(0x0038, &[0x30, 0x38, 0x1F]);
+        // INT1 ISR at 0x0058: LD C, 0x58; RETI
+        bus.load(0x0058, &[0x31, 0x58, 0x1F]);
+
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x0100;
+        cpu.sp = 0xFFA0;
+
+        // NMK004-style 16-bit Timer 0+1 setup: TMOD=0x04 (T01M=01 in bits 3..2),
+        // TREG0=0x3B, TREG1=0x01 (target = 0x013B = 315 ticks on phiT1 = 8 states/tick),
+        // INTEH=0x01 (INTT1 -> 0x0038), INTEL=0x10 (INT1 -> 0x0058).
+        cpu.write_sfr(sfr::TMOD, 0x04, &mut bus);
+        cpu.write_sfr(sfr::TCLK, 0x01, &mut bus); // T0CLK = phiT1
+        cpu.write_sfr(sfr::TREG0, 0x3B, &mut bus);
+        cpu.write_sfr(sfr::TREG1, 0x01, &mut bus);
+        cpu.write_sfr(sfr::INTEH, 0x01, &mut bus); // INTT1 (bit 0)
+        cpu.write_sfr(sfr::INTEL, 0x10, &mut bus); // INT1 (bit 4)
+        cpu.write_sfr(sfr::TRUN, 0x23, &mut bus); // PRRUN | T1RUN | T0RUN
+
+        // Enable interrupts via EI + NOP.
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+
+        // Before 315 * 8 = 2520 states, INTT1 has not fired yet.
+        cpu.run(&mut bus, 314 * 8 - 8);
+        assert_eq!(cpu.b, 0x00);
+
+        // Advance past match -> INTT1 fires at 0x0038 and sets B = 0x38.
+        cpu.run(&mut bus, 64);
+        assert_eq!(cpu.b, 0x38);
+
+        // External INT1 (INTEL=0x10) vectors to 0x0058 and sets C = 0x58.
+        cpu.set_int1(true);
+        cpu.step(&mut bus); // enters 0x0058
+        assert_eq!(cpu.pc, vector::INT1);
+        assert_eq!(vector::INT1, 0x0058);
+        cpu.step(&mut bus); // LD C, 0x58
+        cpu.step(&mut bus); // RETI
+        assert_eq!(cpu.c, 0x58);
     }
 
     impl Cpu {

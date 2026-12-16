@@ -3,7 +3,7 @@
 //! watchdog timer, interrupt controller, I/O ports `P0..P8`, bank registers `BX`/`BY`,
 //! serial interface, and A/D converter registers.
 
-use crate::{Bank, Bus, Cpu, Irq, sfr, t4mod, trun, vector};
+use crate::{Bank, Bus, Cpu, Irq, inteh, intel, sfr, t4mod, tmod, trun, vector};
 
 impl Cpu {
     /// Reads an internal Special Function Register at `0xFFC0..=0xFFFF`.
@@ -12,9 +12,9 @@ impl Cpu {
             sfr::P0 => bus.read_port(0),
             sfr::P1 => bus.read_port(1),
             // 0xFFC2 is P01CR on write, IRFL on read.
-            sfr::IRFL => self.irfl & 0xF0,
-            // 0xFFC3 is IRFH on read.
-            sfr::IRFH => self.irfh,
+            sfr::IRFL => self.irfl,
+            // 0xFFC3 is IRFH on read (top 3 interrupt sources in bits 2..=0).
+            sfr::IRFH => self.irfh & 0x07,
             sfr::P2 => bus.read_port(2),
             sfr::P2CR => self.p2cr,
             sfr::P3 => bus.read_port(3),
@@ -165,7 +165,7 @@ impl Cpu {
                 self.trun = val;
                 if (val & trun::T0RUN) == 0 {
                     self.t_cnt[0] = 0;
-                    if (self.tmod & 0x03) == 0x01 {
+                    if (self.tmod & tmod::T01M_MASK) == tmod::T01_16BIT {
                         self.t_cnt[1] = 0;
                     }
                 }
@@ -174,7 +174,7 @@ impl Cpu {
                 }
                 if (val & trun::T2RUN) == 0 {
                     self.t_cnt[2] = 0;
-                    if ((self.tmod >> 2) & 0x03) == 0x01 {
+                    if (self.tmod & tmod::T23M_MASK) == tmod::T23_16BIT {
                         self.t_cnt[3] = 0;
                     }
                 }
@@ -218,14 +218,14 @@ impl Cpu {
                 }
             }
             sfr::INTEL => {
-                self.intel = val & 0xF0;
+                self.intel = val;
                 // Clearing an enable bit clears the corresponding request latch.
                 self.irfl &= self.intel;
             }
             sfr::INTEH => {
                 self.inteh = val;
                 // Clearing an enable bit clears the corresponding request latch.
-                self.irfh &= self.inteh;
+                self.irfh &= self.inteh & 0x07;
             }
             sfr::DMAEH => self.dmaeh = val,
             sfr::SCMOD => self.scmod = val,
@@ -266,18 +266,18 @@ impl Cpu {
     #[inline]
     pub(crate) fn raise_irq(&mut self, irq: Irq) {
         match irq {
-            Irq::Int0 => self.irfh |= self.inteh & 0x80,
-            Irq::IntT0 => self.irfh |= self.inteh & 0x40,
-            Irq::IntT1 => self.irfh |= self.inteh & 0x20,
-            Irq::IntAd => self.irfh |= self.inteh & 0x10,
-            Irq::IntT2 => self.irfh |= self.inteh & 0x08,
-            Irq::IntT3 => self.irfh |= self.inteh & 0x04,
-            Irq::IntT4 => self.irfh |= self.inteh & 0x02,
-            Irq::Int1 => self.irfh |= self.inteh & 0x01,
-            Irq::IntT5 => self.irfl |= self.intel & 0x80,
-            Irq::Int2 => self.irfl |= self.intel & 0x40,
-            Irq::IntRx => self.irfl |= self.intel & 0x20,
-            Irq::IntTx => self.irfl |= self.intel & 0x10,
+            Irq::Int0 => self.irfh |= self.inteh & inteh::INT0,
+            Irq::IntT0 => self.irfh |= self.inteh & inteh::INTT0,
+            Irq::IntT1 => self.irfh |= self.inteh & inteh::INTT1,
+            Irq::IntAd => self.irfl |= self.intel & intel::INTAD,
+            Irq::IntT2 => self.irfl |= self.intel & intel::INTT2,
+            Irq::IntT3 => self.irfl |= self.intel & intel::INTT3,
+            Irq::Int1 => self.irfl |= self.intel & intel::INT1,
+            Irq::IntT4 => self.irfl |= self.intel & intel::INTT4,
+            Irq::IntT5 => self.irfl |= self.intel & intel::INTT5,
+            Irq::Int2 => self.irfl |= self.intel & intel::INT2,
+            Irq::IntRx => self.irfl |= self.intel & intel::INTRX,
+            Irq::IntTx => self.irfl |= self.intel & intel::INTTX,
         }
     }
 
@@ -289,13 +289,13 @@ impl Cpu {
             self.raise_irq(Irq::Int0);
         }
         let pending =
-            (u16::from(self.irfh & self.inteh) << 8) | u16::from(self.irfl & self.intel & 0xF0);
+            (u16::from(self.irfh & self.inteh & 0x07) << 8) | u16::from(self.irfl & self.intel);
         if pending == 0 {
             return None;
         }
-        let idx = pending.leading_zeros() as u16;
-        let bit_mask = 0x8000u16 >> idx;
-        if idx < 8 {
+        let idx = (pending.leading_zeros() as u16) - 5;
+        let bit_mask = 0x0400u16 >> idx;
+        if idx < 3 {
             self.irfh &= !((bit_mask >> 8) as u8);
         } else {
             self.irfl &= !(bit_mask as u8);
@@ -306,10 +306,10 @@ impl Cpu {
     /// Returns `true` if any enabled maskable interrupt is currently pending.
     #[inline]
     pub(crate) fn has_pending_maskable_irq(&self) -> bool {
-        if self.int0_level_triggered && self.int0_line && (self.inteh & 0x80) != 0 {
+        if self.int0_level_triggered && self.int0_line && (self.inteh & inteh::INT0) != 0 {
             return true;
         }
-        (self.irfh & self.inteh) != 0 || (self.irfl & self.intel & 0xF0) != 0
+        (self.irfh & self.inteh & 0x07) != 0 || (self.irfl & self.intel) != 0
     }
 
     /// Advances internal prescaler, 8-bit timers `T0..T3`, 16-bit timer `T4`, and the
@@ -361,7 +361,7 @@ impl Cpu {
         };
 
         // --- Timers 0 and 1 ---
-        let t01_mode = self.tmod & 0x03;
+        let t01_mode = (self.tmod >> 2) & 0x03;
         if t01_mode == 0x01 {
             // 16-bit cascaded mode: T0 = low byte, T1 = high byte, clocked by T0CLK.
             if (self.trun & trun::T0RUN) != 0 {
@@ -383,7 +383,7 @@ impl Cpu {
         }
 
         // --- Timers 2 and 3 ---
-        let t23_mode = (self.tmod >> 2) & 0x03;
+        let t23_mode = (self.tmod >> 4) & 0x03;
         if t23_mode == 0x01 {
             // 16-bit cascaded mode: T2 = low byte, T3 = high byte, clocked by T2CLK.
             if (self.trun & trun::T2RUN) != 0 {

@@ -1051,6 +1051,19 @@ impl Cpu {
                 self.write16(ea, val, bus);
                 8
             }
+            0x68..=0x6F => {
+                // ALU (ea), n
+                let n = self.fetch8(bus);
+                let val = self.read8(ea, bus);
+                let (res, new_f, wb) = alu::alu8(op2, val, n, self.f);
+                self.f = new_f;
+                if wb {
+                    self.write8(ea, res, bus);
+                    10
+                } else {
+                    8
+                }
+            }
             0xC0..=0xCF => {
                 // JP cc, ea
                 if alu::eval_cc(self.f, op2 & 0x0F) {
@@ -1146,6 +1159,17 @@ impl Cpu {
                     self.a = res;
                 }
                 4
+            }
+            0x68..=0x6F => {
+                // ALU g, n
+                let n = self.fetch8(bus);
+                let val = self.get_r8(g);
+                let (res, new_f, wb) = alu::alu8(op2, val, n, self.f);
+                self.f = new_f;
+                if wb {
+                    self.set_r8(g, res);
+                }
+                6
             }
             0x70..=0x77 if g != 3 => {
                 // ALU HL, gg

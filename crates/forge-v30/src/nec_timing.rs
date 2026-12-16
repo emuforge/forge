@@ -518,8 +518,10 @@ impl V30 {
                 self.pf_reset = true;
                 [39, 39, 19][col] + [12, 8, 5][col]
             }
-            0xD0 => self.clkm(col, [6, 6, 2], [16, 16, 7]),
-            0xD1 => self.clkm(col, [6, 6, 2], [24, 16, 7]),
+            // SHL, SHR and SHRA by one add their count's clock (`SHL_BYTE(1)` and so on); the rotates
+            // do not.
+            0xD0 => self.clkm(col, [6, 6, 2], [16, 16, 7]) + self.shift_by_one(),
+            0xD1 => self.clkm(col, [6, 6, 2], [24, 16, 7]) + self.shift_by_one(),
             0xD4 => [15, 15, 12][col],
             0xD5 => [7, 7, 8][col],
             0xD6 => 3,
@@ -621,6 +623,12 @@ impl V30 {
     #[inline(always)]
     fn reg_mem(&self, reg: u32, mem: u32) -> u32 {
         if self.t_is_reg() { reg } else { mem }
+    }
+
+    /// The count's clock of `SHL`, `SHR` and `SHRA` by one (`/4`, `/5`, `/7`).
+    #[inline(always)]
+    fn shift_by_one(&self) -> u32 {
+        u32::from(matches!(self.t_reg, 4 | 5 | 7))
     }
 
     /// One clock for each step of a shift or rotate by a count (`SHLA`, `/6`, does nothing).
@@ -798,6 +806,9 @@ mod tests {
 
     #[test]
     fn branches_calls_and_multiplies_follow_mame() {
+        // SHR CW,1 is 6 plus its count's clock; ROL CW,1 is 6.
+        assert_eq!(clocks(Model::V30, &[0xD1, 0xE9], |_| {}), 7);
+        assert_eq!(clocks(Model::V30, &[0xD1, 0xC1], |_| {}), 6);
         let jz = [0x74, 0x10];
         assert_eq!(clocks(Model::V30, &jz, |c| c.flags |= flag::ZF), 10);
         assert_eq!(clocks(Model::V30, &jz, |c| c.flags &= !flag::ZF), 4);

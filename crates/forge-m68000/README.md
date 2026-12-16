@@ -14,6 +14,7 @@ Motorola 68000 CPU core, written from public Motorola documentation and checked 
 | *MC68000 8-/16-/32-Bit Microprocessors User's Manual* (MC68000UM/AD) | Motorola | public documentation; facts taken | Section 8 execution times and exception stack frames |
 | SingleStepTests `m68000` | Thomas Harte and contributors | MIT | Edge-case flag behavior on `ABCD`, `SBCD`, `NBCD`, `DIVU`/`DIVS` overflow, and `CHK` |
 | YACHT (Yet Another Cycle Hunting Table) | Jorge Cwik | public document; facts taken | `BCHG`/`BSET`/`BCLR` on a data register by bit number |
+| "68000 division timing" | Jorge Cwik | public document; facts taken | `DIVU`/`DIVS` cycles by operand |
 | MAME 0.289 `m68000` (`vpa_sync`, its microcode, and traces of it) | Olivier Galibert | BSD-3-Clause; facts taken, no code | The E-clock wait of an autovector and where an instruction latches the interrupt level |
 
 ## What it does not use

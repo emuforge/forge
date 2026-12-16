@@ -232,11 +232,14 @@ impl Cpu {
         }
 
         let extra: u64 = if is_static { 4 } else { 0 };
+        // On a data register the manual gives maxima (marked *): BCHG and BSET take 6 and BCLR 8
+        // for bits 0-15, 2 more for bits 16-31 (YACHT, the 68000 cycle table).
+        let high: u64 = if bit >= 16 { 2 } else { 0 };
         let base: u64 = match (bit_op, is_reg) {
             (0, true) => 6,
             (0, false) => 4,
-            (2, true) => 10,
-            (_, true) => 8,
+            (2, true) => 8 + high,
+            (_, true) => 6 + high,
             (_, false) => 8,
         };
         self.add_cycles(base + extra + ea_cyc);
@@ -701,22 +704,22 @@ impl Cpu {
                 },
                 2 => {
                     // JSR <ea>
-                    let Some((addr, ea_cyc)) = self.resolve_control_ea(bus, mode, reg)? else {
+                    let Some((addr, _)) = self.resolve_control_ea(bus, mode, reg)? else {
                         return self.illegal(bus);
                     };
                     let ret = self.pc;
                     self.push_long(bus, ret)?;
                     self.pc = addr;
-                    self.add_cycles(12 + ea_cyc);
+                    self.add_cycles(8 + jump_cycles(mode, reg));
                     Ok(false)
                 }
                 3 => {
                     // JMP <ea>
-                    let Some((addr, ea_cyc)) = self.resolve_control_ea(bus, mode, reg)? else {
+                    let Some((addr, _)) = self.resolve_control_ea(bus, mode, reg)? else {
                         return self.illegal(bus);
                     };
                     self.pc = addr;
-                    self.add_cycles(4 + ea_cyc);
+                    self.add_cycles(jump_cycles(mode, reg));
                     Ok(false)
                 }
                 _ => self.illegal(bus),
@@ -987,6 +990,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 match self.alu_divu(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         self.d[dn] = res;
@@ -1007,6 +1011,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 match self.alu_divs(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         self.d[dn] = res;
@@ -1278,6 +1283,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let src = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 let dst = self.d[rx] as u16;
                 let res = u32::from(dst) * u32::from(src);
                 self.d[rx] = res;
@@ -1293,6 +1299,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let src = self.read_ea(bus, ea, Size::Word)? as u16;
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 let dst = self.d[rx] as i16;
                 let res = (i32::from(dst) * i32::from(src as i16)) as u32;
                 self.d[rx] = res;
@@ -1463,5 +1470,17 @@ fn unary_cycles(ea: ResolvedEa, size: Size) -> u64 {
         (true, _) => 4,
         (false, Size::Long) => 12,
         (false, _) => 8,
+    }
+}
+
+/// `JMP`'s cycles for control addressing mode `mode`/`reg` (M68000 User's Manual, JMP/JSR
+/// timing table): (An) 8; (d16,An), (xxx).W and (d16,PC) 10; (xxx).L 12; (d8,An,Xn) and
+/// (d8,PC,Xn) 14. `JSR` takes 8 more.
+const fn jump_cycles(mode: u8, reg: u8) -> u64 {
+    match (mode & 7, reg & 7) {
+        (2, _) => 8,
+        (6, _) | (7, 3) => 14,
+        (7, 1) => 12,
+        _ => 10,
     }
 }

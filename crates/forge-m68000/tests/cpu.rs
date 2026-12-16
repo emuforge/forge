@@ -696,3 +696,69 @@ fn program_space_routing_for_reset_pc_relative_and_movem() {
     cpu.step(&mut bus);
     assert_eq!(cpu.d[0] & 0xFF, 0xEE);
 }
+
+#[test]
+fn jmp_and_jsr_take_the_manuals_cycles_for_each_addressing_mode() {
+    // (opcode words, JMP cycles); JSR is the same with bit 6 set and takes 8 more.
+    let cases: [(&[u16], u64); 7] = [
+        (&[0x4ED0], 8),                  // JMP (A0)
+        (&[0x4EE8, 0x0010], 10),         // JMP (16,A0)
+        (&[0x4EF0, 0x0010], 14),         // JMP (16,A0,D0.W)
+        (&[0x4EF8, 0x0600], 10),         // JMP ($0600).W
+        (&[0x4EF9, 0x0000, 0x0600], 12), // JMP ($00000600).L
+        (&[0x4EFA, 0x0100], 10),         // JMP (256,PC)
+        (&[0x4EFB, 0x0010], 14),         // JMP (16,PC,D0.W)
+    ];
+    for (words, jmp) in cases {
+        for (op, extra) in [(0x0000u16, 0u64), (0xFFBF, 8)] {
+            let mut w = words.to_vec();
+            if extra != 0 {
+                w[0] &= op; // JMP 4EC0 -> JSR 4E80
+            }
+            let (mut cpu, mut bus) = setup_cpu(&w);
+            cpu.set_a(0, 0x0600);
+            let before = cpu.cycles();
+            cpu.step(&mut bus);
+            assert_eq!(cpu.cycles() - before, jmp + extra, "opcode {:04X}", w[0]);
+        }
+    }
+}
+
+#[test]
+fn bit_changes_on_a_data_register_take_two_more_cycles_for_the_high_word() {
+    // (opcode, D1 bit number, cycles): BSET/BCHG D1,D0 6 or 8; BCLR D1,D0 8 or 10; BTST 6.
+    let cases = [
+        (0x03C0u16, 0u32, 6u64),
+        (0x03C0, 16, 8),
+        (0x0340, 3, 6),
+        (0x0340, 31, 8),
+        (0x0380, 3, 8),
+        (0x0380, 20, 10),
+        (0x0300, 20, 6),
+    ];
+    for (op, bit, cycles) in cases {
+        let (mut cpu, mut bus) = setup_cpu(&[op]);
+        cpu.d[1] = bit;
+        let before = cpu.cycles();
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cycles() - before, cycles, "opcode {op:04X} bit {bit}");
+    }
+}
+
+#[test]
+fn an_autovectored_interrupt_waits_for_the_e_clock() {
+    use forge_m68000::vpa_wait;
+    // The acknowledge starts 10 cycles in; E periods start every 10 cycles from power on.
+    assert_eq!(vpa_wait(2_230_032), 9);
+    assert_eq!(vpa_wait(40), 11);
+    assert_eq!(vpa_wait(46), 5);
+    assert_eq!(vpa_wait(47), 14);
+    let (mut cpu, mut bus) = setup_cpu(&[0x4E71, 0x4E71]);
+    bus.write_long_at(usize::from(vector::AUTOVECTOR_BASE + 2) * 4, 0x0000_2800);
+    cpu.set_sr(0x2000);
+    bus.ipl = 2;
+    let at = cpu.cycles();
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x2800);
+    assert_eq!(cpu.cycles() - at, 44 + vpa_wait(at + 10));
+}

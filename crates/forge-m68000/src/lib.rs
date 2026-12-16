@@ -129,6 +129,14 @@ pub trait Bus {
         0
     }
 
+    /// The level on IPL2..IPL0 as the CPU latched it for instruction boundary `at`: at `sample`,
+    /// the start of the instruction's last bus cycle (4 cycles before `at`), or for MULU, MULS,
+    /// DIVU and DIVS the end of their last bus cycle, before the long internal work. A level
+    /// raised after `sample` is seen one instruction later. The default asks [`Bus::ipl`] at `at`.
+    fn ipl_sampled(&mut self, _sample: u64, at: u64) -> u8 {
+        self.ipl(at)
+    }
+
     /// Earliest CPU cycle at or after `at` when [`Bus::ipl`] could change
     /// without a bus write. Return `u64::MAX` if no timed interrupt is pending.
     /// Returning a cycle earlier than needed is always safe; never return late.
@@ -228,6 +236,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn ipl(&mut self, at: u64) -> u8 {
         (**self).ipl(at)
+    }
+
+    #[inline(always)]
+    fn ipl_sampled(&mut self, sample: u64, at: u64) -> u8 {
+        (**self).ipl_sampled(sample, at)
     }
 
     #[inline(always)]
@@ -342,6 +355,9 @@ pub struct Cpu {
     current_ir: u16,
     /// Transient flag set by writes, impure reads, or exceptions inside `run_while`.
     loop_dirty: bool,
+    /// Where the last instruction latched the interrupt level, when not 4 cycles before its end
+    /// ([`Bus::ipl_sampled`]).
+    irq_sample: Option<u64>,
 }
 
 impl Default for Cpu {
@@ -368,6 +384,7 @@ impl Cpu {
             next_irq_check: 0,
             current_ir: 0,
             loop_dirty: true,
+            irq_sample: None,
         }
     }
 
@@ -578,6 +595,7 @@ impl Cpu {
             }
             let op = bus.fetch_word(a, self.cycles);
             self.current_ir = op;
+            self.irq_sample = None;
             self.pc = prev_pc.wrapping_add(2);
             let took_exception = match self.execute_opcode(bus, op) {
                 Ok(exc) => exc,
@@ -674,6 +692,7 @@ impl Cpu {
         }
         let op = bus.fetch_word(a, self.cycles);
         self.current_ir = op;
+        self.irq_sample = None;
         self.pc = self.pc.wrapping_add(2);
 
         let took_exception = match self.execute_opcode(bus, op) {
@@ -695,7 +714,8 @@ impl Cpu {
 
     /// Sample `Bus::ipl` and take an interrupt if unmasked (or NMI edge).
     fn check_interrupt<B: Bus>(&mut self, bus: &mut B) -> bool {
-        let level = bus.ipl(self.cycles) & 7;
+        let sample = self.irq_sample.take().unwrap_or(self.cycles.saturating_sub(4));
+        let level = bus.ipl_sampled(sample, self.cycles) & 7;
         if level == 7 && self.prev_ipl < 7 {
             self.nmi_pending = true;
         }
@@ -713,14 +733,15 @@ impl Cpu {
         if let Some(lvl) = take {
             self.stopped = false;
             let old_sr = self.sr;
-            let vec = bus
-                .acknowledge_interrupt(lvl, self.cycles)
-                .unwrap_or(vector::AUTOVECTOR_BASE + lvl);
+            let ack = bus.acknowledge_interrupt(lvl, self.cycles);
+            let vec = ack.unwrap_or(vector::AUTOVECTOR_BASE + lvl);
             self.sr = (self.sr & !(SR_T | SR_IPM_MASK)) | SR_S | (u16::from(lvl) << 8);
             self.push_long_raw(bus, self.pc);
             self.push_word_raw(bus, old_sr);
             self.pc = self.bus_read_long_raw(bus, u32::from(vec) * 4);
-            self.cycles = self.cycles.wrapping_add(44);
+            // An autovector is fetched through /VPA, a 6800 cycle that waits for E.
+            let wait = if ack.is_none() { vpa_wait(self.cycles + 10) } else { 0 };
+            self.cycles = self.cycles.wrapping_add(44 + wait);
             self.next_irq_check = self.cycles;
             return true;
         }
@@ -1068,4 +1089,15 @@ impl Cpu {
     pub(crate) fn add_cycles(&mut self, n: u64) {
         self.cycles = self.cycles.wrapping_add(n);
     }
+}
+
+/// Cycles a bus cycle with `/VPA` starting at cycle `at` (counted from power on) waits for E, the
+/// 6800 clock (a tenth of the CPU's, 6 cycles low and 4 high): it runs on to the next E period's
+/// start when `at` is in the first 7 cycles of one and to the one after otherwise, then 1 more.
+/// The interrupt acknowledge starts 10 cycles into the exception. Counted as MAME's m68000 does
+/// (`vpa_sync`, BSD-3-Clause, Olivier Galibert).
+#[must_use]
+pub const fn vpa_wait(at: u64) -> u64 {
+    let m = at % 10;
+    (if m < 7 { 10 } else { 20 }) - m + 1
 }

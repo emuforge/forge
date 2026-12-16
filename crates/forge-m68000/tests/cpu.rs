@@ -6,12 +6,14 @@ use forge_m68000::{Bus, Cpu, SR_C, SR_N, SR_S, SR_T, SR_V, SR_X, SR_Z, vector};
 struct TestBus {
     ram: Vec<u8>,
     ipl: u8,
+    /// The cycle `ipl` was raised at: a sample point must be later to see it.
+    raised_at: u64,
     peripherals_reset: bool,
 }
 
 impl TestBus {
     fn new(size: usize) -> Self {
-        Self { ram: vec![0; size], ipl: 0, peripherals_reset: false }
+        Self { ram: vec![0; size], ipl: 0, raised_at: 0, peripherals_reset: false }
     }
 
     fn write_words(&mut self, mut addr: usize, words: &[u16]) {
@@ -64,6 +66,10 @@ impl Bus for TestBus {
 
     fn ipl(&mut self, _at: u64) -> u8 {
         self.ipl
+    }
+
+    fn ipl_sampled(&mut self, sample: u64, at: u64) -> u8 {
+        if sample > self.raised_at { self.ipl(at) } else { 0 }
     }
 
     fn reset_peripherals(&mut self, _at: u64) {
@@ -782,5 +788,27 @@ fn division_takes_cycles_by_its_operands() {
         let before = cpu.cycles();
         cpu.step(&mut bus);
         assert_eq!(cpu.cycles() - before, cycles, "{op:04X} {dividend:08X}/{divisor:04X}");
+    }
+}
+
+#[test]
+fn a_register_shift_latches_the_interrupt_level_after_its_prefetch() {
+    // LSR.W D7,D1 with D7 = 7 takes 20 cycles; its only bus cycle, the prefetch, ends 4 in. A
+    // level raised 6 cycles in is seen only after the next instruction (NOP).
+    // MOVE.L D0,D1 (4 cycles) latches at its start: it sees a level raised just before it.
+    for (op, raised, taken_after) in [(0xEE69u16, 6i64, 2), (0x2200, -1, 1)] {
+        let (mut cpu, mut bus) = setup_cpu(&[op, 0x4E71, 0x4E71]);
+        bus.write_long_at(usize::from(vector::AUTOVECTOR_BASE + 2) * 4, 0x0000_2800);
+        cpu.set_sr(0x2000);
+        cpu.d[7] = 7;
+        bus.raised_at = cpu.cycles().wrapping_add_signed(raised);
+        bus.ipl = 2;
+        let mut steps = 0;
+        while cpu.pc != 0x2800 && steps < 4 {
+            cpu.step(&mut bus);
+            steps += 1;
+        }
+        assert_eq!(cpu.pc, 0x2800, "opcode {op:04X}");
+        assert_eq!(steps, taken_after + 1, "opcode {op:04X}");
     }
 }

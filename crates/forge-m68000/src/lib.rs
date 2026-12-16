@@ -597,6 +597,7 @@ impl Cpu {
             self.current_ir = op;
             self.irq_sample = None;
             self.pc = prev_pc.wrapping_add(2);
+            let begin = self.cycles;
             let took_exception = match self.execute_opcode(bus, op) {
                 Ok(exc) => exc,
                 Err(err) => {
@@ -604,6 +605,9 @@ impl Cpu {
                     true
                 }
             };
+            if !took_exception && self.irq_sample.is_none() {
+                self.irq_sample = latch_point(op, begin, self.cycles);
+            }
             if trace_before && !took_exception {
                 self.take_exception(bus, vector::TRACE, 34);
                 watch_pc = u32::MAX;
@@ -695,6 +699,7 @@ impl Cpu {
         self.irq_sample = None;
         self.pc = self.pc.wrapping_add(2);
 
+        let begin = self.cycles;
         let took_exception = match self.execute_opcode(bus, op) {
             Ok(exc) => exc,
             Err(err) => {
@@ -702,6 +707,9 @@ impl Cpu {
                 true
             }
         };
+        if !took_exception && self.irq_sample.is_none() {
+            self.irq_sample = latch_point(op, begin, self.cycles);
+        }
 
         // MC68000 User's Manual 6.3.9.5: if Trace was set at instruction start
         // and the instruction did not take a higher-priority exception, trap to vector 9.
@@ -1100,4 +1108,56 @@ impl Cpu {
 pub const fn vpa_wait(at: u64) -> u64 {
     let m = at % 10;
     (if m < 7 { 10 } else { 20 }) - m + 1
+}
+
+/// Where instruction `op`, run from cycle `begin` to `end`, latched the interrupt level, when
+/// that is not the end of its last bus cycle but one (4 cycles before `end`); see
+/// [`Bus::ipl_sampled`]. Some instructions make their last prefetch before internal cycles, so
+/// the latch follows it: register shifts and rotates and bit changes on a data register
+/// (after their opcode and extension words), `Scc Dn` when it sets, and 2 cycles before the end
+/// for long operations with a memory operand into a register, `CMP.L`, `CMPA`, `CMPI.L #,Dn`,
+/// `CLR`, `NEG`, `NEGX`, `NOT` `.L Dn`, `EXG`, `MOVE SR,Dn`, `NBCD Dn` and `ABCD`/`SBCD Dn`.
+/// `MOVE`s to (xxx).W, to (xxx).L from a register or #imm, and to (d16,An) or (d8,An,Xn) from
+/// memory, and `PEA` (xxx), latch before a write, 8 cycles before the end. `MULx` and `DIVx` set
+/// their own. Measured from MAME 0.289's m68000 microcode (BSD-3-Clause, Olivier Galibert).
+#[must_use]
+fn latch_point(op: u16, begin: u64, end: u64) -> Option<u64> {
+    let mode = (op >> 3) & 7;
+    let reg = op & 7;
+    // A memory source: any mode but Dn, An and #imm.
+    let memory = mode >= 2 && !(mode == 7 && reg == 4);
+    let from_end = |k: u64| Some(end.saturating_sub(k));
+    match op >> 12 {
+        0xE if op & 0x00C0 != 0x00C0 => Some(begin + 4),
+        0x0 if mode == 0 && matches!(op & 0x01C0, 0x0140 | 0x0180 | 0x01C0) && op & 0x0100 != 0 => {
+            Some(begin + 4)
+        }
+        0x0 if mode == 0 && matches!(op & 0xFFC0, 0x0840 | 0x0880 | 0x08C0) => Some(begin + 8),
+        0x0 if op & 0xFFF8 == 0x0C80 => from_end(2),
+        0x5 if op & 0x00F8 == 0x00C0 && end - begin == 6 => from_end(2),
+        0x4 if matches!(op & 0xFFF8, 0x4080 | 0x4280 | 0x4480 | 0x4680 | 0x40C0 | 0x4800) => {
+            from_end(2)
+        }
+        0x4 if op & 0xFFC0 == 0x4840 && mode == 7 && reg <= 1 => from_end(8),
+        0x8 | 0x9 | 0xC | 0xD => {
+            let opmode = (op >> 6) & 7;
+            let long_into_reg = opmode == 2 || (matches!(op >> 12, 0x9 | 0xD) && opmode == 7);
+            let bcd_or_exg = (op & 0xF1F8 == 0xC100 || op & 0xF1F8 == 0x8100)
+                || matches!(op & 0xF1F8, 0xC140 | 0xC148 | 0xC188);
+            if (long_into_reg && memory) || bcd_or_exg { from_end(2) } else { None }
+        }
+        0xB if matches!((op >> 6) & 7, 2 | 3 | 7) => from_end(2),
+        0x1..=0x3 => {
+            let dmode = (op >> 6) & 7;
+            let dreg = (op >> 9) & 7;
+            let abs_w = dmode == 7 && dreg == 0;
+            let abs_l = dmode == 7 && dreg == 1;
+            if abs_w || (abs_l && !memory) || (matches!(dmode, 5 | 6) && memory) {
+                from_end(8)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }

@@ -322,6 +322,9 @@ impl Activity {
                     touch_vp = None;
                     touch_renderer.invalidate();
                     state.touch_pad.mark_dirty();
+                    if state.host_menu {
+                        host.drawn = (0, 0);
+                    }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                     state.window_went();
@@ -343,9 +346,19 @@ impl Activity {
                     }
                     touch_vp = None;
                     state.touch_pad.mark_dirty();
-                    state.redraw();
+                    if state.host_menu {
+                        host.drawn = (0, 0);
+                    } else {
+                        state.redraw();
+                    }
                 }
-                PollEvent::Main(MainEvent::RedrawNeeded { .. }) => state.redraw(),
+                PollEvent::Main(MainEvent::RedrawNeeded { .. }) => {
+                    if state.host_menu {
+                        host.drawn = (0, 0);
+                    } else {
+                        state.redraw();
+                    }
+                }
                 PollEvent::Main(MainEvent::Destroy) => destroyed = true,
                 _ => {}
             });

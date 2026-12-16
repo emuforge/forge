@@ -1232,7 +1232,14 @@ impl App {
     }
 
     /// Shows the last picture again, as the window has changed.
+    ///
+    /// While the host's own pause menu is open (`self.host_menu`), redraws belong to the host's
+    /// GPU/CPU menu composite (`MenuHost::draw`), so `redraw()` must not overwrite it with the raw
+    /// game frame.
     pub(crate) fn redraw(&mut self) {
+        if self.host_menu {
+            return;
+        }
         self.update_overlay();
         if let Some(video) = &self.video {
             video.show();
@@ -1435,6 +1442,7 @@ impl App {
         }
         self.overlay = Overlay::default();
         self.resume();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.redraw();
     }
 

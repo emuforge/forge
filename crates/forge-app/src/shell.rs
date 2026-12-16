@@ -738,7 +738,7 @@ pub(crate) struct MenuHost {
     /// Whether it is open.
     pub(crate) open: bool,
     /// The size that it was last drawn at.
-    drawn: (u32, u32),
+    pub(crate) drawn: (u32, u32),
     pixels: Vec<u8>,
     ui_frame: crate::ui_gpu::UiFrame,
     held: Held,
@@ -1571,6 +1571,15 @@ mod desktop {
                         }
                         _ => MenuFlow::Stay,
                     }
+                }
+                WindowEvent::RedrawRequested => {
+                    self.menu.drawn = (0, 0);
+                    MenuFlow::Stay
+                }
+                WindowEvent::Resized(size) => {
+                    app.on_window(WindowEvent::Resized(size));
+                    self.menu.drawn = (0, 0);
+                    MenuFlow::Stay
                 }
                 other => {
                     app.on_window(other);

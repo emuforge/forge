@@ -812,3 +812,28 @@ fn a_register_shift_latches_the_interrupt_level_after_its_prefetch() {
         assert_eq!(steps, taken_after + 1, "opcode {op:04X}");
     }
 }
+
+#[test]
+fn a_pending_interrupt_is_taken_right_after_the_mask_drops() {
+    // MOVE #$2000,SR with level 3 held since before: the next boundary takes it.
+    for words in [&[0x46FCu16, 0x2000, 0x4E71][..], &[0x027C, 0xF8FF, 0x4E71][..]] {
+        let (mut cpu, mut bus) = setup_cpu(words);
+        bus.write_long_at(usize::from(vector::AUTOVECTOR_BASE + 3) * 4, 0x0000_2800);
+        bus.ipl = 3;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.ipl_mask(), 0);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0x2800, "opcode {:04X}", words[0]);
+    }
+}
+
+#[test]
+fn run_takes_a_pending_interrupt_right_after_the_mask_drops() {
+    // As above through `run`: MOVE #$2000,SR (20 cycles), then the interrupt, not the NOP.
+    let (mut cpu, mut bus) = setup_cpu(&[0x46FC, 0x2000, 0x4E71, 0x4E71]);
+    bus.write_long_at(usize::from(vector::AUTOVECTOR_BASE + 3) * 4, 0x0000_2800);
+    bus.ipl = 3;
+    let start = cpu.cycles();
+    cpu.run(&mut bus, start + 21);
+    assert_eq!(cpu.pc, 0x2800);
+}

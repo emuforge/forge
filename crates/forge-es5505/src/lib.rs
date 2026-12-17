@@ -222,41 +222,6 @@ impl Voice {
         (self.control & (cr::STOP0 | cr::STOP1)) == 0
     }
 
-    /// Reads one decoded signed 16-bit PCM sample from the active bank at sample index `idx`.
-    #[inline]
-    fn fetch_sample(
-        &self,
-        variant: Variant,
-        endian: SampleEndian,
-        regions: &[&[u8]; 4],
-        idx: u32,
-    ) -> i32 {
-        let bank = match variant {
-            Variant::Es5505 => usize::from((self.control & cr::ES5505_BS_MASK) >> 12),
-            Variant::Es5506 => usize::from((self.control & cr::ES5506_BS_MASK) >> 14),
-        };
-        let rom = regions[bank & 3];
-        if rom.is_empty() {
-            return 0;
-        }
-        let compressed = variant == Variant::Es5506 && (self.control & cr::ES5506_CMPD) != 0;
-        if compressed {
-            let a = (idx as usize) % rom.len();
-            i32::from(decode_compressed(rom[a]))
-        } else {
-            let word_count = rom.len() >> 1;
-            if word_count == 0 {
-                return 0;
-            }
-            let byte_off = ((idx as usize) % word_count) << 1;
-            let sample = match endian {
-                SampleEndian::Big => i16::from_be_bytes([rom[byte_off], rom[byte_off + 1]]),
-                SampleEndian::Little => i16::from_le_bytes([rom[byte_off], rom[byte_off + 1]]),
-            };
-            i32::from(sample)
-        }
-    }
-
     /// Applies the 4-stage cascaded Ensoniq 2-pole filter (`K2` on stages 1-2, `K1` on stages 3-4).
     #[inline]
     fn apply_filter(&mut self, input: i32) -> i32 {
@@ -333,13 +298,13 @@ impl Voice {
         }
     }
 
-    /// Advances one voice by one native sample and returns `(channel_pair, left, right)`.
-    fn step(
+    /// Advances one voice by one native sample using an external sample fetcher
+    /// `fetch(bank, sample_idx) -> i32`, returning `(channel_pair, left, right)`.
+    fn step_with<F: FnMut(u8, u32) -> i32>(
         &mut self,
         variant: Variant,
-        endian: SampleEndian,
-        regions: &[&[u8]; 4],
         ramp_tick: u8,
+        mut fetch: F,
     ) -> (usize, i32, i32) {
         let ch = match variant {
             Variant::Es5505 => usize::from((self.control & cr::ES5505_CA_MASK) >> 10),
@@ -357,6 +322,10 @@ impl Voice {
             self.step_es5506_ramps(ramp_tick);
         }
 
+        let bank = match variant {
+            Variant::Es5505 => ((self.control & cr::ES5505_BS_MASK) >> 12) as u8,
+            Variant::Es5506 => ((self.control & cr::ES5506_BS_MASK) >> 14) as u8,
+        };
         let frac_bits = match variant {
             Variant::Es5505 => ES5505_FRAC_BITS,
             Variant::Es5506 => ES5506_FRAC_BITS,
@@ -369,13 +338,13 @@ impl Voice {
         // Fetch and linearly interpolate current sample.
         let int_idx = self.accum >> frac_bits;
         let frac = (self.accum & frac_mask) as i32;
-        let s0 = self.fetch_sample(variant, endian, regions, int_idx);
+        let s0 = fetch(bank, int_idx);
         let sample = if frac == 0 {
             s0
         } else {
             let next_idx =
                 if !reverse { int_idx.wrapping_add(1) } else { int_idx.saturating_sub(1) };
-            let s1 = self.fetch_sample(variant, endian, regions, next_idx);
+            let s1 = fetch(bank, next_idx);
             s0 + (((s1 - s0) * frac) >> frac_bits)
         };
 
@@ -589,11 +558,15 @@ impl Es550x {
 
     /// Reads a 16-bit register from the ES5505 (OTIS) host bus (`offset & 0x0F`).
     ///
-    /// Offset `0x0F` returns the active page register (`0..=127`).
+    /// Global registers `0x0D` (`ACT`), `0x0E` (`IRQV`), and `0x0F` (`PAGE`) are accessible
+    /// across all pages per the Ensoniq ES5505 datasheet.
     pub fn read_u16(&mut self, offset: u8) -> u16 {
         let reg = offset & 0x0F;
-        if reg == 0x0F {
-            return u16::from(self.page);
+        match reg {
+            0x0D => return u16::from(self.active_voices),
+            0x0E => return u16::from(self.poll_irqv()),
+            0x0F => return u16::from(self.page),
+            _ => {}
         }
         let page = self.page;
         if page < 0x20 {
@@ -627,9 +600,7 @@ impl Es550x {
                 0x08 => self.dbl,
                 0x09 => self.lba,
                 0x0A => self.dp,
-                0x0B => u16::from(self.poll_irqv()),
-                0x0C => u16::from(self.active_voices),
-                0x0D => self.ir,
+                0x0B => self.ir,
                 _ => 0,
             }
         } else if page == 0x40 {
@@ -644,9 +615,7 @@ impl Es550x {
                 0x07 => self.channel_out[3].1 as u16,
                 0x08 => self.sermode,
                 0x09 => self.par,
-                0x0A => u16::from(self.poll_irqv()),
-                0x0B => u16::from(self.active_voices),
-                0x0C => self.ir,
+                0x0A => self.ir,
                 _ => 0,
             }
         } else {
@@ -656,12 +625,21 @@ impl Es550x {
 
     /// Writes a 16-bit register on the ES5505 (OTIS) host bus (`offset & 0x0F`).
     ///
-    /// Offset `0x0F` selects the active page (`0..=127`).
+    /// Global registers `0x0D` (`ACT`) and `0x0F` (`PAGE`) are writable across all pages
+    /// (`0x0E` `IRQV` is read-only) per the Ensoniq ES5505 datasheet.
     pub fn write_u16(&mut self, offset: u8, val: u16) {
         let reg = offset & 0x0F;
-        if reg == 0x0F {
-            self.page = (val & 0x7F) as u8;
-            return;
+        match reg {
+            0x0D => {
+                self.active_voices = (val & 0x1F) as u8;
+                return;
+            }
+            0x0E => return,
+            0x0F => {
+                self.page = (val & 0x7F) as u8;
+                return;
+            }
+            _ => {}
         }
         let page = self.page;
         if page < 0x20 {
@@ -695,16 +673,14 @@ impl Es550x {
                 0x08 => self.dbl = val,
                 0x09 => self.lba = val,
                 0x0A => self.dp = val,
-                0x0C => self.active_voices = (val & 0x1F) as u8,
-                0x0D => self.ir = val,
+                0x0B => self.ir = val,
                 _ => {}
             }
         } else if page == 0x40 {
             match reg {
                 0x08 => self.sermode = val,
                 0x09 => self.par = val,
-                0x0B => self.active_voices = (val & 0x1F) as u8,
-                0x0C => self.ir = val,
+                0x0A => self.ir = val,
                 _ => {}
             }
         }
@@ -889,20 +865,24 @@ impl Es550x {
         }
     }
 
-    /// Advances all active voices by one sample period using the 4 external sample banks in
-    /// `regions` and returns all 6 stereo channel pairs (`0..4` active on ES5505, `0..6` on ES5506).
+    /// Advances all active voices by one sample period using an external sample fetcher
+    /// `fetch(voice_idx, bank, sample_idx) -> i32` (for boards with external per-voice bank
+    /// mappers) and returns all 6 stereo channel pairs (`0..4` active on ES5505, `0..6` on ES5506).
     ///
     /// Performs zero heap allocations.
-    pub fn step_channels(&mut self, regions: &[&[u8]; 4]) -> [(i16, i16); ES5506_CHANNELS] {
+    pub fn step_channels_with<F: FnMut(usize, u8, u32) -> i32>(
+        &mut self,
+        mut fetch: F,
+    ) -> [(i16, i16); ES5506_CHANNELS] {
         let mut ch_l = [0i32; ES5506_CHANNELS];
         let mut ch_r = [0i32; ES5506_CHANNELS];
         let limit = self.active_voice_count();
         let variant = self.variant;
-        let endian = self.sample_endian;
         let ramp_tick = self.ramp_tick;
 
-        for voice in &mut self.voices[..limit] {
-            let (ch, l, r) = voice.step(variant, endian, regions, ramp_tick);
+        for (vidx, voice) in self.voices[..limit].iter_mut().enumerate() {
+            let (ch, l, r) =
+                voice.step_with(variant, ramp_tick, |bank, idx| fetch(vidx, bank, idx));
             ch_l[ch] += l;
             ch_r[ch] += r;
         }
@@ -910,6 +890,77 @@ impl Es550x {
         self.ramp_tick = self.ramp_tick.wrapping_add(1);
         for i in 0..ES5506_CHANNELS {
             // Divide by 4 for headroom across polyphonic voices.
+            let l = (ch_l[i] >> 2).clamp(-32768, 32767) as i16;
+            let r = (ch_r[i] >> 2).clamp(-32768, 32767) as i16;
+            self.channel_out[i] = (l, r);
+        }
+        self.channel_out
+    }
+
+    /// Advances all active voices by one sample period using an external sample fetcher
+    /// `fetch(voice_idx, bank, sample_idx) -> i32` and returns a summed stereo `(left, right)`
+    /// mix across all active output channel pairs.
+    ///
+    /// Performs zero heap allocations.
+    pub fn step_sample_with<F: FnMut(usize, u8, u32) -> i32>(&mut self, fetch: F) -> (i16, i16) {
+        let channels = self.step_channels_with(fetch);
+        let num_ch = match self.variant {
+            Variant::Es5505 => ES5505_CHANNELS,
+            Variant::Es5506 => ES5506_CHANNELS,
+        };
+        let mut sum_l: i32 = 0;
+        let mut sum_r: i32 = 0;
+        for &(l, r) in &channels[..num_ch] {
+            sum_l += i32::from(l);
+            sum_r += i32::from(r);
+        }
+        (sum_l.clamp(-32768, 32767) as i16, sum_r.clamp(-32768, 32767) as i16)
+    }
+
+    /// Advances all active voices by one sample period using the 4 external sample banks in
+    /// `regions` and returns all 6 stereo channel pairs (`0..4` active on ES5505, `0..6` on ES5506).
+    ///
+    /// Performs zero heap allocations.
+    pub fn step_channels(&mut self, regions: &[&[u8]; 4]) -> [(i16, i16); ES5506_CHANNELS] {
+        let variant = self.variant;
+        let endian = self.sample_endian;
+        // Read each voice's compressed flag inline via Voice::fetch_sample using a direct loop.
+        let mut ch_l = [0i32; ES5506_CHANNELS];
+        let mut ch_r = [0i32; ES5506_CHANNELS];
+        let limit = self.active_voice_count();
+        let ramp_tick = self.ramp_tick;
+
+        for voice in &mut self.voices[..limit] {
+            let compressed = variant == Variant::Es5506 && (voice.control & cr::ES5506_CMPD) != 0;
+            let (ch, l, r) = voice.step_with(variant, ramp_tick, |bank, idx| {
+                let rom = regions[usize::from(bank & 3)];
+                if rom.is_empty() {
+                    return 0;
+                }
+                if compressed {
+                    let a = (idx as usize) % rom.len();
+                    i32::from(decode_compressed(rom[a]))
+                } else {
+                    let word_count = rom.len() >> 1;
+                    if word_count == 0 {
+                        return 0;
+                    }
+                    let byte_off = ((idx as usize) % word_count) << 1;
+                    let sample = match endian {
+                        SampleEndian::Big => i16::from_be_bytes([rom[byte_off], rom[byte_off + 1]]),
+                        SampleEndian::Little => {
+                            i16::from_le_bytes([rom[byte_off], rom[byte_off + 1]])
+                        }
+                    };
+                    i32::from(sample)
+                }
+            });
+            ch_l[ch] += l;
+            ch_r[ch] += r;
+        }
+
+        self.ramp_tick = self.ramp_tick.wrapping_add(1);
+        for i in 0..ES5506_CHANNELS {
             let l = (ch_l[i] >> 2).clamp(-32768, 32767) as i16;
             let r = (ch_r[i] >> 2).clamp(-32768, 32767) as i16;
             self.channel_out[i] = (l, r);
@@ -991,11 +1042,11 @@ mod tests {
         assert!(chip.irq_pending());
         assert!(!chip.voices[0].is_running());
 
-        // Read IRQV via global page 0x40 reg 0x0A; returns voice 0 and clears IRQ.
-        chip.write_u16(0x0F, 0x40);
-        assert_eq!(chip.read_u16(0x0A), 0x0000);
+        // Read IRQV via global register 0x0E (accessible on all pages); returns voice 0 and clears IRQ.
+        assert_eq!(chip.read_u16(0x0E), 0x0000);
         assert!(!chip.irq_pending());
-        assert_eq!(chip.read_u16(0x0A), 0x0080);
+        chip.write_u16(0x0F, 0x40);
+        assert_eq!(chip.read_u16(0x0E), 0x0080);
     }
 
     #[test]
@@ -1220,10 +1271,11 @@ mod tests {
         let mut chip = Es550x::new_es5505();
         chip.set_sample_endian(SampleEndian::Little);
 
-        // Limit active voices to 2 (ACT = 1 -> voices 0 and 1 active, voice 2 ignored).
-        chip.write_u16(0x0F, 0x40);
-        chip.write_u16(0x0B, 1);
+        // Limit active voices to 2 via global ACT register 0x0D (ACT = 1 -> voices 0 and 1 active).
+        chip.write_u16(0x0F, 0x00);
+        chip.write_u16(0x0D, 1);
         assert_eq!(chip.active_voice_count(), 2);
+        assert_eq!(chip.read_u16(0x0D), 1);
 
         // Voice 0 plays reverse one-shot from bank 3 (BS = 3 << 12).
         chip.write_u16(0x0F, 0);

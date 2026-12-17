@@ -153,6 +153,14 @@ impl StateIo {
         self.loading
     }
 
+    /// Loading, whether the current section (or the stream) has bytes left to read: a section
+    /// that ends early was written before later fields were added, which keep their defaults.
+    /// Saving or probing, always true.
+    #[must_use]
+    pub const fn has_more(&self) -> bool {
+        !self.loading || self.pos < self.limit
+    }
+
     /// The first thing that went wrong, if anything did.
     #[must_use]
     pub fn failed(&self) -> Option<&str> {
@@ -513,6 +521,25 @@ macro_rules! state_enum {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_section_written_before_a_field_was_added_still_loads() {
+        let mut old = StateIo::save();
+        old.section(*b"TEST", 1, |io, _| {
+            let mut a = 5u8;
+            a.state(io);
+        });
+        let mut io = StateIo::load(old.into_bytes());
+        let (mut a, mut b) = (0u8, 9u8);
+        io.section(*b"TEST", 1, |io, _| {
+            a.state(io);
+            if io.has_more() {
+                b.state(io);
+            }
+        });
+        assert_eq!((a, b, io.failed()), (5, 9, None));
+        assert!(StateIo::save().has_more());
+    }
     use super::*;
 
     #[derive(Debug, Default, PartialEq)]

@@ -461,6 +461,13 @@ impl Cpu {
         self.cycles
     }
 
+    /// Moves the T-state count to `cycles`, for a board whose device holds the CPU off the bus
+    /// (/BUSREQ, /WAIT, /RESET) for a stretch that it cannot give [`Bus::bus_request`] in advance:
+    /// the CPU's clock runs on while it does nothing.
+    pub fn set_cycles(&mut self, cycles: u64) {
+        self.cycles = cycles;
+    }
+
     /// The `/RESET` input. Young (2.5, `RESET`): it clears PC, I and R and both interrupt
     /// flip-flops and sets IM 0, and AF and SP become $FFFF. The other registers keep their
     /// values (the manual lists only these). It ends a `HALT`, and a pending NMI edge and a pending

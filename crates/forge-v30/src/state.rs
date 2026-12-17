@@ -72,6 +72,9 @@ impl Stateful for V30 {
             } else {
                 self.v25 = V25State::new();
             }
+            if io.loading() {
+                self.v25.refresh_caches();
+            }
             if ver >= 3 {
                 let mut pf_count = self.pf_count as u32;
                 pf_count.state(io);

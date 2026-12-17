@@ -250,6 +250,29 @@ impl V25Irq {
         Self::TimeBase,
     ];
 
+    /// Bit position (`1 << index`) matching [`Self::ALL_BY_PRIORITY`].
+    #[inline(always)]
+    pub(crate) const fn mask_bit(self) -> u16 {
+        let idx = match self {
+            Self::Intp0 => 0,
+            Self::Intp1 => 1,
+            Self::Intp2 => 2,
+            Self::Timer0 => 3,
+            Self::Timer1 => 4,
+            Self::Timer2 => 5,
+            Self::Dma0 => 6,
+            Self::Dma1 => 7,
+            Self::SerErr0 => 8,
+            Self::SerRx0 => 9,
+            Self::SerTx0 => 10,
+            Self::SerErr1 => 11,
+            Self::SerRx1 => 12,
+            Self::SerTx1 => 13,
+            Self::TimeBase => 14,
+        };
+        1u16 << idx
+    }
+
     /// Returns the 8-bit interrupt vector number in the IVT (`0x00000..=0x003FF`).
     #[inline]
     #[must_use]
@@ -364,6 +387,10 @@ pub(crate) struct V25State {
     pub(crate) intp_level: [bool; 3],
     /// True while halted in `STOP` standby mode (clocks and timers frozen).
     pub(crate) stopped: bool,
+    /// Derived cache: bit `i` is set iff `V25Irq::ALL_BY_PRIORITY[i]` has `IF=1` and `MK=0`.
+    pub(crate) irq_ready_mask: u16,
+    /// Derived cache: true iff at least one V25 timer or the time-base counter is enabled.
+    pub(crate) timers_active: bool,
 }
 
 impl V25State {
@@ -415,7 +442,37 @@ impl V25State {
             tb_cycles: 0,
             intp_level: [false; 3],
             stopped: false,
+            irq_ready_mask: 0,
+            // PRC resets to 0x4E (bit 2 = TimeBase enabled).
+            timers_active: true,
         }
+    }
+
+    /// Recomputes derived fast-path caches (`irq_ready_mask` and `timers_active`) from `sfr`.
+    pub(crate) fn refresh_caches(&mut self) {
+        self.refresh_irq_ready_mask();
+        self.refresh_timers_active();
+    }
+
+    /// Recomputes `irq_ready_mask` from all 15 `xxIC` SFR bytes.
+    pub(crate) fn refresh_irq_ready_mask(&mut self) {
+        let mut mask = 0u16;
+        for irq in V25Irq::ALL_BY_PRIORITY {
+            let ic = self.sfr[irq.sfr_offset() as usize];
+            if (ic & (ic_bit::IF | ic_bit::MK)) == ic_bit::IF {
+                mask |= irq.mask_bit();
+            }
+        }
+        self.irq_ready_mask = mask;
+    }
+
+    /// Recomputes `timers_active` from `TMC0`, `TMC1`, and `PRC`.
+    #[inline]
+    pub(crate) fn refresh_timers_active(&mut self) {
+        let tmc0 = self.sfr[sfr::TMC0 as usize];
+        let tmc1 = self.sfr[sfr::TMC1 as usize];
+        let prc = self.sfr[sfr::PRC as usize];
+        self.timers_active = (tmc0 & 0xA0) != 0 || (tmc1 & 0x80) != 0 || (prc & 0x04) != 0;
     }
 
     #[inline]
@@ -545,7 +602,12 @@ impl V30 {
     /// Latches the interrupt request flag (`IF`, bit 7) of a V25/V35 internal interrupt source.
     #[inline]
     pub fn raise_v25_irq(&mut self, irq: V25Irq) {
-        self.v25.sfr[irq.sfr_offset() as usize] |= ic_bit::IF;
+        let slot = &mut self.v25.sfr[irq.sfr_offset() as usize];
+        let next = *slot | ic_bit::IF;
+        *slot = next;
+        if (next & ic_bit::MK) == 0 {
+            self.v25.irq_ready_mask |= irq.mask_bit();
+        }
     }
 
     /// Updates the logical assertion level of V25/V35 external interrupt input `INTP0..=INTP2`
@@ -689,6 +751,7 @@ impl V30 {
                 if (prev & 0x20) == 0 && (val & 0x20) != 0 {
                     self.v25.md0_prescale = 0;
                 }
+                self.v25.refresh_timers_active();
             }
             sfr::TMC1 => {
                 let prev = self.v25.sfr[sfr::TMC1 as usize];
@@ -699,6 +762,7 @@ impl V30 {
                         self.v25.tm1 = self.v25.md1;
                     }
                 }
+                self.v25.refresh_timers_active();
             }
             sfr::EXIC0
             | sfr::EXIC1
@@ -716,14 +780,17 @@ impl V30 {
             | sfr::DIC1 => {
                 // Bit 3 is reserved (always 0).
                 self.v25.sfr[usize::from(off)] = val & 0xF7;
+                self.v25.refresh_irq_ready_mask();
             }
             sfr::TBIC => {
                 // Time base counter interrupt has fixed priority level 7.
                 self.v25.sfr[sfr::TBIC as usize] = (val & (ic_bit::IF | ic_bit::MK)) | 0x07;
+                self.v25.refresh_irq_ready_mask();
             }
             sfr::PRC => {
                 // Bit 7 is reserved (0).
                 self.v25.sfr[sfr::PRC as usize] = val & 0x7F;
+                self.v25.refresh_timers_active();
             }
             _ => {
                 self.v25.sfr[usize::from(off)] = val;
@@ -1001,11 +1068,28 @@ impl V30 {
 
     /// Advance V25/V35 internal timers (`TM0`/`MD0`/`TM1`) and time base counter by `cycles`
     /// CPU clock cycles.
+    #[inline(always)]
     pub(crate) fn v25_tick_timers(&mut self, cycles: u32) {
-        if self.v25.stopped || cycles == 0 {
+        if self.v25.stopped || !self.v25.timers_active || cycles == 0 {
             return;
         }
+        self.v25_tick_timers_slow(cycles);
+    }
 
+    #[inline(always)]
+    fn div_rem_prescale(total: u32, div: u32) -> (u32, u16) {
+        if total < div {
+            (0, total as u16)
+        } else if div == 128 {
+            (total >> 7, (total & 127) as u16)
+        } else if total < (div << 1) {
+            (1, (total - div) as u16)
+        } else {
+            (total / div, (total % div) as u16)
+        }
+    }
+
+    fn v25_tick_timers_slow(&mut self, cycles: u32) {
         // --- Timer 0 (TM0 + optional MD0 in one-shot / dual countdown mode) ---
         let tmc0 = self.v25.sfr[sfr::TMC0 as usize];
         let oneshot0 = (tmc0 & 0x03) == 0x03;
@@ -1019,8 +1103,8 @@ impl V30 {
                 6
             };
             let total = u32::from(self.v25.tm0_prescale) + cycles;
-            let ticks = total / div;
-            self.v25.tm0_prescale = (total % div) as u16;
+            let (ticks, rem) = Self::div_rem_prescale(total, div);
+            self.v25.tm0_prescale = rem;
             if ticks != 0 {
                 self.advance_tm0(ticks, oneshot0);
             }
@@ -1029,8 +1113,8 @@ impl V30 {
         if oneshot0 && (tmc0 & 0x20) != 0 {
             let div: u32 = if (tmc0 & 0x10) != 0 { 128 } else { 12 };
             let total = u32::from(self.v25.md0_prescale) + cycles;
-            let ticks = total / div;
-            self.v25.md0_prescale = (total % div) as u16;
+            let (ticks, rem) = Self::div_rem_prescale(total, div);
+            self.v25.md0_prescale = rem;
             if ticks != 0 {
                 self.advance_md0_oneshot(ticks);
             }
@@ -1041,8 +1125,8 @@ impl V30 {
         if (tmc1 & 0x80) != 0 {
             let div: u32 = if (tmc1 & 0x40) != 0 { 128 } else { 6 };
             let total = u32::from(self.v25.tm1_prescale) + cycles;
-            let ticks = total / div;
-            self.v25.tm1_prescale = (total % div) as u16;
+            let (ticks, rem) = Self::div_rem_prescale(total, div);
+            self.v25.tm1_prescale = rem;
             if ticks != 0 {
                 self.advance_tm1(ticks);
             }
@@ -1052,7 +1136,7 @@ impl V30 {
         if (self.v25.sfr[sfr::PRC as usize] & 0x04) != 0 {
             let next_tb = self.v25.tb_cycles.wrapping_add(cycles);
             if next_tb >= TIME_BASE_PERIOD {
-                self.v25.tb_cycles = next_tb % TIME_BASE_PERIOD;
+                self.v25.tb_cycles = next_tb & (TIME_BASE_PERIOD - 1);
                 self.raise_v25_irq(V25Irq::TimeBase);
             } else {
                 self.v25.tb_cycles = next_tb;
@@ -1066,6 +1150,7 @@ impl V30 {
             if ticks >= rem {
                 self.v25.tm0 = 0;
                 self.v25.sfr[sfr::TMC0 as usize] &= !0x80; // stop TM0 on one-shot completion
+                self.v25.refresh_timers_active();
                 self.raise_v25_irq(V25Irq::Timer0);
             } else {
                 self.v25.tm0 = (rem - ticks) as u16;
@@ -1090,6 +1175,7 @@ impl V30 {
         if ticks >= rem {
             self.v25.md0 = 0;
             self.v25.sfr[sfr::TMC0 as usize] &= !0x20; // stop MD0 on one-shot completion
+            self.v25.refresh_timers_active();
             self.raise_v25_irq(V25Irq::Timer1);
         } else {
             self.v25.md0 = (rem - ticks) as u16;
@@ -1117,16 +1203,25 @@ impl V30 {
     ///
     /// Returns `Some((irq, priority, bank_switch))` when an unmasked request has strictly higher
     /// priority (lower numerical value `0..=7`) than every active bit in `ISPR`.
+    #[inline(always)]
     pub(crate) fn v25_poll_pending_irq(&self) -> Option<(V25Irq, u8, bool)> {
+        if self.v25.irq_ready_mask == 0 {
+            return None;
+        }
+        self.v25_poll_pending_irq_slow()
+    }
+
+    fn v25_poll_pending_irq_slow(&self) -> Option<(V25Irq, u8, bool)> {
         let ispr = self.v25.sfr[sfr::ISPR as usize];
         let min_in_service = if ispr == 0 { 8u8 } else { ispr.trailing_zeros() as u8 };
 
         let mut best: Option<(V25Irq, u8, bool)> = None;
-        for irq in V25Irq::ALL_BY_PRIORITY {
+        let mut mask = self.v25.irq_ready_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let irq = V25Irq::ALL_BY_PRIORITY[idx];
             let ic = self.v25.sfr[irq.sfr_offset() as usize];
-            if (ic & ic_bit::IF) == 0 || (ic & ic_bit::MK) != 0 {
-                continue;
-            }
             let prio = match irq.priority_sfr_offset() {
                 Some(off) => self.v25.sfr[off as usize] & ic_bit::PR_MASK,
                 None => 7,
@@ -1161,6 +1256,7 @@ impl V30 {
         bank_switch: bool,
     ) -> u32 {
         self.v25.sfr[irq.sfr_offset() as usize] &= !ic_bit::IF;
+        self.v25.irq_ready_mask &= !irq.mask_bit();
         self.v25.sfr[sfr::ISPR as usize] |= 1u8 << (prio & 7);
         self.v25.sfr[sfr::IRQS as usize] = irq.vector();
         self.halted = false;

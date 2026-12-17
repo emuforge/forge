@@ -843,10 +843,9 @@ impl Cpu {
                 count += 1;
             }
         }
-        // If (An)+ and An was in the mask, the loaded value overwrites the incremented An.
-        if let Some(an) = postinc
-            && mask & (1u16 << (an + 8)) == 0
-        {
+        // On 68000, MOVEM (An)+,<list> always writes back the final incremented An,
+        // even when An is included in the register list.
+        if let Some(an) = postinc {
             self.set_a(an, addr);
         }
         self.add_cycles(8 + ea_cyc + count * if matches!(size, Size::Long) { 8 } else { 4 });

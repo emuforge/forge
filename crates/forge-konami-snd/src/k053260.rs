@@ -8,7 +8,8 @@
 //! - 4 channels addressing a 21-bit sample ROM space (`2 MiB`) via [`SampleMemory`];
 //! - Signed 8-bit linear PCM or Konami 4-bit power-of-2 DPCM (KADPCM, low nibble first);
 //! - 12-bit reloadable frequency up-counter clocked at `clock_hz`, giving sample playback
-//!   rate `clock_hz / (4096 - pitch)` (as MAME's `k053260.cpp`, BSD-3-Clause, counts it);
+//!   rate `clock_hz / (4096 - pitch)` (as MAME's `k053260.cpp`, BSD-3-Clause, Ernesto Corvi &
+//!   Alex W. Jackson, documents it);
 //! - Per-channel 16-bit byte length, forward/reverse playback (`0x28` bits 7..4), loop (`0x2A`
 //!   bits 3..0), 7-bit linear volume (`0..=127`), and 3-bit stereo panning (`0x2C`/`0x2D`);
 //! - Dual-CPU 2-byte communication latches (`main_read`/`main_write` <-> sound regs `0x00..=0x03`);
@@ -34,10 +35,10 @@ pub const ROM_ADDR_MASK: u32 = 0x001F_FFFF;
 /// Konami 4-bit KADPCM (DPCM) signed delta table (powers of two).
 pub const KADPCM_DELTA: [i8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, -128, -64, -32, -16, -8, -4, -2, -1];
 
-/// 3-bit stereo pan gains `(left, right)` in `0..=256` (`0` = center/unassigned, `1` = full left,
+/// 3-bit stereo pan gains `(left, right)` in `0..=256` (`0` = muted, `1` = full left,
 /// `4` = center, `7` = full right).
 const PAN_TABLE: [(i32, i32); 8] = [
-    (181, 181), // 0: default center
+    (0, 0),     // 0: no sound
     (256, 0),   // 1: full left
     (247, 66),  // 2
     (222, 128), // 3
@@ -78,7 +79,12 @@ struct Channel {
 impl Channel {
     fn key_on<M: SampleMemory + ?Sized>(&mut self, mem: Option<&M>) {
         self.playing = true;
-        self.pos = self.start_addr & ROM_ADDR_MASK;
+        // Hardware pre-increments byte position before the first sample read (`start +/- 1`).
+        self.pos = if self.reverse {
+            self.start_addr.wrapping_sub(1) & ROM_ADDR_MASK
+        } else {
+            (self.start_addr + 1) & ROM_ADDR_MASK
+        };
         self.rem_bytes = u32::from(self.length);
         self.counter = self.pitch & 0x0FFF;
         self.high_nibble = false;
@@ -92,8 +98,9 @@ impl Channel {
     fn advance_sample<M: SampleMemory + ?Sized>(&mut self, mem: &M) {
         if self.rem_bytes == 0 {
             if self.loop_enable && self.length > 0 {
+                // Loop resets the byte counter to 0, reading `start..=start+length`.
                 self.pos = self.start_addr & ROM_ADDR_MASK;
-                self.rem_bytes = u32::from(self.length);
+                self.rem_bytes = u32::from(self.length) + 1;
                 self.high_nibble = false;
                 self.dpcm_acc = 0;
             } else {
@@ -243,7 +250,7 @@ impl K053260 {
     /// Sound CPU read from K053260 register `offset` (`0x00..=0x2F`).
     ///
     /// - `0x00..=0x01`: Main-to-sub communication latches
-    /// - `0x28`: Active channel playing flags (`bits 3..0`)
+    /// - `0x29`: Active channel playing flags (`bits 3..0`)
     /// - `0x2E`: Sample ROM readback (when `mode & 0x01 != 0`, reads sequentially from Ch 0 start)
     pub fn read<M: SampleMemory + ?Sized>(&mut self, offset: u8, mem: Option<&M>) -> u8 {
         let reg = (offset & 0x3F) as usize;
@@ -252,7 +259,7 @@ impl K053260 {
             0x01 => self.comm_main_to_sub[1],
             0x02 => self.comm_sub_to_main[0],
             0x03 => self.comm_sub_to_main[1],
-            0x28 => {
+            0x29 => {
                 let mut status = 0u8;
                 for (i, ch) in self.channels.iter().enumerate() {
                     if ch.playing {
@@ -271,7 +278,6 @@ impl K053260 {
                 }
             }
             0x2F => self.mode,
-            0x04..=0x2D => self.regs[reg],
             _ => 0,
         }
     }
@@ -330,6 +336,9 @@ impl K053260 {
                     } else if !on_now {
                         ch.playing = false;
                         ch.cur_sample = 0;
+                        ch.dpcm_acc = 0;
+                        ch.high_nibble = false;
+                        ch.rem_bytes = 0;
                     }
                 }
             }

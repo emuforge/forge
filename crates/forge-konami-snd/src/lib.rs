@@ -206,7 +206,7 @@ mod tests {
         let mut chip = K053260::new();
         chip.write(0x08, (pitch & 0xFF) as u8, Some(&rom));
         chip.write(0x09, ((pitch >> 8) & 0x0F) as u8, Some(&rom));
-        chip.write(0x0A, wave_len as u8, Some(&rom));
+        chip.write(0x0A, (wave_len - 1) as u8, Some(&rom)); // Looped period is length + 1 bytes
         chip.write(0x0B, 0, Some(&rom));
         chip.write(0x0C, 0, Some(&rom));
         chip.write(0x0D, 0, Some(&rom));
@@ -236,7 +236,7 @@ mod tests {
         let p2 = 0x0F80u16; // 27,965.2 Hz sample rate / 16 nibbles = 1,747.82 Hz
         chip_adpcm.write(0x10, (p2 & 0xFF) as u8, Some(&kadpcm_rom));
         chip_adpcm.write(0x11, ((p2 >> 8) & 0x0F) as u8, Some(&kadpcm_rom));
-        chip_adpcm.write(0x12, kadpcm_rom.len() as u8, Some(&kadpcm_rom));
+        chip_adpcm.write(0x12, (kadpcm_rom.len() - 1) as u8, Some(&kadpcm_rom));
         chip_adpcm.write(0x13, 0, Some(&kadpcm_rom));
         chip_adpcm.write(0x17, 0x7F, Some(&kadpcm_rom));
         chip_adpcm.write(0x2A, 0x22, Some(&kadpcm_rom)); // Ch 1 loop (bit 1) + KADPCM (bit 5)
@@ -278,6 +278,29 @@ mod tests {
         assert_eq!(chip.read(0x2E, Some(&rom)), 0x33);
         assert_eq!(chip.read(0x2E, Some(&rom)), 0x44);
         assert_eq!(chip.read(0x2E, Some(&rom)), 0x55);
+
+        // Register 0x29 voice status, one-shot start+1 pre-increment, and pan 0 mute.
+        let one_shot_rom = [0x00u8, 0x40, 0x40, 0x40, 0x40];
+        let mut status_chip = K053260::new();
+        status_chip.write(0x08, 0x80, Some(&one_shot_rom));
+        status_chip.write(0x09, 0x0F, Some(&one_shot_rom)); // 1 byte per native sample
+        status_chip.write(0x0A, 0x04, Some(&one_shot_rom)); // length = 4 bytes (indices 1..=4)
+        status_chip.write(0x0B, 0x00, Some(&one_shot_rom));
+        status_chip.write(0x0C, 0x00, Some(&one_shot_rom)); // start = 0 -> first read is index 1
+        status_chip.write(0x0F, 0x7F, Some(&one_shot_rom));
+        status_chip.write(0x2C, 0x00, Some(&one_shot_rom)); // pan 0 = muted
+        status_chip.write(0x2F, 0x02, Some(&one_shot_rom));
+        status_chip.write(0x28, 0x01, Some(&one_shot_rom));
+        assert_eq!(status_chip.read(0x29, Some(&one_shot_rom)), 0x01);
+        assert_eq!(status_chip.read(0x28, Some(&one_shot_rom)), 0x00);
+        assert_eq!(status_chip.step_sample_stereo(&one_shot_rom), (0, 0));
+        status_chip.write(0x2C, 0x04, Some(&one_shot_rom)); // center pan
+        let (l, r) = status_chip.step_sample_stereo(&one_shot_rom);
+        assert!(l > 0 && r > 0, "expected pre-incremented non-zero PCM sample, got ({l}, {r})");
+        for _ in 0..8 {
+            let _ = status_chip.step_sample_stereo(&one_shot_rom);
+        }
+        assert_eq!(status_chip.read(0x29, Some(&one_shot_rom)), 0x00);
 
         // Savestate roundtrip.
         chip.write(0x08, 0xC0, Some(&rom));

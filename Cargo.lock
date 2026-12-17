@@ -660,6 +660,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-adsp21xx"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-app"
 version = "0.1.0"
 dependencies = [
@@ -754,6 +761,13 @@ dependencies = [
 
 [[package]]
 name = "forge-eeprom"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-es5505"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -878,6 +892,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-m37710"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-m6800"
 version = "0.1.0"
 dependencies = [
@@ -886,6 +907,13 @@ dependencies = [
 
 [[package]]
 name = "forge-m68000"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-m68020"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -925,6 +953,27 @@ version = "0.1.0"
 
 [[package]]
 name = "forge-msm5205"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-multipcm"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-namco-c140"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-namco-c352"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -1043,6 +1092,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-sh2"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-sn76489"
 version = "0.1.0"
 dependencies = [
@@ -1092,10 +1148,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-tms34010"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-tms9918"
 version = "0.1.0"
 dependencies = [
  "forge-planar",
+ "forge-state",
+]
+
+[[package]]
+name = "forge-upd7725"
+version = "0.1.0"
+dependencies = [
  "forge-state",
 ]
 
@@ -1108,6 +1178,13 @@ dependencies = [
 
 [[package]]
 name = "forge-v30"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-v60"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -1166,6 +1243,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-ym2608"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+ "forge-ym2149",
+]
+
+[[package]]
 name = "forge-ym2610"
 version = "0.1.0"
 dependencies = [
@@ -1177,6 +1262,21 @@ dependencies = [
 name = "forge-ym2612"
 version = "0.1.0"
 dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-ymf271"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-ymf278b"
+version = "0.1.0"
+dependencies = [
+ "forge-opl",
  "forge-state",
 ]
 

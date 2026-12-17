@@ -18,9 +18,11 @@
 # made here update each other. Without it, the debug key (~/.android/debug.keystore, made if
 # missing): a build to try, which a pre-release's cannot update.
 #
-# The library in the APK has no debug information, and is stored as it is, so that Android runs
-# it from the APK without unpacking it. target/aarch64-linux-android/release (in CARGO_TARGET_DIR,
-# when that is set) keeps it whole, for reading a crash's addresses.
+# The libraries in the APK have no debug information and are DEFLATE-compressed with
+# `android:extractNativeLibs="true"` so downloads stay small while Android unpacks them once on
+# install (set ANDROID_COMPRESS_LIBS=0 to store them uncompressed for direct mmap from the APK).
+# target/aarch64-linux-android/release (in CARGO_TARGET_DIR, when that is set) keeps it whole, for
+# reading a crash's addresses.
 #
 # Its icon is packaging/android/icon.png on packaging/android/background's colour, which
 # tools/android-icon.sh makes from the logo; without them, Android's default.
@@ -149,6 +151,10 @@ ICON
     icon_attr=' android:icon="@mipmap/icon" android:roundIcon="@mipmap/icon"'
 fi
 
+extract_libs=true
+if [ "${ANDROID_COMPRESS_LIBS:-1}" = 0 ]; then
+    extract_libs=false
+fi
 cat > "$work/AndroidManifest.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -160,7 +166,7 @@ cat > "$work/AndroidManifest.xml" <<EOF
   <uses-feature android:name="android.hardware.gamepad" android:required="false" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <application android:label="$label" android:hasCode="true" android:isGame="true"$icon_attr
-      android:appCategory="game" android:extractNativeLibs="false"
+      android:appCategory="game" android:extractNativeLibs="$extract_libs"
       android:enableOnBackInvokedCallback="false"
       android:theme="@android:style/Theme.NoTitleBar.Fullscreen">$profileable
     <activity android:name="org.emuforge.app.ForgeActivity" android:exported="true"
@@ -178,8 +184,13 @@ EOF
 
 "$tools/aapt2" link -o "$work/base.apk" --manifest "$work/AndroidManifest.xml" -I "$platform/android.jar" \
     "${res_args[@]}"
-# The libraries stored, not packed: Android maps them from the APK.
-(cd "$work" && zip -qr0 base.apk lib && zip -qr base.apk classes.dex)
+if [ "$extract_libs" = true ]; then
+    # Compress native libraries in the APK so downloads stay small; Android extracts them once on install.
+    (cd "$work" && zip -qr base.apk lib classes.dex)
+else
+    # Store native libraries uncompressed so Android maps them straight from the APK.
+    (cd "$work" && zip -qr0 base.apk lib && zip -qr base.apk classes.dex)
+fi
 "$tools/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
 keystore=${EMUFORGE_KEYSTORE:-}
 password=${EMUFORGE_KEYSTORE_PASSWORD:-}

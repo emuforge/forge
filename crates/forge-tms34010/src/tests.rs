@@ -375,19 +375,19 @@ fn host_interface_shiftreg_scanline_irq_and_reti() {
     cpu.reset(&mut bus);
     cpu.sp = 0x0020_0000;
 
-    // Host interface write + auto-increment
+    // Host interface write + auto-increment (HFS1:HFS0: 0=HSTADRL, 1=HSTADRH, 2=HSTDATA, 3=HSTCTL)
     cpu.host_write(&mut bus, 3, hstctl::INCW | hstctl::INCR);
-    cpu.host_write(&mut bus, 1, 0x0000);
-    cpu.host_write(&mut bus, 2, 0x0030);
-    cpu.host_write(&mut bus, 0, 0x1234);
-    cpu.host_write(&mut bus, 0, 0x5678);
+    cpu.host_write(&mut bus, 0, 0x0000);
+    cpu.host_write(&mut bus, 1, 0x0030);
+    cpu.host_write(&mut bus, 2, 0x1234);
+    cpu.host_write(&mut bus, 2, 0x5678);
     assert_eq!(bus.read_word(0x0030_0000), 0x1234);
     assert_eq!(bus.read_word(0x0030_0010), 0x5678);
     // Rewind and read back via host interface
-    cpu.host_write(&mut bus, 1, 0x0000);
-    cpu.host_write(&mut bus, 2, 0x0030);
-    assert_eq!(cpu.host_read(&mut bus, 0), 0x1234);
-    assert_eq!(cpu.host_read(&mut bus, 0), 0x5678);
+    cpu.host_write(&mut bus, 0, 0x0000);
+    cpu.host_write(&mut bus, 1, 0x0030);
+    assert_eq!(cpu.host_read(&mut bus, 2), 0x1234);
+    assert_eq!(cpu.host_read(&mut bus, 2), 0x5678);
 
     // Enable VRAM Shift Register Transfer (DPYCTL.SRT) and verify callbacks
     cpu.io[io_reg::DPYCTL] = dpyctl::SRT;

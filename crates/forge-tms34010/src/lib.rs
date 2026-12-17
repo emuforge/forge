@@ -98,10 +98,10 @@ pub mod dpyctl {
 
 /// `HSTCTLL` (`0xC000_00F0`) and `HSTCTLH` (`0xC000_0100`) bit definitions.
 pub mod hstctl {
-    /// Host-to-GSP interrupt flag in `HSTCTLL` (bit 7).
-    pub const INTIN: u16 = 1 << 7;
-    /// GSP-to-Host interrupt flag in `HSTCTLL` (bit 3).
-    pub const INTOUT: u16 = 1 << 3;
+    /// GSP-to-Host interrupt flag in `HSTCTLL` (bit 7).
+    pub const INTOUT: u16 = 1 << 7;
+    /// Host-to-GSP interrupt flag in `HSTCTLL` (bit 3).
+    pub const INTIN: u16 = 1 << 3;
     /// Halt GSP execution in `HSTCTLH` (bit 15).
     pub const HLT: u16 = 1 << 15;
     /// Cache Flush in `HSTCTLH` (bit 14).
@@ -548,11 +548,16 @@ impl Tms34010 {
         if (dpyctl & dpyctl::ENV) != 0 {
             let veblnk = self.io[io_reg::VEBLNK];
             let vsblnk = self.io[io_reg::VSBLNK];
-            if vcount == veblnk {
-                self.io[io_reg::DPYADR] = self.io[io_reg::DPYSTRT] & 0xFFFC;
-            } else if vcount > veblnk && vcount <= vsblnk {
-                let step = (dpyctl & dpyctl::UDT_MASK) & !0x0003;
-                self.io[io_reg::DPYADR] = self.io[io_reg::DPYADR].wrapping_add(step);
+            if vcount == vsblnk {
+                self.io[io_reg::DPYADR] = self.io[io_reg::DPYSTRT];
+            } else if vcount >= veblnk && vcount < vsblnk {
+                let dpyadr = self.io[io_reg::DPYADR];
+                self.io[io_reg::DPYADR] = if (dpyadr & 3) == 0 {
+                    (dpyadr & 0xFFFC).wrapping_sub(dpyctl & dpyctl::UDT_MASK)
+                        | (self.io[io_reg::DPYSTRT] & 3)
+                } else {
+                    (dpyadr & 0xFFFC) | (dpyadr.wrapping_sub(1) & 3)
+                };
             }
         }
     }
@@ -567,10 +572,10 @@ impl Tms34010 {
         next
     }
 
-    /// Read one of the 4 host interface registers (`reg & 3`: `0` = `HSTDATA`, `1` = `HSTADRL`,
-    /// `2` = `HSTADRH`, `3` = `HSTCTLL`/`HSTCTLH` packed as `(HSTCTLH << 8) | HSTCTLL`).
+    /// Read one of the 4 host interface registers (`HFS1:HFS0` = `reg & 3`: `0` = `HSTADRL`,
+    /// `1` = `HSTADRH`, `2` = `HSTDATA`, `3` = `HSTCTLL`/`HSTCTLH` packed as `(HSTCTLH << 8) | HSTCTLL`).
     ///
-    /// Reading `HSTDATA` (`reg == 0`) reads the 16-bit memory word at `HSTADR`, and
+    /// Reading `HSTDATA` (`reg == 2`) reads the 16-bit memory word at `HSTADR`, and
     /// auto-increments `HSTADR` by 16 bits when `HSTCTLH.INCR` (bit 12) is set.
     pub fn host_read<B: Bus>(&mut self, bus: &mut B, reg: u8) -> u16 {
         #[cfg(feature = "dyn-bus")]
@@ -586,7 +591,9 @@ impl Tms34010 {
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn host_read_body<B: Bus>(&mut self, bus: &mut B, reg: u8) -> u16 {
         match reg & 3 {
-            0 => {
+            0 => self.io[io_reg::HSTADRL],
+            1 => self.io[io_reg::HSTADRH],
+            2 => {
                 let addr = self.host_addr();
                 let val = self.read_word_mem(bus, addr);
                 self.io[io_reg::HSTDATA] = val;
@@ -595,18 +602,17 @@ impl Tms34010 {
                 }
                 val
             }
-            1 => self.io[io_reg::HSTADRL],
-            2 => self.io[io_reg::HSTADRH],
             _ => (self.io[io_reg::HSTCTLH] & 0xFF00) | (self.io[io_reg::HSTCTLL] & 0x00FF),
         }
     }
 
-    /// Write one of the 4 host interface registers (`reg & 3`: `0` = `HSTDATA`, `1` = `HSTADRL`,
-    /// `2` = `HSTADRH`, `3` = `HSTCTLL`/`HSTCTLH` packed as `(HSTCTLH << 8) | HSTCTLL`).
+    /// Write one of the 4 host interface registers (`HFS1:HFS0` = `reg & 3`: `0` = `HSTADRL`,
+    /// `1` = `HSTADRH`, `2` = `HSTDATA`, `3` = `HSTCTLL`/`HSTCTLH` packed as `(HSTCTLH << 8) | HSTCTLL`).
     ///
-    /// Writing `HSTDATA` (`reg == 0`) writes to memory at `HSTADR` and auto-increments `HSTADR`
-    /// by 16 bits when `HSTCTLH.INCW` (bit 11) is set. Writing `HSTCTLL.INTIN` sets `INTPEND.HI`,
-    /// and writing `HSTCTLH.NMI` latches an NMI.
+    /// Writing `HSTDATA` (`reg == 2`) writes to memory at `HSTADR` and auto-increments `HSTADR`
+    /// by 16 bits when `HSTCTLH.INCW` (bit 11) is set. Writing `HSTCTLL.INTIN` (bit 3) sets
+    /// `INTPEND.HI`, clearing `HSTCTLL.INTOUT` (bit 7 = 0) acknowledges GSP-to-host IRQ, and
+    /// writing `HSTCTLH.NMI` latches an NMI.
     pub fn host_write<B: Bus>(&mut self, bus: &mut B, reg: u8, val: u16) {
         #[cfg(feature = "dyn-bus")]
         {
@@ -621,7 +627,9 @@ impl Tms34010 {
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn host_write_body<B: Bus>(&mut self, bus: &mut B, reg: u8, val: u16) {
         match reg & 3 {
-            0 => {
+            0 => self.io[io_reg::HSTADRL] = val & !0xF,
+            1 => self.io[io_reg::HSTADRH] = val,
+            2 => {
                 self.io[io_reg::HSTDATA] = val;
                 let addr = self.host_addr();
                 self.write_word_mem(bus, addr, val);
@@ -629,15 +637,17 @@ impl Tms34010 {
                     self.set_host_addr(addr.wrapping_add(16));
                 }
             }
-            1 => self.io[io_reg::HSTADRL] = val & !0xF,
-            2 => self.io[io_reg::HSTADRH] = val,
             _ => {
-                let lo = val & 0x00FF;
-                let hi = val & 0xFF00;
-                self.io[io_reg::HSTCTLL] = lo;
-                if (lo & hstctl::INTIN) != 0 {
+                let old_lo = self.io[io_reg::HSTCTLL] & 0x00FF;
+                // Host modifies MSGIN (2..0), sets INTIN (bit 3), and can clear INTOUT (bit 7).
+                let mut new_lo = (old_lo & 0xFFF8) | (val & 0x0007);
+                new_lo &= val | !hstctl::INTOUT;
+                new_lo |= val & hstctl::INTIN;
+                self.io[io_reg::HSTCTLL] = new_lo & 0x00FF;
+                if (new_lo & hstctl::INTIN) != 0 {
                     self.io[io_reg::INTPEND] |= int_bit::HI;
                 }
+                let hi = val & 0xFF00;
                 self.io[io_reg::HSTCTLH] = hi;
                 if (hi & hstctl::NMI) != 0 {
                     self.nmi_pending = true;
@@ -685,8 +695,17 @@ impl Tms34010 {
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn run_body<B: Bus>(&mut self, bus: &mut B, target_cycles: u32) -> u32 {
+        if self.is_halted() {
+            self.cycles = self.cycles.wrapping_add(u64::from(target_cycles));
+            return target_cycles;
+        }
         let mut elapsed = 0u32;
         while elapsed < target_cycles {
+            if self.is_halted() {
+                let rem = target_cycles - elapsed;
+                self.cycles = self.cycles.wrapping_add(u64::from(rem));
+                return target_cycles;
+            }
             elapsed = elapsed.saturating_add(self.step_body(bus));
         }
         elapsed

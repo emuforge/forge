@@ -201,9 +201,9 @@ impl Adsp21xx {
         // Transmit path.
         if (autobuf & AUTOBUF_TX_EN) != 0 {
             if self.periph.tx1_active {
-                let i_idx = usize::from((autobuf >> 7) & 7);
+                let i_idx = usize::from((autobuf >> 9) & 7);
                 let dag_base = if i_idx < 4 { 0 } else { 4 };
-                let m_idx = dag_base + usize::from((autobuf >> 10) & 3);
+                let m_idx = dag_base + usize::from((autobuf >> 7) & 3);
                 let addr = self.dag_effective_addr(i_idx);
                 let word = self.read_dm_mem(bus, addr);
                 self.periph.tx1 = word;
@@ -223,9 +223,9 @@ impl Adsp21xx {
         if let Some(rx_word) = bus.sport1_rx() {
             self.periph.rx1 = rx_word;
             if (autobuf & AUTOBUF_RX_EN) != 0 {
-                let i_idx = usize::from((autobuf >> 2) & 7);
+                let i_idx = usize::from((autobuf >> 4) & 7);
                 let dag_base = if i_idx < 4 { 0 } else { 4 };
-                let m_idx = dag_base + usize::from((autobuf >> 5) & 3);
+                let m_idx = dag_base + usize::from((autobuf >> 2) & 3);
                 let addr = self.dag_effective_addr(i_idx);
                 self.write_dm_mem(bus, addr, rx_word);
                 if self.dag_modify(i_idx, m_idx) {
@@ -243,9 +243,9 @@ impl Adsp21xx {
 
         if (autobuf & AUTOBUF_TX_EN) != 0 {
             if self.periph.tx0_active {
-                let i_idx = usize::from((autobuf >> 7) & 7);
+                let i_idx = usize::from((autobuf >> 9) & 7);
                 let dag_base = if i_idx < 4 { 0 } else { 4 };
-                let m_idx = dag_base + usize::from((autobuf >> 10) & 3);
+                let m_idx = dag_base + usize::from((autobuf >> 7) & 3);
                 let addr = self.dag_effective_addr(i_idx);
                 let word = self.read_dm_mem(bus, addr);
                 self.periph.tx0 = word;
@@ -264,9 +264,9 @@ impl Adsp21xx {
         if let Some(rx_word) = bus.sport0_rx() {
             self.periph.rx0 = rx_word;
             if (autobuf & AUTOBUF_RX_EN) != 0 {
-                let i_idx = usize::from((autobuf >> 2) & 7);
+                let i_idx = usize::from((autobuf >> 4) & 7);
                 let dag_base = if i_idx < 4 { 0 } else { 4 };
-                let m_idx = dag_base + usize::from((autobuf >> 5) & 3);
+                let m_idx = dag_base + usize::from((autobuf >> 2) & 3);
                 let addr = self.dag_effective_addr(i_idx);
                 self.write_dm_mem(bus, addr, rx_word);
                 if self.dag_modify(i_idx, m_idx) {

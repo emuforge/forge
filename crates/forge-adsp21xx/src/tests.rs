@@ -386,14 +386,14 @@ fn sport1_autobuffer_dma_timer_idle_fastforward_and_savestate() {
     //   I2 = 0x0300, M2 = 1, L2 = 4 (RX autobuffer buffer)
     //   SPORT1_CTRL (0x3FF2) = ISCLK (0x4000) | SLEN=15 (0x000F) => 16 bits * 2*(SCLKDIV+1)
     //   SPORT1_SCLKDIV (0x3FF1) = 0 => 32 cycles per word!
-    //   SPORT1_AUTOBUF (0x3FEF) = TX_EN (bit 1) | RX_EN (bit 0) | RIREG=2 (2<<2) | RMREG=2 (2<<5) | TIREG=1 (1<<7) | TMREG=1 (1<<10)
+    //   SPORT1_AUTOBUF (0x3FEF) = TX_EN (bit 1) | RX_EN (bit 0) | RMREG=2 (2<<2) | RIREG=2 (2<<4) | TMREG=1 (1<<7) | TIREG=1 (1<<9)
     //   SYSCTRL (0x3FFF) = 0x0800 (enable SPORT1)
     // Setup Timer:
     //   TSCALE = 1 (prescale 2), TPERIOD = 50, TCOUNT = 50 (fires every 100 cycles)
     //   IMASK = SPORT1_TX | TIMER
     //   ENA TIMER
     //   IDLE loop: JUMP 0x0020+end
-    let autobuf_val: u16 = 0x0003 | (2 << 2) | (2 << 5) | (1 << 7) | (1 << 10);
+    let autobuf_val: u16 = 0x0003 | (2 << 2) | (2 << 4) | (1 << 7) | (1 << 9);
     bus.load_pm(
         0x0000,
         &[0x18_020F], // JUMP 0x0020 (TRUE)

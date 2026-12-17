@@ -269,8 +269,10 @@ impl Cpu {
             Irq::Int0 => self.irfh |= self.inteh & inteh::INT0,
             Irq::IntT0 => self.irfh |= self.inteh & inteh::INTT0,
             Irq::IntT1 => self.irfh |= self.inteh & inteh::INTT1,
-            Irq::IntAd => self.irfl |= self.intel & intel::INTAD,
-            Irq::IntT2 => self.irfl |= self.intel & intel::INTT2,
+            // INTAD and INTT2 share one request, `INTEH` `ADIS` (bit 3) choosing the source.
+            Irq::IntAd if self.inteh & 0x08 != 0 => self.irfl |= self.intel & intel::INTAD,
+            Irq::IntT2 if self.inteh & 0x08 == 0 => self.irfl |= self.intel & intel::INTT2,
+            Irq::IntAd | Irq::IntT2 => {}
             Irq::IntT3 => self.irfl |= self.intel & intel::INTT3,
             Irq::Int1 => self.irfl |= self.intel & intel::INT1,
             Irq::IntT4 => self.irfl |= self.intel & intel::INTT4,

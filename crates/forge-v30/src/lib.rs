@@ -122,6 +122,14 @@ pub enum Model {
     /// NEC V35 (uPD70330): 16-bit external data bus microcontroller with V30 ISA, internal
     /// RAM/register banks, SFRs, timers, parallel I/O ports, and V25/V35 extended instructions.
     V35,
+    /// NEC V25S (uPD70322): Software Guard V25 microcontroller (`MD=0` Security / decrypted
+    /// opcode fetch at reset; `0x63` `BRKN` enters Normal `MD=1` unencrypted mode; `0xF1` `BRKS`
+    /// enters Security `MD=0` mode).
+    V25S,
+    /// NEC V35S (uPD70332): Software Guard V35 microcontroller (`MD=0` Security / decrypted
+    /// opcode fetch at reset; `0x63` `BRKN` enters Normal `MD=1` unencrypted mode; `0xF1` `BRKS`
+    /// enters Security `MD=0` mode).
+    V35S,
     /// NEC V30MZ (Bandai WonderSwan SoC): Intel 80186 ISA without NEC `0x0F` / `0x64..0x67`
     /// extensions, plus WonderSwan `HLT` wake-on-pending-IRQ semantics.
     V30mz,
@@ -136,13 +144,22 @@ impl Model {
         !matches!(self, Self::V30mz)
     }
 
-    /// Returns `true` if this model is a NEC V25 or V35 microcontroller (`uPD70320` / `uPD70330`)
-    /// with internal RAM/register banks, `IDB` SFR window, timers, parallel I/O ports, on-chip
-    /// interrupt controller, and V25/V35 extended instructions.
+    /// Returns `true` if this model is a NEC V25 or V35 microcontroller (`uPD70320` / `uPD70330` /
+    /// `uPD70322` / `uPD70332`) with internal RAM/register banks, `IDB` SFR window, timers,
+    /// parallel I/O ports, on-chip interrupt controller, and V25/V35 extended instructions.
     #[inline]
     #[must_use]
     pub const fn is_v25_family(self) -> bool {
-        matches!(self, Self::V25 | Self::V35)
+        matches!(self, Self::V25 | Self::V35 | Self::V25S | Self::V35S)
+    }
+
+    /// Returns `true` if this model is a NEC V25S or V35S Software Guard microcontroller
+    /// (`uPD70322` / `uPD70332`) where `MD` selects Security (`0`, decrypted opcodes) vs Normal
+    /// (`1`, unencrypted opcodes) mode via `BRKN` (`0x63`) and `BRKS` (`0xF1`).
+    #[inline]
+    #[must_use]
+    pub const fn is_v25_security(self) -> bool {
+        matches!(self, Self::V25S | Self::V35S)
     }
 
     /// Returns `true` if `HLT` wakes when a maskable IRQ is pending even while `IF == 0`
@@ -559,6 +576,18 @@ impl V30 {
         Self::with_model(Model::V35)
     }
 
+    /// Create a new NEC V25S (`Model::V25S`) Software Guard microcontroller at reset (`MD=0`).
+    #[must_use]
+    pub const fn v25s() -> Self {
+        Self::with_model(Model::V25S)
+    }
+
+    /// Create a new NEC V35S (`Model::V35S`) Software Guard microcontroller at reset (`MD=0`).
+    #[must_use]
+    pub const fn v35s() -> Self {
+        Self::with_model(Model::V35S)
+    }
+
     /// Create a new NEC V30MZ (`Model::V30mz`) in hardware power-on reset state.
     #[must_use]
     pub const fn v30mz() -> Self {
@@ -574,7 +603,7 @@ impl V30 {
             gpr: [0; 8],
             sreg: [0, 0xFFFF, 0, 0],
             ip: 0x0000,
-            flags: flag::FIXED_ONE,
+            flags: if model.is_v25_security() { flag::FIXED_ONE_NON_MD } else { flag::FIXED_ONE },
             halted: false,
             irq_inhibit: false,
             nmi_pending: false,
@@ -625,11 +654,13 @@ impl V30 {
         self.cycles
     }
 
-    /// Returns `true` if the CPU is currently in 8080 emulation mode (`MD == 0`).
+    /// Returns `true` if the CPU is currently in 8080 emulation mode (`MD == 0` on non-V25S/V35S).
     #[inline]
     #[must_use]
     pub const fn is_8080_mode(&self) -> bool {
-        self.model.has_nec_extensions() && (self.flags & flag::MD) == 0
+        !self.model.is_v25_security()
+            && self.model.has_nec_extensions()
+            && (self.flags & flag::MD) == 0
     }
 
     /// Latches an edge-triggered non-maskable interrupt (`NMI`) to be serviced on the next step.
@@ -813,7 +844,12 @@ impl V30 {
             }
             self.clear_prefetch();
         }
-        let v = bus.fetch_op_u8(Self::phys(self.sreg[seg::CS], self.ip));
+        let phys = Self::phys(self.sreg[seg::CS], self.ip);
+        let v = if self.model.is_v25_security() && (self.flags & flag::MD) != 0 {
+            bus.fetch_u8(phys)
+        } else {
+            bus.fetch_op_u8(phys)
+        };
         self.ip = self.ip.wrapping_add(1);
         v
     }
@@ -917,7 +953,11 @@ impl V30 {
         self.push(bus, self.flags);
         self.push(bus, self.sreg[seg::CS]);
         self.push(bus, self.ip);
-        self.flags = (self.flags & !(flag::IF | flag::TF)) | flag::MD;
+        if self.model.is_v25_security() {
+            self.flags &= !(flag::IF | flag::TF | flag::MD);
+        } else {
+            self.flags = (self.flags & !(flag::IF | flag::TF)) | flag::MD;
+        }
         let ivt_addr = u32::from(vec) * 4;
         self.ip = bus.read_u16(ivt_addr);
         self.sreg[seg::CS] = bus.read_u16(ivt_addr + 2);

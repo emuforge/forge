@@ -877,9 +877,10 @@ impl V30 {
         self.ip = self.v25.read_ram_u16(new_base + bank_off::VECTOR_PC);
         self.v25_load_bank(new_bank);
 
-        self.flags = (self.flags & !(flag::RB_MASK | flag::IF | flag::TF))
+        let md_bit = if self.model.is_v25_security() { 0 } else { flag::MD };
+        self.flags = (self.flags & !(flag::RB_MASK | flag::IF | flag::TF | flag::MD))
             | (u16::from(new_bank) << 12)
-            | flag::MD;
+            | md_bit;
         self.halted = false;
         self.v25.stopped = false;
         15
@@ -1860,5 +1861,95 @@ mod tests {
         assert_eq!(from_v1.ip, 0x0123);
         assert_eq!(from_v1.cycles(), 42);
         assert_eq!(from_v1.idb(), 0xFF);
+    }
+
+    #[test]
+    fn v35s_brkn_brks_and_iret_switch_software_guard_mode() {
+        let key = 0x5Au8;
+        let mut bus = V25TestBus::new();
+        bus.op_xor = key;
+        let mut cpu = V30::v35s();
+        assert!(!cpu.is_8080_mode());
+        assert_eq!(cpu.flags & flag::MD, 0);
+
+        cpu.sreg[seg::CS] = 0x0000;
+        cpu.sreg[seg::SS] = 0x0000;
+        cpu.gpr[reg16::SP] = 0x2000;
+        cpu.ip = 0x0400;
+
+        // Vector 0x40 -> Normal (unencrypted) handler at 0x0000:0x0500
+        bus.set_ivt(0x40, 0x0000, 0x0500);
+        // Vector 0x41 -> Security (encrypted) handler at 0x0000:0x0600
+        bus.set_ivt(0x41, 0x0000, 0x0600);
+
+        // 0x0400 (Security mode, encrypted opcodes):
+        //   BRKN 0x40 (0x63^key, 0x40)
+        //   MOV AX, 0x9999 (0xB8^key, 0x99, 0x99)
+        bus.ram[0x0400] = 0x63 ^ key;
+        bus.ram[0x0401] = 0x40;
+        bus.ram[0x0402] = 0xB8 ^ key;
+        bus.ram[0x0403] = 0x99;
+        bus.ram[0x0404] = 0x99;
+
+        // 0x0500 (Normal mode, unencrypted opcodes):
+        //   MOV BX, 0x1234 (0xBB, 0x34, 0x12)
+        //   BRKS 0x41 (0xF1, 0x41)
+        //   IRET (0xCF)
+        bus.ram[0x0500] = 0xBB;
+        bus.ram[0x0501] = 0x34;
+        bus.ram[0x0502] = 0x12;
+        bus.ram[0x0503] = 0xF1;
+        bus.ram[0x0504] = 0x41;
+        bus.ram[0x0505] = 0xCF;
+
+        // 0x0600 (Security mode, encrypted opcodes):
+        //   MOV CX, 0x5678 (0xB9^key, 0x78, 0x56)
+        //   IRET (0xCF^key)
+        bus.ram[0x0600] = 0xB9 ^ key;
+        bus.ram[0x0601] = 0x78;
+        bus.ram[0x0602] = 0x56;
+        bus.ram[0x0603] = 0xCF ^ key;
+
+        // 1. BRKN 0x40 -> enters Normal mode (MD=1) at 0x0500
+        cpu.step(&mut bus);
+        assert_eq!(cpu.ip, 0x0500);
+        assert_ne!(cpu.flags & flag::MD, 0);
+
+        // 2. MOV BX, 0x1234 (unencrypted!)
+        cpu.step(&mut bus);
+        assert_eq!(cpu.gpr[reg16::BX], 0x1234);
+
+        // 3. BRKS 0x41 -> enters Security mode (MD=0) at 0x0600
+        cpu.step(&mut bus);
+        assert_eq!(cpu.ip, 0x0600);
+        assert_eq!(cpu.flags & flag::MD, 0);
+
+        // 4. MOV CX, 0x5678 (encrypted!)
+        cpu.step(&mut bus);
+        assert_eq!(cpu.gpr[reg16::CX], 0x5678);
+
+        // 5. IRET -> returns to Normal mode (MD=1) at 0x0505
+        cpu.step(&mut bus);
+        assert_eq!(cpu.ip, 0x0505);
+        assert_ne!(cpu.flags & flag::MD, 0);
+
+        // 6. IRET (unencrypted!) -> returns to Security mode (MD=0) at 0x0402
+        cpu.step(&mut bus);
+        assert_eq!(cpu.ip, 0x0402);
+        assert_eq!(cpu.flags & flag::MD, 0);
+
+        // 7. MOV AX, 0x9999 (encrypted!)
+        cpu.step(&mut bus);
+        assert_eq!(cpu.gpr[reg16::AX], 0x9999);
+
+        // Savestate roundtrip preserves V35S model and MD flag.
+        let mut io = StateIo::save();
+        cpu.state(&mut io);
+        let mut restored = V30::new();
+        let mut rd = StateIo::load(io.into_bytes());
+        restored.state(&mut rd);
+        assert!(rd.failed().is_none());
+        assert_eq!(restored.model(), Model::V35S);
+        assert_eq!(restored.flags & flag::MD, 0);
     }
 }

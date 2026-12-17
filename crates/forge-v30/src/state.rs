@@ -13,6 +13,8 @@ impl Model {
             Self::V25 => 3,
             Self::V30mz => 4,
             Self::V35 => 5,
+            Self::V25S => 6,
+            Self::V35S => 7,
         }
     }
 
@@ -23,6 +25,8 @@ impl Model {
             2 => Self::V33,
             3 => Self::V25,
             5 => Self::V35,
+            6 => Self::V25S,
+            7 => Self::V35S,
             _ => Self::V30mz,
         }
     }

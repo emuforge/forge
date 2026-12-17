@@ -321,8 +321,16 @@ impl V30 {
                 13 + ea_c
             }
             0x63 => {
-                // Undefined on V20/V30/V30MZ (1-cycle NOP)
-                1
+                if self.model.is_v25_security() {
+                    // BRKN imm8 (V25S/V35S): Break to Normal (unencrypted, MD=1) mode.
+                    let vec = self.fetch_u8(bus);
+                    let c = self.interrupt(bus, vec);
+                    self.flags |= flag::MD;
+                    c
+                } else {
+                    // Undefined on V20/V30/V30MZ (1-cycle NOP)
+                    1
+                }
             }
             0x64 | 0x65 => {
                 // Reached only when !has_nec (V30MZ): 1-cycle NOP.
@@ -1028,8 +1036,18 @@ impl V30 {
                 6
             }
 
-            // --- 0xF1 (undefined NOP) / HLT / CMC / Flag control ---
-            0xF1 => 1,
+            // --- 0xF1 (BRKS on V25S/V35S; undefined NOP otherwise) / HLT / CMC / Flag control ---
+            0xF1 => {
+                if self.model.is_v25_security() {
+                    // BRKS imm8 (V25S/V35S): Break to Security (encrypted, MD=0) mode.
+                    let vec = self.fetch_u8(bus);
+                    let c = self.interrupt(bus, vec);
+                    self.flags &= !flag::MD;
+                    c
+                } else {
+                    1
+                }
+            }
             0xF4 => {
                 self.halted = true;
                 9

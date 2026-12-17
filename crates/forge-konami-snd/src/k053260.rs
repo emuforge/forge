@@ -7,8 +7,8 @@
 //! Hardware summary:
 //! - 4 channels addressing a 21-bit sample ROM space (`2 MiB`) via [`SampleMemory`];
 //! - Signed 8-bit linear PCM or Konami 4-bit power-of-2 DPCM (KADPCM, low nibble first);
-//! - 12-bit reloadable frequency up-counter clocked at `clock_hz / 4`, giving sample playback
-//!   rate `clock_hz / (4 * (4096 - pitch))`;
+//! - 12-bit reloadable frequency up-counter clocked at `clock_hz`, giving sample playback
+//!   rate `clock_hz / (4096 - pitch)` (as MAME's `k053260.cpp`, BSD-3-Clause, counts it);
 //! - Per-channel 16-bit byte length, forward/reverse playback (`0x28` bits 7..4), loop (`0x2A`
 //!   bits 3..0), 7-bit linear volume (`0..=127`), and 3-bit stereo panning (`0x2C`/`0x2D`);
 //! - Dual-CPU 2-byte communication latches (`main_read`/`main_write` <-> sound regs `0x00..=0x03`);
@@ -25,8 +25,8 @@ pub const K053260_CLOCK_HZ: u32 = 3_579_545;
 /// Master clocks per native stereo output sample (`128` -> `~27,965.2 Hz` at `3.579545 MHz`).
 pub const CLOCKS_PER_SAMPLE: u32 = 128;
 
-/// Divider ticks (`clock / 4`) per native output sample (`128 / 4 = 32`).
-const TICKS_PER_SAMPLE: u32 = CLOCKS_PER_SAMPLE / 4;
+/// Frequency-counter ticks (one a master clock) per native output sample.
+const TICKS_PER_SAMPLE: u32 = CLOCKS_PER_SAMPLE;
 
 /// 21-bit sample ROM address mask (`2 MiB`).
 pub const ROM_ADDR_MASK: u32 = 0x001F_FFFF;

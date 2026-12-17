@@ -36,6 +36,7 @@ impl Stateful for V30 {
     fn state(&mut self, io: &mut StateIo) {
         if !io.loading() && self.model.is_v25_family() {
             self.v25_flush_active_bank();
+            self.v25_flush_timers();
         }
         io.section(*b"V30C", 3, |io, ver| {
             let mut model_tag = self.model.to_tag();
@@ -73,6 +74,7 @@ impl Stateful for V30 {
                 self.v25 = V25State::new();
             }
             if io.loading() {
+                self.v25.timer_accum = 0;
                 self.v25.refresh_caches();
             }
             if ver >= 3 {

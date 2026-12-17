@@ -1097,6 +1097,39 @@ impl V30 {
             }
             return spent;
         }
+        if self.model.is_v25_family() {
+            while spent < budget {
+                if self.halted && !self.irq_inhibit {
+                    let dma = bus.take_dma_cycles();
+                    if dma != 0 {
+                        self.v25_tick_timers(dma);
+                        self.cycles = self.cycles.wrapping_add(u64::from(dma));
+                        spent = spent.saturating_add(dma);
+                        continue;
+                    }
+                    if !bus.bus_hold()
+                        && !self.nmi_pending
+                        && !bus.poll_nmi()
+                        && !(self.has_flag(flag::IF)
+                            && (bus.poll_irq().is_some() || self.v25.irq_ready_mask != 0))
+                    {
+                        let rem = budget - spent;
+                        let skip = if self.v25.stopped || !self.v25.timers_active {
+                            rem
+                        } else {
+                            rem.min(self.v25.next_timer_event.saturating_sub(self.v25.timer_accum))
+                                .max(1)
+                        };
+                        self.v25_tick_timers(skip);
+                        self.cycles = self.cycles.wrapping_add(u64::from(skip));
+                        spent = spent.saturating_add(skip);
+                        continue;
+                    }
+                }
+                spent = spent.saturating_add(self.step(bus));
+            }
+            return spent;
+        }
         while spent < budget {
             spent += self.step(bus);
         }

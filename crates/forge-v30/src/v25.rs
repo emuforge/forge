@@ -391,6 +391,10 @@ pub(crate) struct V25State {
     pub(crate) irq_ready_mask: u16,
     /// Derived cache: true iff at least one V25 timer or the time-base counter is enabled.
     pub(crate) timers_active: bool,
+    /// Derived cache: deferred CPU cycles accrued since the last timer flush (always `< next_timer_event`).
+    pub(crate) timer_accum: u32,
+    /// Derived cache: minimum CPU cycles until any enabled timer or time-base counter can expire.
+    pub(crate) next_timer_event: u32,
 }
 
 impl V25State {
@@ -445,10 +449,12 @@ impl V25State {
             irq_ready_mask: 0,
             // PRC resets to 0x4E (bit 2 = TimeBase enabled).
             timers_active: true,
+            timer_accum: 0,
+            next_timer_event: TIME_BASE_PERIOD,
         }
     }
 
-    /// Recomputes derived fast-path caches (`irq_ready_mask` and `timers_active`) from `sfr`.
+    /// Recomputes derived fast-path caches (`irq_ready_mask`, `timers_active`, `next_timer_event`) from state.
     pub(crate) fn refresh_caches(&mut self) {
         self.refresh_irq_ready_mask();
         self.refresh_timers_active();
@@ -466,13 +472,52 @@ impl V25State {
         self.irq_ready_mask = mask;
     }
 
-    /// Recomputes `timers_active` from `TMC0`, `TMC1`, and `PRC`.
+    /// Recomputes `timers_active` and `next_timer_event` from `TMC0`, `TMC1`, `PRC`, and counters.
     #[inline]
     pub(crate) fn refresh_timers_active(&mut self) {
         let tmc0 = self.sfr[sfr::TMC0 as usize];
         let tmc1 = self.sfr[sfr::TMC1 as usize];
         let prc = self.sfr[sfr::PRC as usize];
-        self.timers_active = (tmc0 & 0xA0) != 0 || (tmc1 & 0x80) != 0 || (prc & 0x04) != 0;
+        let oneshot0 = (tmc0 & 0x03) == 0x03;
+        let tm0_en = (tmc0 & 0x80) != 0;
+        let md0_en = oneshot0 && (tmc0 & 0x20) != 0;
+        let tm1_en = (tmc1 & 0x80) != 0;
+        let tb_en = (prc & 0x04) != 0;
+        self.timers_active = tm0_en || md0_en || tm1_en || tb_en;
+        if !self.timers_active {
+            self.next_timer_event = u32::MAX;
+            return;
+        }
+        let mut next = u32::MAX;
+        if tm0_en {
+            let div: u32 = if (tmc0 & 0x40) != 0 {
+                128
+            } else if oneshot0 {
+                12
+            } else {
+                6
+            };
+            let cur = if self.tm0 == 0 { 0x1_0000u32 } else { u32::from(self.tm0) };
+            let cyc = (cur * div).saturating_sub(u32::from(self.tm0_prescale)).max(1);
+            next = next.min(cyc);
+        }
+        if md0_en {
+            let div: u32 = if (tmc0 & 0x10) != 0 { 128 } else { 12 };
+            let cur = if self.md0 == 0 { 0x1_0000u32 } else { u32::from(self.md0) };
+            let cyc = (cur * div).saturating_sub(u32::from(self.md0_prescale)).max(1);
+            next = next.min(cyc);
+        }
+        if tm1_en {
+            let div: u32 = if (tmc1 & 0x40) != 0 { 128 } else { 6 };
+            let cur = if self.tm1 == 0 { 0x1_0000u32 } else { u32::from(self.tm1) };
+            let cyc = (cur * div).saturating_sub(u32::from(self.tm1_prescale)).max(1);
+            next = next.min(cyc);
+        }
+        if tb_en {
+            let cyc = TIME_BASE_PERIOD.saturating_sub(self.tb_cycles).max(1);
+            next = next.min(cyc);
+        }
+        self.next_timer_event = next;
     }
 
     #[inline]
@@ -668,6 +713,52 @@ impl V30 {
         }
     }
 
+    #[inline]
+    fn live_tm0(&self) -> u16 {
+        let acc = self.v25.timer_accum;
+        let tmc0 = self.v25.sfr[sfr::TMC0 as usize];
+        if acc == 0 || (tmc0 & 0x80) == 0 {
+            return self.v25.tm0;
+        }
+        let oneshot0 = (tmc0 & 0x03) == 0x03;
+        let div: u32 = if (tmc0 & 0x40) != 0 {
+            128
+        } else if oneshot0 {
+            12
+        } else {
+            6
+        };
+        let ticks = (u32::from(self.v25.tm0_prescale) + acc) / div;
+        let cur = if self.v25.tm0 == 0 { 0x1_0000u32 } else { u32::from(self.v25.tm0) };
+        (cur - ticks) as u16
+    }
+
+    #[inline]
+    fn live_md0(&self) -> u16 {
+        let acc = self.v25.timer_accum;
+        let tmc0 = self.v25.sfr[sfr::TMC0 as usize];
+        if acc == 0 || (tmc0 & 0x03) != 0x03 || (tmc0 & 0x20) == 0 {
+            return self.v25.md0;
+        }
+        let div: u32 = if (tmc0 & 0x10) != 0 { 128 } else { 12 };
+        let ticks = (u32::from(self.v25.md0_prescale) + acc) / div;
+        let cur = if self.v25.md0 == 0 { 0x1_0000u32 } else { u32::from(self.v25.md0) };
+        (cur - ticks) as u16
+    }
+
+    #[inline]
+    fn live_tm1(&self) -> u16 {
+        let acc = self.v25.timer_accum;
+        let tmc1 = self.v25.sfr[sfr::TMC1 as usize];
+        if acc == 0 || (tmc1 & 0x80) == 0 {
+            return self.v25.tm1;
+        }
+        let div: u32 = if (tmc1 & 0x40) != 0 { 128 } else { 6 };
+        let ticks = (u32::from(self.v25.tm1_prescale) + acc) / div;
+        let cur = if self.v25.tm1 == 0 { 0x1_0000u32 } else { u32::from(self.v25.tm1) };
+        (cur - ticks) as u16
+    }
+
     /// Read one byte from a V25/V35 Special Function Register (`0x00..=0xFF`).
     pub fn read_v25_sfr<B: Bus>(&self, bus: &mut B, off: u8) -> u8 {
         match off {
@@ -675,12 +766,12 @@ impl V30 {
             sfr::P1 => self.read_io_port(bus, 1),
             sfr::P2 => self.read_io_port(bus, 2),
             sfr::PT => bus.read_port(port::PT),
-            sfr::TM0_LO => self.v25.tm0 as u8,
-            sfr::TM0_HI => (self.v25.tm0 >> 8) as u8,
-            sfr::MD0_LO => self.v25.md0 as u8,
-            sfr::MD0_HI => (self.v25.md0 >> 8) as u8,
-            sfr::TM1_LO => self.v25.tm1 as u8,
-            sfr::TM1_HI => (self.v25.tm1 >> 8) as u8,
+            sfr::TM0_LO => self.live_tm0() as u8,
+            sfr::TM0_HI => (self.live_tm0() >> 8) as u8,
+            sfr::MD0_LO => self.live_md0() as u8,
+            sfr::MD0_HI => (self.live_md0() >> 8) as u8,
+            sfr::TM1_LO => self.live_tm1() as u8,
+            sfr::TM1_HI => (self.live_tm1() >> 8) as u8,
             sfr::MD1_LO => self.v25.md1 as u8,
             sfr::MD1_HI => (self.v25.md1 >> 8) as u8,
             _ => self.v25.sfr[usize::from(off)],
@@ -705,38 +796,55 @@ impl V30 {
             // Input-only / read-only SFRs:
             sfr::PT | sfr::IRQS | sfr::ISPR => {}
             sfr::TM0_LO => {
+                self.v25_flush_timers();
                 self.v25.tm0 = (self.v25.tm0 & 0xFF00) | u16::from(val);
                 self.v25.sfr[sfr::TM0_LO as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::TM0_HI => {
+                self.v25_flush_timers();
                 self.v25.tm0 = (self.v25.tm0 & 0x00FF) | (u16::from(val) << 8);
                 self.v25.sfr[sfr::TM0_HI as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::MD0_LO => {
+                self.v25_flush_timers();
                 self.v25.md0 = (self.v25.md0 & 0xFF00) | u16::from(val);
                 self.v25.sfr[sfr::MD0_LO as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::MD0_HI => {
+                self.v25_flush_timers();
                 self.v25.md0 = (self.v25.md0 & 0x00FF) | (u16::from(val) << 8);
                 self.v25.sfr[sfr::MD0_HI as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::TM1_LO => {
+                self.v25_flush_timers();
                 self.v25.tm1 = (self.v25.tm1 & 0xFF00) | u16::from(val);
                 self.v25.sfr[sfr::TM1_LO as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::TM1_HI => {
+                self.v25_flush_timers();
                 self.v25.tm1 = (self.v25.tm1 & 0x00FF) | (u16::from(val) << 8);
                 self.v25.sfr[sfr::TM1_HI as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::MD1_LO => {
+                self.v25_flush_timers();
                 self.v25.md1 = (self.v25.md1 & 0xFF00) | u16::from(val);
                 self.v25.sfr[sfr::MD1_LO as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::MD1_HI => {
+                self.v25_flush_timers();
                 self.v25.md1 = (self.v25.md1 & 0x00FF) | (u16::from(val) << 8);
                 self.v25.sfr[sfr::MD1_HI as usize] = val;
+                self.v25.refresh_timers_active();
             }
             sfr::TMC0 => {
+                self.v25_flush_timers();
                 let prev = self.v25.sfr[sfr::TMC0 as usize];
                 self.v25.sfr[sfr::TMC0 as usize] = val;
                 let oneshot = (val & 0x03) == 0x03;
@@ -754,6 +862,7 @@ impl V30 {
                 self.v25.refresh_timers_active();
             }
             sfr::TMC1 => {
+                self.v25_flush_timers();
                 let prev = self.v25.sfr[sfr::TMC1 as usize];
                 self.v25.sfr[sfr::TMC1 as usize] = val;
                 if (prev & 0x80) == 0 && (val & 0x80) != 0 {
@@ -788,6 +897,7 @@ impl V30 {
                 self.v25.refresh_irq_ready_mask();
             }
             sfr::PRC => {
+                self.v25_flush_timers();
                 // Bit 7 is reserved (0).
                 self.v25.sfr[sfr::PRC as usize] = val & 0x7F;
                 self.v25.refresh_timers_active();
@@ -1043,6 +1153,7 @@ impl V30 {
     /// Execute `STOP` (`0x0F 0x9E`): enter standby stop mode (halts CPU and freezes timers until
     /// woken by NMI or an unmasked external interrupt).
     pub(crate) fn v25_stop(&mut self) -> u32 {
+        self.v25_flush_timers();
         self.halted = true;
         self.v25.stopped = true;
         2
@@ -1073,7 +1184,23 @@ impl V30 {
         if self.v25.stopped || !self.v25.timers_active || cycles == 0 {
             return;
         }
-        self.v25_tick_timers_slow(cycles);
+        let acc = self.v25.timer_accum.saturating_add(cycles);
+        self.v25.timer_accum = acc;
+        if acc >= self.v25.next_timer_event {
+            self.v25_flush_timers();
+        }
+    }
+
+    /// Applies any deferred timer cycles and recomputes `next_timer_event`.
+    #[inline]
+    pub(crate) fn v25_flush_timers(&mut self) {
+        let acc = self.v25.timer_accum;
+        if acc == 0 {
+            return;
+        }
+        self.v25.timer_accum = 0;
+        self.v25_tick_timers_slow(acc);
+        self.v25.refresh_timers_active();
     }
 
     #[inline(always)]

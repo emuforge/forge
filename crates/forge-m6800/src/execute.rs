@@ -403,6 +403,13 @@ impl Cpu {
                 let _ = self.alu_sub(self.a, self.b, 0);
                 if is_63701 { 1 } else { 2 }
             }
+            0x12 | 0x13 if is_63701 => {
+                // HD63701 undocumented `undoc1`/`undoc2` (MAME m6801.cpp, BSD-3-Clause,
+                // Aaron Giles): X += mem[SP + 1], no flags affected, 4 cycles.
+                let v = self.mem_read(bus, self.sp.wrapping_add(1));
+                self.x = self.x.wrapping_add(u16::from(v));
+                4
+            }
             0x16 => {
                 // TAB
                 self.b = self.a;

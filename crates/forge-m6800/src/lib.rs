@@ -458,8 +458,7 @@ impl Cpu {
 
     fn read_internal_io(&mut self, bus: &mut impl Bus, reg: u8) -> u8 {
         match reg {
-            0x00 => self.ddr[0],
-            0x01 => self.ddr[1],
+            0x00 | 0x01 => 0xFF,
             0x02 => {
                 let ext = bus.read_port(1);
                 (self.port_out[0] & self.ddr[0]) | (ext & !self.ddr[0])
@@ -468,8 +467,7 @@ impl Cpu {
                 let ext = bus.read_port(2);
                 (self.port_out[1] & self.ddr[1]) | (ext & !self.ddr[1])
             }
-            0x04 => self.ddr[2],
-            0x05 => self.ddr[3],
+            0x04 | 0x05 => 0xFF,
             0x06 => {
                 let ext = bus.read_port(3);
                 (self.port_out[2] & self.ddr[2]) | (ext & !self.ddr[2])
@@ -517,8 +515,18 @@ impl Cpu {
 
     fn write_internal_io(&mut self, bus: &mut impl Bus, reg: u8, val: u8) {
         match reg {
-            0x00 => self.ddr[0] = val,
-            0x01 => self.ddr[1] = val,
+            0x00 => {
+                if self.ddr[0] != val {
+                    self.ddr[0] = val;
+                    bus.write_port(1, (self.port_out[0] & self.ddr[0]) | (!self.ddr[0]));
+                }
+            }
+            0x01 => {
+                if self.ddr[1] != val {
+                    self.ddr[1] = val;
+                    bus.write_port(2, (self.port_out[1] & self.ddr[1]) | (!self.ddr[1]));
+                }
+            }
             0x02 => {
                 self.port_out[0] = val;
                 bus.write_port(1, (self.port_out[0] & self.ddr[0]) | (!self.ddr[0]));
@@ -527,8 +535,18 @@ impl Cpu {
                 self.port_out[1] = val;
                 bus.write_port(2, (self.port_out[1] & self.ddr[1]) | (!self.ddr[1]));
             }
-            0x04 => self.ddr[2] = val,
-            0x05 => self.ddr[3] = val,
+            0x04 => {
+                if self.ddr[2] != val {
+                    self.ddr[2] = val;
+                    bus.write_port(3, (self.port_out[2] & self.ddr[2]) | (!self.ddr[2]));
+                }
+            }
+            0x05 => {
+                if self.ddr[3] != val {
+                    self.ddr[3] = val;
+                    bus.write_port(4, (self.port_out[3] & self.ddr[3]) | (!self.ddr[3]));
+                }
+            }
             0x06 => {
                 self.port_out[2] = val;
                 bus.write_port(3, (self.port_out[2] & self.ddr[2]) | (!self.ddr[2]));

@@ -311,6 +311,17 @@ fn hd63701_aim_oim_eim_tim_xgdx_slp_and_illegal_trap() {
     // Illegal opcode 0x00 triggers HD63701 TRAP vector $5000.
     cpu.step(&mut bus);
     assert_eq!(cpu.pc, 0x5000);
+
+    // Undocumented HD63701 opcodes 0x12 and 0x13 add mem[SP + 1] to X without trapping.
+    bus.load(0x6000, &[0x12, 0x13]);
+    cpu.pc = 0x6000;
+    cpu.x = 0x1000;
+    cpu.sp = 0x00FE;
+    cpu.internal_ram[0x7F] = 0x25; // addr $00FF = SP + 1
+    assert_eq!(cpu.step(&mut bus), 4);
+    assert_eq!(cpu.x, 0x1025);
+    assert_eq!(cpu.step(&mut bus), 4);
+    assert_eq!(cpu.x, 0x104A);
 }
 
 #[test]

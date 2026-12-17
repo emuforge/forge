@@ -97,23 +97,23 @@ pub mod vector {
     pub const INTT0: u16 = 0x0030;
     /// 8-bit Timer 1 match interrupt `INTT1` (`0x0038`).
     pub const INTT1: u16 = 0x0038;
-    /// A/D conversion end interrupt `INTAD` (`0x0040`).
+    /// A/D conversion end interrupt `INTAD` (`0x0040`, shared with `INTT2`; `INTEH` `ADIS` picks).
     pub const INTAD: u16 = 0x0040;
-    /// 8-bit Timer 2 match interrupt `INTT2` (`0x0048`).
-    pub const INTT2: u16 = 0x0048;
-    /// 8-bit Timer 3 match interrupt `INTT3` (`0x0050`).
-    pub const INTT3: u16 = 0x0050;
+    /// 8-bit Timer 2 match interrupt `INTT2` (`0x0040`, shared with `INTAD`).
+    pub const INTT2: u16 = 0x0040;
+    /// 8-bit Timer 3 match interrupt `INTT3` (`0x0048`).
+    pub const INTT3: u16 = 0x0048;
+    /// 16-bit Timer 4 `TREG4` match interrupt `INTT4` (`0x0050`).
+    pub const INTT4: u16 = 0x0050;
     /// External interrupt 1 `INT1` (`0x0058`).
     pub const INT1: u16 = 0x0058;
-    /// 16-bit Timer 4 `TREG4` match interrupt `INTT4` (`0x0060`).
-    pub const INTT4: u16 = 0x0060;
-    /// 16-bit Timer 4 `TREG5` match interrupt `INTT5` (`0x0068`).
-    pub const INTT5: u16 = 0x0068;
-    /// External interrupt 2 `INT2` (`0x0070`).
-    pub const INT2: u16 = 0x0070;
-    /// Serial receive complete interrupt `INTRX` (`0x0078`).
-    pub const INTRX: u16 = 0x0078;
-    /// Serial transmit complete interrupt `INTTX` (`0x0078`, shared with `INTRX` on TMP90840).
+    /// 16-bit Timer 4 `TREG5` match interrupt `INTT5` (`0x0060`).
+    pub const INTT5: u16 = 0x0060;
+    /// External interrupt 2 `INT2` (`0x0068`).
+    pub const INT2: u16 = 0x0068;
+    /// Serial receive complete interrupt `INTRX` (`0x0070`).
+    pub const INTRX: u16 = 0x0070;
+    /// Serial transmit complete interrupt `INTTX` (`0x0078`).
     pub const INTTX: u16 = 0x0078;
 }
 
@@ -272,23 +272,23 @@ pub mod inteh {
 
 /// Bit masks for [`sfr::INTEL`] (`0xFFE6`) and [`sfr::IRFL`] (`0xFFC2`).
 pub mod intel {
-    /// A/D conversion interrupt (`INTAD`, vector `0x0040`, bit 7).
+    /// A/D conversion interrupt (`INTAD`, vector `0x0040`, bit 7, when `INTEH` `ADIS` is 1).
     pub const INTAD: u8 = 0x80;
-    /// Timer 2 interrupt (`INTT2`, vector `0x0048`, bit 6).
-    pub const INTT2: u8 = 0x40;
-    /// Timer 3 interrupt (`INTT3`, vector `0x0050`, bit 5).
-    pub const INTT3: u8 = 0x20;
+    /// Timer 2 interrupt (`INTT2`, vector `0x0040`, bit 7, when `INTEH` `ADIS` is 0).
+    pub const INTT2: u8 = 0x80;
+    /// Timer 3 interrupt (`INTT3`, vector `0x0048`, bit 6).
+    pub const INTT3: u8 = 0x40;
+    /// Timer 4 `TREG4` interrupt (`INTT4`, vector `0x0050`, bit 5).
+    pub const INTT4: u8 = 0x20;
     /// External interrupt 1 (`INT1`, vector `0x0058`, bit 4).
     pub const INT1: u8 = 0x10;
-    /// Timer 4 `TREG4` interrupt (`INTT4`, vector `0x0060`, bit 3).
-    pub const INTT4: u8 = 0x08;
-    /// Timer 4 `TREG5` interrupt (`INTT5`, vector `0x0068`, bit 2).
-    pub const INTT5: u8 = 0x04;
-    /// External interrupt 2 (`INT2`, vector `0x0070`, bit 1).
-    pub const INT2: u8 = 0x02;
-    /// Serial receive interrupt (`INTRX`, vector `0x0078`, bit 0).
-    pub const INTRX: u8 = 0x01;
-    /// Serial transmit interrupt (`INTTX`, vector `0x0078`, bit 0, shared with `INTRX`).
+    /// Timer 4 `TREG5` interrupt (`INTT5`, vector `0x0060`, bit 3).
+    pub const INTT5: u8 = 0x08;
+    /// External interrupt 2 (`INT2`, vector `0x0068`, bit 2).
+    pub const INT2: u8 = 0x04;
+    /// Serial receive interrupt (`INTRX`, vector `0x0070`, bit 1).
+    pub const INTRX: u8 = 0x02;
+    /// Serial transmit interrupt (`INTTX`, vector `0x0078`, bit 0).
     pub const INTTX: u8 = 0x01;
 }
 
@@ -336,21 +336,21 @@ pub enum Irq {
     IntT0,
     /// 8-bit Timer 1 `INTT1` (vector `0x0038`, `INTEH` bit 0).
     IntT1,
-    /// A/D converter `INTAD` (vector `0x0040`, `INTEL` bit 7).
+    /// A/D converter `INTAD` (vector `0x0040`, `INTEL` bit 7 with `INTEH` `ADIS` set).
     IntAd,
-    /// 8-bit Timer 2 `INTT2` (vector `0x0048`, `INTEL` bit 6).
+    /// 8-bit Timer 2 `INTT2` (vector `0x0040`, `INTEL` bit 7 with `INTEH` `ADIS` clear).
     IntT2,
-    /// 8-bit Timer 3 `INTT3` (vector `0x0050`, `INTEL` bit 5).
+    /// 8-bit Timer 3 `INTT3` (vector `0x0048`, `INTEL` bit 6).
     IntT3,
     /// External `INT1` (vector `0x0058`, `INTEL` bit 4).
     Int1,
-    /// 16-bit Timer 4 `TREG4` match `INTT4` (vector `0x0060`, `INTEL` bit 3).
+    /// 16-bit Timer 4 `TREG4` match `INTT4` (vector `0x0050`, `INTEL` bit 5).
     IntT4,
-    /// 16-bit Timer 4 `TREG5` match `INTT5` (vector `0x0068`, `INTEL` bit 2).
+    /// 16-bit Timer 4 `TREG5` match `INTT5` (vector `0x0060`, `INTEL` bit 3).
     IntT5,
-    /// External `INT2` (vector `0x0070`, `INTEL` bit 1).
+    /// External `INT2` (vector `0x0068`, `INTEL` bit 2).
     Int2,
-    /// Serial receive `INTRX` (vector `0x0078`, `INTEL` bit 0).
+    /// Serial receive `INTRX` (vector `0x0070`, `INTEL` bit 1).
     IntRx,
     /// Serial transmit `INTTX` (vector `0x0078`, `INTEL` bit 0).
     IntTx,
@@ -1061,6 +1061,22 @@ mod tests {
         fn read_adc(&mut self, _channel: u8) -> u8 {
             self.adc_val
         }
+    }
+
+    #[test]
+    fn timer2_shares_vector_0x40_with_the_ad_converter() {
+        let mut cpu = Cpu::new();
+        cpu.intel = intel::INTT2 | intel::INTT3;
+        cpu.raise_irq(Irq::IntT3);
+        cpu.raise_irq(Irq::IntT2);
+        assert_eq!(cpu.take_pending_maskable_irq(), Some(0x0040));
+        assert_eq!(cpu.take_pending_maskable_irq(), Some(0x0048));
+        // With ADIS set, the shared request is the A/D converter's.
+        cpu.inteh = 0x08;
+        cpu.raise_irq(Irq::IntT2);
+        assert_eq!(cpu.take_pending_maskable_irq(), None);
+        cpu.raise_irq(Irq::IntAd);
+        assert_eq!(cpu.take_pending_maskable_irq(), Some(0x0040));
     }
 
     #[test]

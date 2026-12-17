@@ -234,10 +234,12 @@ impl Oki6295 {
         if self.pin7_high { DIVIDER_PIN7_HIGH } else { DIVIDER_PIN7_LOW }
     }
 
-    /// Reads the 4-channel busy status bitmask (`bit 0 = ch0 .. bit 3 = ch3`; `1` = playing).
+    /// Reads the 4-channel busy status bitmask (`0xF0 | ch_mask`, `bit 0 = ch0 .. bit 3 = ch3`;
+    /// upper nibble reads high on hardware, matching MAME `okim6295.cpp`, BSD-3-Clause,
+    /// Mirko Buffoni & Aaron Giles).
     #[must_use]
     pub fn read_status(&self) -> u8 {
-        let mut status = 0u8;
+        let mut status = 0xF0u8;
         for (i, ch) in self.channels.iter().enumerate() {
             if ch.playing {
                 status |= 1 << i;
@@ -399,7 +401,7 @@ mod tests {
             build_test_rom(&[(1, 0x400, &p1), (2, 0x420, &p2), (3, 0x440, &p3), (4, 0x460, &p4)]);
 
         let mut oki = Oki6295::new(true);
-        assert_eq!(oki.read_status(), 0x00);
+        assert_eq!(oki.read_status(), 0xF0);
         assert_eq!(oki.clocks_per_sample(), DIVIDER_PIN7_HIGH);
         oki.set_pin7(false);
         assert_eq!(oki.clocks_per_sample(), DIVIDER_PIN7_LOW);
@@ -409,7 +411,7 @@ mod tests {
             oki.write(0x80 | (ch + 1), &rom);
             oki.write(0x10 << ch, &rom);
         }
-        assert_eq!(oki.read_status(), 0x0F);
+        assert_eq!(oki.read_status(), 0xFF);
 
         // Step 8 samples: ch0 finishes (8 nibbles), ch1..3 still active.
         let mut non_zero = 0;
@@ -419,17 +421,17 @@ mod tests {
             }
         }
         assert!(non_zero > 0);
-        assert_eq!(oki.read_status(), 0x0E);
+        assert_eq!(oki.read_status(), 0xFE);
 
         // Stop channel 2 (bit 5 = 0x20 in stop command: 0x08 << 2).
         oki.write(0x08 << 2, &rom);
-        assert_eq!(oki.read_status(), 0x0A);
+        assert_eq!(oki.read_status(), 0xFA);
 
         // Step 12 more samples: ch1 (4 remaining) and ch3 (12 remaining) finish.
         for _ in 0..12 {
             oki.step_sample(&rom);
         }
-        assert_eq!(oki.read_status(), 0x00);
+        assert_eq!(oki.read_status(), 0xF0);
         assert_eq!(oki.step_sample(&rom), 0);
     }
 
@@ -523,7 +525,7 @@ mod tests {
 
         // Stop ch0, then phrase 2 starts normally.
         oki.write(0x08, &rom);
-        assert_eq!(oki.read_status(), 0x00);
+        assert_eq!(oki.read_status(), 0xF0);
         oki.write(0x82, &rom);
         oki.write(0x10, &rom);
         assert_eq!(oki.channels[0].cur_addr, 0x420);
@@ -556,6 +558,6 @@ mod tests {
             }
         }
         assert_eq!(rising, 15, "expected 15 rising zero crossings over 64 samples (2 kHz @ 8 kHz)");
-        assert_eq!(oki.read_status(), 0x00);
+        assert_eq!(oki.read_status(), 0xF0);
     }
 }

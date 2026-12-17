@@ -678,7 +678,7 @@ impl Sh2 {
         match ts {
             0 => {
                 // 8-bit byte transfer.
-                let v = self.read_u8_internal(bus, sar);
+                let v = self.dma_read_u8_internal(bus, sar);
                 self.write_u8_internal(bus, dar, v);
                 sar = step_addr(sar, sm, 1);
                 dar = step_addr(dar, dm, 1);
@@ -687,7 +687,7 @@ impl Sh2 {
             }
             1 => {
                 // 16-bit word transfer.
-                let v = self.read_u16_internal(bus, sar);
+                let v = self.dma_read_u16_internal(bus, sar);
                 self.write_u16_internal(bus, dar, v);
                 sar = step_addr(sar, sm, 2);
                 dar = step_addr(dar, dm, 2);
@@ -696,7 +696,7 @@ impl Sh2 {
             }
             2 => {
                 // 32-bit longword transfer.
-                let v = self.read_u32_internal(bus, sar);
+                let v = self.dma_read_u32_internal(bus, sar);
                 self.write_u32_internal(bus, dar, v);
                 sar = step_addr(sar, sm, 4);
                 dar = step_addr(dar, dm, 4);
@@ -707,7 +707,7 @@ impl Sh2 {
                 // 16-byte (4 x 32-bit longword) burst transfer.
                 let count = tcr.min(4);
                 for _ in 0..count {
-                    let v = self.read_u32_internal(bus, sar);
+                    let v = self.dma_read_u32_internal(bus, sar);
                     self.write_u32_internal(bus, dar, v);
                     sar = step_addr(sar, sm, 4);
                     dar = step_addr(dar, dm, 4);
@@ -866,6 +866,7 @@ impl Sh2 {
             0x1F0 => self.periph.rtcsr,
             0x1F4 => self.periph.rtcnt,
             0x1F8 => self.periph.rtcor,
+            _ if reg >= 0x100 => 0,
             _ => {
                 let hi = self.periph_read_u16(addr);
                 let lo = self.periph_read_u16(addr.wrapping_add(2));
@@ -1126,6 +1127,7 @@ impl Sh2 {
             0x1F0 => self.periph.rtcsr = val & 0xFFFF,
             0x1F4 => self.periph.rtcnt = val & 0xFF,
             0x1F8 => self.periph.rtcor = val & 0xFF,
+            _ if reg >= 0x100 => {}
             _ => {
                 self.periph_write_u16(bus, addr, (val >> 16) as u16);
                 self.periph_write_u16(bus, addr.wrapping_add(2), val as u16);

@@ -117,6 +117,41 @@ pub trait Bus {
         self.read_u16(addr, at)
     }
 
+    /// Optional override for fetching a 16-bit instruction from the 4 KiB internal cache/RAM
+    /// (`0xC000_0000..=0xC000_0FFF`), allowing boards with encrypted cache-RAM execution (such as
+    /// CPS-3) to transform opcodes without duplicating internal RAM storage.
+    /// Returns `None` (default) to read directly from `internal_ram`.
+    #[inline(always)]
+    fn fetch_internal_ram(
+        &mut self,
+        _addr: u32,
+        _internal_ram: &[u8; 4096],
+        _at: u64,
+    ) -> Option<u16> {
+        None
+    }
+
+    /// Reads one byte for an on-chip DMAC transfer from external address `addr`.
+    /// Defaults to [`Bus::read_u8`].
+    #[inline]
+    fn dma_read_u8(&mut self, addr: u32, at: u64) -> u8 {
+        self.read_u8(addr, at)
+    }
+
+    /// Reads a big-endian 16-bit word for an on-chip DMAC transfer from external address `addr`.
+    /// Defaults to [`Bus::read_u16`].
+    #[inline]
+    fn dma_read_u16(&mut self, addr: u32, at: u64) -> u16 {
+        self.read_u16(addr, at)
+    }
+
+    /// Reads a big-endian 32-bit longword for an on-chip DMAC transfer from external address `addr`.
+    /// Defaults to [`Bus::read_u32`].
+    #[inline]
+    fn dma_read_u32(&mut self, addr: u32, at: u64) -> u32 {
+        self.read_u32(addr, at)
+    }
+
     /// Returns the currently asserted external IRL interrupt priority level (`0..=15`, `0` = none).
     #[inline(always)]
     fn irq_level(&self) -> u8 {
@@ -170,6 +205,26 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn fetch_u16(&mut self, addr: u32, at: u64) -> u16 {
         (**self).fetch_u16(addr, at)
+    }
+
+    #[inline(always)]
+    fn fetch_internal_ram(&mut self, addr: u32, internal_ram: &[u8; 4096], at: u64) -> Option<u16> {
+        (**self).fetch_internal_ram(addr, internal_ram, at)
+    }
+
+    #[inline(always)]
+    fn dma_read_u8(&mut self, addr: u32, at: u64) -> u8 {
+        (**self).dma_read_u8(addr, at)
+    }
+
+    #[inline(always)]
+    fn dma_read_u16(&mut self, addr: u32, at: u64) -> u16 {
+        (**self).dma_read_u16(addr, at)
+    }
+
+    #[inline(always)]
+    fn dma_read_u32(&mut self, addr: u32, at: u64) -> u32 {
+        (**self).dma_read_u32(addr, at)
     }
 
     #[inline(always)]
@@ -581,10 +636,53 @@ impl Sh2 {
     #[inline(always)]
     fn fetch_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
         if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+            if let Some(op) = bus.fetch_internal_ram(addr, &self.internal_ram, self.cycles) {
+                return op;
+            }
             let off = (addr & 0x0FFE) as usize;
             return u16::from_be_bytes([self.internal_ram[off], self.internal_ram[off + 1]]);
         }
         bus.fetch_u16(addr, self.cycles)
+    }
+
+    #[inline(always)]
+    pub(crate) fn dma_read_u8_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
+        if addr >= 0xFFFF_FE00 {
+            return self.periph_read_u8(addr);
+        }
+        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+            return self.internal_ram[(addr & 0x0FFF) as usize];
+        }
+        bus.dma_read_u8(addr, self.cycles)
+    }
+
+    #[inline(always)]
+    pub(crate) fn dma_read_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
+        if addr >= 0xFFFF_FE00 {
+            return self.periph_read_u16(addr);
+        }
+        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+            let off = (addr & 0x0FFE) as usize;
+            return u16::from_be_bytes([self.internal_ram[off], self.internal_ram[off + 1]]);
+        }
+        bus.dma_read_u16(addr, self.cycles)
+    }
+
+    #[inline(always)]
+    pub(crate) fn dma_read_u32_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
+        if addr >= 0xFFFF_FE00 {
+            return self.periph_read_u32(addr);
+        }
+        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+            let off = (addr & 0x0FFC) as usize;
+            return u32::from_be_bytes([
+                self.internal_ram[off],
+                self.internal_ram[off + 1],
+                self.internal_ram[off + 2],
+                self.internal_ram[off + 3],
+            ]);
+        }
+        bus.dma_read_u32(addr, self.cycles)
     }
 
     #[inline(always)]

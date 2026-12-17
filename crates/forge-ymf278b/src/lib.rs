@@ -517,15 +517,18 @@ impl WaveVoice {
         };
 
         // Compute 16.16 phase step with vibrato modulation.
+        // Per the Yamaha YMF278B (OPL4) Application Manual, normal pitch (1.0x fs) is
+        // F-Number = 0, OCT = +1: rate = (1024 + F-Number) / 1024 * 2^(OCT - 1).
         let base_step = (1024i64 + i64::from(self.fnum & 0x3FF)) << 6;
         let vib_scale = i64::from(VIB_SCALE[(self.vib & 7) as usize]);
         let lfo_tri = i64::from(self.lfo_triangle()); // -256..+255
         let vib_mod = if vib_scale != 0 { (base_step * vib_scale * lfo_tri) >> 20 } else { 0 };
         let pitched = (base_step + vib_mod).max(1) as u64;
-        let step = if self.oct >= 0 {
-            pitched << (self.oct as u32)
+        let oct_shift = i32::from(self.oct) - 1;
+        let step = if oct_shift >= 0 {
+            pitched << (oct_shift as u32)
         } else {
-            (pitched >> ((-self.oct) as u32)).max(1)
+            (pitched >> ((-oct_shift) as u32)).max(1)
         };
 
         // Advance phase accumulator and wrap at end_len -> loop_start.
@@ -1106,7 +1109,7 @@ mod tests {
             let mut chip = Ymf278b::new();
             chip.write_wave_reg_mem(0x08, wave_num, &mut rom); // Ch 0 wave header
             chip.write_wave_reg(0x20, 0x00); // Fnum low = 0
-            chip.write_wave_reg(0x38, 0x00); // Oct = 0 (1.0x sample/tick)
+            chip.write_wave_reg(0x38, 0x10); // Oct = +1 (normal pitch, 1.0x sample/tick)
             chip.write_wave_reg(0x50, 0x01); // TL = 0, LD = 1
             chip.write_wave_reg(0x68, 0x80); // Key-on, center pan
 
@@ -1119,6 +1122,20 @@ mod tests {
             assert!(s1_l < -expected_min_abs, "wave {wave_num} s1={s1_l}");
             assert_eq!(s0_l, s2_l, "wave {wave_num} should loop cleanly");
         }
+
+        // Verify OCT = 0 plays at 0.5x sample/tick (half rate, interpolating midpoint).
+        let mut chip_half = Ymf278b::new();
+        chip_half.write_wave_reg_mem(0x08, 2, &mut rom);
+        chip_half.write_wave_reg(0x20, 0x00);
+        chip_half.write_wave_reg(0x38, 0x00); // Oct = 0 (0.5x sample/tick)
+        chip_half.write_wave_reg(0x50, 0x01);
+        chip_half.write_wave_reg(0x68, 0x80);
+        let (h0, _) = chip_half.step_sample(&rom); // pos 0.0 -> +20000
+        let (h1, _) = chip_half.step_sample(&rom); // pos 0.5 -> midpoint ~0
+        let (h2, _) = chip_half.step_sample(&rom); // pos 1.0 -> -20000
+        assert!(h0 > 4000, "half-rate s0={h0}");
+        assert!(h1.abs() < 10, "half-rate midpoint s1={h1}");
+        assert!(h2 < -4000, "half-rate s2={h2}");
     }
 
     #[test]

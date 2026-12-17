@@ -159,10 +159,11 @@ pub trait Bus {
     }
 
     /// Returns the vector number for an accepted external IRL interrupt at `level` (`1..=15`).
-    /// Defaults to SH7604 autovector mapping (`64 + ((level - 1) >> 1)`).
+    /// Defaults to SH7604 autovector mapping (`64 + (level >> 1)`):
+    /// level 1 -> 64, 2..=3 -> 65, 4..=5 -> 66, ..., 14..=15 -> 71.
     #[inline]
     fn irq_vector(&mut self, level: u8) -> u8 {
-        vector::AUTOVECTOR_BASE + (level.saturating_sub(1) >> 1)
+        vector::AUTOVECTOR_BASE + (level >> 1)
     }
 
     /// Optional acknowledge callback invoked when the CPU accepts an external IRL interrupt.
@@ -826,8 +827,7 @@ mod tests {
         }
 
         fn irq_vector(&mut self, level: u8) -> u8 {
-            self.custom_vec
-                .unwrap_or_else(|| vector::AUTOVECTOR_BASE + (level.saturating_sub(1) >> 1))
+            self.custom_vec.unwrap_or_else(|| vector::AUTOVECTOR_BASE + (level >> 1))
         }
 
         fn ack_irq(&mut self, level: u8, vec: u8, _at: u64) {
@@ -946,7 +946,7 @@ mod tests {
         // Even if an IRQ is raised during the delay slot, it must wait until after delay slot!
         cpu.sr = 0; // unmask all IRQs
         bus.irl = 4;
-        bus.put_u32(65 * 4, 0x0900); // IRL 4 -> vector 65
+        bus.put_u32(66 * 4, 0x0900); // IRL 4 -> vector 66
         cpu.step(&mut bus); // Delay slot ADD #5, R0
         assert!(!cpu.in_delay_slot);
         assert_eq!(cpu.r[0], 5);
@@ -1324,5 +1324,31 @@ mod tests {
         let mut trunc_load = StateIo::load(saved[..12].to_vec());
         trunc.state(&mut trunc_load);
         assert!(trunc_load.failed().is_some());
+    }
+
+    #[test]
+    fn sh7604_irl_autovector_table() {
+        // SH7604 Hardware Manual Table 5.1: IRL level -> autovector 64 + (level >> 1).
+        let expected: [(u8, u8); 15] = [
+            (1, 64),
+            (2, 65),
+            (3, 65),
+            (4, 66),
+            (5, 66),
+            (6, 67),
+            (7, 67),
+            (8, 68),
+            (9, 68),
+            (10, 69),
+            (11, 69),
+            (12, 70),
+            (13, 70),
+            (14, 71),
+            (15, 71),
+        ];
+        let mut bus = TestBus::new(0x10000);
+        for (level, vec) in expected {
+            assert_eq!(bus.irq_vector(level), vec, "IRL level {level} autovector");
+        }
     }
 }

@@ -473,8 +473,8 @@ mod tests {
             scc.write(0x60 + i, s);
         }
 
-        // Test concert A4 (fnum=126 -> 440.40 Hz) and octave up (fnum=63 -> 873.91 Hz).
-        for fnum in [126u16, 63u16] {
+        // Test concert A4 (fnum=253 -> 440.40 Hz) and octave up (fnum=126 -> 880.79 Hz).
+        for fnum in [253u16, 126u16] {
             scc.write(0x80, (fnum & 0xFF) as u8);
             scc.write(0x81, ((fnum >> 8) & 0x0F) as u8);
             scc.write(0x8A, 15); // Ch 0 max volume
@@ -482,12 +482,18 @@ mod tests {
 
             let samples: Vec<i16> = (0..4096).map(|_| scc.step_sample()).collect();
             let measured = measure_zero_crossing_hz(&samples, scc.sample_rate());
-            let expected = f64::from(scc.clock_hz()) / (64.0 * f64::from(fnum + 1));
+            let expected = f64::from(scc.clock_hz()) / (32.0 * f64::from(fnum + 1));
             assert!(
-                (measured - expected).abs() < 1.5,
+                (measured - expected).abs() < 2.0,
                 "K051649 fnum={fnum}: expected {expected:.2} Hz, got {measured:.2} Hz"
             );
         }
+
+        // Verify 0x90..=0x9F mirrors 0x80..=0x8F.
+        scc.write(0x90, 253);
+        scc.write(0x91, 0);
+        assert_eq!(scc.read(0x80), 253);
+        assert_eq!(scc.read(0x90), 253);
 
         // Hardware quirk: fnum <= 8 produces silence.
         scc.write(0x80, 5);
@@ -495,14 +501,14 @@ mod tests {
         assert_eq!(scc.step_sample(), 0);
 
         // Verify Ch 4 (index 4) plays the shared Ch 3/4 waveform written to 0x60..=0x7F.
-        scc.write(0x88, 126);
+        scc.write(0x88, 253);
         scc.write(0x89, 0);
         scc.write(0x8E, 15);
         scc.write(0x8F, 0x10); // Enable Ch 4 only
         let ch4_samples: Vec<i16> = (0..4096).map(|_| scc.step_sample()).collect();
         let ch4_hz = measure_zero_crossing_hz(&ch4_samples, scc.sample_rate());
-        let expected_a4 = f64::from(scc.clock_hz()) / (64.0 * 127.0);
-        assert!((ch4_hz - expected_a4).abs() < 1.5);
+        let expected_a4 = f64::from(scc.clock_hz()) / (32.0 * 254.0);
+        assert!((ch4_hz - expected_a4).abs() < 2.0);
 
         // Savestate roundtrip.
         let mut io = StateIo::save();

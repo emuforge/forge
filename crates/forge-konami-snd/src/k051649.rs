@@ -7,22 +7,23 @@
 //! - Classic K051649 shares Waveform 4 (`0x60..=0x7F`) between Channels 4 and 5 (index 3 & 4);
 //!   optional independent Channel 5 waveform is also accessible via [`K051649::write_wave_ch4`]
 //!   (SCC+ compatibility);
-//! - 12-bit period divider (`fnum` in `0..=4095`) clocked at `clock_hz / 2`:
-//!   `f_out = clock_hz / (64 * (fnum + 1))` for `fnum >= 9` (`fnum <= 8` holds silent per SCC
+//! - 12-bit period divider (`fnum` in `0..=4095`) clocked at `clock_hz`:
+//!   `f_out = clock_hz / (32 * (fnum + 1))` for `fnum >= 9` (`fnum <= 8` holds silent per SCC
 //!   hardware behavior);
-//! - 4-bit per-channel volume (`0..=15`) and 5-bit channel enable mask (`0x8F`);
+//! - 4-bit per-channel volume (`0..=15`) and 5-bit channel enable mask (`0x8F`, mirrored at
+//!   `0x90..=0x9F`);
 //! - `forge-state` serialization (`K516` v1).
 
 use forge_state::{StateIo, Stateful};
 
-/// Standard K051649 master clock in Hz (`3.579545 MHz`, internal clock = `1,789,772.5 Hz`).
+/// Standard K051649 master clock in Hz (`3.579545 MHz`).
 pub const K051649_CLOCK_HZ: u32 = 3_579_545;
 
 /// Master clocks per native output sample (`64` -> `~55,930.39 Hz` at `3.579545 MHz`).
 pub const CLOCKS_PER_SAMPLE: u32 = 64;
 
-/// Internal SCC clock ticks (`clock_hz / 2`) per native output sample (`64 / 2 = 32`).
-const TICKS_PER_SAMPLE: u32 = CLOCKS_PER_SAMPLE / 2;
+/// Internal SCC divider ticks (`clock_hz`) per native output sample (`64`).
+const TICKS_PER_SAMPLE: u32 = CLOCKS_PER_SAMPLE;
 
 /// Number of wavetable channels on the K051649 SCC.
 pub const NUM_CHANNELS: usize = 5;
@@ -140,44 +141,46 @@ impl K051649 {
         self.channels[4].wave[usize::from(offset & 0x1F)] = data as i8;
     }
 
-    /// Reads from the SCC memory-mapped register window (`offset` relative to `$9800`, `0x00..=0x8F`).
+    /// Reads from the SCC memory-mapped register window (`offset` relative to `$9800`, `0x00..=0x9F`).
     #[must_use]
     pub fn read(&self, offset: u8) -> u8 {
-        match offset {
-            0x00..=0x1F => self.channels[0].wave[usize::from(offset)] as u8,
-            0x20..=0x3F => self.channels[1].wave[usize::from(offset - 0x20)] as u8,
-            0x40..=0x5F => self.channels[2].wave[usize::from(offset - 0x40)] as u8,
-            0x60..=0x7F => self.channels[3].wave[usize::from(offset - 0x60)] as u8,
+        let reg = if (0x90..=0x9F).contains(&offset) { offset - 0x10 } else { offset };
+        match reg {
+            0x00..=0x1F => self.channels[0].wave[usize::from(reg)] as u8,
+            0x20..=0x3F => self.channels[1].wave[usize::from(reg - 0x20)] as u8,
+            0x40..=0x5F => self.channels[2].wave[usize::from(reg - 0x40)] as u8,
+            0x60..=0x7F => self.channels[3].wave[usize::from(reg - 0x60)] as u8,
             0x80..=0x89 => {
-                let ch = usize::from((offset - 0x80) >> 1);
-                if (offset & 1) == 0 {
+                let ch = usize::from((reg - 0x80) >> 1);
+                if (reg & 1) == 0 {
                     (self.channels[ch].period & 0xFF) as u8
                 } else {
                     ((self.channels[ch].period >> 8) & 0x0F) as u8
                 }
             }
-            0x8A..=0x8E => self.channels[usize::from(offset - 0x8A)].volume,
+            0x8A..=0x8E => self.channels[usize::from(reg - 0x8A)].volume,
             0x8F => self.key_mask,
             _ => 0xFF,
         }
     }
 
-    /// Writes to the SCC memory-mapped register window (`offset` relative to `$9800`, `0x00..=0x8F`).
+    /// Writes to the SCC memory-mapped register window (`offset` relative to `$9800`, `0x00..=0x9F`).
     pub fn write(&mut self, offset: u8, data: u8) {
-        match offset {
-            0x00..=0x1F => self.channels[0].wave[usize::from(offset)] = data as i8,
-            0x20..=0x3F => self.channels[1].wave[usize::from(offset - 0x20)] = data as i8,
-            0x40..=0x5F => self.channels[2].wave[usize::from(offset - 0x40)] = data as i8,
+        let reg = if (0x90..=0x9F).contains(&offset) { offset - 0x10 } else { offset };
+        match reg {
+            0x00..=0x1F => self.channels[0].wave[usize::from(reg)] = data as i8,
+            0x20..=0x3F => self.channels[1].wave[usize::from(reg - 0x20)] = data as i8,
+            0x40..=0x5F => self.channels[2].wave[usize::from(reg - 0x40)] = data as i8,
             0x60..=0x7F => {
-                let idx = usize::from(offset - 0x60);
+                let idx = usize::from(reg - 0x60);
                 self.channels[3].wave[idx] = data as i8;
                 if self.shared_ch34_wave {
                     self.channels[4].wave[idx] = data as i8;
                 }
             }
             0x80..=0x89 => {
-                let ch = usize::from((offset - 0x80) >> 1);
-                if (offset & 1) == 0 {
+                let ch = usize::from((reg - 0x80) >> 1);
+                if (reg & 1) == 0 {
                     self.channels[ch].period =
                         (self.channels[ch].period & 0x0F00) | u16::from(data);
                 } else {
@@ -186,7 +189,7 @@ impl K051649 {
                 }
             }
             0x8A..=0x8E => {
-                self.channels[usize::from(offset - 0x8A)].volume = data & 0x0F;
+                self.channels[usize::from(reg - 0x8A)].volume = data & 0x0F;
             }
             0x8F => {
                 self.key_mask = data & 0x1F;

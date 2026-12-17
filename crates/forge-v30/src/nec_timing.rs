@@ -48,8 +48,71 @@ use crate::{Model, RepMode, RmLoc, V30, flag, reg16, seg};
 /// Clocks for the V20, V30 and V33, in that order (MAME's `CLKS` argument order).
 type Clk = [u32; 3];
 
-/// Queue size and clocks a byte for the V20, V30 and V33 (`nec.cpp` constructors).
-const PREFETCH: [(i32, u32); 3] = [(4, 4), (6, 2), (6, 1)];
+/// Queue size and log2(clocks per byte) for V20 (4, 4), V30 (6, 2), and V33 (6, 1).
+const PREFETCH: [(i32, u32); 3] = [(4, 2), (6, 1), (6, 0)];
+
+/// Fixed clock counts `[V20, V30, V33]` for opcodes with no operand-dependent timing,
+/// no prefetch reset, no `irq_inhibit` update, and no interrupt-raising path (`0` = dynamic).
+const NEC_FIXED_CLK: [[u8; 3]; 256] = {
+    let mut t = [[0u8; 3]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = match i as u8 {
+            0x04
+            | 0x0C
+            | 0x14
+            | 0x1C
+            | 0x24
+            | 0x2C
+            | 0x34
+            | 0x3C
+            | 0x05
+            | 0x0D
+            | 0x15
+            | 0x1D
+            | 0x25
+            | 0x2D
+            | 0x35
+            | 0x3D
+            | 0x8D
+            | 0xA8
+            | 0xA9
+            | 0xB0..=0xBF => [4, 4, 2],
+            0x06 | 0x0E | 0x16 | 0x1E | 0x50..=0x57 | 0x9C => [12, 8, 3],
+            0x07 | 0x17 | 0x1F | 0x58..=0x5F | 0x9D => [12, 8, 5],
+            0x27 | 0x2F | 0x9E | 0x9F => [3, 3, 2],
+            0x37 | 0x3F => [7, 7, 4],
+            0x40..=0x4F
+            | 0x66
+            | 0x67
+            | 0x98
+            | 0xD8..=0xDF
+            | 0xF5
+            | 0xF8
+            | 0xF9
+            | 0xFA
+            | 0xFC
+            | 0xFD => [2, 2, 2],
+            0x60 => [67, 35, 20],
+            0x61 => [75, 43, 22],
+            0x8F => [21, 21, 21],
+            0x90..=0x97 | 0xD6 => [3, 3, 3],
+            0x99 => [4, 4, 4],
+            0x9B => [5, 5, 5],
+            0xA0 => [10, 10, 5],
+            0xA2 => [9, 9, 3],
+            0xC9 => [8, 8, 8],
+            0xD5 => [7, 7, 8],
+            0xD7 | 0xE4 => [9, 9, 5],
+            0xE6 | 0xEE => [8, 8, 3],
+            0xEB => [12, 12, 12],
+            0xEC => [8, 8, 5],
+            _ => [0, 0, 0],
+        };
+        i += 1;
+    }
+    t
+};
 
 impl RepMode {
     const fn to_u8(self) -> u8 {
@@ -127,28 +190,28 @@ impl V30 {
     /// before it not counted): each byte fetched beyond the queue takes the bus for a fetch,
     /// hidden in the instruction's own clocks while they last; clocks left over fill the queue.
     /// Returns the clocks added.
+    #[inline(always)]
     pub(crate) fn nec_prefetch(&mut self, col: usize, cycles: u32) -> u32 {
-        let (size, per_byte) = PREFETCH[col];
+        let (size, shift) = PREFETCH[col];
         let mut cur = cycles;
-        let mut extra = 0;
+        let mut extra = 0u32;
         self.pf_count -= self.fetched as i32;
-        while self.pf_count < 0 {
-            self.pf_count += 1;
-            if cur > per_byte {
-                cur -= per_byte;
-            } else {
-                extra += per_byte;
-            }
+        if self.pf_count < 0 {
+            let need = (-self.pf_count) as u32;
+            self.pf_count = 0;
+            let avail = cur.saturating_sub(1) >> shift;
+            let hidden = need.min(avail);
+            cur -= hidden << shift;
+            extra = (need - hidden) << shift;
         }
         if self.pf_reset {
             self.pf_count = 0;
             self.pf_reset = false;
             return extra;
         }
-        while cur >= per_byte && self.pf_count < size {
-            cur -= per_byte;
-            self.pf_count += 1;
-        }
+        let room = (size - self.pf_count) as u32;
+        let fill = (cur >> shift).min(room);
+        self.pf_count += fill as i32;
         extra
     }
 
@@ -370,8 +433,14 @@ impl V30 {
     /// The clocks of a finished non-string instruction `opcode` (prefixes not counted), from
     /// what it recorded as it ran (`t_*`), plus MAME's other effects of the instruction on the
     /// queue (`CHANGE_PC`) and on interrupts (`m_no_interrupt`).
-    #[allow(clippy::too_many_lines, clippy::match_same_arms)]
+    #[inline(always)]
     pub(crate) fn nec_op_clocks(&mut self, col: usize, opcode: u8) -> u32 {
+        let fixed = NEC_FIXED_CLK[usize::from(opcode)][col];
+        if fixed != 0 { u32::from(fixed) } else { self.nec_op_clocks_dynamic(col, opcode) }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::match_same_arms)]
+    fn nec_op_clocks_dynamic(&mut self, col: usize, opcode: u8) -> u32 {
         let reg_op = self.t_reg;
         let c = match opcode {
             // ALU r/m, r and r, r/m.

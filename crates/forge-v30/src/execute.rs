@@ -16,6 +16,15 @@
 
 use crate::{Bus, RepMode, RmLoc, SZP8_TABLE, V30, flag, reg16, seg};
 
+/// 256-bit mask of all primary prefix bytes (`0x26`, `0x2E`, `0x36`, `0x3E`, `0x64`, `0x65`,
+/// `0xF0`, `0xF2`, `0xF3`) so non-prefixed instructions bypass the prefix loop in 2 instructions.
+const PREFIX_BITS: [u64; 4] = [
+    (1 << 0x26) | (1 << 0x2E) | (1 << 0x36) | (1 << 0x3E),
+    (1 << (0x64 - 64)) | (1 << (0x65 - 64)),
+    0,
+    (1 << (0xF0 - 192)) | (1 << (0xF2 - 192)) | (1 << (0xF3 - 192)),
+];
+
 impl V30 {
     /// Runs one instruction and returns its clocks. `icount` is the time left in the run on the
     /// V20/V30/V33, which counts clocks as MAME does ([`V30::nec_op_clocks`]).
@@ -36,60 +45,66 @@ impl V30 {
         self.t_int = 0;
         self.t_taken = false;
 
-        // Decode prefixes (capped to avoid infinite prefix loops on corrupt memory).
-        let opcode = loop {
-            let op = self.fetch_op_u8(bus);
-            match op {
-                0x26 => {
-                    seg_override = Some(seg::ES);
-                    prefix_cycles += 1;
-                    nec_prefix += 2;
-                }
-                0x2E => {
-                    seg_override = Some(seg::CS);
-                    prefix_cycles += 1;
-                    nec_prefix += 2;
-                }
-                0x36 => {
-                    seg_override = Some(seg::SS);
-                    prefix_cycles += 1;
-                    nec_prefix += 2;
-                }
-                0x3E => {
-                    seg_override = Some(seg::DS);
-                    prefix_cycles += 1;
-                    nec_prefix += 2;
-                }
-                0x64 if has_nec => {
-                    rep = RepMode::RepNc;
-                    prefix_cycles += 1;
-                }
-                0x65 if has_nec => {
-                    rep = RepMode::RepC;
-                    prefix_cycles += 1;
-                }
-                0xF0 => {
-                    if col.is_some() {
-                        // MAME `i_lock`: an instruction of its own that holds interrupts off.
-                        self.irq_inhibit = true;
-                        return nec_prefix + 2;
+        let first = self.fetch_op_u8(bus);
+        let opcode = if ((PREFIX_BITS[usize::from(first >> 6)] >> (first & 63)) & 1) == 0 {
+            first
+        } else {
+            let mut op = first;
+            // Decode prefixes (capped to avoid infinite prefix loops on corrupt memory).
+            loop {
+                match op {
+                    0x26 => {
+                        seg_override = Some(seg::ES);
+                        prefix_cycles += 1;
+                        nec_prefix += 2;
                     }
-                    // LOCK prefix
-                    prefix_cycles += 1;
+                    0x2E => {
+                        seg_override = Some(seg::CS);
+                        prefix_cycles += 1;
+                        nec_prefix += 2;
+                    }
+                    0x36 => {
+                        seg_override = Some(seg::SS);
+                        prefix_cycles += 1;
+                        nec_prefix += 2;
+                    }
+                    0x3E => {
+                        seg_override = Some(seg::DS);
+                        prefix_cycles += 1;
+                        nec_prefix += 2;
+                    }
+                    0x64 if has_nec => {
+                        rep = RepMode::RepNc;
+                        prefix_cycles += 1;
+                    }
+                    0x65 if has_nec => {
+                        rep = RepMode::RepC;
+                        prefix_cycles += 1;
+                    }
+                    0xF0 => {
+                        if col.is_some() {
+                            // MAME `i_lock`: an instruction of its own that holds interrupts off.
+                            self.irq_inhibit = true;
+                            return nec_prefix + 2;
+                        }
+                        // LOCK prefix
+                        prefix_cycles += 1;
+                    }
+                    0xF2 => {
+                        rep = RepMode::RepNe;
+                        prefix_cycles += 1;
+                    }
+                    0xF3 => {
+                        rep = RepMode::RepE;
+                        prefix_cycles += 1;
+                    }
+                    _ => break op,
                 }
-                0xF2 => {
-                    rep = RepMode::RepNe;
-                    prefix_cycles += 1;
+                if prefix_cycles >= 15 {
+                    // Pathological prefix stream: advance past prefixes cleanly.
+                    return prefix_cycles;
                 }
-                0xF3 => {
-                    rep = RepMode::RepE;
-                    prefix_cycles += 1;
-                }
-                _ => break op,
-            }
-            if prefix_cycles >= 15 {
-                // Pathological prefix stream: advance past prefixes cleanly.
-                return prefix_cycles;
+                op = self.fetch_op_u8(bus);
             }
         };
 
@@ -305,6 +320,7 @@ impl V30 {
                 let (reg, loc, ea_c) = self.decode_modrm(bus, seg_override);
                 let val = self.r16(reg) as i16;
                 if let RmLoc::Mem { seg: s, off } = loc {
+                    let s = usize::from(s);
                     let lo = self.mem_read_u16(bus, s, off) as i16;
                     let hi = self.mem_read_u16(bus, s, off.wrapping_add(2)) as i16;
                     if val < lo || val > hi {
@@ -341,7 +357,9 @@ impl V30 {
                     // FPO2: NEC V20/V30/V33 coprocessor escape group 2.
                     let (reg, loc, ea_c) = self.decode_modrm(bus, seg_override);
                     let ea = match loc {
-                        RmLoc::Mem { seg: s, off } => Some(Self::phys(self.sreg[s], off)),
+                        RmLoc::Mem { seg: s, off } => {
+                            Some(Self::phys(self.sreg[usize::from(s)], off))
+                        }
                         RmLoc::Reg(_) => None,
                     };
                     let fpo_op = ((opcode & 1) << 3) | (reg as u8);
@@ -705,6 +723,7 @@ impl V30 {
                 // LES r16, m16:16
                 let (reg, loc, ea_c) = self.decode_modrm(bus, seg_override);
                 if let RmLoc::Mem { seg: s, off } = loc {
+                    let s = usize::from(s);
                     let lo = self.mem_read_u16(bus, s, off);
                     let hi = self.mem_read_u16(bus, s, off.wrapping_add(2));
                     self.set_r16(reg, lo);
@@ -716,6 +735,7 @@ impl V30 {
                 // LDS r16, m16:16
                 let (reg, loc, ea_c) = self.decode_modrm(bus, seg_override);
                 if let RmLoc::Mem { seg: s, off } = loc {
+                    let s = usize::from(s);
                     let lo = self.mem_read_u16(bus, s, off);
                     let hi = self.mem_read_u16(bus, s, off.wrapping_add(2));
                     self.set_r16(reg, lo);
@@ -900,7 +920,9 @@ impl V30 {
                 let (reg, loc, ea_c) = self.decode_modrm(bus, seg_override);
                 if has_nec {
                     let ea = match loc {
-                        RmLoc::Mem { seg: s, off } => Some(Self::phys(self.sreg[s], off)),
+                        RmLoc::Mem { seg: s, off } => {
+                            Some(Self::phys(self.sreg[usize::from(s)], off))
+                        }
                         RmLoc::Reg(_) => None,
                     };
                     let fpo_op = ((opcode & 7) << 3) | (reg as u8);
@@ -1453,7 +1475,7 @@ impl V30 {
         self.t_reg = reg as u8;
 
         if mode == 3 {
-            self.t_loc = RmLoc::Reg(usize::from(rm));
+            self.t_loc = RmLoc::Reg(rm);
             return (reg, self.t_loc, 0);
         }
 
@@ -1467,7 +1489,7 @@ impl V30 {
             6 => {
                 if mode == 0 {
                     let off = self.fetch_u16(bus);
-                    self.t_loc = RmLoc::Mem { seg: seg_override.unwrap_or(seg::DS), off };
+                    self.t_loc = RmLoc::Mem { seg: seg_override.unwrap_or(seg::DS) as u8, off };
                     return (reg, self.t_loc, 1);
                 }
                 (seg::SS, self.gpr[reg16::BP])
@@ -1482,7 +1504,7 @@ impl V30 {
             2 => self.fetch_u16(bus),
             _ => unreachable!(),
         };
-        let s = seg_override.unwrap_or(default_seg);
+        let s = seg_override.unwrap_or(default_seg) as u8;
         self.t_loc = RmLoc::Mem { seg: s, off: base.wrapping_add(disp) };
         (reg, self.t_loc, 1)
     }
@@ -1490,32 +1512,32 @@ impl V30 {
     #[inline]
     fn read_rm8<B: Bus>(&self, bus: &mut B, loc: RmLoc) -> u8 {
         match loc {
-            RmLoc::Reg(r) => self.r8(r),
-            RmLoc::Mem { seg: s, off } => self.mem_read_u8(bus, s, off),
+            RmLoc::Reg(r) => self.r8(usize::from(r)),
+            RmLoc::Mem { seg: s, off } => self.mem_read_u8(bus, usize::from(s), off),
         }
     }
 
     #[inline]
     fn write_rm8<B: Bus>(&mut self, bus: &mut B, loc: RmLoc, val: u8) {
         match loc {
-            RmLoc::Reg(r) => self.set_r8(r, val),
-            RmLoc::Mem { seg: s, off } => self.mem_write_u8(bus, s, off, val),
+            RmLoc::Reg(r) => self.set_r8(usize::from(r), val),
+            RmLoc::Mem { seg: s, off } => self.mem_write_u8(bus, usize::from(s), off, val),
         }
     }
 
     #[inline]
     fn read_rm16<B: Bus>(&self, bus: &mut B, loc: RmLoc) -> u16 {
         match loc {
-            RmLoc::Reg(r) => self.r16(r),
-            RmLoc::Mem { seg: s, off } => self.mem_read_u16(bus, s, off),
+            RmLoc::Reg(r) => self.r16(usize::from(r)),
+            RmLoc::Mem { seg: s, off } => self.mem_read_u16(bus, usize::from(s), off),
         }
     }
 
     #[inline]
     fn write_rm16<B: Bus>(&mut self, bus: &mut B, loc: RmLoc, val: u16) {
         match loc {
-            RmLoc::Reg(r) => self.set_r16(r, val),
-            RmLoc::Mem { seg: s, off } => self.mem_write_u16(bus, s, off, val),
+            RmLoc::Reg(r) => self.set_r16(usize::from(r), val),
+            RmLoc::Mem { seg: s, off } => self.mem_write_u16(bus, usize::from(s), off, val),
         }
     }
 
@@ -2246,6 +2268,7 @@ impl V30 {
             3 => {
                 // CALL m16:16
                 if let RmLoc::Mem { seg: s, off } = loc {
+                    let s = usize::from(s);
                     let new_ip = self.mem_read_u16(bus, s, off);
                     let new_cs = self.mem_read_u16(bus, s, off.wrapping_add(2));
                     self.push(bus, self.sreg[seg::CS]);
@@ -2263,6 +2286,7 @@ impl V30 {
             5 => {
                 // JMP m16:16
                 if let RmLoc::Mem { seg: s, off } = loc {
+                    let s = usize::from(s);
                     self.ip = self.mem_read_u16(bus, s, off);
                     self.sreg[seg::CS] = self.mem_read_u16(bus, s, off.wrapping_add(2));
                 }

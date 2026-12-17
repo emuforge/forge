@@ -578,6 +578,9 @@ impl V30 {
     #[inline]
     pub fn set_idb(&mut self, val: u8) {
         self.v25.sfr[sfr::IDB as usize] = val;
+        if self.model.is_v25_family() {
+            self.ida_window = self.v25.ida_base();
+        }
     }
 
     /// Returns the V25/V35 In-Service Priority Register (`ISPR`, SFR `0xFC`).
@@ -902,6 +905,10 @@ impl V30 {
                 self.v25.sfr[sfr::PRC as usize] = val & 0x7F;
                 self.v25.refresh_timers_active();
             }
+            sfr::IDB => {
+                self.v25.sfr[sfr::IDB as usize] = val;
+                self.ida_window = self.v25.ida_base();
+            }
             _ => {
                 self.v25.sfr[usize::from(off)] = val;
             }
@@ -913,16 +920,36 @@ impl V30 {
     // ------------------------------------------------------------------------
 
     #[inline]
+    pub(crate) fn v25_read_ida_u8<B: Bus>(&self, bus: &mut B, phys: u32) -> u8 {
+        let off = (phys & 0x1FF) as u16;
+        if off < 0x100 {
+            if self.v25.ram_enabled() {
+                return self.read_v25_ram(off as u8);
+            }
+            bus.read_u8(phys)
+        } else {
+            self.read_v25_sfr(bus, (off - 0x100) as u8)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn v25_write_ida_u8<B: Bus>(&mut self, bus: &mut B, phys: u32, val: u8) {
+        let off = (phys & 0x1FF) as u16;
+        if off < 0x100 {
+            if self.v25.ram_enabled() {
+                self.write_v25_ram(off as u8, val);
+                return;
+            }
+            bus.write_u8(phys, val);
+        } else {
+            self.write_v25_sfr(bus, (off - 0x100) as u8, val);
+        }
+    }
+
+    #[inline]
     pub(crate) fn v25_read_phys_u8<B: Bus>(&self, bus: &mut B, phys: u32) -> u8 {
         if self.v25.in_ida_window(phys) {
-            let off = (phys & 0x1FF) as u16;
-            if off < 0x100 {
-                if self.v25.ram_enabled() {
-                    return self.read_v25_ram(off as u8);
-                }
-            } else {
-                return self.read_v25_sfr(bus, (off - 0x100) as u8);
-            }
+            return self.v25_read_ida_u8(bus, phys);
         }
         bus.read_u8(phys)
     }
@@ -930,16 +957,8 @@ impl V30 {
     #[inline]
     pub(crate) fn v25_write_phys_u8<B: Bus>(&mut self, bus: &mut B, phys: u32, val: u8) {
         if self.v25.in_ida_window(phys) {
-            let off = (phys & 0x1FF) as u16;
-            if off < 0x100 {
-                if self.v25.ram_enabled() {
-                    self.write_v25_ram(off as u8, val);
-                    return;
-                }
-            } else {
-                self.write_v25_sfr(bus, (off - 0x100) as u8, val);
-                return;
-            }
+            self.v25_write_ida_u8(bus, phys, val);
+            return;
         }
         bus.write_u8(phys, val);
     }

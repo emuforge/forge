@@ -482,8 +482,8 @@ pub(crate) enum RepMode {
 /// Decoded ModR/M operand location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RmLoc {
-    Reg(usize),
-    Mem { seg: usize, off: u16 },
+    Reg(u8),
+    Mem { seg: u8, off: u16 },
 }
 
 /// Convenience alias for WonderSwan V30MZ consumers.
@@ -548,6 +548,13 @@ pub struct V30 {
     t_int: u32,
     /// On-chip NEC V25 / V35 microcontroller peripheral state (internal RAM, SFRs, timers, INTC).
     pub(crate) v25: v25::V25State,
+    /// Cached physical base of the 512-byte V25/V35 Internal Data Area (`IDB:E00`), or
+    /// `0x2000_0000` (outside the 20-bit address space) on non-V25 models.
+    pub(crate) ida_window: u32,
+    /// Cached `flag::MD` on models that support 8080 emulation mode, or `0` on V25S/V35S/V30MZ.
+    emul_8080_mask: u16,
+    /// Cached `model.is_v25_security()` for fast opcode fetch dispatch.
+    is_v25s: bool,
 }
 
 impl Default for V30 {
@@ -598,12 +605,17 @@ impl V30 {
     /// (`CS = 0xFFFF`, `IP = 0x0000`, `FLAGS = 0xF002`).
     #[must_use]
     pub const fn with_model(model: Model) -> Self {
+        let v25 = v25::V25State::new();
+        let ida_window = if model.is_v25_family() { v25.ida_base() } else { 0x2000_0000 };
+        let emul_8080_mask =
+            if !model.is_v25_security() && model.has_nec_extensions() { flag::MD } else { 0 };
+        let is_v25s = model.is_v25_security();
         Self {
             model,
             gpr: [0; 8],
             sreg: [0, 0xFFFF, 0, 0],
             ip: 0x0000,
-            flags: if model.is_v25_security() { flag::FIXED_ONE_NON_MD } else { flag::FIXED_ONE },
+            flags: if is_v25s { flag::FIXED_ONE_NON_MD } else { flag::FIXED_ONE },
             halted: false,
             irq_inhibit: false,
             nmi_pending: false,
@@ -627,8 +639,23 @@ impl V30 {
             t_addr: 0,
             t_op2: 0,
             t_int: 0,
-            v25: v25::V25State::new(),
+            v25,
+            ida_window,
+            emul_8080_mask,
+            is_v25s,
         }
+    }
+
+    #[inline]
+    pub(crate) fn refresh_model_caches(&mut self) {
+        self.ida_window =
+            if self.model.is_v25_family() { self.v25.ida_base() } else { 0x2000_0000 };
+        self.emul_8080_mask = if !self.model.is_v25_security() && self.model.has_nec_extensions() {
+            flag::MD
+        } else {
+            0
+        };
+        self.is_v25s = self.model.is_v25_security();
     }
 
     /// Returns the configured CPU [`Model`].
@@ -645,6 +672,7 @@ impl V30 {
         if !model.has_nec_extensions() {
             self.flags |= flag::MD;
         }
+        self.refresh_model_caches();
     }
 
     /// Returns the total number of CPU cycles elapsed since creation or [`V30::reset`].
@@ -655,12 +683,10 @@ impl V30 {
     }
 
     /// Returns `true` if the CPU is currently in 8080 emulation mode (`MD == 0` on non-V25S/V35S).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn is_8080_mode(&self) -> bool {
-        !self.model.is_v25_security()
-            && self.model.has_nec_extensions()
-            && (self.flags & flag::MD) == 0
+        (self.flags & self.emul_8080_mask) != self.emul_8080_mask
     }
 
     /// Latches an edge-triggered non-maskable interrupt (`NMI`) to be serviced on the next step.
@@ -770,8 +796,8 @@ impl V30 {
     #[inline]
     pub(crate) fn mem_read_u8<B: Bus>(&self, bus: &mut B, s: usize, off: u16) -> u8 {
         let phys = Self::phys(self.sreg[s], off);
-        if self.model.is_v25_family() {
-            self.v25_read_phys_u8(bus, phys)
+        if (phys & 0xF_FE00) == self.ida_window {
+            self.v25_read_ida_u8(bus, phys)
         } else {
             bus.read_u8(phys)
         }
@@ -780,8 +806,8 @@ impl V30 {
     #[inline]
     pub(crate) fn mem_write_u8<B: Bus>(&mut self, bus: &mut B, s: usize, off: u16, val: u8) {
         let phys = Self::phys(self.sreg[s], off);
-        if self.model.is_v25_family() {
-            self.v25_write_phys_u8(bus, phys, val);
+        if (phys & 0xF_FE00) == self.ida_window {
+            self.v25_write_ida_u8(bus, phys, val);
         } else {
             bus.write_u8(phys, val);
         }
@@ -795,13 +821,11 @@ impl V30 {
             u16::from_le_bytes([lo, hi])
         } else {
             let phys = Self::phys(self.sreg[s], off);
-            if self.model.is_v25_family() {
+            if phys.wrapping_sub(self.ida_window.wrapping_sub(1)) <= 0x200 {
                 let phys_hi = (phys + 1) & 0xF_FFFF;
-                if self.v25.in_ida_window(phys) || self.v25.in_ida_window(phys_hi) {
-                    let lo = self.v25_read_phys_u8(bus, phys);
-                    let hi = self.v25_read_phys_u8(bus, phys_hi);
-                    return u16::from_le_bytes([lo, hi]);
-                }
+                let lo = self.v25_read_phys_u8(bus, phys);
+                let hi = self.v25_read_phys_u8(bus, phys_hi);
+                return u16::from_le_bytes([lo, hi]);
             }
             bus.read_u16(phys)
         }
@@ -815,37 +839,50 @@ impl V30 {
             self.mem_write_u8(bus, s, 0x0000, hi);
         } else {
             let phys = Self::phys(self.sreg[s], off);
-            if self.model.is_v25_family() {
+            if phys.wrapping_sub(self.ida_window.wrapping_sub(1)) <= 0x200 {
                 let phys_hi = (phys + 1) & 0xF_FFFF;
-                if self.v25.in_ida_window(phys) || self.v25.in_ida_window(phys_hi) {
-                    let [lo, hi] = val.to_le_bytes();
-                    self.v25_write_phys_u8(bus, phys, lo);
-                    self.v25_write_phys_u8(bus, phys_hi, hi);
-                    return;
-                }
+                let [lo, hi] = val.to_le_bytes();
+                self.v25_write_phys_u8(bus, phys, lo);
+                self.v25_write_phys_u8(bus, phys_hi, hi);
+                return;
             }
             bus.write_u16(phys, val);
         }
     }
 
+    #[cold]
+    fn fetch_prefetch_byte(&mut self) -> Option<u8> {
+        if self.sreg[seg::CS] == self.prefetch_cs && self.ip == self.prefetch_ip {
+            let v = self.prefetch[usize::from(self.prefetch_pos)];
+            self.prefetch_pos += 1;
+            self.prefetch_ip = self.prefetch_ip.wrapping_add(1);
+            self.ip = self.ip.wrapping_add(1);
+            if self.prefetch_pos >= self.prefetch_len {
+                self.clear_prefetch();
+            }
+            return Some(v);
+        }
+        self.clear_prefetch();
+        None
+    }
+
+    #[cold]
+    fn fetch_u16_cold<B: Bus>(&mut self, bus: &mut B) -> u16 {
+        let lo = self.fetch_u8(bus);
+        let hi = self.fetch_u8(bus);
+        u16::from_le_bytes([lo, hi])
+    }
+
     #[inline(always)]
     pub(crate) fn fetch_op_u8<B: Bus>(&mut self, bus: &mut B) -> u8 {
         self.fetched = self.fetched.wrapping_add(1);
-        if self.prefetch_len != 0 {
-            if self.sreg[seg::CS] == self.prefetch_cs && self.ip == self.prefetch_ip {
-                let v = self.prefetch[usize::from(self.prefetch_pos)];
-                self.prefetch_pos += 1;
-                self.prefetch_ip = self.prefetch_ip.wrapping_add(1);
-                self.ip = self.ip.wrapping_add(1);
-                if self.prefetch_pos >= self.prefetch_len {
-                    self.clear_prefetch();
-                }
-                return v;
-            }
-            self.clear_prefetch();
+        if self.prefetch_len != 0
+            && let Some(v) = self.fetch_prefetch_byte()
+        {
+            return v;
         }
         let phys = Self::phys(self.sreg[seg::CS], self.ip);
-        let v = if self.model.is_v25_security() && (self.flags & flag::MD) != 0 {
+        let v = if self.is_v25s && (self.flags & flag::MD) != 0 {
             bus.fetch_u8(phys)
         } else {
             bus.fetch_op_u8(phys)
@@ -857,18 +894,10 @@ impl V30 {
     #[inline(always)]
     pub(crate) fn fetch_u8<B: Bus>(&mut self, bus: &mut B) -> u8 {
         self.fetched = self.fetched.wrapping_add(1);
-        if self.prefetch_len != 0 {
-            if self.sreg[seg::CS] == self.prefetch_cs && self.ip == self.prefetch_ip {
-                let v = self.prefetch[usize::from(self.prefetch_pos)];
-                self.prefetch_pos += 1;
-                self.prefetch_ip = self.prefetch_ip.wrapping_add(1);
-                self.ip = self.ip.wrapping_add(1);
-                if self.prefetch_pos >= self.prefetch_len {
-                    self.clear_prefetch();
-                }
-                return v;
-            }
-            self.clear_prefetch();
+        if self.prefetch_len != 0
+            && let Some(v) = self.fetch_prefetch_byte()
+        {
+            return v;
         }
         let v = bus.fetch_u8(Self::phys(self.sreg[seg::CS], self.ip));
         self.ip = self.ip.wrapping_add(1);
@@ -877,18 +906,10 @@ impl V30 {
 
     #[inline(always)]
     pub(crate) fn fetch_u16<B: Bus>(&mut self, bus: &mut B) -> u16 {
-        if self.prefetch_len != 0 {
-            let lo = self.fetch_u8(bus);
-            let hi = self.fetch_u8(bus);
-            return u16::from_le_bytes([lo, hi]);
+        if self.prefetch_len != 0 || self.ip == 0xFFFF {
+            return self.fetch_u16_cold(bus);
         }
         self.fetched = self.fetched.wrapping_add(2);
-        if self.ip == 0xFFFF {
-            let lo = bus.fetch_u8(Self::phys(self.sreg[seg::CS], 0xFFFF));
-            let hi = bus.fetch_u8(Self::phys(self.sreg[seg::CS], 0x0000));
-            self.ip = 1;
-            return u16::from_le_bytes([lo, hi]);
-        }
         let v = bus.fetch_u16(Self::phys(self.sreg[seg::CS], self.ip));
         self.ip = self.ip.wrapping_add(2);
         v
@@ -1085,8 +1106,7 @@ impl V30 {
         self.run_body(bus, budget)
     }
 
-    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
-    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    #[inline(never)]
     fn run_body<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
         let mut spent = 0u32;
         if self.nec_col().is_some() {
@@ -1126,12 +1146,17 @@ impl V30 {
                         continue;
                     }
                 }
-                spent = spent.saturating_add(self.step(bus));
+                let ran = self.step_inner(bus, 0, u32::MAX);
+                self.v25_tick_timers(ran);
+                self.cycles = self.cycles.wrapping_add(u64::from(ran));
+                spent = spent.saturating_add(ran);
             }
             return spent;
         }
         while spent < budget {
-            spent += self.step(bus);
+            let ran = self.step_inner(bus, 0, u32::MAX);
+            self.cycles = self.cycles.wrapping_add(u64::from(ran));
+            spent = spent.saturating_add(ran);
         }
         spent
     }
@@ -1181,6 +1206,19 @@ impl V30 {
         None
     }
 
+    #[cold]
+    fn step_8080_cold<B: Bus>(&mut self, bus: &mut B, irq: u32) -> u32 {
+        if let Some(c) = bus.step_8080(self) {
+            return irq + c;
+        }
+        irq + self.exec_8080_fallback(bus)
+    }
+
+    #[cold]
+    fn trap_int1_cold<B: Bus>(&mut self, bus: &mut B, cycles: u32) -> u32 {
+        cycles + self.interrupt(bus, 1)
+    }
+
     /// One step; `left` is the time left in the run on the V20/V30/V33 (`u32::MAX`: unlimited).
     #[inline(always)]
     fn step_inner<B: Bus>(&mut self, bus: &mut B, rep_budget: u32, left: u32) -> u32 {
@@ -1213,10 +1251,7 @@ impl V30 {
         }
 
         if self.is_8080_mode() {
-            if let Some(c) = bus.step_8080(self) {
-                return irq + c;
-            }
-            return irq + self.exec_8080_fallback(bus);
+            return self.step_8080_cold(bus, irq);
         }
 
         let tf_before = self.has_flag(flag::TF);
@@ -1231,7 +1266,7 @@ impl V30 {
         // Single-step trap (INT 1) fires after an instruction if TF was set
         // before it and interrupts are not inhibited by MOV SS / POP SS / STI.
         if tf_before && !self.irq_inhibit && self.has_flag(flag::TF) {
-            return cycles + self.interrupt(bus, 1);
+            return self.trap_int1_cold(bus, cycles);
         }
         cycles
     }

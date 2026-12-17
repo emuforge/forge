@@ -328,16 +328,15 @@ impl FmTables {
     }
 
     /// Evaluates Channel 7 Operator 4 noise output given 1-bit LFSR state and 10-bit attenuation.
+    ///
+    /// On YM2151 (OPM) silicon, noise amplitude is linear in the inverted 10-bit attenuation
+    /// (`(att10 ^ 0x3FF) << 1`), peaking at `2046` (1/4 of full sine scale).
     #[inline(always)]
     pub(crate) fn eval_noise(&self, noise_high: bool, att10: u16) -> i32 {
-        if att10 >= 832 {
+        if att10 >= 0x3FF {
             return 0;
         }
-        let total_att = usize::from(att10) << 2;
-        if total_att >= 3328 {
-            return 0;
-        }
-        let mag = i32::from(self.exp_full[total_att]);
+        let mag = i32::from((att10 & 0x3FF) ^ 0x3FF) << 1;
         if noise_high { mag } else { -mag }
     }
 }

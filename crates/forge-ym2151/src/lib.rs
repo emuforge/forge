@@ -433,8 +433,8 @@ impl Ym2151 {
         } else {
             let inc = (16 + u32::from(self.lfo_freq & 0x0F)) << u32::from(self.lfo_freq >> 4);
             let prev_step = self.lfo_step;
-            self.lfo_acc = (self.lfo_acc.wrapping_add(inc)) & 0x07FF_FFFF;
-            self.lfo_step = (self.lfo_acc >> 19) as u8;
+            self.lfo_acc = (self.lfo_acc.wrapping_add(inc)) & 0x3FFF_FFFF;
+            self.lfo_step = (self.lfo_acc >> 22) as u8;
             if self.lfo_step != prev_step {
                 let bit = (self.lfo_lfsr ^ (self.lfo_lfsr >> 3)) & 1;
                 self.lfo_lfsr = (self.lfo_lfsr >> 1) | (bit << 16);
@@ -738,6 +738,33 @@ mod tests {
         }
         assert!(diffs > 200, "noise output matched sine output");
         assert!(pos_seen && neg_seen, "noise should swing both positive and negative");
+        // Verify linear noise peak is ~1/4 of full sine amplitude (2046 >> 2 = 511).
+        let mut max_noise = 0i32;
+        for _ in 0..200 {
+            let (nl, _) = noise_ch7.step_sample();
+            max_noise = max_noise.max(i32::from(nl).abs());
+        }
+        assert!(
+            (400..=600).contains(&max_noise),
+            "expected linear OPM noise peak ~511, got {max_noise}"
+        );
+    }
+
+    #[test]
+    fn lfo_max_frequency_matches_opm_spec() {
+        // At 3.579545 MHz (55,930.39 Hz FM rate), LFRQ=0xFF yields ~52.91 Hz LFO cycle.
+        let mut ym = Ym2151::new();
+        ym.write_reg(0x18, 0xFF);
+        let mut wraps = 0u32;
+        let mut prev = 0u8;
+        for _ in 0..55930 {
+            ym.step_sample();
+            if ym.lfo_step < prev {
+                wraps += 1;
+            }
+            prev = ym.lfo_step;
+        }
+        assert!((51..=55).contains(&wraps), "expected ~53 LFO wraps/sec at LFRQ=0xFF, got {wraps}");
     }
 
     #[test]

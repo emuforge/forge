@@ -358,6 +358,11 @@ pub struct Cpu {
     /// Where the last instruction latched the interrupt level, when not 4 cycles before its end
     /// ([`Bus::ipl_sampled`]).
     irq_sample: Option<u64>,
+    /// Start cycle of `current_ir` when `irq_sample` evaluation via [`latch_point`] is deferred.
+    irq_sample_begin: u64,
+    /// When `true`, `irq_sample` is lazily computed from `(current_ir, irq_sample_begin, cycles)`
+    /// on demand so buses using the default [`Bus::ipl_sampled`] pay zero cost.
+    irq_sample_deferred: bool,
 }
 
 impl Default for Cpu {
@@ -385,6 +390,8 @@ impl Cpu {
             current_ir: 0,
             loop_dirty: true,
             irq_sample: None,
+            irq_sample_begin: 0,
+            irq_sample_deferred: false,
         }
     }
 
@@ -407,6 +414,8 @@ impl Cpu {
         self.stopped = false;
         self.prev_ipl = 0;
         self.nmi_pending = false;
+        self.irq_sample = None;
+        self.irq_sample_deferred = false;
         self.next_irq_check = self.cycles;
         self.ssp = self.bus_fetch_long_raw(bus, 0x000000);
         self.pc = self.bus_fetch_long_raw(bus, 0x000004);
@@ -561,6 +570,8 @@ impl Cpu {
                 continue;
             }
             if self.stopped {
+                self.irq_sample = None;
+                self.irq_sample_deferred = false;
                 let limit = until.min(self.next_irq_check);
                 if limit > self.cycles {
                     let steps = (limit - self.cycles).div_ceil(4);
@@ -596,6 +607,7 @@ impl Cpu {
             let op = bus.fetch_word(a, self.cycles);
             self.current_ir = op;
             self.irq_sample = None;
+            self.irq_sample_deferred = false;
             self.pc = prev_pc.wrapping_add(2);
             let begin = self.cycles;
             let took_exception = match self.execute_opcode(bus, op) {
@@ -606,9 +618,14 @@ impl Cpu {
                 }
             };
             if !took_exception && self.irq_sample.is_none() {
-                self.irq_sample = latch_point(op, begin, self.cycles);
+                self.irq_sample_begin = begin;
+                self.irq_sample_deferred = true;
             }
             if trace_before && !took_exception {
+                if self.irq_sample_deferred {
+                    self.irq_sample = latch_point(op, begin, self.cycles);
+                    self.irq_sample_deferred = false;
+                }
                 self.take_exception(bus, vector::TRACE, 34);
                 watch_pc = u32::MAX;
                 continue;
@@ -632,7 +649,11 @@ impl Cpu {
                         let limit = until.min(self.next_irq_check);
                         if loop_cycles > 0 && self.cycles < limit {
                             let skips = (limit - self.cycles) / loop_cycles;
-                            self.cycles = self.cycles.wrapping_add(skips * loop_cycles);
+                            if skips > 0 {
+                                self.cycles = self.cycles.wrapping_add(skips * loop_cycles);
+                                self.irq_sample = None;
+                                self.irq_sample_deferred = false;
+                            }
                         }
                         watch_pc = u32::MAX;
                     } else {
@@ -674,6 +695,8 @@ impl Cpu {
         }
 
         if self.stopped {
+            self.irq_sample = None;
+            self.irq_sample_deferred = false;
             self.cycles = self.cycles.wrapping_add(4);
             return self.cycles - start;
         }
@@ -697,6 +720,7 @@ impl Cpu {
         let op = bus.fetch_word(a, self.cycles);
         self.current_ir = op;
         self.irq_sample = None;
+        self.irq_sample_deferred = false;
         self.pc = self.pc.wrapping_add(2);
 
         let begin = self.cycles;
@@ -708,22 +732,49 @@ impl Cpu {
             }
         };
         if !took_exception && self.irq_sample.is_none() {
-            self.irq_sample = latch_point(op, begin, self.cycles);
+            self.irq_sample_begin = begin;
+            self.irq_sample_deferred = true;
         }
 
         // MC68000 User's Manual 6.3.9.5: if Trace was set at instruction start
         // and the instruction did not take a higher-priority exception, trap to vector 9.
         if trace_before && !took_exception {
+            if self.irq_sample_deferred {
+                self.irq_sample = latch_point(op, begin, self.cycles);
+                self.irq_sample_deferred = false;
+            }
             self.take_exception(bus, vector::TRACE, 34);
         }
 
         self.cycles - start
     }
 
+    #[inline(always)]
+    fn compute_irq_sample(&self) -> u64 {
+        let sample = if self.irq_sample_deferred {
+            latch_point(self.current_ir, self.irq_sample_begin, self.cycles)
+        } else {
+            self.irq_sample
+        };
+        sample.unwrap_or(self.cycles.saturating_sub(4))
+    }
+
     /// Sample `Bus::ipl` and take an interrupt if unmasked (or NMI edge).
+    #[inline(always)]
     fn check_interrupt<B: Bus>(&mut self, bus: &mut B) -> bool {
-        let sample = self.irq_sample.take().unwrap_or(self.cycles.saturating_sub(4));
-        let level = bus.ipl_sampled(sample, self.cycles) & 7;
+        let level = bus.ipl_sampled(self.compute_irq_sample(), self.cycles) & 7;
+        if level == 0 && !self.nmi_pending {
+            self.prev_ipl = 0;
+            self.next_irq_check = bus.next_interrupt(self.cycles);
+            return false;
+        }
+        self.check_interrupt_slow(bus, level)
+    }
+
+    #[cold]
+    fn check_interrupt_slow<B: Bus>(&mut self, bus: &mut B, level: u8) -> bool {
+        self.irq_sample = None;
+        self.irq_sample_deferred = false;
         if level == 7 && self.prev_ipl < 7 {
             self.nmi_pending = true;
         }
@@ -1120,8 +1171,9 @@ pub const fn vpa_wait(at: u64) -> u64 {
 /// `MOVE`s to (xxx).W, to (xxx).L from a register or #imm, and to (d16,An) or (d8,An,Xn) from
 /// memory, and `PEA` (xxx), latch before a write, 8 cycles before the end. `MULx` and `DIVx` set
 /// their own. Measured from MAME 0.289's m68000 microcode (BSD-3-Clause, Olivier Galibert).
+#[inline]
 #[must_use]
-fn latch_point(op: u16, begin: u64, end: u64) -> Option<u64> {
+pub(crate) fn latch_point(op: u16, begin: u64, end: u64) -> Option<u64> {
     let mode = (op >> 3) & 7;
     let reg = op & 7;
     // A memory source: any mode but Dn, An and #imm.

@@ -2,11 +2,15 @@
 
 use forge_state::{StateIo, Stateful};
 
-use crate::{Cpu, SR_VALID_MASK};
+use crate::{Cpu, SR_VALID_MASK, latch_point};
 
 impl Stateful for Cpu {
     /// Section `M68K`, version 2 (version 1 has no interrupt sample point).
     fn state(&mut self, io: &mut StateIo) {
+        if !io.loading() && self.irq_sample_deferred {
+            self.irq_sample = latch_point(self.current_ir, self.irq_sample_begin, self.cycles);
+            self.irq_sample_deferred = false;
+        }
         io.section(*b"M68K", 2, |io, v| {
             let Self {
                 d,
@@ -23,6 +27,8 @@ impl Stateful for Cpu {
                 current_ir,
                 loop_dirty,
                 irq_sample,
+                irq_sample_begin,
+                irq_sample_deferred,
             } = self;
             d.state(io);
             a.state(io);
@@ -41,6 +47,8 @@ impl Stateful for Cpu {
             }
             if io.loading() {
                 *irq_sample = (sample != u64::MAX).then_some(sample);
+                *irq_sample_begin = 0;
+                *irq_sample_deferred = false;
                 if *sr & !SR_VALID_MASK != 0 {
                     io.fail("MC68000 status register has invalid bits set");
                 }

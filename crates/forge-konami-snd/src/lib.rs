@@ -202,7 +202,7 @@ mod tests {
             .map(|i| (110.0 * (TAU * (i as f64) / (wave_len as f64)).sin()).round() as i8 as u8)
             .collect();
 
-        let pitch = 0x0FC0u16; // 4096 - 4032 = 64 -> 13,982.6 Hz / 32 = 436.96 Hz
+        let pitch = 0x0F00u16; // 4096 - 3840 = 256 -> 13,982.6 Hz / 32 = 436.96 Hz
         let mut chip = K053260::new();
         chip.write(0x08, (pitch & 0xFF) as u8, Some(&rom));
         chip.write(0x09, ((pitch >> 8) & 0x0F) as u8, Some(&rom));
@@ -219,8 +219,7 @@ mod tests {
 
         let samples: Vec<i16> = (0..4096).map(|_| chip.step_sample(&rom)).collect();
         let measured = measure_zero_crossing_hz(&samples, chip.sample_rate());
-        let expected =
-            f64::from(chip.clock_hz()) / (4.0 * f64::from(4096 - pitch) * (wave_len as f64));
+        let expected = f64::from(chip.clock_hz()) / (f64::from(4096 - pitch) * (wave_len as f64));
         assert!(
             (measured - expected).abs() < 2.0,
             "K053260 PCM pitch mismatch: expected {expected:.2} Hz, got {measured:.2} Hz"
@@ -234,7 +233,7 @@ mod tests {
             0x55, 0x55, // +16 x4 (4 nibbles)
         ];
         let mut chip_adpcm = K053260::new();
-        let p2 = 0x0FE0u16; // 27,965.2 Hz sample rate / 16 nibbles = 1,747.82 Hz
+        let p2 = 0x0F80u16; // 27,965.2 Hz sample rate / 16 nibbles = 1,747.82 Hz
         chip_adpcm.write(0x10, (p2 & 0xFF) as u8, Some(&kadpcm_rom));
         chip_adpcm.write(0x11, ((p2 >> 8) & 0x0F) as u8, Some(&kadpcm_rom));
         chip_adpcm.write(0x12, kadpcm_rom.len() as u8, Some(&kadpcm_rom));
@@ -249,7 +248,7 @@ mod tests {
             (0..4096).map(|_| chip_adpcm.step_sample(&kadpcm_rom)).collect();
         let measured_adpcm = measure_zero_crossing_hz(&adpcm_samples, chip_adpcm.sample_rate());
         let expected_adpcm = f64::from(chip_adpcm.clock_hz())
-            / (4.0 * f64::from(4096 - p2) * ((kadpcm_rom.len() * 2) as f64));
+            / (f64::from(4096 - p2) * ((kadpcm_rom.len() * 2) as f64));
         assert!(
             (measured_adpcm - expected_adpcm).abs() < 5.0,
             "K053260 KADPCM pitch mismatch: expected {expected_adpcm:.2} Hz, got {measured_adpcm:.2} Hz"

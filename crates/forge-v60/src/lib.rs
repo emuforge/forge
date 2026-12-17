@@ -109,8 +109,8 @@ pub mod psw {
     pub const EM: u32 = 1 << 16;
     /// Arithmetic Exception enable flag (bit 17).
     pub const AE: u32 = 1 << 17;
-    /// Interrupt Disable flag (bit 18; `1` = maskable external IRQs disabled).
-    pub const ID: u32 = 1 << 18;
+    /// Interrupt Enable flag (bit 18; `1` = maskable external IRQs enabled, `0` = disabled).
+    pub const IE: u32 = 1 << 18;
     /// Execution Level field mask (`EL`, bits 25..=24; `0` = kernel, `3` = user).
     pub const EL_MASK: u32 = 0x03 << 24;
     /// Execution Level field bit shift.
@@ -127,26 +127,31 @@ pub mod psw {
     pub const ASA_MODE: u32 = 1 << 31;
     /// Mask of condition-code bits (`Z | S | OV | CY`).
     pub const CC_MASK: u32 = Z | S | OV | CY;
-    /// Reset value of `PSW`: `IS = 1`, `ID = 1`, `EL = 0`, native real mode.
-    pub const RESET: u32 = IS | ID;
+    /// Reset value of `PSW` (`0x1000_0000`: `IS = 1`, `IE = 0`, `EL = 0`, native physical mode).
+    pub const RESET: u32 = IS;
 }
 
-/// Standard NEC V60/V70 exception and interrupt vector numbers (`SBR + vector * 4`).
+/// Standard NEC V60/V70 exception and interrupt vector numbers (`SBR + vector * 4`,
+/// per uPD70616 Programmer's Reference Manual Figure 8-2).
 pub mod vector {
-    /// Breakpoint (`BRK`).
-    pub const BRK: u8 = 0x01;
-    /// Non-Maskable Interrupt (`NMI`).
-    pub const NMI: u8 = 0x02;
-    /// Integer Zero Divide (`DIV`/`DIVU`/`DIVX`/`DIVUX`/`REM`/`REMU`).
-    pub const ZERO_DIVIDE: u8 = 0x03;
-    /// Overflow Trap (`BRKV`).
-    pub const BRKV: u8 = 0x04;
-    /// Flag Trap (`TRAPFL`).
-    pub const TRAPFL: u8 = 0x05;
-    /// Reserved / Illegal Instruction.
-    pub const ILLEGAL: u8 = 0x06;
-    /// Base vector for software `TRAP #0..#15` (`0x30 + n`).
-    pub const TRAP_BASE: u8 = 0x30;
+    /// Non-Maskable Interrupt (`NMI`, vector 2).
+    pub const NMI: u8 = 2;
+    /// Instruction Breakpoint (`BRK`, vector 13).
+    pub const BRK: u8 = 13;
+    /// Reserved / Illegal Opcode (vector 16).
+    pub const ILLEGAL: u8 = 16;
+    /// Integer Arithmetic Exception (Zero Divide / `BRKV`, vector 21).
+    pub const INTEGER_ARITH: u8 = 21;
+    /// Integer Zero Divide (vector 21).
+    pub const ZERO_DIVIDE: u8 = INTEGER_ARITH;
+    /// Overflow Trap (`BRKV`, vector 21).
+    pub const BRKV: u8 = INTEGER_ARITH;
+    /// Floating-Point Arithmetic Exception (`TRAPFL`, vector 22).
+    pub const TRAPFL: u8 = 22;
+    /// Change Execution Level base vector (`CHLVL`, vectors 24..=27).
+    pub const CHLVL_BASE: u8 = 24;
+    /// Base vector for software `TRAP #0..#15` (vectors 48..=63 = `0x30 + n`).
+    pub const TRAP_BASE: u8 = 48;
 }
 
 /// NEC V60 / V70 CPU variant.
@@ -411,8 +416,10 @@ impl V60 {
     #[must_use]
     pub const fn with_model(model: Model) -> Self {
         let mut pregs = [0u32; preg::COUNT];
-        pregs[preg::TKCW] = 0x0000_00E0;
+        pregs[preg::SYCW] = 0x0000_0070;
+        pregs[preg::TKCW] = 0x0000_E000;
         pregs[preg::PIR] = model.pir();
+        pregs[preg::PSW2] = 0x0000_F002;
         Self {
             model,
             addr_mask: model.addr_mask(),
@@ -633,13 +640,31 @@ impl V60 {
         self.halted = false;
         let old_psw = self.psw;
         let ret_pc = self.pc;
-        let new_psw = (old_psw & !(psw::EL_MASK | psw::TE | psw::TP)) | psw::IS | psw::ID;
+        // Hardware interrupt: EL = 0, IS = 1, IE = 0 (disabled), TE/TP/AE/EM = 0.
+        let new_psw =
+            (old_psw & !(psw::EL_MASK | psw::IE | psw::TE | psw::TP | psw::AE | psw::EM)) | psw::IS;
         self.set_psw(new_psw);
         self.push_u32(bus, old_psw);
         self.push_u32(bus, ret_pc);
         let entry = self.preg[preg::SBR].wrapping_add(u32::from(vec) * 4);
         self.pc = self.mem_read_u32(bus, entry) & self.addr_mask;
         24
+    }
+
+    /// Dispatch a software trap or exception vector `vec` with exception code word pushed
+    /// below `PSW` and `PC` (Figure 8-3 Exception stack format).
+    pub(crate) fn exception_body<B: Bus>(&mut self, bus: &mut B, vec: u8, exc_code: u32) -> u32 {
+        self.halted = false;
+        let old_psw = self.psw;
+        let ret_pc = self.pc;
+        let new_psw = old_psw & !(psw::EL_MASK | psw::TE | psw::TP | psw::AE | psw::EM);
+        self.set_psw(new_psw);
+        self.push_u32(bus, exc_code);
+        self.push_u32(bus, old_psw);
+        self.push_u32(bus, ret_pc);
+        let entry = self.preg[preg::SBR].wrapping_add(u32::from(vec) * 4);
+        self.pc = self.mem_read_u32(bus, entry) & self.addr_mask;
+        28
     }
 
     /// Execute one instruction (or service a pending NMI/IRQ or idle while halted)
@@ -692,6 +717,6 @@ impl V60 {
 
     #[inline]
     fn can_wake<B: Bus>(&self, bus: &mut B) -> bool {
-        self.nmi_pending || bus.nmi_pending() || ((self.psw & psw::ID) == 0 && bus.irq_pending())
+        self.nmi_pending || bus.nmi_pending() || ((self.psw & psw::IE) != 0 && bus.irq_pending())
     }
 }

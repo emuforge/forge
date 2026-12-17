@@ -250,35 +250,139 @@ impl V60 {
                     Operand::Reg(r2) => Operand::Mem(self.r[r2].wrapping_add(idx_off)),
                 }
             }
-            // 111: Quick immediate, PC/Direct double-displacement, Immediate
+            // 111: Quick immediate, PC double-displacement (0xFC..=0xFE), Immediate
             _ => match am {
                 0xE0..=0xEF => Operand::Imm(u64::from(am & 0x0F)),
-                0xF0 => {
-                    let d1 = i32::from(self.fetch_u8(bus) as i8) as u32;
-                    let d2 = i32::from(self.fetch_u8(bus) as i8) as u32;
-                    let ptr = inst_pc.wrapping_add(d1);
-                    Operand::Mem(self.mem_read_u32(bus, ptr).wrapping_add(d2))
-                }
-                0xF1 => {
-                    let d1 = i32::from(self.fetch_u16(bus) as i16) as u32;
-                    let d2 = i32::from(self.fetch_u16(bus) as i16) as u32;
-                    let ptr = inst_pc.wrapping_add(d1);
-                    Operand::Mem(self.mem_read_u32(bus, ptr).wrapping_add(d2))
-                }
-                0xF2 => {
-                    let d1 = self.fetch_u32(bus);
-                    let d2 = self.fetch_u32(bus);
-                    let ptr = inst_pc.wrapping_add(d1);
-                    Operand::Mem(self.mem_read_u32(bus, ptr).wrapping_add(d2))
-                }
-                0xF3 => {
-                    let ptr = self.fetch_u32(bus);
-                    let d2 = self.fetch_u32(bus);
-                    Operand::Mem(self.mem_read_u32(bus, ptr).wrapping_add(d2))
-                }
                 0xF4 => Operand::Imm(self.fetch_imm(bus, size)),
+                0xFC => {
+                    let d2 = i32::from(self.fetch_u8(bus) as i8) as u32;
+                    let d1 = i32::from(self.fetch_u8(bus) as i8) as u32;
+                    let ptr = inst_pc.wrapping_add(d2);
+                    Operand::Mem(self.mem_read_u32(bus, ptr).wrapping_add(d1))
+                }
+                0xFD => {
+                    let d2 = i32::from(self.fetch_u16(bus) as i16) as u32;
+                    let d1 = i32::from(self.fetch_u16(bus) as i16) as u32;
+                    let ptr = inst_pc.wrapping_add(d2);
+                    Operand::Mem(self.mem_read_u32(bus, ptr).wrapping_add(d1))
+                }
+                0xFE => {
+                    let d2 = self.fetch_u32(bus);
+                    let d1 = self.fetch_u32(bus);
+                    let ptr = inst_pc.wrapping_add(d2);
+                    Operand::Mem(self.mem_read_u32(bus, ptr).wrapping_add(d1))
+                }
                 _ => Operand::Imm(0),
             },
+        }
+    }
+
+    /// Decode a V60/V70 bit addressing mode (`m`, `am` byte) into `(byte_base_addr, signed_bit_offset)`.
+    /// Per uPD70616 Programmer's Reference Manual Section 6.2.
+    pub(crate) fn decode_bit_am<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        m: bool,
+        inc_bytes: u32,
+        inst_pc: u32,
+    ) -> (u32, i32) {
+        let am = self.fetch_u8(bus);
+        let mod_hi = am >> 5;
+        let reg = usize::from(am & 0x1F);
+        if !m {
+            match mod_hi {
+                0 => (self.r[reg], i32::from(self.fetch_u8(bus) as i8)),
+                1 => (self.r[reg], i32::from(self.fetch_u16(bus) as i16)),
+                2 => (self.r[reg], self.fetch_u32(bus) as i32),
+                3 => (self.r[reg], 0),
+                4 => {
+                    let d = i32::from(self.fetch_u8(bus) as i8) as u32;
+                    (self.mem_read_u32(bus, self.r[reg].wrapping_add(d)), 0)
+                }
+                5 => {
+                    let d = i32::from(self.fetch_u16(bus) as i16) as u32;
+                    (self.mem_read_u32(bus, self.r[reg].wrapping_add(d)), 0)
+                }
+                6 => {
+                    let d = self.fetch_u32(bus);
+                    (self.mem_read_u32(bus, self.r[reg].wrapping_add(d)), 0)
+                }
+                _ => match am {
+                    0xF0 => (inst_pc, i32::from(self.fetch_u8(bus) as i8)),
+                    0xF1 => (inst_pc, i32::from(self.fetch_u16(bus) as i16)),
+                    0xF2 => (inst_pc, self.fetch_u32(bus) as i32),
+                    0xF3 => (self.fetch_u32(bus), 0),
+                    0xF8 => {
+                        let d = i32::from(self.fetch_u8(bus) as i8) as u32;
+                        (self.mem_read_u32(bus, inst_pc.wrapping_add(d)), 0)
+                    }
+                    0xF9 => {
+                        let d = i32::from(self.fetch_u16(bus) as i16) as u32;
+                        (self.mem_read_u32(bus, inst_pc.wrapping_add(d)), 0)
+                    }
+                    0xFA => {
+                        let d = self.fetch_u32(bus);
+                        (self.mem_read_u32(bus, inst_pc.wrapping_add(d)), 0)
+                    }
+                    0xFB => {
+                        let ptr = self.fetch_u32(bus);
+                        (self.mem_read_u32(bus, ptr), 0)
+                    }
+                    _ => (0, 0),
+                },
+            }
+        } else {
+            match mod_hi {
+                0 => {
+                    let d2 = i32::from(self.fetch_u8(bus) as i8) as u32;
+                    let d1 = i32::from(self.fetch_u8(bus) as i8);
+                    (self.mem_read_u32(bus, self.r[reg].wrapping_add(d2)), d1)
+                }
+                1 => {
+                    let d2 = i32::from(self.fetch_u16(bus) as i16) as u32;
+                    let d1 = i32::from(self.fetch_u16(bus) as i16);
+                    (self.mem_read_u32(bus, self.r[reg].wrapping_add(d2)), d1)
+                }
+                2 => {
+                    let d2 = self.fetch_u32(bus);
+                    let d1 = self.fetch_u32(bus) as i32;
+                    (self.mem_read_u32(bus, self.r[reg].wrapping_add(d2)), d1)
+                }
+                3 => (self.r[reg], 0),
+                4 => {
+                    let ea = self.r[reg];
+                    self.r[reg] = ea.wrapping_add(inc_bytes);
+                    (ea, 0)
+                }
+                5 => {
+                    let ea = self.r[reg].wrapping_sub(inc_bytes);
+                    self.r[reg] = ea;
+                    (ea, 0)
+                }
+                6 => {
+                    let am2 = self.fetch_u8(bus);
+                    let base = self.decode_am_m0(bus, am2, Size::B, inst_pc);
+                    (self.operand_ea(base), self.r[reg] as i32)
+                }
+                _ => match am {
+                    0xFC => {
+                        let d2 = i32::from(self.fetch_u8(bus) as i8) as u32;
+                        let d1 = i32::from(self.fetch_u8(bus) as i8);
+                        (self.mem_read_u32(bus, inst_pc.wrapping_add(d2)), d1)
+                    }
+                    0xFD => {
+                        let d2 = i32::from(self.fetch_u16(bus) as i16) as u32;
+                        let d1 = i32::from(self.fetch_u16(bus) as i16);
+                        (self.mem_read_u32(bus, inst_pc.wrapping_add(d2)), d1)
+                    }
+                    0xFE => {
+                        let d2 = self.fetch_u32(bus);
+                        let d1 = self.fetch_u32(bus) as i32;
+                        (self.mem_read_u32(bus, inst_pc.wrapping_add(d2)), d1)
+                    }
+                    _ => (0, 0),
+                },
+            }
         }
     }
 

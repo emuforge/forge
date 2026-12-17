@@ -1,58 +1,53 @@
-//! IEEE-754 single (`S`) and double (`L`) floating-point execution (`0x5F` prefix).
+//! IEEE-754 single (`0x5C`), double (`0x5E`), and conversion (`0x5F`) floating-point
+//! instructions for [`V60`], following the NEC uPD70616 Programmer's Reference Manual.
 
 use crate::{Bus, V60, am::Size, preg, psw};
 
 impl V60 {
-    /// Execute a `0x5F`-prefixed IEEE-754 floating-point instruction.
+    /// Execute a `0x5C`-prefixed short-real (`f32`) Format II floating-point instruction.
     ///
-    /// Byte 1 encodes `M1 (bit 7) | M2 (bit 6) | subop (bits 5..=0)`, followed by
-    /// `AM1` (`src`) and `AM2` (`dst`).
-    pub(crate) fn exec_fpu<B: Bus>(&mut self, bus: &mut B, inst_pc: u32) -> u32 {
+    /// Byte 1 encodes `1 (bit 7) | m1 (bit 6) | m2 (bit 5) | subop (bits 4..=0)`.
+    pub(crate) fn exec_fpu_s<B: Bus>(&mut self, bus: &mut B, inst_pc: u32) -> u32 {
         let sub = self.fetch_u8(bus);
-        let m1 = (sub & 0x80) != 0;
-        let m2 = (sub & 0x40) != 0;
-        let op = sub & 0x3F;
+        let m1 = (sub & 0x40) != 0;
+        let m2 = (sub & 0x20) != 0;
+        let op = sub & 0x1F;
 
-        let (sz1, sz2) = match op {
-            0x00..=0x03 | 0x08..=0x0B | 0x20 | 0x21 => (Size::W, Size::W),
-            0x04 => (Size::H, Size::W), // SCLF.S: int16 exponent, f32 target
-            0x10..=0x13 | 0x18..=0x1B => (Size::L, Size::L),
-            0x14 => (Size::H, Size::L), // SCLF.L: int16 exponent, f64 target
-            0x22 | 0x24 => (Size::W, Size::L), // CVT.WL (i32->f64), CVT.SL (f32->f64)
-            0x23 | 0x25 => (Size::L, Size::W), // CVT.LW (f64->i32), CVT.LS (f64->f32)
-            _ => return 4,
-        };
-
+        let sz1 = if op == 0x10 { Size::H } else { Size::W };
         let op1 = self.decode_am(bus, m1, sz1, inst_pc);
-        let op2 = self.decode_am(bus, m2, sz2, inst_pc);
+        let op2 = self.decode_am(bus, m2, Size::W, inst_pc);
 
         match op {
-            // Single-precision (f32)
+            // CMPF.S src1, src2 (src2 - src1)
             0x00 => {
                 let s = f32::from_bits(self.read_op(bus, op1, Size::W));
                 let d = f32::from_bits(self.read_op(bus, op2, Size::W));
                 self.set_fp_cmp_flags(d.partial_cmp(&s));
                 8
             }
-            0x01 => {
+            // MOVF.S src, dst
+            0x08 => {
                 let s = f32::from_bits(self.read_op(bus, op1, Size::W));
                 self.write_op(bus, op2, Size::W, s.to_bits());
                 self.set_fp_res_flags_f32(s);
                 6
             }
-            0x02 => {
+            // NEGF.S src, dst
+            0x09 => {
                 let r = -f32::from_bits(self.read_op(bus, op1, Size::W));
                 self.write_op(bus, op2, Size::W, r.to_bits());
                 self.set_fp_res_flags_f32(r);
                 6
             }
-            0x03 => {
+            // ABSF.S src, dst
+            0x0A => {
                 let r = f32::from_bits(self.read_op(bus, op1, Size::W)).abs();
                 self.write_op(bus, op2, Size::W, r.to_bits());
                 self.set_fp_res_flags_f32(r);
                 6
             }
-            0x04 => {
+            // SCLF.S count.h, dst.s
+            0x10 => {
                 let exp = i32::from(self.read_op(bus, op1, Size::H) as i16);
                 let d = f32::from_bits(self.read_op(bus, op2, Size::W));
                 let r = scale_f32(d, exp);
@@ -60,7 +55,8 @@ impl V60 {
                 self.set_fp_res_flags_f32(r);
                 10
             }
-            0x08 => {
+            // ADDF.S src, dst
+            0x18 => {
                 let s = f32::from_bits(self.read_op(bus, op1, Size::W));
                 let d = f32::from_bits(self.read_op(bus, op2, Size::W));
                 let r = d + s;
@@ -68,7 +64,8 @@ impl V60 {
                 self.set_fp_res_flags_f32(r);
                 12
             }
-            0x09 => {
+            // SUBF.S src, dst
+            0x19 => {
                 let s = f32::from_bits(self.read_op(bus, op1, Size::W));
                 let d = f32::from_bits(self.read_op(bus, op2, Size::W));
                 let r = d - s;
@@ -76,7 +73,8 @@ impl V60 {
                 self.set_fp_res_flags_f32(r);
                 12
             }
-            0x0A => {
+            // MULF.S src, dst
+            0x1A => {
                 let s = f32::from_bits(self.read_op(bus, op1, Size::W));
                 let d = f32::from_bits(self.read_op(bus, op2, Size::W));
                 let r = d * s;
@@ -84,7 +82,8 @@ impl V60 {
                 self.set_fp_res_flags_f32(r);
                 16
             }
-            0x0B => {
+            // DIVF.S src, dst
+            0x1B => {
                 let s = f32::from_bits(self.read_op(bus, op1, Size::W));
                 let d = f32::from_bits(self.read_op(bus, op2, Size::W));
                 let r = d / s;
@@ -92,33 +91,52 @@ impl V60 {
                 self.set_fp_res_flags_f32(r);
                 24
             }
+            _ => 4,
+        }
+    }
 
-            // Double-precision (f64)
-            0x10 => {
+    /// Execute a `0x5E`-prefixed long-real (`f64`) Format II floating-point instruction.
+    pub(crate) fn exec_fpu_l<B: Bus>(&mut self, bus: &mut B, inst_pc: u32) -> u32 {
+        let sub = self.fetch_u8(bus);
+        let m1 = (sub & 0x40) != 0;
+        let m2 = (sub & 0x20) != 0;
+        let op = sub & 0x1F;
+
+        let sz1 = if op == 0x10 { Size::H } else { Size::L };
+        let op1 = self.decode_am(bus, m1, sz1, inst_pc);
+        let op2 = self.decode_am(bus, m2, Size::L, inst_pc);
+
+        match op {
+            // CMPF.L src1, src2
+            0x00 => {
                 let s = f64::from_bits(self.read_op_u64(bus, op1));
                 let d = f64::from_bits(self.read_op_u64(bus, op2));
                 self.set_fp_cmp_flags(d.partial_cmp(&s));
                 10
             }
-            0x11 => {
+            // MOVF.L src, dst
+            0x08 => {
                 let s = f64::from_bits(self.read_op_u64(bus, op1));
                 self.write_op_u64(bus, op2, s.to_bits());
                 self.set_fp_res_flags_f64(s);
                 8
             }
-            0x12 => {
+            // NEGF.L src, dst
+            0x09 => {
                 let r = -f64::from_bits(self.read_op_u64(bus, op1));
                 self.write_op_u64(bus, op2, r.to_bits());
                 self.set_fp_res_flags_f64(r);
                 8
             }
-            0x13 => {
+            // ABSF.L src, dst
+            0x0A => {
                 let r = f64::from_bits(self.read_op_u64(bus, op1)).abs();
                 self.write_op_u64(bus, op2, r.to_bits());
                 self.set_fp_res_flags_f64(r);
                 8
             }
-            0x14 => {
+            // SCLF.L count.h, dst.l
+            0x10 => {
                 let exp = i32::from(self.read_op(bus, op1, Size::H) as i16);
                 let d = f64::from_bits(self.read_op_u64(bus, op2));
                 let r = scale_f64(d, exp);
@@ -126,6 +144,7 @@ impl V60 {
                 self.set_fp_res_flags_f64(r);
                 14
             }
+            // ADDF.L src, dst
             0x18 => {
                 let s = f64::from_bits(self.read_op_u64(bus, op1));
                 let d = f64::from_bits(self.read_op_u64(bus, op2));
@@ -134,6 +153,7 @@ impl V60 {
                 self.set_fp_res_flags_f64(r);
                 16
             }
+            // SUBF.L src, dst
             0x19 => {
                 let s = f64::from_bits(self.read_op_u64(bus, op1));
                 let d = f64::from_bits(self.read_op_u64(bus, op2));
@@ -142,6 +162,7 @@ impl V60 {
                 self.set_fp_res_flags_f64(r);
                 16
             }
+            // MULF.L src, dst
             0x1A => {
                 let s = f64::from_bits(self.read_op_u64(bus, op1));
                 let d = f64::from_bits(self.read_op_u64(bus, op2));
@@ -150,6 +171,7 @@ impl V60 {
                 self.set_fp_res_flags_f64(r);
                 22
             }
+            // DIVF.L src, dst
             0x1B => {
                 let s = f64::from_bits(self.read_op_u64(bus, op1));
                 let d = f64::from_bits(self.read_op_u64(bus, op2));
@@ -158,18 +180,38 @@ impl V60 {
                 self.set_fp_res_flags_f64(r);
                 32
             }
+            _ => 4,
+        }
+    }
 
-            // Conversions
-            0x20 => {
-                // CVT.WS: i32 -> f32
+    /// Execute a `0x5F`-prefixed Format II floating-point conversion instruction.
+    pub(crate) fn exec_fpu_cvt<B: Bus>(&mut self, bus: &mut B, inst_pc: u32) -> u32 {
+        let sub = self.fetch_u8(bus);
+        let m1 = (sub & 0x40) != 0;
+        let m2 = (sub & 0x20) != 0;
+        let op = sub & 0x1F;
+
+        let (sz1, sz2) = match op {
+            0x00 | 0x01 => (Size::W, Size::W), // CVT.WS, CVT.SW
+            0x08 | 0x09 => (Size::L, Size::W), // CVT.LS, CVT.LW
+            0x10 | 0x11 => (Size::W, Size::L), // CVT.SL, CVT.WL
+            _ => return 4,
+        };
+
+        let op1 = self.decode_am(bus, m1, sz1, inst_pc);
+        let op2 = self.decode_am(bus, m2, sz2, inst_pc);
+
+        match op {
+            // CVT.WS: i32 -> f32
+            0x00 => {
                 let v = self.read_op(bus, op1, Size::W) as i32;
                 let r = v as f32;
                 self.write_op(bus, op2, Size::W, r.to_bits());
                 self.set_fp_res_flags_f32(r);
                 10
             }
-            0x21 => {
-                // CVT.SW: f32 -> i32 (using TKCW rounding mode)
+            // CVT.SW: f32 -> i32 (using TKCW rounding mode)
+            0x01 => {
                 let v = f32::from_bits(self.read_op(bus, op1, Size::W));
                 let (r, ov) = self.round_to_i32(f64::from(v));
                 self.write_op(bus, op2, Size::W, r as u32);
@@ -179,16 +221,16 @@ impl V60 {
                 self.set_flag(psw::CY, false);
                 10
             }
-            0x22 => {
-                // CVT.WL: i32 -> f64
-                let v = self.read_op(bus, op1, Size::W) as i32;
-                let r = f64::from(v);
-                self.write_op_u64(bus, op2, r.to_bits());
-                self.set_fp_res_flags_f64(r);
-                10
+            // CVT.LS: f64 -> f32
+            0x08 => {
+                let v = f64::from_bits(self.read_op_u64(bus, op1));
+                let r = v as f32;
+                self.write_op(bus, op2, Size::W, r.to_bits());
+                self.set_fp_res_flags_f32(r);
+                8
             }
-            0x23 => {
-                // CVT.LW: f64 -> i32 (using TKCW rounding mode)
+            // CVT.LW: f64 -> i32
+            0x09 => {
                 let v = f64::from_bits(self.read_op_u64(bus, op1));
                 let (r, ov) = self.round_to_i32(v);
                 self.write_op(bus, op2, Size::W, r as u32);
@@ -198,21 +240,21 @@ impl V60 {
                 self.set_flag(psw::CY, false);
                 12
             }
-            0x24 => {
-                // CVT.SL: f32 -> f64
+            // CVT.SL: f32 -> f64
+            0x10 => {
                 let v = f32::from_bits(self.read_op(bus, op1, Size::W));
                 let r = f64::from(v);
                 self.write_op_u64(bus, op2, r.to_bits());
                 self.set_fp_res_flags_f64(r);
                 8
             }
-            0x25 => {
-                // CVT.LS: f64 -> f32
-                let v = f64::from_bits(self.read_op_u64(bus, op1));
-                let r = v as f32;
-                self.write_op(bus, op2, Size::W, r.to_bits());
-                self.set_fp_res_flags_f32(r);
-                8
+            // CVT.WL: i32 -> f64
+            0x11 => {
+                let v = self.read_op(bus, op1, Size::W) as i32;
+                let r = f64::from(v);
+                self.write_op_u64(bus, op2, r.to_bits());
+                self.set_fp_res_flags_f64(r);
+                10
             }
             _ => 4,
         }

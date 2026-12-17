@@ -56,7 +56,36 @@ behavior from here, keep these performance invariants intact across all changes.
   `read_game_named_with_companions()` so library scanning and hashing only read
   the primary ROM entry.
 
-## 4. Verification before committing
+## 4. Shared CPU, video, and sound chip cores
+
+Write new CPU, video, and sound crates fast from day one so emulators do not
+need post-hoc optimization rounds on obvious hot loops:
+
+- **Defer optional timing and timer bookkeeping off the per-instruction path.**
+  Keep pure, lazy evaluation for bus-optional hooks (such as `forge-m68000`
+  `latch_point` via `compute_irq_sample(&self)`, dead-code eliminated whenever
+  a bus uses the default `ipl_sampled`). For on-chip MCU timers (such as
+  `forge-v30` V25/V35), accumulate elapsed cycles and flush only on expiration,
+  SFR writes, `STOP`, or savestate save, and fast-forward halted CPUs to the
+  next timer event.
+- **Inline tiny hot checks, outline outer run loops and slow paths.** Put
+  `#[inline(always)]` on small fast-path interrupt/fetch guards (e.g.
+  `level == 0 && !nmi_pending`), mark exception/prefetch/slow paths `#[cold]`,
+  and keep outer `run_body` loops outlined (`#[inline(never)]`) so multi-CPU
+  board `step_frame` functions do not blow out L1 I-cache. Keep hot decoded
+  operand structs compact (e.g. 4-byte `RmLoc`).
+- **Cache derived model/window invariants and use O(1) tables.** Avoid repeated
+  model-enum matches or loops in per-instruction helpers (use cached window
+  masks, bitmask prefix checks, shift-based O(1) prefetch queue math, and small
+  fixed-clock lookup tables; always refresh caches on `reset`, config writes,
+  and `Stateful::load`).
+- **Span-oriented video and bounds-free slices.** Render tilemaps and fix
+  layers in horizontal tile spans with power-of-two masking (`& (n - 1)` when
+  `n.is_power_of_two()`, `% n` fallback), fixed-size palette/pixel array slices
+  (`&[[u8; 4]; 16]`, `as_chunks_mut::<4>().0`), empty-row skips, and `.fill()`
+  / `.copy_within()` instead of per-pixel modulo and bounds checks.
+
+## 5. Verification before committing
 
 Run in `repos/forge`:
 

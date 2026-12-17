@@ -797,17 +797,13 @@ impl Lspc2 {
         let row_out = &mut self.framebuffer[y * SCREEN_WIDTH * 4..(y + 1) * SCREEN_WIDTH * 4];
 
         if !self.video_enabled {
-            for px in row_out.as_chunks_mut::<4>().0 {
-                *px = [0, 0, 0, 0xFF];
-            }
+            row_out.as_chunks_mut::<4>().0.fill([0, 0, 0, 0xFF]);
             return;
         }
 
         // Fill scanline with backdrop color at palette address $401FFE (word index 0x0FFF).
         let bg = pal_rgba[0x0FFF];
-        for px in row_out.as_chunks_mut::<4>().0 {
-            *px = bg;
-        }
+        row_out.as_chunks_mut::<4>().0.fill(bg);
 
         // 1. Sprite layer (up to 96 active sprites per scanline on stock hardware).
         if self.sprites_enabled && total_tiles > 0 {
@@ -876,7 +872,11 @@ fn draw_sprite_row<T: SpriteTiles>(
         }
     }
     if tile_num >= total_tiles {
-        tile_num %= total_tiles;
+        tile_num = if total_tiles.is_power_of_two() {
+            tile_num & (total_tiles - 1)
+        } else {
+            tile_num % total_tiles
+        };
     }
 
     let v_flip = (word1 & 0x0002) != 0;
@@ -887,12 +887,13 @@ fn draw_sprite_row<T: SpriteTiles>(
     }
 
     let palette_base = usize::from(word1 >> 8) * 16;
-    let pal_slice = &pal_rgba[palette_base..palette_base + 16];
+    let pal_slice: &[[u8; 4]; 16] = pal_rgba[palette_base..palette_base + 16].try_into().unwrap();
     let h_flip = (word1 & 0x0001) != 0;
 
     // Fast path for unshrunk full-width sprites fully inside the 320px scanline.
     if h_shrink == 15 && sx >= 0 && sx + 16 <= SCREEN_WIDTH as i32 {
-        let dst = &mut row_px[sx as usize..sx as usize + 16];
+        let dst: &mut [[u8; 4]; 16] =
+            (&mut row_px[sx as usize..sx as usize + 16]).try_into().unwrap();
         if !h_flip {
             if left_packed != 0 {
                 let opaque =
@@ -1161,42 +1162,68 @@ fn render_fix_on_line(
     let py = y & 7;
 
     let no_mod = total_tiles >= 4096;
+    let pow2_mask = if total_tiles.is_power_of_two() { total_tiles - 1 } else { 0 };
+    let (tile_spans, _) = row_px.as_chunks_mut::<8>();
     // Column-pair byte offsets in a 32-byte Neo Geo fix tile:
     // bytes 16..24 = cols 0..1, 24..32 = cols 2..3, 0..8 = cols 4..5, 8..16 = cols 6..7.
-    for tile_x in 0..40usize {
-        // Fix map at $7000 is stored column-major: 40 columns × 32 rows.
+    for (tile_x, dst) in tile_spans.iter_mut().enumerate().take(40) {
+        // Fix map at $7000 is stored column-major: 40 columns x 32 rows.
         let entry = vram_low[0x7000 + tile_x * 32 + tile_y];
         let mut tile_num = usize::from(entry & 0x0FFF);
         if !no_mod && tile_num >= total_tiles {
-            tile_num %= total_tiles;
+            tile_num = if pow2_mask != 0 { tile_num & pow2_mask } else { tile_num % total_tiles };
         }
-        let base = tile_num * 32 + py;
-        let b0 = s_tiles[base + 16];
-        let b1 = s_tiles[base + 24];
-        let b2 = s_tiles[base];
-        let b3 = s_tiles[base + 8];
+        let tile = &s_tiles[tile_num * 32..tile_num * 32 + 32];
+        let b0 = tile[py + 16];
+        let b1 = tile[py + 24];
+        let b2 = tile[py];
+        let b3 = tile[py + 8];
         if (b0 | b1 | b2 | b3) == 0 {
             continue;
         }
         let palette_base = usize::from(entry >> 12) * 16;
-        let pal_slice = &pal_rgba[palette_base..palette_base + 16];
-        let dst = &mut row_px[tile_x * 8..tile_x * 8 + 8];
-        let l0 = usize::from(b0 & 0x0F);
-        let r0 = usize::from(b0 >> 4);
-        let l1 = usize::from(b1 & 0x0F);
-        let r1 = usize::from(b1 >> 4);
-        let l2 = usize::from(b2 & 0x0F);
-        let r2 = usize::from(b2 >> 4);
-        let l3 = usize::from(b3 & 0x0F);
-        let r3 = usize::from(b3 >> 4);
-        dst[0] = if l0 != 0 { pal_slice[l0] } else { dst[0] };
-        dst[1] = if r0 != 0 { pal_slice[r0] } else { dst[1] };
-        dst[2] = if l1 != 0 { pal_slice[l1] } else { dst[2] };
-        dst[3] = if r1 != 0 { pal_slice[r1] } else { dst[3] };
-        dst[4] = if l2 != 0 { pal_slice[l2] } else { dst[4] };
-        dst[5] = if r2 != 0 { pal_slice[r2] } else { dst[5] };
-        dst[6] = if l3 != 0 { pal_slice[l3] } else { dst[6] };
-        dst[7] = if r3 != 0 { pal_slice[r3] } else { dst[7] };
+        let pal_slice: &[[u8; 4]; 16] =
+            pal_rgba[palette_base..palette_base + 16].try_into().unwrap();
+        if b0 != 0 {
+            let l0 = usize::from(b0 & 0x0F);
+            let r0 = usize::from(b0 >> 4);
+            if l0 != 0 {
+                dst[0] = pal_slice[l0];
+            }
+            if r0 != 0 {
+                dst[1] = pal_slice[r0];
+            }
+        }
+        if b1 != 0 {
+            let l1 = usize::from(b1 & 0x0F);
+            let r1 = usize::from(b1 >> 4);
+            if l1 != 0 {
+                dst[2] = pal_slice[l1];
+            }
+            if r1 != 0 {
+                dst[3] = pal_slice[r1];
+            }
+        }
+        if b2 != 0 {
+            let l2 = usize::from(b2 & 0x0F);
+            let r2 = usize::from(b2 >> 4);
+            if l2 != 0 {
+                dst[4] = pal_slice[l2];
+            }
+            if r2 != 0 {
+                dst[5] = pal_slice[r2];
+            }
+        }
+        if b3 != 0 {
+            let l3 = usize::from(b3 & 0x0F);
+            let r3 = usize::from(b3 >> 4);
+            if l3 != 0 {
+                dst[6] = pal_slice[l3];
+            }
+            if r3 != 0 {
+                dst[7] = pal_slice[r3];
+            }
+        }
     }
 }
 

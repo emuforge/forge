@@ -95,6 +95,7 @@ impl Stateful for Sh2 {
                     io.fail("SH-2 savestate invariants violated");
                 } else {
                     self.refresh_periph_caches();
+                    self.spin.clear();
                 }
             }
         });

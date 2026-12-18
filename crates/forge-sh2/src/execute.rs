@@ -59,7 +59,11 @@ impl Sh2 {
                     return self.raise_slot_illegal(bus);
                 }
                 let disp = i32::from(((op & 0x0FFF) << 4) as i16 >> 4) as u32;
-                self.set_delay_branch(self.pc.wrapping_add(2).wrapping_add(disp << 1));
+                let target = self.pc.wrapping_add(2).wrapping_add(disp << 1);
+                self.set_delay_branch(target);
+                if (disp as i32) < 0 {
+                    self.note_back(target);
+                }
                 2
             }
             0xB => {
@@ -887,6 +891,9 @@ impl Sh2 {
                 if (self.sr & sr::T) != 0 {
                     let disp = i32::from((op & 0xFF) as i8) as u32;
                     self.pc = self.pc.wrapping_add(2).wrapping_add(disp << 1);
+                    if (disp as i32) < 0 {
+                        self.note_back(self.pc);
+                    }
                     3
                 } else {
                     1
@@ -900,6 +907,9 @@ impl Sh2 {
                 if (self.sr & sr::T) == 0 {
                     let disp = i32::from((op & 0xFF) as i8) as u32;
                     self.pc = self.pc.wrapping_add(2).wrapping_add(disp << 1);
+                    if (disp as i32) < 0 {
+                        self.note_back(self.pc);
+                    }
                     3
                 } else {
                     1
@@ -912,7 +922,11 @@ impl Sh2 {
                 }
                 if (self.sr & sr::T) != 0 {
                     let disp = i32::from((op & 0xFF) as i8) as u32;
-                    self.set_delay_branch(self.pc.wrapping_add(2).wrapping_add(disp << 1));
+                    let target = self.pc.wrapping_add(2).wrapping_add(disp << 1);
+                    self.set_delay_branch(target);
+                    if (disp as i32) < 0 {
+                        self.note_back(target);
+                    }
                     2
                 } else {
                     1
@@ -925,7 +939,11 @@ impl Sh2 {
                 }
                 if (self.sr & sr::T) == 0 {
                     let disp = i32::from((op & 0xFF) as i8) as u32;
-                    self.set_delay_branch(self.pc.wrapping_add(2).wrapping_add(disp << 1));
+                    let target = self.pc.wrapping_add(2).wrapping_add(disp << 1);
+                    self.set_delay_branch(target);
+                    if (disp as i32) < 0 {
+                        self.note_back(target);
+                    }
                     2
                 } else {
                     1

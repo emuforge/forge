@@ -502,7 +502,7 @@ fn call_rts_indirect_jump_ifc_and_flag_out() {
 fn type1_type8_type14_type17_owrcntr_and_norm_lo() {
     let mut bus = TestDspBus::new();
     bus.dm[0x0100] = 0x1234;
-    bus.pm[0x0200] = 0x5678_00; // PM word (high 16 bits = 0x5678)
+    bus.pm[0x0200] = 0x0056_7800; // PM word (high 16 bits = 0x5678)
 
     // Test Type 1 dual data move (0xC0..=0xFF): bits 21..18 = dreg_dm (AX0=0), bits 17..16 = dreg_pm (AY0=0)
     //   dreg_dm = AX0 (0), dreg_pm = AY0 (0), i1 = I0 (0), m1 = M0 (0), i2 = I4 (0), m2 = M4 (0), alu = NOP (0)

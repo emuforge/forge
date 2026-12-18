@@ -222,15 +222,27 @@ impl Voice {
         (self.control & (cr::STOP0 | cr::STOP1)) == 0
     }
 
-    /// Applies the 4-stage cascaded Ensoniq 2-pole filter (`K2` on stages 1-2, `K1` on stages 3-4).
+    /// Applies the 4-pole Ensoniq filter.
+    ///
+    /// ES5506: poles 1 and 2 are low-pass with `K1`; `LP3`/`LP4` pick poles 3 and 4: neither
+    /// set = high-pass, high-pass (`K2`); `LP3` = low-pass (`K1`), high-pass (`K2`); `LP4` =
+    /// low-pass, low-pass (`K2`); both = low-pass (`K1`), low-pass (`K2`).
+    /// ES5505: poles 1 and 2 are low-pass with `K2`; poles 3 and 4 use `K1`, low-pass while
+    /// `LP3`/`LP4` is clear and high-pass while set.
+    /// A high-pass pole is `y = x - x[n-1] + K * y[n-1]`, its product rounded toward zero so
+    /// that it settles at 0 and removes DC.
     #[inline]
-    fn apply_filter(&mut self, input: i32) -> i32 {
-        // Bypass fast path when both filter coefficients are fully open in low-pass mode.
+    fn apply_filter(&mut self, variant: Variant, input: i32) -> i32 {
         let lp_mode = (self.control & cr::LP_MASK) >> 8;
         let k2 = i64::from(self.k2);
         let k1 = i64::from(self.k1);
+        let all_low_pass = match variant {
+            Variant::Es5505 => 0,
+            Variant::Es5506 => 3,
+        };
 
-        if lp_mode == 0 && self.k1 >= 0xFFF0 && self.k2 >= 0xFFF0 {
+        // Bypass fast path: all four poles low-pass and both coefficients fully open.
+        if lp_mode == all_low_pass && self.k1 >= 0xFFF0 && self.k2 >= 0xFFF0 {
             self.o1n1 = input;
             self.o2n2 = self.o2n1;
             self.o2n1 = input;
@@ -240,33 +252,38 @@ impl Voice {
             return input;
         }
 
-        // Stage 1: 1-pole low-pass (K2)
-        let o1 = self.o1n1 + (((i64::from(input - self.o1n1) * k2) >> 16) as i32);
-        self.o1n1 = o1.clamp(-32768, 32767);
+        let lp = |prev: i32, x: i32, k: i64| prev + (((i64::from(x - prev) * k) >> 16) as i32);
+        let hp = |prev_out: i32, x: i32, prev_x: i32, k: i64| {
+            (x - prev_x) + ((i64::from(prev_out) * k / 0x1_0000) as i32)
+        };
+        let (k12, k3_lp, k3_hp, k4) = match variant {
+            Variant::Es5505 => (k2, k1, k1, k1),
+            Variant::Es5506 => (k1, if lp_mode == 2 { k2 } else { k1 }, k2, k2),
+        };
+        let (pole3_low, pole4_low) = match variant {
+            Variant::Es5505 => ((lp_mode & 1) == 0, (lp_mode & 2) == 0),
+            Variant::Es5506 => (lp_mode != 0, (lp_mode & 2) != 0),
+        };
 
-        // Stage 2: 1-pole low-pass (K2)
-        let o2 = self.o2n1 + (((i64::from(self.o1n1 - self.o2n1) * k2) >> 16) as i32);
+        self.o1n1 = lp(self.o1n1, input, k12).clamp(-32768, 32767);
+
         let prev_o2 = self.o2n1;
         self.o2n2 = prev_o2;
-        self.o2n1 = o2.clamp(-32768, 32767);
+        self.o2n1 = lp(self.o2n1, self.o1n1, k12).clamp(-32768, 32767);
 
-        // Stage 3: selectable LP/HP (K1, LP3 = bit 0 of lp_mode)
-        let o3 = if (lp_mode & 1) == 0 {
-            self.o3n1 + (((i64::from(self.o2n1 - self.o3n1) * k1) >> 16) as i32)
+        let o3 = if pole3_low {
+            lp(self.o3n1, self.o2n1, k3_lp)
         } else {
-            let diff = self.o2n1 - prev_o2;
-            diff + (((i64::from(self.o3n1) * (65535 - k1)) >> 16) as i32)
+            hp(self.o3n1, self.o2n1, prev_o2, k3_hp)
         };
         let prev_o3 = self.o3n1;
         self.o3n2 = prev_o3;
         self.o3n1 = o3.clamp(-32768, 32767);
 
-        // Stage 4: selectable LP/HP (K1, LP4 = bit 1 of lp_mode)
-        let o4 = if (lp_mode & 2) == 0 {
-            self.o4n1 + (((i64::from(self.o3n1 - self.o4n1) * k1) >> 16) as i32)
+        let o4 = if pole4_low {
+            lp(self.o4n1, self.o3n1, k4)
         } else {
-            let diff = self.o3n1 - prev_o3;
-            diff + (((i64::from(self.o4n1) * (65535 - k1)) >> 16) as i32)
+            hp(self.o4n1, self.o3n1, prev_o3, k4)
         };
         self.o4n1 = o4.clamp(-32768, 32767);
         self.o4n1
@@ -402,7 +419,7 @@ impl Voice {
         }
 
         // Apply 2-pole resonant filter and stereo logarithmic volumes.
-        let filtered = self.apply_filter(sample);
+        let filtered = self.apply_filter(variant, sample);
         let lgain = i64::from(VOLUME_TABLE[usize::from(self.lvol >> 4)]);
         let rgain = i64::from(VOLUME_TABLE[usize::from(self.rvol >> 4)]);
         let left = ((i64::from(filtered) * lgain) >> 16) as i32;
@@ -1000,6 +1017,31 @@ mod tests {
             out.extend_from_slice(&s.to_be_bytes());
         }
         out
+    }
+
+    #[test]
+    fn es5506_high_pass_poles_remove_dc_and_es5505_low_pass_poles_keep_it() {
+        let mut v6 = Voice { control: 0, k1: 0xFF80, k2: 0xF030, ..Voice::default() };
+        let mut out6 = 0;
+        for _ in 0..20_000 {
+            out6 = v6.apply_filter(Variant::Es5506, 8000);
+        }
+        assert_eq!(out6, 0, "LP3 and LP4 clear: two high-pass poles settle at 0");
+
+        let mut v5 = Voice { control: 0, k1: 0xFF80, k2: 0xF030, ..Voice::default() };
+        let mut out5 = 0;
+        for _ in 0..20_000 {
+            out5 = v5.apply_filter(Variant::Es5505, 8000);
+        }
+        assert!((7990..=8000).contains(&out5), "ES5505 low-pass poles pass DC, got {out5}");
+
+        let mut lp6 =
+            Voice { control: cr::LP3 | cr::LP4, k1: 0xFF80, k2: 0xF030, ..Voice::default() };
+        let mut out = 0;
+        for _ in 0..20_000 {
+            out = lp6.apply_filter(Variant::Es5506, 8000);
+        }
+        assert!((7990..=8000).contains(&out), "ES5506 LP3+LP4: four low-pass poles, got {out}");
     }
 
     #[test]

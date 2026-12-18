@@ -30,6 +30,7 @@ impl Stateful for Cpu {
                 next_irq_check,
                 current_ir,
                 instr_pc,
+                spin: _,
             } = self;
 
             let mut model_tag = *model as u8;

@@ -30,6 +30,7 @@ mod alu;
 mod bitfield;
 mod ea;
 mod execute;
+mod spin;
 mod state;
 
 /// Status register bit: Carry (bit 0).
@@ -260,6 +261,26 @@ pub trait Bus {
     fn write_may_affect_ipl(&self, _addr: u32) -> bool {
         true
     }
+
+    /// True if reading or fetching `addr` has no side effect, takes wait cycles that do not depend
+    /// on the time, and gives the same value until this CPU writes it, the run ends or
+    /// [`Bus::next_interrupt`] comes: plain ROM, and RAM that nothing else writes while this CPU
+    /// runs. A board that answers `true` for any address also promises that [`Bus::ipl`] changes
+    /// only at [`Bus::next_interrupt`] or after a write that [`Bus::write_may_affect_ipl`] flags.
+    /// It lets [`Cpu::run`] pass wait loops at once; `false` (the default) keeps every
+    /// instruction stepped.
+    #[inline(always)]
+    fn read_is_pure(&self, _addr: u32) -> bool {
+        false
+    }
+
+    /// True if writing `addr` only stores the value, so that writing the value it holds changes
+    /// nothing (plain RAM). A wait loop may then write it, as long as each write stores what is
+    /// already there. `false` by default.
+    #[inline(always)]
+    fn write_is_plain(&self, _addr: u32) -> bool {
+        false
+    }
 }
 
 /// Forwarding implementation so `&mut dyn Bus` can be passed under the `dyn-bus` feature.
@@ -368,6 +389,16 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     fn write_may_affect_ipl(&self, addr: u32) -> bool {
         (**self).write_may_affect_ipl(addr)
     }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u32) -> bool {
+        (**self).read_is_pure(addr)
+    }
+
+    #[inline(always)]
+    fn write_is_plain(&self, addr: u32) -> bool {
+        (**self).write_is_plain(addr)
+    }
 }
 
 /// Operand size for MC68020 instructions.
@@ -464,6 +495,8 @@ pub struct Cpu {
     current_ir: u16,
     /// Address of the instruction currently being executed (for Format `$2` frames).
     instr_pc: u32,
+    /// Loops found not to be waits (`spin.rs`).
+    spin: spin::SpinCache,
 }
 
 impl Default for Cpu {
@@ -498,6 +531,7 @@ impl Cpu {
             next_irq_check: 0,
             current_ir: 0,
             instr_pc: 0,
+            spin: spin::SpinCache::NONE,
         }
     }
 
@@ -661,7 +695,11 @@ impl Cpu {
     #[inline(never)]
     fn run_body<B: Bus>(&mut self, bus: &mut B, until: u64) {
         while self.cycles < until {
+            let pc = self.pc;
             self.step_inner(bus, Some(until));
+            if self.cycles < until && self.branched_back(pc) {
+                self.spin(bus, until);
+            }
         }
     }
 

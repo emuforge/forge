@@ -28,6 +28,7 @@
 
 mod execute;
 mod nec_timing;
+mod spin;
 mod state;
 pub mod v25;
 
@@ -322,6 +323,16 @@ pub trait Bus {
     fn try_rep_movs(&mut self, _src_phys: u32, _dst_phys: u32, _word: bool, _count: usize) -> bool {
         false
     }
+
+    /// True if reading or fetching `addr` has no side effect and gives the same value until
+    /// this CPU writes to the bus or its run ends: plain ROM, and RAM that nothing else writes
+    /// while this CPU runs. A board that answers `true` for any address also promises that its
+    /// interrupt, NMI, DMA and hold inputs do not change within a [`V30::run`] while the CPU
+    /// only reads such addresses. It lets `run` pass wait loops at once (`spin.rs`); `false`
+    /// (the default) keeps every instruction stepped.
+    fn read_is_pure(&self, _addr: u32) -> bool {
+        false
+    }
 }
 
 /// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
@@ -446,6 +457,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     fn try_rep_movs(&mut self, src_phys: u32, dst_phys: u32, word: bool, count: usize) -> bool {
         (**self).try_rep_movs(src_phys, dst_phys, word, count)
     }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u32) -> bool {
+        (**self).read_is_pure(addr)
+    }
 }
 
 /// Precomputed `SF | ZF | PF` flags for every 8-bit result `0..=255`.
@@ -555,6 +571,8 @@ pub struct V30 {
     emul_8080_mask: u16,
     /// Cached `model.is_v25_security()` for fast opcode fetch dispatch.
     is_v25s: bool,
+    /// The last loop that was not a wait (`spin`).
+    spin: spin::SpinCache,
 }
 
 impl Default for V30 {
@@ -643,6 +661,7 @@ impl V30 {
             ida_window,
             emul_8080_mask,
             is_v25s,
+            spin: spin::SpinCache::NONE,
         }
     }
 
@@ -1111,9 +1130,13 @@ impl V30 {
         let mut spent = 0u32;
         if self.nec_col().is_some() {
             while spent < budget {
+                let ip = self.ip;
                 let ran = self.step_inner(bus, 0, budget - spent);
                 self.cycles = self.cycles.wrapping_add(u64::from(ran));
                 spent = spent.saturating_add(ran);
+                if spent < budget && self.jumped_back(ip) {
+                    spent += self.spin(bus, spin::RunMode::Nec, budget - spent);
+                }
             }
             return spent;
         }
@@ -1146,17 +1169,25 @@ impl V30 {
                         continue;
                     }
                 }
+                let ip = self.ip;
                 let ran = self.step_inner(bus, 0, u32::MAX);
                 self.v25_tick_timers(ran);
                 self.cycles = self.cycles.wrapping_add(u64::from(ran));
                 spent = spent.saturating_add(ran);
+                if spent < budget && self.jumped_back(ip) {
+                    spent += self.spin(bus, spin::RunMode::V25, budget - spent);
+                }
             }
             return spent;
         }
         while spent < budget {
+            let ip = self.ip;
             let ran = self.step_inner(bus, 0, u32::MAX);
             self.cycles = self.cycles.wrapping_add(u64::from(ran));
             spent = spent.saturating_add(ran);
+            if spent < budget && self.jumped_back(ip) {
+                spent += self.spin(bus, spin::RunMode::Plain, budget - spent);
+            }
         }
         spent
     }

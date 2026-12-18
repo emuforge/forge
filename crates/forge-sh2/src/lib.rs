@@ -13,11 +13,13 @@
 //!   (`0xFFFF_FE00..=0xFFFF_FFFF`): INTC, FRT (with deferred O(1) cycle accumulation and `SLEEP`
 //!   fast-forward), WDT, DIVU (32/32 and 64/32 signed divider), 2-channel DMAC (auto-request and
 //!   external DREQ), `CCR`, and BSC/SCI/UBC register state.
+//! - Instruction text for developer tools ([`disasm`]).
 //! - Safe Rust (`#![forbid(unsafe_code)]`), zero per-step heap allocations, optional `dyn-bus`
 //!   development feature, and versioned `forge-state` serialization (`SH2\0` v1).
 
 #![forbid(unsafe_code)]
 
+pub mod disasm;
 mod execute;
 pub mod peripherals;
 mod state;

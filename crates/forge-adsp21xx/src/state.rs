@@ -108,6 +108,11 @@ impl Stateful for Adsp21xx {
             self.status_overflow.state(io);
 
             self.idle.state(io);
+            if io.loading() {
+                self.nop_loop = false;
+                self.jump_back = false;
+                self.forget_poll_loop();
+            }
             self.trapped.state(io);
 
             self.periph.ctrl_regs.state(io);

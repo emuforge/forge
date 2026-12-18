@@ -311,6 +311,10 @@ impl Adsp21xx {
                     }
                     self.pc = addr;
                     branched = true;
+                    if !is_call && addr <= exec_pc {
+                        self.jump_back = true;
+                        self.spin.from = exec_pc;
+                    }
                 }
             }
 
@@ -533,6 +537,7 @@ impl Adsp21xx {
                 } else {
                     // Continue loop: jump back to start address on top of PC stack.
                     self.pc = self.peek_pc();
+                    self.nop_loop = op == 0 && self.pc == exec_pc && (term_code & 0xF) == 0xE;
                     break;
                 }
             }

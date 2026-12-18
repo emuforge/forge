@@ -541,3 +541,64 @@ fn type1_type8_type14_type17_owrcntr_and_norm_lo() {
     assert_eq!(cpu.regs().sr0, 0x0800);
     assert_eq!(cpu.regs().sr1, 0x0000);
 }
+
+/// A program with a polling loop (`AR = I1; AF = AR - AY0; IF LT JUMP`) that a SPORT1
+/// autobuffer and the timer break, and a one-instruction `NOP` delay loop after it.
+fn poll_and_delay_program(bus: &mut TestDspBus) {
+    bus.load_pm(0x0000, &[0x18_020F]); // JUMP 0x0020
+    // Vector 0x0018 (TIMER): AR = AY1 + 1, AY1 = AR, RTI.
+    bus.load_pm(0x0018, &[op_alu_mac(false, 0x11, 1, 0, 0xF), 0x0D_005A, 0x0A_001F]);
+    let autobuf_val: u16 = 0x0002 | (1 << 7) | (1 << 9);
+    bus.load_pm(
+        0x0020,
+        &[
+            op_load_reg(1, 1, 0x0200), // I1 = 0x0200
+            op_load_reg(1, 5, 1),      // M1 = 1
+            op_load_reg(1, 9, 0),      // L1 = 0
+            op_load_dreg(0x0, 0x400F),
+            op_dm_write_dir(mmio::SPORT1_CTRL, 0, 0),
+            op_load_dreg(0x0, 0x0003),
+            op_dm_write_dir(mmio::SPORT1_SCLKDIV, 0, 0),
+            op_load_dreg(0x0, autobuf_val),
+            op_dm_write_dir(mmio::SPORT1_AUTOBUF, 0, 0),
+            op_load_dreg(0x0, 0x0800),
+            op_dm_write_dir(mmio::SYSCTRL, 0, 0),
+            op_load_dreg(0x0, 3),
+            op_dm_write_dir(mmio::TSCALE, 0, 0),
+            op_load_dreg(0x0, 97),
+            op_dm_write_dir(mmio::TPERIOD, 0, 0),
+            op_dm_write_dir(mmio::TCOUNT, 0, 0),
+            op_load_reg(3, 3, u16::from(imask::TIMER)),
+            op_mode(3, 0, 0, 0, 0, 0, 0),      // ENA TIMER
+            op_load_dreg(0x4, 0x0208),         // AY0 = 0x0208 (0x0032)
+            0x0D_01A1,                         // AR = I1 (Type 17: grp 1 -> 0) (0x0033)
+            op_alu_mac(true, 0x17, 0, 2, 0xF), // AF = AR - AY0
+            0x18_0334,                         // IF LT JUMP 0x0033
+            0x3C_0055,                         // CNTR = 5 (0x0036)
+            op_do_until(0x0038, 0xE),          // DO 0x0038 UNTIL CE
+            0x00_0000,                         // NOP (0x0038)
+            op_load_dreg(0x1, 0x1234),         // AX1 = 0x1234
+            0x18_036F,                         // JUMP 0x0036
+        ],
+    );
+}
+
+#[test]
+fn polling_and_nop_loops_run_ahead_to_the_same_state_as_single_steps() {
+    let mut a_bus = TestDspBus::new();
+    poll_and_delay_program(&mut a_bus);
+    let mut b_bus = TestDspBus::new();
+    poll_and_delay_program(&mut b_bus);
+    let mut a = Adsp21xx::new();
+    let mut b = Adsp21xx::new();
+    for chunk in [1u32, 7, 64, 300, 1000, 4096] {
+        a.run(&mut a_bus, chunk);
+        for _ in 0..chunk {
+            b.step(&mut b_bus);
+        }
+        assert_eq!(a, b, "after a run of {chunk}");
+        assert_eq!(a_bus.tx1_out, b_bus.tx1_out);
+    }
+    assert!(a.regs().ay1 > 0, "the timer interrupted the loops");
+    assert_eq!(a.regs().ax1, 0x1234, "the polling loop ended and the delay loop ran");
+}

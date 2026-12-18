@@ -196,10 +196,23 @@ impl V60 {
             // d == 1: mod is source (op1), reg is destination (op2).
             let m = (spec & 0x40) != 0;
             let d = (spec & 0x20) != 0;
-            let reg_op = Operand::Reg(usize::from(spec & 0x1F));
+            let reg = usize::from(spec & 0x1F);
+            let reg_op = Operand::Reg(reg);
             if !d {
+                let before = self.r[reg];
                 let am_op = self.decode_am(bus, m, sz2, inst_pc);
-                (reg_op, am_op)
+                // A source register is read before the destination's auto-increment or
+                // -decrement of the same register: System 32 programs fill a table with each
+                // slot's own address by `MOV.H Rn, [Rn+]`.
+                let src = if self.r[reg] != before
+                    && sz1 != Size::L
+                    && !matches!(op, 0x41 | 0x43 | 0x45 | 0x4C)
+                {
+                    Operand::Imm(u64::from(before))
+                } else {
+                    reg_op
+                };
+                (src, am_op)
             } else {
                 let am_op = self.decode_am(bus, m, sz1, inst_pc);
                 (am_op, reg_op)
@@ -209,7 +222,20 @@ impl V60 {
             let m1 = (spec & 0x40) != 0;
             let m2 = (spec & 0x20) != 0;
             let a1 = self.decode_am(bus, m1, sz1, inst_pc);
+            let before = if let Operand::Reg(r) = a1 { self.r[r] } else { 0 };
             let a2 = self.decode_am(bus, m2, sz2, inst_pc);
+            // As in Format I, a register source keeps its value from before the second
+            // operand's auto-increment or -decrement.
+            let a1 = match a1 {
+                Operand::Reg(r)
+                    if self.r[r] != before
+                        && sz1 != Size::L
+                        && !matches!(op, 0x41 | 0x43 | 0x45 | 0x4C) =>
+                {
+                    Operand::Imm(u64::from(before))
+                }
+                other => other,
+            };
             (a1, a2)
         };
         self.exec_two_op(bus, op, op1, op2)

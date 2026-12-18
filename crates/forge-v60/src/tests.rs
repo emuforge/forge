@@ -420,3 +420,17 @@ fn skpcd_starts_at_the_last_element() {
     assert_eq!(cpu.r[28], 0x8002, "first element that is not 0xFFFF, from the top");
     assert!(!cpu.flag(psw::Z));
 }
+
+#[test]
+fn register_source_is_read_before_destination_autoincrement() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = V60::new();
+    cpu.pc = 0x0100;
+    cpu.r[11] = 0x8000;
+    // MOV.H R11, [R11+] (Format I, m=1, d=0, reg 11; mod 0x8B = [R11]+), twice
+    bus.load(0x0100, &[0x1B, 0x4B, 0x8B, 0x1B, 0x4B, 0x8B]);
+    cpu.step(&mut bus);
+    cpu.step(&mut bus);
+    assert_eq!(&bus.mem[0x8000..0x8004], &[0x00, 0x80, 0x02, 0x80], "each slot holds its address");
+    assert_eq!(cpu.r[11], 0x8004);
+}

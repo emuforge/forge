@@ -105,9 +105,9 @@ pub mod psw {
     pub const CY: u32 = 1 << 3;
     /// Saturation flag (bit 8).
     pub const SAT: u32 = 1 << 8;
-    /// V20/V30 Emulation Mode flag (bit 16; `0` = native mode).
-    pub const EM: u32 = 1 << 16;
-    /// Arithmetic Exception enable flag (bit 17).
+    /// Trace Enable flag (bit 16).
+    pub const TE: u32 = 1 << 16;
+    /// Address Trap Enable flag (bit 17).
     pub const AE: u32 = 1 << 17;
     /// Interrupt Enable flag (bit 18; `1` = maskable external IRQs enabled, `0` = disabled).
     pub const IE: u32 = 1 << 18;
@@ -115,16 +115,18 @@ pub mod psw {
     pub const EL_MASK: u32 = 0x03 << 24;
     /// Execution Level field bit shift.
     pub const EL_SHIFT: u32 = 24;
-    /// Address Space Active / virtual addressing flag (`ASA`, bit 27).
-    pub const ASA: u32 = 1 << 27;
+    /// Instruction Pending flag (`IP`, bit 26).
+    pub const IP: u32 = 1 << 26;
+    /// Trace Pending flag (`TP`, bit 27).
+    pub const TP: u32 = 1 << 27;
     /// Interrupt Stack select (`IS`, bit 28; `1` = `ISP`, `0` = `L0SP..L3SP`).
     pub const IS: u32 = 1 << 28;
-    /// Trace Enable flag (`TE`, bit 29).
-    pub const TE: u32 = 1 << 29;
-    /// Trace Pending flag (`TP`, bit 30).
-    pub const TP: u32 = 1 << 30;
-    /// Extended Address Space Mode (`ASA_MODE` / `XA`, bit 31).
-    pub const ASA_MODE: u32 = 1 << 31;
+    /// V20/V30 Emulation Mode flag (`EM`, bit 29; `0` = native mode).
+    pub const EM: u32 = 1 << 29;
+    /// Asynchronous Task Trap Active (`ATA`, bit 30).
+    pub const ATA: u32 = 1 << 30;
+    /// Asynchronous System Trap Active (`ASA`, bit 31).
+    pub const ASA: u32 = 1 << 31;
     /// Mask of condition-code bits (`Z | S | OV | CY`).
     pub const CC_MASK: u32 = Z | S | OV | CY;
     /// Reset value of `PSW` (`0x1000_0000`: `IS = 1`, `IE = 0`, `EL = 0`, native physical mode).
@@ -496,17 +498,21 @@ impl V60 {
         self.psw = new_psw;
     }
 
-    /// Read a privileged register (`0..32`), returning live `r[31]` when querying
-    /// the currently active stack pointer register.
+    /// Read a privileged register (`0..32`).
+    ///
+    /// Per the NEC uPD70616 Programmer's Reference Manual Section 8 ("Interrupt/Exception Stacks"),
+    /// the five privileged stack pointer registers (`ISP`, `L0SP..L3SP`) are independent of `R31`
+    /// (`SP`) and are synchronized only when the active stack changes via `PSW.IS` / `PSW.EL`.
     #[inline]
     #[must_use]
     pub fn read_preg(&self, idx: usize) -> u32 {
-        let idx = idx & 0x1F;
-        if idx == Self::active_sp_slot(self.psw) { self.r[reg::SP] } else { self.preg[idx] }
+        self.preg[idx & 0x1F]
     }
 
-    /// Write a privileged register (`0..32`), ignoring writes to read-only `PIR`
-    /// and updating `r[31]` when writing the currently active stack pointer.
+    /// Write a privileged register (`0..32`), ignoring writes to read-only `PIR`.
+    ///
+    /// Does not modify `R31` (`SP`): `ISP` and `L0SP..L3SP` form a separate cache switched into
+    /// `R31` only when `PSW.IS` or `PSW.EL` changes.
     #[inline]
     pub fn write_preg(&mut self, idx: usize, val: u32) {
         let idx = idx & 0x1F;
@@ -514,9 +520,6 @@ impl V60 {
             return;
         }
         self.preg[idx] = val;
-        if idx == Self::active_sp_slot(self.psw) {
-            self.r[reg::SP] = val;
-        }
     }
 
     /// Test whether a `PSW` flag bit is set.

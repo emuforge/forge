@@ -233,7 +233,10 @@ impl V60 {
             }
             // STPR regID, dst (0x02)
             0x02 => {
-                let idx = self.read_op(bus, op1, Size::W) as usize;
+                let idx = match op1 {
+                    Operand::Reg(r) => r,
+                    _ => self.read_op(bus, op1, Size::W) as usize,
+                };
                 let val = self.read_preg(idx);
                 self.write_op(bus, op2, Size::W, val);
                 10
@@ -441,8 +444,18 @@ impl V60 {
                 let level = (self.read_op(bus, op1, Size::B) & 3) as u8;
                 let arg = self.read_op(bus, op2, Size::B) & 0xFF;
                 let vec = vector::CHLVL_BASE + level;
+                let old_psw = self.psw;
+                let ret_pc = self.pc;
+                let new_psw = (old_psw & !(psw::EL_MASK | psw::TE | psw::TP | psw::AE | psw::EM))
+                    | (u32::from(level) << psw::EL_SHIFT);
+                self.set_psw(new_psw);
                 self.push_u32(bus, arg);
-                self.exception_body(bus, vec, (u32::from(vec) << 16) | 8)
+                self.push_u32(bus, (u32::from(vec) << 16) | 8);
+                self.push_u32(bus, old_psw);
+                self.push_u32(bus, ret_pc);
+                let entry = self.preg[preg::SBR].wrapping_add(u32::from(vec) * 4);
+                self.pc = self.mem_read_u32(bus, entry) & self.addr_mask;
+                28
             }
             // CAXI Rn, dst (0x4C): flags <- dst - Rn; if Z==1 { dst <- R28 } else { Rn <- dst }
             0x4C => {
@@ -1177,17 +1190,18 @@ impl V60 {
         let mask = sz.mask();
         let sign = sz.sign_bit();
         let old = self.read_op(bus, op, sz) & mask;
-        let (res, ov) = if is_inc {
+        let (res, ov, cy) = if is_inc {
             let r = old.wrapping_add(1) & mask;
-            (r, old == (sign - 1))
+            (r, old == (sign - 1), old == mask)
         } else {
             let r = old.wrapping_sub(1) & mask;
-            (r, old == sign)
+            (r, old == sign, old == 0)
         };
         self.write_op(bus, op, sz, res);
         self.set_flag(psw::Z, res == 0);
         self.set_flag(psw::S, (res & sign) != 0);
         self.set_flag(psw::OV, ov);
+        self.set_flag(psw::CY, cy);
         4
     }
 

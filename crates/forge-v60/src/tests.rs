@@ -312,3 +312,44 @@ fn fpu_strings_bitfields_and_savestate_roundtrip() {
     assert_eq!(restored.psw, cpu.psw);
     assert_eq!(restored.preg, cpu.preg);
 }
+
+#[test]
+fn dec_inc_cy_flag_and_isp_independence() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = V60::new();
+    cpu.pc = 0x0100;
+    cpu.r[reg::SP] = 0x0DF0;
+    cpu.r[1] = 0; // DEC.W R1 -> 0xFFFF_FFFF, sets CY
+    cpu.r[2] = 0xFFFF_FFFF; // INC.W R2 -> 0, sets CY
+    cpu.r[3] = 0x0FF0; // value to store into ISP via LDPR
+
+    // 1. DEC.W R1: opcode 0xD5 (Format III, m=1), mod=0x61 (reg 1)
+    // 2. INC.W R2: opcode 0xDD (Format III, m=1), mod=0x62 (reg 2)
+    // 3. LDPR R3, ISP (preg 0): opcode 0x12, fmt1(m=1, d=0, reg=3) -> 0x43, op2 = mod 0x60 (regID 0)
+    // 4. STPR ISP (preg 0), R4: opcode 0x02, fmt1(m=1, d=0, reg=0) -> 0x40, op2 = mod 0x64 (R4)
+    bus.load(
+        0x0100,
+        &[
+            0xD5, 0x61, // DEC.W R1
+            0xDD, 0x62, // INC.W R2
+            0x12, 0x43, 0x60, // LDPR R3, ISP (0)
+            0x02, 0x40, 0x64, // STPR ISP (0), R4
+        ],
+    );
+
+    cpu.step(&mut bus);
+    assert_eq!(cpu.r[1], 0xFFFF_FFFF);
+    assert!(cpu.flag(psw::CY), "DEC.W 0 must set CY");
+
+    cpu.set_flag(psw::CY, false);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.r[2], 0);
+    assert!(cpu.flag(psw::CY), "INC.W 0xFFFF_FFFF must set CY");
+
+    cpu.step(&mut bus);
+    assert_eq!(cpu.preg[preg::ISP], 0x0FF0);
+    assert_eq!(cpu.r[reg::SP], 0x0DF0, "LDPR ISP must not clobber R31/SP");
+
+    cpu.step(&mut bus);
+    assert_eq!(cpu.r[4], 0x0FF0, "STPR ISP must read ISP into R4");
+}

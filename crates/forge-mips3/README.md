@@ -26,6 +26,13 @@ confidential documents, and no machine's BIOS or ROM bytes.
   kseg1 in kernel mode translate without leaving the hot path.
 - Interrupt pins: `set_irq_line(n, level)` drives `Int[n]` (Cause `IP[n+2]`); the timer is
   `IP7`. Interrupts are taken between instructions, not on a delay slot.
+- The hot loop compares the cycle count with one limit per instruction; the timer, a pending
+  interrupt, `WAIT` and a spin loop to look at each lower that limit.
+- Spin loops: a short straight loop that only reads COP0 `Cause`/`Status`, computes from them
+  and from registers it does not write, and counts (`ADDIU`/`DADDIU rx, rx, imm` read by
+  nothing else), runs many iterations at once once its branch was taken twice in a row. Its
+  counters and the cycle count come out as running each instruction would leave them, and it
+  never runs past the run's end or the timer. A pin change or an exception forgets the loop.
 
 ## Timing
 
@@ -52,6 +59,7 @@ cargo test -p forge-mips3
 The tests are instruction sequences with their results as the manual gives them: delay slots
 and branch-likely, jumps and links, sign extension, 64-bit shifts, multiply and divide with the
 `HI`/`LO` interlock, overflow and address errors, `LWL`/`LWR`/`LDL`/`LDR`/`SWL`/`SWR` in both
-byte orders, `LL`/`SC`, Count/Compare, interrupts and `ERET`, `WAIT`, TLB mapping, invalid
+byte orders, `LL`/`SC`, Count/Compare, interrupts and `ERET`, `WAIT`, spin loops (counted exactly, left when
+a pin rises, and not skipped when the delay slot changes the condition), TLB mapping, invalid
 pages and refills, the FPU's arithmetic, conversions in each rounding mode, compares and
 `FR=0` register pairs, and savestates.

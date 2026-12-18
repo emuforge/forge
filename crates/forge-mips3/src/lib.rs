@@ -19,6 +19,7 @@
 mod cop0;
 mod exec;
 mod fpu;
+mod spin;
 mod state;
 
 pub use cop0::TlbEntry;
@@ -276,6 +277,16 @@ pub struct Mips3 {
     pub(crate) kernel: bool,
     /// Cycle at which Count reaches Compare.
     pub(crate) timer_cycle: u64,
+    /// The end of the current run.
+    pub(crate) until: u64,
+    /// Where the hot loop stops ([`Self::refresh_stop`]).
+    pub(crate) stop: u64,
+    /// The last taken backward branch, whether it was taken last time, whether its loop is to
+    /// be looked at, and what it is.
+    pub(crate) spin_pc: u64,
+    pub(crate) spin_taken: bool,
+    pub(crate) spin_pending: bool,
+    pub(crate) spin_verdict: spin::Verdict,
 }
 
 impl Mips3 {
@@ -305,6 +316,12 @@ impl Mips3 {
             int_pending: false,
             kernel: true,
             timer_cycle: u64::MAX,
+            until: 0,
+            stop: 0,
+            spin_pc: u64::MAX,
+            spin_taken: false,
+            spin_pending: false,
+            spin_verdict: spin::Verdict::Unknown,
         };
         cpu.reset();
         cpu
@@ -368,6 +385,7 @@ impl Mips3 {
 
     /// Sets general register `n` (`0` stays zero).
     pub fn set_reg(&mut self, n: usize, val: u64) {
+        self.forget_spin();
         if n & 31 != 0 {
             self.r[n & 31] = val;
         }
@@ -381,6 +399,7 @@ impl Mips3 {
 
     /// Moves execution to `pc` (sign-extended 32-bit or 64-bit virtual address).
     pub fn set_pc(&mut self, pc: u64) {
+        self.forget_spin();
         self.pc = pc;
         self.npc = pc.wrapping_add(4);
         self.next_delay = false;
@@ -394,6 +413,7 @@ impl Mips3 {
 
     /// Writes COP0 register `n` as `DMTC0` would.
     pub fn set_cp0_reg(&mut self, n: usize, val: u64) {
+        self.forget_spin();
         self.write_cp0(n & 31, val);
     }
 
@@ -421,6 +441,8 @@ impl Mips3 {
         let pins = if asserted { self.pins | bit } else { self.pins & !bit };
         if pins != self.pins {
             self.pins = pins;
+            // A pin is an input of a spin loop: what it computed before may change now.
+            self.forget_spin();
             self.update_int();
         }
     }
@@ -451,20 +473,48 @@ impl Mips3 {
 
     #[inline(never)]
     fn run_body<B: Bus>(&mut self, bus: &mut B, until: u64) {
-        while self.cycles < until {
-            if self.cycles >= self.timer_cycle {
-                self.timer_reached();
+        self.until = until;
+        self.refresh_stop();
+        loop {
+            // The hot loop: one compare an instruction. Every event (the timer, an interrupt,
+            // `WAIT`, a spin loop to look at) lowers `stop` to leave it.
+            while self.cycles < self.stop {
+                self.exec_one(bus);
             }
-            if self.int_pending && !self.next_delay {
-                self.take_interrupt();
-                continue;
+            if self.cycles >= until {
+                break;
             }
-            if self.waiting {
-                self.wait_until(until);
-                continue;
-            }
+            self.event(bus, until);
+        }
+    }
+
+    /// What made the hot loop stop short of `until`.
+    #[cold]
+    #[inline(never)]
+    fn event<B: Bus>(&mut self, bus: &mut B, until: u64) {
+        if self.spin_pending {
+            self.spin_skip(bus, until);
+        } else if self.cycles >= self.timer_cycle {
+            self.timer_reached();
+        } else if self.int_pending && !self.next_delay {
+            self.take_interrupt();
+        } else if self.waiting {
+            self.wait_until(until);
+        } else {
+            // An interrupt waits for a delay slot to finish.
             self.exec_one(bus);
         }
+        self.refresh_stop();
+    }
+
+    /// Where the hot loop must stop: the end of the run or the timer, or at once for an event.
+    #[inline]
+    pub(crate) fn refresh_stop(&mut self) {
+        self.stop = if self.int_pending || self.waiting || self.spin_pending {
+            0
+        } else {
+            self.until.min(self.timer_cycle)
+        };
     }
 
     #[inline(always)]
@@ -530,6 +580,7 @@ impl Mips3 {
         let ip = self.ip_bits();
         self.int_pending = enabled && (ip & (st >> 8) & 0xFF) != 0;
         self.kernel = st & (status::EXL | status::ERL) != 0 || st & status::KSU == 0;
+        self.refresh_stop();
     }
 
     /// Cause `IP[7:0]`: software bits, `Int[5:0]` pins, and the timer on `IP7`.
@@ -539,6 +590,7 @@ impl Mips3 {
     }
 
     pub(crate) fn refresh_derived(&mut self) {
+        self.forget_spin();
         self.update_int();
         self.schedule_timer();
     }
@@ -552,6 +604,7 @@ impl Mips3 {
             delta = 1 << 32;
         }
         self.timer_cycle = (now_half + delta) << 1;
+        self.refresh_stop();
     }
 
     /// Count, ticking once every two pipeline cycles.

@@ -223,6 +223,7 @@ impl Mips3 {
         self.cp0.status |= status::EXL;
         let base =
             if st & status::BEV != 0 { 0xFFFF_FFFF_BFC0_0200 } else { 0xFFFF_FFFF_8000_0000 };
+        self.forget_spin();
         let vector = base + offset;
         self.pc = vector;
         self.npc = vector.wrapping_add(4);
@@ -255,6 +256,7 @@ impl Mips3 {
             self.cp0.status &= !status::EXL;
             self.cp0.epc
         };
+        self.forget_spin();
         self.ll_bit = false;
         self.pc = target;
         self.npc = target.wrapping_add(4);

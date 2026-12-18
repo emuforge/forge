@@ -131,8 +131,9 @@ impl Tms34010 {
             }
             0x0040 if self.model.is_34020() => 1, // MWAIT
             0x0080 | 0x00A0 | 0x00C0 | 0x00E0 if self.model.is_34020() => {
-                // BLMOVE M, B
-                let use_ppop = (op & 0x0040) != 0;
+                // BLMOVE M, B (SPVU019): M=1 (bit 6) inhibits PPOP/transparency/plane-mask
+                // for raw memory block copy; M=0 applies pixel processing.
+                let use_ppop = (op & 0x0040) == 0;
                 self.exec_blmove(bus, use_ppop)
             }
             0x0100 => 1, // EMU
@@ -172,6 +173,20 @@ impl Tms34010 {
                 // PUSHST
                 self.push_u32(bus, self.st);
                 3
+            }
+            0x0280 if self.model.is_34020() => {
+                // TMS34020 RPIX Rd: replicate low PSIZE-bit pixel across all 32 bits of Rd.
+                let v = self.reg(b_file, rd);
+                let res = match self.pixel_size() {
+                    1 => if (v & 1) != 0 { 0xFFFF_FFFF } else { 0 },
+                    2 => (v & 0x3).wrapping_mul(0x5555_5555),
+                    4 => (v & 0xF).wrapping_mul(0x1111_1111),
+                    8 => (v & 0xFF).wrapping_mul(0x0101_0101),
+                    16 => (v & 0xFFFF).wrapping_mul(0x0001_0001),
+                    _ => v,
+                };
+                self.set_reg(b_file, rd, res);
+                2
             }
             0x0300 => 1, // NOP
             0x0320 => {
@@ -483,6 +498,16 @@ impl Tms34010 {
                 let res = self.alu_sub(dst, imm, 0);
                 self.set_reg(b_file, rd, res);
                 2
+            }
+            0x0C00 if self.model.is_34020() => {
+                // TMS34020 ADDXYI IL, Rd
+                let imm = self.fetch_u32(bus);
+                let dst = self.reg(b_file, rd);
+                let rx = (dst as u16).wrapping_add(imm as u16);
+                let ry = ((dst >> 16) as u16).wrapping_add((imm >> 16) as u16);
+                self.set_reg(b_file, rd, u32::from(rx) | (u32::from(ry) << 16));
+                self.set_nczv(rx == 0, (ry & 0x8000) != 0, ry == 0, (rx & 0x8000) != 0);
+                3
             }
             0x0D00 => {
                 // SUBI IL, Rd (stream holds ~IL)
@@ -1340,13 +1365,13 @@ impl Tms34010 {
                 self.set_reg(b_file, rd, lin);
                 3
             }
-            0x5 => {
-                // MOVX Rs, Rd
+            0x6 => {
+                // MOVX Rs, Rd (0xEC00)
                 self.set_reg(b_file, rd, (dst & 0xFFFF_0000) | (src & 0x0000_FFFF));
                 1
             }
-            0x6 => {
-                // MOVY Rs, Rd
+            0x7 => {
+                // MOVY Rs, Rd (0xEE00)
                 self.set_reg(b_file, rd, (dst & 0x0000_FFFF) | (src & 0xFFFF_0000));
                 1
             }

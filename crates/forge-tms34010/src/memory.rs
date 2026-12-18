@@ -1,6 +1,6 @@
 //! Memory, on-chip I/O register, shift-register, and bit-field access engine for [`Tms34010`].
 
-use crate::{Bus, Tms34010, dpyctl, hstctl, int_bit, io_reg};
+use crate::{Bus, Tms34010, dpyctl, hstctl, int_bit, io_reg, io_reg34020};
 
 impl Tms34010 {
     /// Returns `Some(reg_idx)` if `aligned_addr` falls in the on-chip I/O register window.
@@ -74,11 +74,11 @@ impl Tms34010 {
             }
             io_reg::SETVCNT if self.model.is_34020() => {
                 self.io[io_reg::SETVCNT] = val;
-                self.io[io_reg::VCOUNT] = val;
+                self.io[io_reg34020::VCOUNT] = val;
             }
             io_reg::SETHCNT if self.model.is_34020() => {
                 self.io[io_reg::SETHCNT] = val;
-                self.io[io_reg::HCOUNT] = val;
+                self.io[io_reg34020::HCOUNT] = val;
             }
             _ => {
                 self.io[reg] = val;

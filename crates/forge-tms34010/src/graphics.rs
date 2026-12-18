@@ -45,13 +45,16 @@ impl Tms34010 {
 
     /// Convert packed XY coordinate `[Y:X]` to linear bit address using conversion factor `conv`
     /// (`CONVDP` or `CONVSP`), `OFFSET` (`B4`), and `PSIZE`.
+    ///
+    /// Per SPVU001B, `CONV = 16 + LMO(pitch_16) = 31 - log2(pitch)`, so the Y bit-shift is
+    /// `31 - (conv & 0x1F)` (e.g. pitch `0x1000` -> `LMO = 19` -> shift `12`).
     #[inline]
     pub(crate) fn xy_to_linear(&self, xy: u32, conv: u16) -> u32 {
         let x = (xy as u16) as i16 as i32;
         let y = ((xy >> 16) as u16) as i16 as i32;
         let psize = self.pixel_size() as i32;
         let conv_low = u32::from(conv & 0x1F);
-        let y_shift = 32u32.wrapping_sub(conv_low) & 0x1F;
+        let y_shift = 31u32.wrapping_sub(conv_low) & 0x1F;
         let y_bits = (y.wrapping_shl(y_shift)) as u32;
         let x_bits = x.wrapping_mul(psize) as u32;
         self.b[breg::OFFSET].wrapping_add(y_bits).wrapping_add(x_bits)
@@ -62,7 +65,7 @@ impl Tms34010 {
     fn coords_to_linear(&self, x: i32, y: i32, conv: u16) -> u32 {
         let psize = self.pixel_size() as i32;
         let conv_low = u32::from(conv & 0x1F);
-        let y_shift = 32u32.wrapping_sub(conv_low) & 0x1F;
+        let y_shift = 31u32.wrapping_sub(conv_low) & 0x1F;
         let y_bits = (y.wrapping_shl(y_shift)) as u32;
         let x_bits = x.wrapping_mul(psize) as u32;
         self.b[breg::OFFSET].wrapping_add(y_bits).wrapping_add(x_bits)

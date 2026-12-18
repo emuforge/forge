@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use forge_state::{StateIo, Stateful};
 
-use crate::{Bus, Tms34010, breg, control, dpyctl, hstctl, int_bit, io_reg, st};
+use crate::{Bus, Tms34010, breg, control, dpyctl, hstctl, int_bit, io_reg, io_reg34020, st};
 
 /// Sparse 16-bit word-addressed test memory bus (keyed by 16-bit-aligned bit address).
 struct TestBus {
@@ -274,8 +274,8 @@ fn xy_arithmetic_flags_cpw_and_cvxyl() {
     cpu.b[breg::WEND] = (40 << 16) | 25;
     cpu.b[breg::OFFSET] = 0x0010_0000;
     cpu.io[io_reg::PSIZE] = 8;
-    // Pitch = 4096 bits (2^12) => CONVDP = 32 - 12 = 20
-    cpu.io[io_reg::CONVDP] = 20;
+    // Pitch = 4096 bits (2^12) => CONVDP = LMO(4096) = 31 - 12 = 19
+    cpu.io[io_reg::CONVDP] = 19;
 
     cpu.step(&mut bus); // CMPXY: X equal (N=1, V=0), Y less (C=1, Z=0)
     assert_ne!(cpu.st & st::N, 0);
@@ -301,9 +301,9 @@ fn fill_pixblt_clipping_transparency_pmask_and_line() {
     let mut cpu = Tms34010::new();
     cpu.pc = code;
     cpu.io[io_reg::PSIZE] = 8;
-    // Pitch = 256 bits (32 pixels * 8 bpp) = 2^8 => CONVDP = 32 - 8 = 24
-    cpu.io[io_reg::CONVDP] = 24;
-    cpu.io[io_reg::CONVSP] = 24;
+    // Pitch = 256 bits (32 pixels * 8 bpp) = 2^8 => CONVDP = LMO(256) = 31 - 8 = 23
+    cpu.io[io_reg::CONVDP] = 23;
+    cpu.io[io_reg::CONVSP] = 23;
     cpu.b[breg::OFFSET] = 0x0000_0000;
     // Window: X in [2..=5], Y in [1..=3]
     cpu.b[breg::WSTART] = (1 << 16) | 2;
@@ -610,4 +610,91 @@ fn pixblt_ppop_pick_violation_pixt_and_drav() {
     assert_eq!(cpu.a[1], (3 << 16) | 5); // advanced to (5, 3)
     cpu.step(&mut bus); // PIXT *A2, XY, A3
     assert_eq!(cpu.a[3], 0x42);
+}
+
+#[test]
+fn movx_movy_trap_status_and_34020_extensions() {
+    let mut bus = TestBus::new();
+
+    // Verify MOVX (0xEC00) and MOVY (0xEE00) on TMS34010.
+    let code = 0x0001_0000u32;
+    bus.write_u16(code, 0xEC01); // MOVX A0, A1
+    bus.write_u16(code + 16, 0xEE02); // MOVY A0, A2
+    bus.write_u16(code + 32, 0x0905); // TRAP 5
+
+    // Install TRAP 5 vector (vector index 5 -> 0xFFFF_FFE0 - 5*32 = 0xFFFF_FF40).
+    let trap_handler = 0x0002_0000u32;
+    bus.write_u16(0xFFFF_FF40, trap_handler as u16);
+    bus.write_u16(0xFFFF_FF50, (trap_handler >> 16) as u16);
+
+    let mut cpu = Tms34010::new();
+    cpu.pc = code;
+    cpu.sp = 0x0004_0000;
+    cpu.st = st::IE | st::Z | 0x0028; // non-default field sizes + IE set
+    cpu.a[0] = 0x1234_5678;
+    cpu.a[1] = 0xAAAA_BBBB;
+    cpu.a[2] = 0xCCCC_DDDD;
+
+    cpu.step(&mut bus); // MOVX A0, A1
+    assert_eq!(cpu.a[1], 0xAAAA_5678);
+    cpu.step(&mut bus); // MOVY A0, A2
+    assert_eq!(cpu.a[2], 0x1234_DDDD);
+    cpu.step(&mut bus); // TRAP 5
+    assert_eq!(cpu.pc, trap_handler);
+    assert_eq!(cpu.st, st::RESET);
+
+    // Verify TMS34020 interleaved I/O registers (io_reg34020), RPIX, BLMOVE M=1/0, and ADDXYI.
+    let mut cpu20 = Tms34010::tms34020();
+    cpu20.pc = 0x0003_0000;
+    cpu20.io[io_reg::PSIZE] = 8;
+    cpu20.io[io_reg::CONTROL] = control::T; // transparency enabled
+    cpu20.a[0] = 0x0000_00AB;
+    cpu20.a[1] = 0x0005_0003;
+
+    // 0x0280: RPIX A0
+    // 0x0C01: ADDXYI 0x0002_0004, A1
+    // 0x00C0: BLMOVE 1, 0 (M=1 inhibits transparency, copies zero pixels too)
+    // 0x0080: BLMOVE 0, 0 (M=0 applies transparency, skips zero pixels)
+    bus.write_u16(0x0003_0000, 0x0280);
+    bus.write_u16(0x0003_0010, 0x0C01);
+    bus.write_u16(0x0003_0020, 0x0004);
+    bus.write_u16(0x0003_0030, 0x0002);
+    bus.write_u16(0x0003_0040, 0x00C0);
+    bus.write_u16(0x0003_0050, 0x0080);
+
+    // Seed source bytes [0x11, 0x00] and destination bytes [0xFF, 0xFF] for BLMOVE M=1.
+    cpu20.write_field(&mut bus, 0x0005_0000, 8, 0x11);
+    cpu20.write_field(&mut bus, 0x0005_0008, 8, 0x00);
+    cpu20.write_field(&mut bus, 0x0006_0000, 8, 0xFF);
+    cpu20.write_field(&mut bus, 0x0006_0008, 8, 0xFF);
+    cpu20.b[breg::SADDR] = 0x0005_0000;
+    cpu20.b[breg::DADDR] = 0x0006_0000;
+    cpu20.b[breg::DYDX] = 16; // 16 bits = 2 bytes
+
+    cpu20.step(&mut bus); // RPIX A0
+    assert_eq!(cpu20.a[0], 0xABAB_ABAB);
+
+    cpu20.step(&mut bus); // ADDXYI
+    assert_eq!(cpu20.a[1], 0x0007_0007);
+
+    cpu20.step(&mut bus); // BLMOVE 1, 0 (raw copy, preserves zero byte)
+    assert_eq!(cpu20.read_field(&mut bus, 0x0006_0000, 8, false), 0x11);
+    assert_eq!(cpu20.read_field(&mut bus, 0x0006_0008, 8, false), 0x00);
+
+    // Now test BLMOVE 0, 0 (PPOP/transparency enabled -> zero byte skipped).
+    cpu20.write_field(&mut bus, 0x0006_0000, 8, 0xFF);
+    cpu20.write_field(&mut bus, 0x0006_0008, 8, 0xFF);
+    cpu20.b[breg::SADDR] = 0x0005_0000;
+    cpu20.b[breg::DADDR] = 0x0006_0000;
+    cpu20.b[breg::DYDX] = 16;
+    cpu20.step(&mut bus); // BLMOVE 0, 0
+    assert_eq!(cpu20.read_field(&mut bus, 0x0006_0000, 8, false), 0x11);
+    assert_eq!(cpu20.read_field(&mut bus, 0x0006_0008, 8, false), 0xFF);
+
+    // Verify TMS34020 VCOUNT lives at io_reg34020::VCOUNT (28) when advancing scanlines.
+    cpu20.io[io_reg34020::VTOTAL] = 288;
+    cpu20.set_scanline(20);
+    assert_eq!(cpu20.io[io_reg34020::VCOUNT], 20);
+    cpu20.advance_scanline();
+    assert_eq!(cpu20.io[io_reg34020::VCOUNT], 21);
 }

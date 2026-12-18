@@ -220,6 +220,33 @@ pub mod io_reg {
     pub const SETHCNT: usize = 49;
 }
 
+/// TMS34020 on-chip I/O register indices that differ from TMS34010 (TI SPVU019 Table 5-1).
+///
+/// The TMS34020 interleaves vertical and horizontal CRT timing registers into 32-bit pairs
+/// (`VESYNC`/`HESYNC`, `VEBLNK`/`HEBLNK`, `VSBLNK`/`HSBLNK`, `VTOTAL`/`HTOTAL`, `VCOUNT`/`HCOUNT`).
+pub mod io_reg34020 {
+    /// Vertical End Sync (`0xC000_0000`).
+    pub const VESYNC: usize = 0;
+    /// Horizontal End Sync (`0xC000_0010`).
+    pub const HESYNC: usize = 1;
+    /// Vertical End Blank (`0xC000_0020`).
+    pub const VEBLNK: usize = 2;
+    /// Horizontal End Blank (`0xC000_0030`).
+    pub const HEBLNK: usize = 3;
+    /// Vertical Start Blank (`0xC000_0040`).
+    pub const VSBLNK: usize = 4;
+    /// Horizontal Start Blank (`0xC000_0050`).
+    pub const HSBLNK: usize = 5;
+    /// Vertical Total (`0xC000_0060`).
+    pub const VTOTAL: usize = 6;
+    /// Horizontal Total (`0xC000_0070`).
+    pub const HTOTAL: usize = 7;
+    /// Vertical Counter (`0xC000_01C0`).
+    pub const VCOUNT: usize = 28;
+    /// Horizontal Counter (`0xC000_01D0`).
+    pub const HCOUNT: usize = 29;
+}
+
 /// Implied B-file graphics register indices (`B0..B14`).
 pub mod breg {
     /// Source Address (`B0`).
@@ -540,24 +567,44 @@ impl Tms34010 {
     /// when `vcount == DPYINT`. Also updates `DPYADR` on active display lines when `DPYCTL.ENV`
     /// is set.
     pub fn set_scanline(&mut self, vcount: u16) {
-        self.io[io_reg::VCOUNT] = vcount;
+        let is_20 = self.model.is_34020();
+        let vcount_reg = if is_20 { io_reg34020::VCOUNT } else { io_reg::VCOUNT };
+        self.io[vcount_reg] = vcount;
         if vcount == self.io[io_reg::DPYINT] {
             self.io[io_reg::INTPEND] |= int_bit::DI;
         }
         let dpyctl = self.io[io_reg::DPYCTL];
         if (dpyctl & dpyctl::ENV) != 0 {
-            let veblnk = self.io[io_reg::VEBLNK];
-            let vsblnk = self.io[io_reg::VSBLNK];
+            let veblnk = self.io[if is_20 { io_reg34020::VEBLNK } else { io_reg::VEBLNK }];
+            let vsblnk = self.io[if is_20 { io_reg34020::VSBLNK } else { io_reg::VSBLNK }];
             if vcount == vsblnk {
-                self.io[io_reg::DPYADR] = self.io[io_reg::DPYSTRT];
-            } else if vcount >= veblnk && vcount < vsblnk {
-                let dpyadr = self.io[io_reg::DPYADR];
-                self.io[io_reg::DPYADR] = if (dpyadr & 3) == 0 {
-                    (dpyadr & 0xFFFC).wrapping_sub(dpyctl & dpyctl::UDT_MASK)
-                        | (self.io[io_reg::DPYSTRT] & 3)
+                if !is_20 {
+                    self.io[io_reg::DPYADR] = self.io[io_reg::DPYSTRT];
                 } else {
-                    (dpyadr & 0xFFFC) | (dpyadr.wrapping_sub(1) & 3)
-                };
+                    self.io[io_reg::DPYNXL] = self.io[io_reg::DPYSTL] & 0xFFE0;
+                    self.io[io_reg::DPYNXH] = self.io[io_reg::DPYSTH];
+                }
+            } else if vcount >= veblnk && vcount < vsblnk {
+                if !is_20 {
+                    let dpyadr = self.io[io_reg::DPYADR];
+                    self.io[io_reg::DPYADR] = if (dpyadr & 3) == 0 {
+                        (dpyadr & 0xFFFC).wrapping_sub(dpyctl & dpyctl::UDT_MASK)
+                            | (self.io[io_reg::DPYSTRT] & 3)
+                    } else {
+                        (dpyadr & 0xFFFC) | (dpyadr.wrapping_sub(1) & 3)
+                    };
+                } else {
+                    let mut dpynx = u32::from(self.io[io_reg::DPYNXL])
+                        | (u32::from(self.io[io_reg::DPYNXH]) << 16);
+                    let dinc = u32::from(self.io[io_reg::DINCL])
+                        | (u32::from(self.io[io_reg::DINCH]) << 16);
+                    dpynx = (dpynx & 0xFFFF_FFE0) | (dpynx.wrapping_add(dinc) & 0x1F);
+                    if (dpynx & 0x1F) == 0 {
+                        dpynx = dpynx.wrapping_add(dinc & 0xFFFF_FFE0);
+                    }
+                    self.io[io_reg::DPYNXL] = dpynx as u16;
+                    self.io[io_reg::DPYNXH] = (dpynx >> 16) as u16;
+                }
             }
         }
     }
@@ -565,8 +612,9 @@ impl Tms34010 {
     /// Advance `VCOUNT` by one scanline, wrapping from `VTOTAL` back to `0`, and apply
     /// [`Tms34010::set_scanline`]. Returns the new `VCOUNT`.
     pub fn advance_scanline(&mut self) -> u16 {
-        let vtotal = self.io[io_reg::VTOTAL];
-        let cur = self.io[io_reg::VCOUNT];
+        let is_20 = self.model.is_34020();
+        let vtotal = self.io[if is_20 { io_reg34020::VTOTAL } else { io_reg::VTOTAL }];
+        let cur = self.io[if is_20 { io_reg34020::VCOUNT } else { io_reg::VCOUNT }];
         let next = if vtotal != 0 && cur >= vtotal { 0 } else { cur.wrapping_add(1) };
         self.set_scanline(next);
         next
@@ -738,7 +786,7 @@ impl Tms34010 {
                 self.push_u32(bus, self.pc);
                 self.push_u32(bus, self.st);
             }
-            self.st &= !(st::IE | st::PBX);
+            self.st = st::RESET;
             self.pc = self.read_u32_aligned(bus, 0xFFFF_FEE0) & !0xF;
             return Some(16);
         }
@@ -777,11 +825,11 @@ impl Tms34010 {
         Some(16)
     }
 
-    /// Push `PC` and `ST`, clear `IE`, and vector to trap `n` (`0..=31`).
+    /// Push `PC` and `ST`, reset `ST` to `0x0000_0010` (`FS0=16, FS1=32, IE=0`), and vector to trap `n` (`0..=31`).
     pub(crate) fn take_trap<B: Bus>(&mut self, bus: &mut B, trap_num: u32) {
         self.push_u32(bus, self.pc);
         self.push_u32(bus, self.st);
-        self.st &= !(st::IE | st::PBX);
+        self.st = st::RESET;
         let vec_addr = 0xFFFF_FFE0u32.wrapping_sub((trap_num & 31) << 5);
         self.pc = self.read_u32_aligned(bus, vec_addr) & !0xF;
     }

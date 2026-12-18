@@ -23,6 +23,25 @@
 
 mod state;
 
+/// Yamaha's 8-step envelope increment patterns, by the effective rate's two low bits (rows 0 to 3
+/// below rate 52, 4 to 7 and 8 to 11 for rates 52 to 59, 12 from rate 60), as forge-ymf278b
+/// has them from the YMF278B (OPL4) application manual.
+const EG_INC: [[u8; 8]; 13] = [
+    [0, 1, 0, 1, 0, 1, 0, 1],
+    [0, 1, 0, 1, 1, 1, 0, 1],
+    [0, 1, 1, 1, 0, 1, 1, 1],
+    [0, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 2, 1, 1, 1, 2],
+    [1, 2, 1, 2, 1, 2, 1, 2],
+    [1, 2, 2, 2, 1, 2, 2, 2],
+    [2, 2, 2, 2, 2, 2, 2, 2],
+    [2, 2, 2, 4, 2, 2, 2, 4],
+    [2, 4, 2, 4, 2, 4, 2, 4],
+    [2, 4, 4, 4, 2, 4, 4, 4],
+    [4, 4, 4, 4, 4, 4, 4, 4],
+];
+
 /// Number of active PCM channels on the YMW258-F (MultiPCM).
 pub const NUM_CHANNELS: usize = 28;
 
@@ -249,12 +268,11 @@ impl Default for Channel {
 impl Channel {
     /// Recomputes `step` from 10-bit `fns` and 4-bit signed `octave`.
     fn recompute_step(&mut self) {
-        let base = (1024u32 + u32::from(self.fns & 0x3FF)) << 6; // 1.0x = 65536 at fns=0
-        self.step = if self.octave >= 0 {
-            base << ((self.octave as u32) & 7)
-        } else {
-            base >> ((-self.octave) as u32)
-        };
+        // The GEW pitch the OPL4's PCM part shares (YMF278B application manual, as forge-ymf278b):
+        // (1024 + FNS) / 1024 x 2^(OCT - 1) samples a tick, so OCT 1 and FNS 0 play at 1.0x.
+        let base = (1024u32 + u32::from(self.fns & 0x3FF)) << 6;
+        let shift = i32::from(self.octave) - 1;
+        self.step = if shift >= 0 { base << (shift as u32) } else { base >> ((-shift) as u32) };
     }
 
     /// Loads the 12-byte sample header for `self.sample_id` from external ROM.
@@ -316,10 +334,12 @@ impl Channel {
         if rate4 == 0 {
             return 0;
         }
+        // Rate correction as the OPL4's PCM part has it (forge-ymf278b): twice (OCT + RC), held to
+        // 0..=15, plus FNS bit 9.
         let mut r = i32::from(rate4) * 4;
         if self.rc < 15 {
-            let oct_adj = i32::from(self.octave) + i32::from(self.rc);
-            r += oct_adj.clamp(-8, 15);
+            let oct_adj = (i32::from(self.octave) + i32::from(self.rc)).clamp(0, 15);
+            r += oct_adj * 2 + i32::from((self.fns >> 9) & 1);
         }
         r.clamp(0, 63) as u8
     }
@@ -355,7 +375,22 @@ impl Channel {
         if shift > 0 && (eg_clock & ((1u32 << shift) - 1)) != 0 {
             return;
         }
-        let step: u16 = if rate >= 60 {
+        let step: u16 = if self.env_state != EnvState::Attack {
+            // Decay and release follow the GEW envelope that the OPL4's PCM part shares: an
+            // 8-step pattern by the rate's two low bits (as forge-ymf278b, from Yamaha's YMF278B
+            // application manual), half a unit a tick at a whole rate.
+            let row = match rate >> 2 {
+                0..=12 => usize::from(rate & 3),
+                13 => usize::from(4 + (rate & 3)),
+                14 => usize::from(8 + (rate & 3)),
+                _ => 12,
+            };
+            let step = u16::from(EG_INC[row][((eg_clock >> shift) & 7) as usize]);
+            if step == 0 {
+                return;
+            }
+            step
+        } else if rate >= 60 {
             16
         } else if rate >= 52 {
             1u16 << ((rate - 48) >> 2)
@@ -808,7 +843,7 @@ mod tests {
         write_reg(&mut pcm, 8, 0, 0x90); // Pan 0x9 = full left (right muted)
         write_reg(&mut pcm, 8, 1, 0); // Sample ID 0
         write_reg(&mut pcm, 8, 2, 0x00); // FNS low = 0
-        write_reg(&mut pcm, 8, 3, 0x00); // Oct = 0, FNS high = 0 (1.0x)
+        write_reg(&mut pcm, 8, 3, 0x00); // Oct = 0, FNS high = 0 (0.5x)
         write_reg(&mut pcm, 8, 5, 0x01); // TL = 0 (loudest), direct (bit 0 = 1)
         write_reg(&mut pcm, 8, 4, 0x80); // Key On
 
@@ -817,9 +852,9 @@ mod tests {
         assert!(l > 2000, "expected strong left output, got {l}");
         assert_eq!(r, 0, "expected muted right output on pan 0x9, got {r}");
 
-        // Key Off with fast RR=15 should release to silence.
+        // Key Off with fast RR=15 releases to silence: from rate 60, 4 units a sample, 256 samples.
         write_reg(&mut pcm, 8, 4, 0x00);
-        for _ in 0..200 {
+        for _ in 0..300 {
             pcm.step_sample(&rom);
         }
         assert_eq!(pcm.active_channel_mask(), 0);
@@ -899,12 +934,12 @@ mod tests {
             rom[0x100 + i] = (v.round() as i8) as u8;
         }
 
-        // Oct = -1 (0xF in 4-bit two's complement), FNS = 0 -> 0.5x -> 44100 * 0.5 / 64 = 344.53 Hz.
+        // Oct = 0, FNS = 0 -> 2^(0 - 1) = 0.5x -> 44100 * 0.5 / 64 = 344.53 Hz.
         let mut pcm = MultiPcm::new();
         write_reg(&mut pcm, 0, 0, 0x00);
         write_reg(&mut pcm, 0, 1, 0);
         write_reg(&mut pcm, 0, 2, 0x00);
-        write_reg(&mut pcm, 0, 3, 0xF0);
+        write_reg(&mut pcm, 0, 3, 0x00);
         write_reg(&mut pcm, 0, 5, 0x01);
         write_reg(&mut pcm, 0, 4, 0x80);
 
@@ -1022,7 +1057,7 @@ mod tests {
 
         // Key-off with DAMP bit 6 set silences quickly despite slow RR=1.
         write_reg(&mut pcm, 0, 4, 0x40);
-        for _ in 0..100 {
+        for _ in 0..300 {
             pcm.step_sample(&rom);
         }
         assert_eq!(pcm.active_channel_mask(), 0);
@@ -1031,5 +1066,25 @@ mod tests {
         write_reg(&mut pcm, 1, 1, 0);
         write_reg(&mut pcm, 1, 4, 0x80);
         assert_eq!(pcm.step_sample(&[]), (0, 0));
+    }
+
+    #[test]
+    fn decay_takes_the_opl4_time() {
+        // Rate 32 (D2R 8, no rate correction) ticks every 16 samples at half a unit a tick:
+        // 1023 units in 32,720 samples, 0.742 s (the first tick is at sample 16).
+        let mut ch = Channel {
+            env_state: EnvState::Decay2,
+            d2r: 8,
+            rc: 15,
+            playing: true,
+            env_level: 0,
+            ..Channel::default()
+        };
+        let mut samples = 0u32;
+        while ch.env_state != EnvState::Off {
+            samples += 1;
+            ch.step_envelope(samples);
+        }
+        assert_eq!(samples, 32_720);
     }
 }

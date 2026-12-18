@@ -1,6 +1,7 @@
 //! CD and DVD images for any console, read a sector at a time, whatever kind of file they are in:
 //! a cue sheet with its files, an `.iso`, or a CHD. Any of them can be in a ZIP, which is not
-//! unpacked as a whole.
+//! unpacked as a whole. Hard disks in CHDs are read too ([`HardDisk`]), and any CHD's header
+//! ([`ChdHeader`]) says which disk it is without reading the rest.
 //!
 //! A [`Disc`] has tracks and sectors: raw CD sectors of [`SECTOR`] bytes (ECMA-130) or DVD user
 //! sectors of [`DVD_SECTOR`] bytes and Data Frames of [`DVD_DATA_FRAME`] bytes (ECMA-267), plus an
@@ -15,6 +16,7 @@
 mod chd;
 mod cue;
 mod dvd;
+pub mod hdd;
 pub mod opened;
 mod subq;
 pub mod udf;
@@ -24,10 +26,12 @@ mod zip;
 #[cfg(test)]
 mod tests;
 
+pub use chd::{ChdHeader, ChdKind};
 pub use dvd::{
     DVD_DATA_FRAME, DVD_DATA_START_PSN, DVD_SECTOR, DiscKind, MAX_DVD_DUAL_LAYER_SECTORS,
     MAX_DVD_SINGLE_LAYER_SECTORS,
 };
+pub use hdd::{Geometry, HardDisk};
 pub use subq::{
     SUBCODE, SUBQ, encode_subq_interleaved, extract_subq_interleaved, subq_crc, subq_crc_valid,
 };

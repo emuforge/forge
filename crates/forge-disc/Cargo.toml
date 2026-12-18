@@ -1,6 +1,6 @@
 [package]
 name = "forge-disc"
-description = "CD and DVD images for any console: CUE/BIN, ISO and CHD, also in a ZIP, with ECMA-167/UDF reading."
+description = "CD and DVD images for any console: CUE/BIN, ISO and CHD, also in a ZIP, with ECMA-167/UDF reading; hard disks in CHDs."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"

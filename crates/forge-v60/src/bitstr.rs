@@ -71,6 +71,11 @@ impl V60 {
             let down = (op & 1) != 0;
             let is_skip = (op & 2) != 0;
             let mut src_ea = self.operand_ea(op1);
+            // The operand names the lowest element; the descending forms start at the last one
+            // (System 32 programs find the top of a list stack with SKPCD).
+            if down && slen > 0 {
+                src_ea = src_ea.wrapping_add((slen - 1) * step);
+            }
             let mut found = false;
             let mut i = 0u32;
             while i < slen {

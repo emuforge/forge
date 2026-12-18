@@ -407,3 +407,16 @@ fn ldtask_and_sttask_use_tkcw_and_sycw_selected_stacks() {
     assert_eq!(bus.read_u32_at(0x9000), 0xE000);
     assert_eq!(bus.read_u32_at(0x9010), 0x33);
 }
+
+#[test]
+fn skpcd_starts_at_the_last_element() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = V60::new();
+    cpu.pc = 0x0100;
+    bus.load(0x8000, &[0x11, 0x11, 0x22, 0x22, 0xFF, 0xFF, 0xFF, 0xFF]);
+    // SKPCD.H /0x8000, #4, #0xFFFF
+    bus.load(0x0100, &[0x5A, 0x1B, 0xF3, 0x00, 0x80, 0x00, 0x00, 0x04, 0xF4, 0xFF, 0xFF]);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.r[28], 0x8002, "first element that is not 0xFFFF, from the top");
+    assert!(!cpu.flag(psw::Z));
+}

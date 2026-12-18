@@ -13,6 +13,7 @@
 mod alu;
 mod hd6309;
 mod konami;
+mod spin;
 
 use forge_state::{StateIo, Stateful};
 
@@ -110,6 +111,14 @@ pub trait Bus {
     ///
     /// Drives external bank/control lines on Konami arcade PCBs. No-op by default.
     fn set_line(&mut self, _val: u8) {}
+
+    /// True if reading or fetching `addr` has no side effect, advances nothing in the board, and
+    /// gives the same value until this CPU writes or the cycles the board gives
+    /// [`Cpu::pass_wait`] end: plain ROM, and RAM that nothing else writes meanwhile. `false`
+    /// (the default) keeps every instruction stepped.
+    fn read_is_pure(&self, _addr: u16) -> bool {
+        false
+    }
 }
 
 /// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
@@ -143,6 +152,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn set_line(&mut self, val: u8) {
         (**self).set_line(val)
+    }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u16) -> bool {
+        (**self).read_is_pure(addr)
     }
 }
 
@@ -191,6 +205,8 @@ pub struct Cpu {
     pub(crate) cwai: bool,
     /// Waiting in `SYNC` for any interrupt edge/level.
     pub(crate) sync: bool,
+    /// Loops found not to be waits (`spin.rs`).
+    spin: spin::SpinCache,
 }
 
 impl Default for Cpu {
@@ -274,6 +290,7 @@ impl Cpu {
             firq_line: false,
             cwai: false,
             sync: false,
+            spin: spin::SpinCache::NONE,
         }
     }
 

@@ -57,6 +57,20 @@ impl CompanionFiles {
         self
     }
 
+    /// The folder of the game on a native host, whose files are read when they are asked for.
+    #[must_use]
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// The files held in memory, by the names they were given (WebAssembly mounts, siblings
+    /// from a `.zip`). A core that looks through all files it was given (an arcade set's ROMs
+    /// by checksum) reads these and [`Self::dir`].
+    #[must_use]
+    pub fn in_memory(&self) -> &[(String, Arc<[u8]>)] {
+        &self.memory
+    }
+
     /// Whether there are neither in-memory files nor a backing directory.
     #[must_use]
     pub fn is_empty(&self) -> bool {

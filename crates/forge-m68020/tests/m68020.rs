@@ -165,7 +165,7 @@ fn base_68000_bcd_movep_movem_shifts_and_reset_peripherals() {
     // MOVEM.L D0/A0, -(A0): mask bit 15 = D0, bit 7 = A0 -> 0x8080
     // On MC68020, A0 written is initial_a0 - 4.
     // MOVEM.L (A1)+, D4/A1: mask bit 4 = D4, bit 9 = A1 -> 0x0210
-    // On MC68020, loaded A1 is kept (not overwritten by post-increment).
+    // The value loaded into A1 is ignored: A1 ends at the post-incremented address.
     bus.write_words(0x2100, &[0x48E0, 0x8080, 0x4CD9, 0x0210]);
     cpu.pc = 0x2100;
     cpu.a[0] = 0x5010;
@@ -180,7 +180,7 @@ fn base_68000_bcd_movep_movem_shifts_and_reset_peripherals() {
     cpu.a[1] = 0x6000;
     cpu.step(&mut bus);
     assert_eq!(cpu.d[4], 0xDEAD_BEEF);
-    assert_eq!(cpu.a[1], 0x0000_7777); // kept loaded value
+    assert_eq!(cpu.a[1], 0x6008);
 }
 
 #[test]
@@ -1091,4 +1091,22 @@ fn bkpt_callm_rtm_bra_l_backward_and_cas2_mismatch() {
     assert_eq!(cpu.d[0] & 0xFFFF, 0x1111);
     assert_eq!(cpu.d[1] & 0xFFFF, 0x2222);
     assert_eq!(cpu.sr & SR_Z, 0);
+}
+
+#[test]
+fn movem_save_and_restore_of_all_registers_returns_the_stack() {
+    // An interrupt handler's MOVEM.L D0-A7,-(A7) / MOVEM.L (A7)+,D0-A7 pair leaves A7 where it
+    // was: the pushed A7 is initial-4 (MC68020) and the restore ignores it, ending at initial.
+    let (mut cpu, mut bus) = setup_cpu(Model::Mc68ec020, 0x1000, &[0x48E7, 0xFFFF, 0x4CDF, 0xFFFF]);
+    cpu.set_sp(0x8000);
+    for (i, d) in cpu.d.iter_mut().enumerate() {
+        *d = 0x1111_1111 * i as u32;
+    }
+    cpu.step(&mut bus);
+    assert_eq!(cpu.sp(), 0x8000 - 64);
+    assert_eq!(bus.read_u32(0x8000 - 4, 0), 0x8000 - 4);
+    cpu.d = [0; 8];
+    cpu.step(&mut bus);
+    assert_eq!(cpu.sp(), 0x8000);
+    assert_eq!(cpu.d[7], 0x7777_7777);
 }

@@ -353,3 +353,41 @@ fn dec_inc_cy_flag_and_isp_independence() {
     cpu.step(&mut bus);
     assert_eq!(cpu.r[4], 0x0FF0, "STPR ISP must read ISP into R4");
 }
+
+#[test]
+fn ldtask_and_sttask_move_tkcw_level_stack_pointers_and_registers() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = V60::new();
+    cpu.pc = 0x0100;
+    cpu.set_psw(cpu.psw | psw::IS);
+    // SYCW bit 8: L0SP is part of the task context.
+    cpu.write_preg(preg::SYCW, 0x0000_0170);
+    cpu.r[0] = 0x2000;
+    bus.write_u32_at(0x2000, 0x0000_E001); // TKCW
+    bus.write_u32_at(0x2004, 0x0000_8000); // L0SP
+    bus.write_u32_at(0x2008, 0x11); // R0
+    bus.write_u32_at(0x200C, 0x22); // R1
+    bus.write_u32_at(0x2010, 0x33); // R2
+    bus.load(
+        0x0100,
+        &[
+            0x01, 0x20, 0xF4, 0x07, 0x00, 0x00, 0x00, // LDTASK #7, R0
+            0xFC, 0xF4, 0x06, 0x00, 0x00, 0x00, // STTASK #6
+        ],
+    );
+
+    cpu.step(&mut bus);
+    assert_eq!(cpu.read_preg(preg::TR), 0x2000);
+    assert_eq!(cpu.read_preg(preg::TKCW), 0x0000_E001);
+    assert_eq!(cpu.psw & psw::IS, 0, "LDTASK runs the task on its level stack");
+    assert_eq!(cpu.r[reg::SP], 0x8000, "SP is the loaded L0SP");
+    assert_eq!(&cpu.r[0..3], &[0x11, 0x22, 0x33]);
+
+    cpu.r[1] = 0x44;
+    cpu.r[reg::SP] = 0x7FF0;
+    cpu.step(&mut bus);
+    assert_eq!(bus.read_u32_at(0x2000), 0x0000_E001, "STTASK leaves TKCW alone");
+    assert_eq!(bus.read_u32_at(0x2004), 0x7FF0);
+    assert_eq!(bus.read_u32_at(0x2008), 0x44);
+    assert_eq!(bus.read_u32_at(0x200C), 0x33);
+}

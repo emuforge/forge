@@ -218,11 +218,25 @@ impl V60 {
     /// Core semantics for all Format I/II two-operand instructions.
     fn exec_two_op<B: Bus>(&mut self, bus: &mut B, op: u8, op1: Operand, op2: Operand) -> u32 {
         match op {
-            // LDTASK list, TCBptr (0x01)
+            // LDTASK list, TCBptr (0x01): the task control block holds TKCW, then the level
+            // stack pointers that SYCW bits 8..=11 select (L0SP..L3SP), then the listed
+            // registers. The task runs on its level stack, so PSW.IS is cleared first.
             0x01 => {
                 let list = self.read_op(bus, op1, Size::W);
                 let mut tcb = self.read_op(bus, op2, Size::W);
+                self.set_psw(self.psw & !psw::IS);
                 self.write_preg(preg::TR, tcb);
+                let tkcw = self.mem_read_u32(bus, tcb);
+                self.write_preg(preg::TKCW, tkcw);
+                tcb = tcb.wrapping_add(4);
+                let sycw = self.read_preg(preg::SYCW);
+                for level in 0..4usize {
+                    if sycw & (0x100 << level) != 0 {
+                        self.preg[preg::L0SP + level] = self.mem_read_u32(bus, tcb);
+                        tcb = tcb.wrapping_add(4);
+                    }
+                }
+                self.r[reg::SP] = self.preg[Self::active_sp_slot(self.psw)];
                 for i in 0..31usize {
                     if (list >> i) & 1 != 0 {
                         self.r[i] = self.mem_read_u32(bus, tcb);
@@ -861,11 +875,21 @@ impl V60 {
                 self.pc = ret_pc;
                 18
             }
-            // STTASK list.w (0xFC/D)
+            // STTASK list.w (0xFC/D): stores the SYCW-selected level stack pointers and the
+            // listed registers into the task control block at TR, after its TKCW word.
             0xFC => {
                 let op = self.decode_am(bus, m, Size::W, inst_pc);
                 let list = self.read_op(bus, op, Size::W);
-                let mut tcb = self.read_preg(preg::TR);
+                self.flush_sp();
+                let mut tcb = self.read_preg(preg::TR).wrapping_add(4);
+                let sycw = self.read_preg(preg::SYCW);
+                for level in 0..4usize {
+                    if sycw & (0x100 << level) != 0 {
+                        let sp = self.preg[preg::L0SP + level];
+                        self.mem_write_u32(bus, tcb, sp);
+                        tcb = tcb.wrapping_add(4);
+                    }
+                }
                 for i in 0..31usize {
                     if (list >> i) & 1 != 0 {
                         let val = self.r[i];

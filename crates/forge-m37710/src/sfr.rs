@@ -156,6 +156,8 @@ pub struct SfrState {
     pub pm: [u8; 2],
     /// Interrupt Control Registers (`0x70..=0x7F`: `ADIC` .. `INT0IC`).
     pub icr: [u8; NUM_ICRS],
+    /// Cached bitmask of ICR indices (`0..16`) whose `IR` request bit (bit 3) is currently set.
+    pub(crate) pending_irq_mask: u16,
     /// Backing storage for reserved/auxiliary SFR addresses in `0x00..=0x7F`.
     pub raw: [u8; 128],
 }
@@ -188,6 +190,7 @@ impl SfrState {
             wdcf: 0,
             pm: [0; 2],
             icr: [0; NUM_ICRS],
+            pending_irq_mask: 0,
             raw: [0; 128],
         };
         // UART transmit buffer empty flags default ready (bit 1 of U0C1/U1C1).
@@ -233,6 +236,7 @@ impl SfrState {
                 // Timer ICR index: TA0=5 (0x75), TA1=6 (0x76), ..., TB2=12 (0x7C).
                 let icr_idx = timer_to_icr_index(idx);
                 self.icr[icr_idx] |= 0x08;
+                self.pending_irq_mask |= 1u16 << icr_idx;
                 if !self.timers[idx].running {
                     // One-shot timer completed: clear its TABSR start bit.
                     self.tabsr &= !(1u8 << idx);
@@ -265,13 +269,35 @@ impl SfrState {
     /// Sets the `IR` request flag (bit 3) for `source`.
     #[inline]
     pub fn assert_irq(&mut self, source: IrqSource) {
-        self.icr[source.icr_index()] |= 0x08;
+        let idx = source.icr_index();
+        self.icr[idx] |= 0x08;
+        self.pending_irq_mask |= 1u16 << idx;
     }
 
     /// Clears the `IR` request flag (bit 3) for `source`.
     #[inline]
     pub fn clear_irq(&mut self, source: IrqSource) {
-        self.icr[source.icr_index()] &= !0x08;
+        let idx = source.icr_index();
+        self.icr[idx] &= !0x08;
+        self.pending_irq_mask &= !(1u16 << idx);
+    }
+
+    /// Clears the `IR` request flag (bit 3) by ICR index (`0..16`).
+    #[inline(always)]
+    pub(crate) fn clear_irq_idx(&mut self, idx: usize) {
+        self.icr[idx] &= !0x08;
+        self.pending_irq_mask &= !(1u16 << idx);
+    }
+
+    /// Recomputes `pending_irq_mask` from `self.icr` (called after savestate load).
+    pub(crate) fn recompute_pending_irq_mask(&mut self) {
+        let mut mask = 0u16;
+        for (idx, &reg) in self.icr.iter().enumerate() {
+            if (reg & 0x08) != 0 {
+                mask |= 1u16 << idx;
+            }
+        }
+        self.pending_irq_mask = mask;
     }
 
     /// Finds the highest-priority pending maskable interrupt whose priority level (`ILVL`) is
@@ -279,24 +305,28 @@ impl SfrState {
     ///
     /// Hardware tie-breaking favors higher vector address (`INT0` `0xFFF4` highest down to `AD`
     /// `0xFFD6` lowest).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn highest_pending_irq(&self, ipl: u8) -> Option<(usize, u8)> {
+        let mut mask = self.pending_irq_mask;
+        if mask == 0 {
+            return None;
+        }
         let mut best: Option<(usize, u8, u16)> = None;
-        for (idx, &reg) in self.icr.iter().enumerate() {
-            if (reg & 0x08) != 0 {
-                let lvl = reg & 0x07;
-                if lvl > ipl {
-                    let vec = icr_index_to_vector(idx);
-                    match best {
-                        None => best = Some((idx, lvl, vec)),
-                        Some((_, best_lvl, best_vec))
-                            if lvl > best_lvl || (lvl == best_lvl && vec > best_vec) =>
-                        {
-                            best = Some((idx, lvl, vec));
-                        }
-                        _ => {}
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let lvl = self.icr[idx] & 0x07;
+            if lvl > ipl {
+                let vec = icr_index_to_vector(idx);
+                match best {
+                    None => best = Some((idx, lvl, vec)),
+                    Some((_, best_lvl, best_vec))
+                        if lvl > best_lvl || (lvl == best_lvl && vec > best_vec) =>
+                    {
+                        best = Some((idx, lvl, vec));
                     }
+                    _ => {}
                 }
             }
         }
@@ -331,7 +361,9 @@ impl SfrState {
         if (mode & 1) == 0 {
             self.adcon[0] &= !0x40;
         }
-        self.icr[IrqSource::Adc.icr_index()] |= 0x08;
+        let ad_idx = IrqSource::Adc.icr_index();
+        self.icr[ad_idx] |= 0x08;
+        self.pending_irq_mask |= 1u16 << ad_idx;
     }
 
     /// Reads a byte from the internal SFR area (`addr: 0x00..=0x7F`).
@@ -455,7 +487,9 @@ impl SfrState {
                 if off == 2 {
                     // Transmit buffer write: mark ready & raise UART0 Tx IRQ flag.
                     self.uart0[5] |= 0x02;
-                    self.icr[IrqSource::Uart0Tx.icr_index()] |= 0x08;
+                    let idx = IrqSource::Uart0Tx.icr_index();
+                    self.icr[idx] |= 0x08;
+                    self.pending_irq_mask |= 1u16 << idx;
                 }
             }
             0x38..=0x3F => {
@@ -463,7 +497,9 @@ impl SfrState {
                 self.uart1[off] = val;
                 if off == 2 {
                     self.uart1[5] |= 0x02;
-                    self.icr[IrqSource::Uart1Tx.icr_index()] |= 0x08;
+                    let idx = IrqSource::Uart1Tx.icr_index();
+                    self.icr[idx] |= 0x08;
+                    self.pending_irq_mask |= 1u16 << idx;
                 }
             }
 
@@ -534,7 +570,13 @@ impl SfrState {
                 }
                 let idx = usize::from(addr - 0x70);
                 // Bits 4..0 writable (polarity, IR request, 3-bit priority level).
-                self.icr[idx] = val & 0x1F;
+                let v = val & 0x1F;
+                self.icr[idx] = v;
+                if (v & 0x08) != 0 {
+                    self.pending_irq_mask |= 1u16 << idx;
+                } else {
+                    self.pending_irq_mask &= !(1u16 << idx);
+                }
             }
 
             _ => self.raw[usize::from(addr)] = val,

@@ -38,6 +38,9 @@ impl SfrState {
         self.wdcf.state(io);
         io.bytes(&mut self.pm);
         io.bytes(&mut self.icr);
+        if io.loading() {
+            self.recompute_pending_irq_mask();
+        }
         io.bytes(&mut self.raw);
     }
 }

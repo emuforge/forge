@@ -480,7 +480,7 @@ impl M37710 {
 
     /// Reads one byte from the unified 24-bit address space (internal SFRs `0x000000..=0x00007F`,
     /// internal RAM `0x000080..=0x00087F`, and external [`Bus`] for all other addresses).
-    #[inline]
+    #[inline(always)]
     pub fn read_mem(&mut self, bus: &mut impl Bus, addr: u32) -> u8 {
         let a = addr & 0x00FF_FFFF;
         if a < 0x0000_0080 {
@@ -494,7 +494,7 @@ impl M37710 {
 
     /// Writes one byte to the unified 24-bit address space (internal SFRs `0x000000..=0x00007F`,
     /// internal RAM `0x000080..=0x00087F`, and external [`Bus`] for all other addresses).
-    #[inline]
+    #[inline(always)]
     pub fn write_mem(&mut self, bus: &mut impl Bus, addr: u32, val: u8) {
         let a = addr & 0x00FF_FFFF;
         if a < 0x0000_0080 {

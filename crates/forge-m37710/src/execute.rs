@@ -921,13 +921,14 @@ impl M37710 {
 
     /// Checks for and dispatches the highest-priority pending maskable interrupt if `I == 0`
     /// and a request has `ILVL > self.ipl`. Returns `Some(cycles)` if taken.
+    #[inline(always)]
     pub(crate) fn service_pending_irq(&mut self, bus: &mut impl Bus) -> Option<u32> {
-        if (self.p & flag::I) != 0 {
+        if self.sfr.pending_irq_mask == 0 || (self.p & flag::I) != 0 {
             return None;
         }
         let (icr_idx, ilvl) = self.sfr.highest_pending_irq(self.ipl)?;
         // Clear pending IR flag in the selected ICR.
-        self.sfr.icr[icr_idx] &= !0x08;
+        self.sfr.clear_irq_idx(icr_idx);
         let vec = crate::sfr::icr_index_to_vector(icr_idx);
         let cycles = self.take_exception_vector(bus, vec);
         self.ipl = ilvl;

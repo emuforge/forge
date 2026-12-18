@@ -13,11 +13,69 @@
 //! what the machine promises for each read, refuses every write, and holds the interrupt inputs at
 //! their levels of the last cycle. The instructions, their cycles and their polls are the same code
 //! as [`Cpu::step`]'s.
+//!
+//! A machine that steps the processor itself can ask [`Cpu::branched_back`] after each step and
+//! then [`Cpu::pass_wait`], which looks for a wait at the target of the jump back and counts the
+//! whole passes that fit in the cycles it gives; loops found not to wait are left alone for a
+//! while.
 
 use crate::{Bus, Cpu};
 
 /// The most bus cycles of a pass that is looked for.
 const MOST: usize = 64;
+
+/// The longest backward jump after which a wait is looked for, in bytes.
+const MAX_BACK: u16 = 64;
+/// The fewest cycles worth looking for a wait in: looking costs more than stepping a few.
+const MIN_LEFT: u64 = 64;
+/// Backward jumps to a loop that was not a wait before it is looked at again.
+const RETRY: u16 = 1024;
+/// Loops remembered as not waits.
+const WAYS: usize = 8;
+
+/// Loops found not to wait: derived, never saved, equal to any other. It changes only how often
+/// [`Cpu::pass_wait`] looks, never what the processor does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NotWaits {
+    /// Start of each loop (`u32::MAX`: none), in the slot its address picks.
+    head: [u32; WAYS],
+    /// Backward jumps to it left before it is looked at again.
+    wait: [u16; WAYS],
+}
+
+impl NotWaits {
+    pub(crate) const NONE: Self = Self { head: [u32::MAX; WAYS], wait: [0; WAYS] };
+
+    fn slot(head: u16) -> usize {
+        usize::from(head ^ (head >> 3)) % WAYS
+    }
+
+    /// Whether the loop at `head` is to be looked at: not if it was found not to wait a short
+    /// while ago.
+    #[inline(always)]
+    fn wanted(&mut self, head: u16) -> bool {
+        let i = Self::slot(head);
+        if self.head[i] == u32::from(head) && self.wait[i] != 0 {
+            self.wait[i] -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn set_no(&mut self, head: u16) {
+        let i = Self::slot(head);
+        self.head[i] = u32::from(head);
+        self.wait[i] = RETRY;
+    }
+}
+
+impl PartialEq for NotWaits {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for NotWaits {}
 
 /// One pass of a loop that waits: the addresses that it reads, cycle by cycle, and the processor
 /// as the pass leaves it.
@@ -132,6 +190,34 @@ impl Cpu {
         self.clone_from(&wait.after);
         self.cycles = cycles;
     }
+
+    /// Whether the step that began at `from` jumped back a short way, to a loop that
+    /// [`Cpu::pass_wait`] is to look at. A machine that steps the processor asks this after each
+    /// step.
+    #[inline(always)]
+    pub fn branched_back(&mut self, from: u16) -> bool {
+        from.wrapping_sub(self.pc) < MAX_BACK && self.not_waits.wanted(self.pc)
+    }
+
+    /// After a jump back, with `left` cycles that the machine would still step the processor
+    /// (it steps while fewer than `left` have run) and in which it promises that `/NMI`, `/IRQ`
+    /// and every read that `peek` answers stay as they are: if [`Cpu::waiting`] finds a wait,
+    /// counts the whole passes that fit ([`Cpu::pass_waits`]) and returns their cycles. 0 when
+    /// none were counted, or when fewer than 64 cycles are left; a loop that is not a wait is looked
+    /// at again only after 1,024 more jumps back to it.
+    pub fn pass_wait(&mut self, left: u64, peek: impl FnMut(u16) -> Option<u8>) -> u64 {
+        if left < MIN_LEFT || self.resetting || self.jammed || self.interrupt || self.nmi_edge {
+            return 0;
+        }
+        let head = self.pc;
+        let Some(wait) = self.waiting(peek) else {
+            self.not_waits.set_no(head);
+            return 0;
+        };
+        let passes = left / wait.cycles();
+        self.pass_waits(&wait, passes);
+        passes * wait.cycles()
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +266,60 @@ mod tests {
         // The first pass, as a machine runs it before it looks for a wait.
         cpu.step(&mut memory);
         (cpu, memory)
+    }
+
+    /// A machine that steps until `target`, passing waits or not.
+    fn run_to(cpu: &mut Cpu, memory: &mut Memory, target: u64, pass: bool) {
+        while cpu.cycles() < target {
+            let from = cpu.pc;
+            cpu.step(memory);
+            if pass && cpu.cycles() < target && cpu.branched_back(from) {
+                let bytes = &memory.bytes;
+                cpu.pass_wait(target - cpu.cycles(), |a| Some(bytes[usize::from(a)]));
+            }
+        }
+    }
+
+    #[test]
+    fn pass_wait_leaves_the_processor_as_stepping_does() {
+        // LDA $0200; BEQ back; LDX #$55; JMP *. An IRQ handler at $9000: INC $0201; RTI. A
+        // countdown: LDY #200; DEY; BNE back, before the poll.
+        let code = [0xA0, 200, 0x88, 0xD0, 0xFD, 0xAD, 0x00, 0x02, 0xF0, 0xFB, 0xA2, 0x55];
+        let (mut base, _) = at(0x8000, &[0xEA], 0x24, false, false);
+        base.pc = 0x8000;
+        let mut machines = [(base.clone(), true), (base, false)].map(|(cpu, pass)| {
+            let mut bytes = vec![0xEA; 0x10000];
+            bytes[0x8000..0x8000 + code.len()].copy_from_slice(&code);
+            bytes[0x800C..0x800F].copy_from_slice(&[0x4C, 0x0C, 0x80]);
+            bytes[0x9000..0x9004].copy_from_slice(&[0xEE, 0x01, 0x02, 0x40]);
+            bytes[0xFFFE..].copy_from_slice(&[0x00, 0x90]);
+            (cpu, Memory { bytes, reads: Vec::new(), nmi: false, irq: false }, pass)
+        });
+        let mut target = 0;
+        for slice in 0..30u64 {
+            target += 997;
+            for (cpu, memory, pass) in &mut machines {
+                memory.reads.clear();
+                if slice == 10 {
+                    cpu.p &= !I;
+                    memory.irq = true;
+                }
+                if slice == 11 {
+                    memory.irq = false;
+                }
+                if slice == 20 {
+                    memory.bytes[0x200] = 1;
+                }
+                run_to(cpu, memory, target, *pass);
+            }
+            assert_eq!(machines[0].0, machines[1].0, "slice {slice}");
+            assert_eq!(machines[0].1.bytes, machines[1].1.bytes, "slice {slice}");
+            if slice == 5 {
+                assert!(machines[0].1.reads.len() * 10 < machines[1].1.reads.len());
+            }
+        }
+        assert_eq!(machines[0].0.x, 0x55);
+        assert_ne!(machines[0].1.bytes[0x201], 0);
     }
 
     #[test]

@@ -8,7 +8,12 @@ public tests, under MPL-2.0. Its `src/lib.rs` says how it works and what each ru
 **Every call to `Bus::read` or `Bus::write` is one cycle,** dummy reads and writes included, and the
 processor samples `Bus::nmi` and `Bus::irq` after each. DMA that holds the processor up (RDY) is done
 inside a read. A machine can also skip loops that only wait (`Cpu::waiting`, `wait.rs`), with a
-check that the result is the same.
+check that the result is the same. A machine that steps the processor instruction by
+instruction asks `Cpu::branched_back` after each step and, when it holds, calls `Cpu::pass_wait`
+with the cycles it would still step and a `peek` for the reads it promises (RAM and ROM that
+nothing else writes meanwhile): it counts the whole passes of a wait that fit, none when fewer
+than 64 cycles are left. A loop found not to wait is looked at again after 1,024 more jumps back
+to it.
 
 ## What it rests on
 

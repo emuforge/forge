@@ -27,6 +27,7 @@ impl Stateful for Cpu {
                 interrupt,
                 resetting,
                 jammed,
+                not_waits: _,
             } = self;
             a.state(io);
             x.state(io);

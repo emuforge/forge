@@ -235,6 +235,9 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     }
 }
 
+/// Start of kseg0.
+const KSEG_BASE: u64 = 0xFFFF_FFFF_8000_0000;
+
 /// Reset vector (`0xBFC0_0000`, sign-extended).
 pub const RESET_VECTOR: u64 = 0xFFFF_FFFF_BFC0_0000;
 
@@ -531,13 +534,16 @@ impl Mips3 {
         self.npc = self.npc.wrapping_add(4);
         self.execute(bus, op);
         self.r[0] = 0;
-        self.cycles += bus.take_wait_cycles();
+        let wait = bus.take_wait_cycles();
+        if wait != 0 {
+            self.cycles += wait;
+        }
     }
 
     #[inline(always)]
     fn fetch<B: Bus>(&mut self, bus: &mut B, pc: u64) -> Option<u32> {
-        let off = pc.wrapping_sub(0xFFFF_FFFF_8000_0000);
-        if off < 0x4000_0000 && self.kernel && pc & 3 == 0 {
+        let off = pc.wrapping_sub(KSEG_BASE);
+        if off & 0xFFFF_FFFF_C000_0003 == 0 && self.kernel {
             return Some(bus.fetch_u32(off as u32 & 0x1FFF_FFFF));
         }
         self.fetch_slow(bus, pc)

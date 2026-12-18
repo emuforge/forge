@@ -252,6 +252,8 @@ pub struct Cpu {
     pub(crate) resetting: bool,
     /// A JAM opcode stopped the processor.
     pub(crate) jammed: bool,
+    /// Loops [`Cpu::pass_wait`] found not to wait.
+    pub(crate) not_waits: wait::NotWaits,
 }
 
 impl Cpu {
@@ -278,6 +280,7 @@ impl Cpu {
             interrupt: false,
             resetting: true,
             jammed: false,
+            not_waits: wait::NotWaits::NONE,
         }
     }
 

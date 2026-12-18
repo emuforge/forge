@@ -8,6 +8,8 @@
 //! synchronization while remaining fast for lazy-catchup buses.
 #![forbid(unsafe_code)]
 
+mod spin;
+
 use forge_state::{StateIo, Stateful};
 
 /// Condition code register (`CC`) bit masks.
@@ -67,6 +69,14 @@ pub trait Bus {
 
     /// Advance `cycles` internal CPU E-clock cycles without a bus transfer.
     fn idle(&mut self, _cycles: u32) {}
+
+    /// True if reading or fetching `addr` has no side effect, advances nothing in the board, and
+    /// gives the same value until this CPU writes or the cycles the board gives
+    /// [`Cpu::pass_wait`] end: plain ROM, and RAM that nothing else writes meanwhile. `false`
+    /// (the default) keeps every instruction stepped.
+    fn read_is_pure(&self, _addr: u16) -> bool {
+        false
+    }
 }
 
 /// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
@@ -90,6 +100,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn idle(&mut self, cycles: u32) {
         (**self).idle(cycles)
+    }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u16) -> bool {
+        (**self).read_is_pure(addr)
     }
 }
 
@@ -130,6 +145,8 @@ pub struct Cpu {
     sync: bool,
     /// E-clock cycles since power on.
     cycles: u64,
+    /// Loops found not to be waits (`spin.rs`).
+    spin: spin::SpinCache,
 }
 
 impl Default for Cpu {
@@ -193,6 +210,7 @@ impl Cpu {
             cwai: false,
             sync: false,
             cycles: 0,
+            spin: spin::SpinCache::NONE,
         }
     }
 

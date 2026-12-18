@@ -1,0 +1,20 @@
+[package]
+name = "forge-scsi"
+description = "SCSI targets as an initiator (a board's SCSI controller) sees them, a phase and a byte at a time: a SCSI-2 CD-ROM drive with CD audio, over forge-disc."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+forge-disc = { path = "../forge-disc" }
+forge-state = { path = "../forge-state" }

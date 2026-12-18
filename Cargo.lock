@@ -1101,6 +1101,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-scsi"
+version = "0.1.0"
+dependencies = [
+ "forge-disc",
+ "forge-state",
+]
+
+[[package]]
 name = "forge-segapcm"
 version = "0.1.0"
 dependencies = [

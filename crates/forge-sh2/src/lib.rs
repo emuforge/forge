@@ -155,6 +155,9 @@ pub trait Bus {
     }
 
     /// Returns the currently asserted external IRL interrupt priority level (`0..=15`, `0` = none).
+    ///
+    /// It may change in a data read or write, in `ack_irq`, or between calls of [`Sh2::run`], and
+    /// not otherwise (not in `fetch_u16`): the CPU looks again only after those.
     #[inline(always)]
     fn irq_level(&self) -> u8 {
         0
@@ -285,6 +288,9 @@ pub struct Sh2 {
     pub(crate) internal_irq_level: u8,
     /// Cached earliest cycle when deferred FRT/WDT counters can raise a new interrupt.
     pub(crate) next_event_cycle: u64,
+    /// Whether an interrupt could have become pending since the last check: set by every
+    /// bus access, `SR` write, peripheral or IRL change and run entry (derived, not saved).
+    pub(crate) irq_check: bool,
 }
 
 impl Default for Sh2 {
@@ -317,6 +323,7 @@ impl Sh2 {
             periph: Peripherals::new(),
             internal_irq_level: 0,
             next_event_cycle: u64::MAX,
+            irq_check: true,
         }
     }
 
@@ -429,12 +436,14 @@ impl Sh2 {
     #[inline(always)]
     pub fn raise_nmi(&mut self) {
         self.nmi_pending = true;
+        self.irq_check = true;
     }
 
     /// Sets an externally latched IRL priority level (`0..=15`; combined with [`Bus::irq_level`]).
     #[inline(always)]
     pub fn set_irq_line(&mut self, level: u8) {
         self.ext_irl = level.min(15);
+        self.irq_check = true;
     }
 
     /// Executes instructions until `self.cycles() >= until`.
@@ -450,13 +459,22 @@ impl Sh2 {
 
     #[inline(never)]
     fn run_body<B: Bus>(&mut self, bus: &mut B, until: u64) {
+        // The bus may have raised or dropped its IRL since the last run.
+        self.irq_check = true;
         while self.cycles < until {
             if self.cycles >= self.next_event_cycle {
                 self.sync_timers_cold();
             }
-            if self.has_pending_interrupt(bus) {
-                self.take_pending_interrupt(bus);
-                continue;
+            // Whether an interrupt is pending can change only where `irq_check` is set, or
+            // when a delay slot ends: in between, the answer is the one before.
+            if self.irq_check {
+                if self.has_pending_interrupt(bus) {
+                    self.take_pending_interrupt(bus);
+                    continue;
+                }
+                if !self.in_delay_slot {
+                    self.irq_check = false;
+                }
             }
             if self.sleeping {
                 self.advance_sleep(until);
@@ -657,6 +675,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn dma_read_u8_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             return bus.dma_read_u8(addr, self.cycles);
         }
@@ -677,6 +696,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn dma_read_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             return bus.dma_read_u16(addr, self.cycles);
         }
@@ -698,6 +718,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn dma_read_u32_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             return bus.dma_read_u32(addr, self.cycles);
         }
@@ -724,6 +745,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn read_u8_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             return bus.read_u8(addr, self.cycles);
         }
@@ -744,6 +766,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn read_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             return bus.read_u16(addr, self.cycles);
         }
@@ -765,6 +788,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn read_u32_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             return bus.read_u32(addr, self.cycles);
         }
@@ -791,6 +815,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn write_u8_internal<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u8) {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             bus.write_u8(addr, val, self.cycles);
             return;
@@ -814,6 +839,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn write_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u16) {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             bus.write_u16(addr, val, self.cycles);
             return;
@@ -840,6 +866,7 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn write_u32_internal<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u32) {
+        self.irq_check = true;
         if addr < 0xC000_0000 {
             bus.write_u32(addr, val, self.cycles);
             return;

@@ -593,6 +593,7 @@ impl Sh2 {
     /// Recomputes cached `internal_irq_level` and `next_event_cycle` from peripheral state.
     #[inline]
     pub(crate) fn refresh_periph_caches(&mut self) {
+        self.irq_check = true;
         let (pri, _) = self.periph.highest_internal_irq();
         self.internal_irq_level = pri;
         self.next_event_cycle = self.periph.next_timer_event();

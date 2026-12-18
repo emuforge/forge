@@ -25,6 +25,7 @@ mod am;
 mod bitstr;
 mod execute;
 mod fpu;
+mod spin;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -288,6 +289,16 @@ pub trait Bus {
 
     /// Acknowledge callback invoked when the CPU accepts an external `NMI`.
     fn acknowledge_nmi(&mut self) {}
+
+    /// True if reading `addr` (data or an instruction) has no side effect and gives the same
+    /// value until this CPU writes or its run ends: plain ROM, and RAM that nothing else writes
+    /// while this CPU runs. A board that answers `true` for any address also promises that its
+    /// interrupt inputs do not change within a run while the CPU only reads such addresses.
+    /// It lets [`V60::run`] and [`V60::pass_wait`] pass wait loops at once; `false` (the
+    /// default) keeps every instruction stepped.
+    fn read_is_pure(&self, _addr: u32) -> bool {
+        false
+    }
 }
 
 /// Blanket implementation allowing `&mut dyn Bus` when the `dyn-bus` feature is enabled.
@@ -371,10 +382,15 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     fn acknowledge_nmi(&mut self) {
         (**self).acknowledge_nmi();
     }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u32) -> bool {
+        (**self).read_is_pure(addr)
+    }
 }
 
 /// NEC V60 / V70 32-bit CISC CPU state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct V60 {
     model: Model,
     /// Cached physical address mask (`0x00FF_FFFF` for V60, `0xFFFF_FFFF` for V70).
@@ -393,6 +409,8 @@ pub struct V60 {
     pub nmi_pending: bool,
     /// Total CPU cycles executed since creation or reset.
     cycles: u64,
+    /// Loops found not to be waits (`spin.rs`).
+    spin: spin::SpinCache,
 }
 
 impl Default for V60 {
@@ -432,6 +450,7 @@ impl V60 {
             halted: false,
             nmi_pending: false,
             cycles: 0,
+            spin: spin::SpinCache::NONE,
         }
     }
 
@@ -711,9 +730,13 @@ impl V60 {
                 self.cycles = self.cycles.wrapping_add(u64::from(rem));
                 return budget;
             }
+            let pc = self.pc;
             let ran = self.step_inner(bus);
             self.cycles = self.cycles.wrapping_add(u64::from(ran));
             spent = spent.saturating_add(ran);
+            if spent < budget && self.branched_back(pc) {
+                spent += self.pass_wait(bus, budget - spent);
+            }
         }
         spent
     }

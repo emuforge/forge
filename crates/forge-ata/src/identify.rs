@@ -8,8 +8,11 @@ pub const IDENTIFY_WORDS: usize = 256;
 /// The most sectors a READ/WRITE MULTIPLE block may have (word 47).
 pub const MAX_MULTIPLE: u8 = 16;
 
-/// Puts `text`, padded with spaces, into `words`: serial, firmware and model.
-fn text(words: &mut [u16], text: &str) {
+/// Puts `text`, padded with spaces, into `words`, two characters a word with the first in the
+/// high byte, as IDENTIFY DEVICE's serial number (words 10 to 19), firmware revision (23 to 26)
+/// and model (27 to 46) hold them. For a board that sets the words its games check
+/// ([`crate::AtaDrive::set_identify`]).
+pub fn put_text(words: &mut [u16], text: &str) {
     let mut bytes = text.bytes().chain(std::iter::repeat(b' '));
     for word in words {
         let high = bytes.next().unwrap_or(b' ');
@@ -28,13 +31,13 @@ pub(crate) fn words((cylinders, heads, sectors): (u32, u32, u32), total: u64) ->
     w[4] = (sectors * 512).min(0xFFFF) as u16;
     w[5] = 512;
     w[6] = sectors.min(255) as u16;
-    text(&mut w[10..20], "FORGE00000000000001");
+    put_text(&mut w[10..20], "FORGE00000000000001");
     // Buffer type 3 (dual ported, read cache), 64 KiB, 4 ECC bytes for READ/WRITE LONG.
     w[20] = 3;
     w[21] = 128;
     w[22] = 4;
-    text(&mut w[23..27], "1.0");
-    text(&mut w[27..47], "FORGE ATA HARD DISK");
+    put_text(&mut w[23..27], "1.0");
+    put_text(&mut w[27..47], "FORGE ATA HARD DISK");
     w[47] = 0x8000 | u16::from(MAX_MULTIPLE);
     // Capabilities: DMA (bit 8), LBA (bit 9), IORDY may be disabled (10) and is supported (11).
     w[49] = 0x0F00;

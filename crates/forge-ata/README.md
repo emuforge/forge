@@ -30,7 +30,9 @@ between sessions, as it would NVRAM.
 Any other command is aborted (ABRT). Addresses are 28-bit LBA or CHS, with the geometry that
 INITIALIZE DEVICE PARAMETERS set. A software reset (SRST) and the hardware reset end with the
 drive's signature in the registers. IDENTIFY DEVICE sends the CHD's own data when it has some
-(`IDNT` metadata), else an ATA-4 drive's of the image's geometry; a board can set its own words.
+(`IDNT` metadata), else an ATA-4 drive's of the image's geometry. A board sets the words its games check with
+`set_identify` (and `put_text` for the serial, firmware and model strings); the words that
+commands change (current geometry, multiple setting, transfer mode) stay the drive's.
 
 ## Time
 

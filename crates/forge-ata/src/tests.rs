@@ -361,3 +361,53 @@ fn a_hard_disk_chd_is_read_through_the_drive() {
     let words: Vec<u16> = (0..256).map(|_| drive.read_data()).collect();
     assert_eq!((words[1], words[3], words[6]), (3, 2, 8));
 }
+
+#[test]
+fn a_board_sets_the_model_its_boot_code_checks_and_reads_by_its_own_chs_geometry() {
+    // 3 cylinders of 13 heads and 47 sectors, as Killer Instinct's drive is laid out (MAME's
+    // rare/kinst.cpp gives its IDENTIFY words and its first commands).
+    let bytes = (0..3 * 13 * 47u32)
+        .flat_map(|n| {
+            let mut sector = [0u8; SECTOR];
+            sector[..4].copy_from_slice(&n.to_le_bytes());
+            sector
+        })
+        .collect();
+    let mut drive = drive_over(MemoryImage::new(bytes, 3, 13, 47));
+    let mut words = drive.identify();
+    words[10..20].fill(u16::from_be_bytes(*b"00"));
+    put_text(&mut words[27..47], "ST9150AG");
+    drive.set_identify(words);
+
+    // INITIALIZE DEVICE PARAMETERS: 14 heads (Device/Head 0Dh), 40 sectors a track (28h).
+    drive.write(reg::SECTOR_COUNT, 0x28);
+    drive.write(reg::DEVICE_HEAD, 0x0D);
+    drive.write(reg::STATUS_COMMAND, 0x91);
+    assert!(drive.irq());
+    assert_eq!(drive.read_alt_status(), status::DRDY | status::DSC);
+    assert!(drive.irq(), "Alternate Status leaves the interrupt pending");
+    assert_eq!(drive.read(reg::STATUS_COMMAND), status::DRDY | status::DSC);
+    assert!(!drive.irq());
+
+    drive.write(reg::STATUS_COMMAND, 0xEC);
+    assert!(drive.irq());
+    // A 32-bit bus reads the 16-bit data register in its low half.
+    let words: Vec<u16> =
+        (0..256).map(|_| (u32::from(drive.read_data()) & 0xFFFF) as u16).collect();
+    let model: Vec<u8> = words[27..47].iter().flat_map(|w| w.to_be_bytes()).collect();
+    assert!(model.starts_with(b"ST9150AG  "));
+    assert_eq!(words[10], u16::from_be_bytes(*b"00"));
+    assert_eq!((words[55], words[56]), (14, 40), "the current geometry is the one set");
+
+    // Cylinder 1, head 2, sector 5 by 14 heads and 40 sectors: (1 * 14 + 2) * 40 + 4 = 644.
+    drive.write(reg::SECTOR_COUNT, 1);
+    drive.write(reg::SECTOR_NUMBER, 5);
+    drive.write(reg::CYLINDER_LOW, 1);
+    drive.write(reg::CYLINDER_HIGH, 0);
+    drive.write(reg::DEVICE_HEAD, 0xA2);
+    drive.write(reg::STATUS_COMMAND, 0x20);
+    assert!(drive.irq());
+    assert_eq!(drive.read_data_u32(), 644);
+    drive.write_control(control::NIEN);
+    assert!(!drive.irq(), "nIEN in Device Control keeps INTRQ off the line");
+}

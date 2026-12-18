@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 
 use forge_state::{StateIo, Stateful};
 
-pub use identify::{IDENTIFY_WORDS, MAX_MULTIPLE};
+pub use identify::{IDENTIFY_WORDS, MAX_MULTIPLE, put_text};
 
 /// Bytes in a sector of an ATA disk.
 pub const SECTOR: usize = 512;

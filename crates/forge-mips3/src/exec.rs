@@ -390,6 +390,7 @@ impl Mips3 {
         }
     }
 
+    #[inline(always)]
     fn exec_special(&mut self, op: u32) {
         let (s, t, d) = (rs(op), rt(op), rd(op));
         let a = self.r[s];

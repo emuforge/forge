@@ -29,6 +29,7 @@
 
 mod execute;
 pub mod sfr;
+mod spin;
 mod state;
 
 use sfr::{NO_TIMER_EVENT, SfrState};
@@ -289,6 +290,15 @@ pub trait Bus {
     fn read_adc(&mut self, _channel: u8) -> u16 {
         0
     }
+
+    /// True if reading or fetching external `addr` has no side effect and gives the same value
+    /// until this CPU writes it or its run ends: plain ROM, and RAM that nothing else writes
+    /// while this CPU runs. A board that answers `true` for any address also promises that its
+    /// interrupt inputs change only between runs. It lets [`M37710::run`] pass wait loops at
+    /// once; `false` (the default) keeps every instruction stepped.
+    fn read_is_pure(&self, _addr: u32) -> bool {
+        false
+    }
 }
 
 /// Allows `&mut dyn Bus` dispatch when the `dyn-bus` feature is enabled.
@@ -316,6 +326,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn read_adc(&mut self, channel: u8) -> u16 {
         (**self).read_adc(channel)
+    }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u32) -> bool {
+        (**self).read_is_pure(addr)
     }
 }
 
@@ -354,6 +369,8 @@ pub struct M37710 {
     pub(crate) internal_ram_enabled: bool,
     pub(crate) internal_ram: [u8; INTERNAL_RAM_SIZE],
     pub(crate) sfr: SfrState,
+    /// Loops found not to be waits (`spin.rs`).
+    spin: spin::SpinCache,
 }
 
 impl Default for M37710 {
@@ -387,6 +404,7 @@ impl M37710 {
             internal_ram_enabled: true,
             internal_ram: [0; INTERNAL_RAM_SIZE],
             sfr: SfrState::new(),
+            spin: spin::SpinCache::NONE,
         }
     }
 
@@ -579,10 +597,14 @@ impl M37710 {
                 self.sfr.add_cycles(skip);
                 continue;
             }
+            let pc = self.pc;
             let cyc = self.execute_one(bus);
             executed = executed.saturating_add(cyc);
             self.cycles = self.cycles.wrapping_add(u64::from(cyc));
             self.sfr.add_cycles(cyc);
+            if executed < cycles && self.branched_back(pc) {
+                executed += self.spin(bus, cycles - executed);
+            }
         }
         executed
     }

@@ -1,8 +1,9 @@
-//! CDs and DVDs in MAME's CHD format, which the `chd` crate reads.
+//! Discs and hard disks in MAME's CHD format, which the `chd` crate reads.
 //!
 //! CD CHDs store 2,352-byte sectors with 96 bytes of subcode after each (2,448-byte units), with
 //! each track padded to a multiple of four sectors and audio stored big-endian. DVD CHDs store
-//! 2,048-byte user sectors directly (`unit_bytes == 2048`).
+//! 2,048-byte user sectors directly (`unit_bytes == 2048`). Hard-disk CHDs store their sectors in
+//! order, a unit each, with their geometry in `GDDD` metadata ([`crate::hdd`]).
 
 use crate::dvd;
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
 };
 use ::chd::Chd;
 use ::chd::metadata::{KnownMetadata, Metadata};
-use std::io::{self, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 
 /// A CD sector with its subcode.
 const STRIDE: u64 = SECTOR as u64 + 96;
@@ -25,15 +26,132 @@ const MAX_HUNK: u64 = 16 * 1024 * 1024;
 const MAX_BYTES: u64 = (MAX_SECTORS as u64 + 99 * (FILL as u64 + 150)) * STRIDE;
 /// More bytes than a dual-layer DVD has.
 const MAX_DVD_BYTES: u64 = MAX_DVD_DUAL_LAYER_SECTORS as u64 * DVD_STRIDE;
+/// More bytes than a hard disk that 28-bit sector numbers reach (ATA-1 to ATA-5).
+pub(crate) const MAX_HDD_BYTES: u64 = (1 << 28) * 512;
 /// More than any disc has: a few for each track.
 const MAX_METADATA: usize = 1000;
+/// The bytes of a version 5 header.
+const HEADER: usize = 124;
+
+/// What a CHD holds, as its header's unit size says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChdKind {
+    /// A CD: 2,352-byte sectors with 96 bytes of subcode each.
+    Cd,
+    /// A DVD: 2,048-byte sectors.
+    Dvd,
+    /// A hard disk (or another medium of fixed-size sectors): its sectors are its units.
+    HardDisk,
+}
+
+/// The header of a version 5 CHD, as MAME's `chd.h` lays it out. It is read without the rest of
+/// the file, so it is quick: it is how a disk is told from another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChdHeader {
+    /// The bytes of what is stored, unpacked.
+    pub logical_bytes: u64,
+    /// The bytes of a hunk, the piece that is packed on its own.
+    pub hunk_bytes: u32,
+    /// The bytes of a unit: a CD sector with its subcode, a DVD sector, or a hard disk's sector.
+    pub unit_bytes: u32,
+    /// The SHA-1 of the data alone.
+    pub raw_sha1: [u8; 20],
+    /// The SHA-1 of the data and its metadata: what MAME's sets list for a disk.
+    pub sha1: [u8; 20],
+    /// The SHA-1 of the CHD this one holds only the differences from, if any.
+    pub parent_sha1: Option<[u8; 20]>,
+    /// Whether its hunks are packed (else stored as they are).
+    pub packed: bool,
+}
+
+impl ChdHeader {
+    /// Reads the header at the start of `file`, and leaves `file` just after it.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read, is not a CHD, or is not version 5, in words for the player.
+    pub fn read<R: Read + Seek + ?Sized>(file: &mut R) -> Result<Self, String> {
+        let wrong = |e: &dyn std::fmt::Display| format!("the CHD cannot be read: {e}");
+        let mut header = [0; HEADER];
+        file.seek(SeekFrom::Start(0)).map_err(|e| wrong(&e))?;
+        file.read_exact(&mut header).map_err(|_| wrong(&"it is too short"))?;
+        Self::parse(&header).map_err(|e| wrong(&e))
+    }
+
+    /// Reads a header from its first 124 bytes.
+    ///
+    /// # Errors
+    ///
+    /// When they are not those of a version 5 CHD.
+    pub fn parse(header: &[u8]) -> Result<Self, &'static str> {
+        if header.len() < HEADER {
+            return Err("it is too short");
+        }
+        if &header[..8] != b"MComprHD" {
+            return Err("it is not one");
+        }
+        let number = |at: usize, bytes: usize| {
+            header[at..at + bytes].iter().fold(0, |n, &byte| (n << 8) | u64::from(byte))
+        };
+        if number(12, 4) != 5 {
+            return Err("only version 5 can be read, which chdman has made since 2012");
+        }
+        let sha = |at: usize| -> [u8; 20] { header[at..at + 20].try_into().expect("20 bytes") };
+        let parent = sha(104);
+        Ok(Self {
+            logical_bytes: number(32, 8),
+            hunk_bytes: number(56, 4) as u32,
+            unit_bytes: number(60, 4) as u32,
+            raw_sha1: sha(64),
+            sha1: sha(84),
+            parent_sha1: (parent != [0; 20]).then_some(parent),
+            packed: number(16, 4) != 0,
+        })
+    }
+
+    /// What it holds.
+    #[must_use]
+    pub const fn kind(&self) -> ChdKind {
+        match self.unit_bytes as u64 {
+            STRIDE => ChdKind::Cd,
+            DVD_STRIDE => ChdKind::Dvd,
+            _ => ChdKind::HardDisk,
+        }
+    }
+
+    /// [`ChdHeader::sha1`] in lowercase hex, as MAME's sets write it.
+    #[must_use]
+    pub fn sha1_hex(&self) -> String {
+        self.sha1.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
 
 /// The file's bytes, which are packed in hunks. The last one that was read is kept.
-struct Hunks {
+pub(crate) struct Hunks {
     chd: Chd<Box<dyn Source>>,
     hunk: Vec<u8>,
     packed: Vec<u8>,
     number: Option<u32>,
+}
+
+impl Hunks {
+    pub(crate) fn new(chd: Chd<Box<dyn Source>>) -> Self {
+        let size = chd.header().hunk_size() as usize;
+        Self { chd, hunk: vec![0; size], packed: Vec::new(), number: None }
+    }
+
+    /// The CHD's metadata, each entry's tag and bytes, at most `max` of them.
+    pub(crate) fn metadata(&mut self, max: usize) -> Result<Vec<Metadata>, String> {
+        read_metadata(&mut self.chd, max)
+    }
+}
+
+fn read_metadata(chd: &mut Chd<Box<dyn Source>>, max: usize) -> Result<Vec<Metadata>, String> {
+    let wrong = |e: &dyn std::fmt::Display| format!("the CHD cannot be read: {e}");
+    let refs: Result<Vec<_>, _> = chd.metadata_refs().take(max).collect();
+    let refs = refs.map_err(|e| wrong(&e))?;
+    let all: Result<Vec<Metadata>, _> = refs.iter().map(|entry| entry.read(chd.inner())).collect();
+    all.map_err(|e| wrong(&e))
 }
 
 impl Files for Hunks {
@@ -59,59 +177,63 @@ impl Files for Hunks {
 }
 
 /// Looks at the header before the `chd` crate does. That makes room for as many hunks as the header
-/// says, and for as long a map, so a damaged file could take all memory and never end.
-///
-/// It is as in MAME's `chd.h`, for version 5.
-fn check(file: &mut dyn Source) -> io::Result<Result<u64, &'static str>> {
-    let length = file.seek(SeekFrom::End(0))?;
-    file.seek(SeekFrom::Start(0))?;
-    let mut header = [0; 124];
-    if length < header.len() as u64 {
-        return Ok(Err("it is too short"));
-    }
-    file.read_exact(&mut header)?;
-    let number = |at: usize, bytes: usize| {
-        header[at..at + bytes].iter().fold(0, |n, &byte| (n << 8) | u64::from(byte))
+/// says, and for as long a map, so a damaged file could take all memory and never end. `limit`
+/// says how many bytes a CHD of each kind may hold, `None` for a kind that is not wanted.
+pub(crate) fn check(
+    file: &mut dyn Source,
+    limit: impl Fn(ChdKind) -> Option<u64>,
+) -> Result<ChdHeader, String> {
+    let wrong = |e: &dyn std::fmt::Display| format!("the CHD cannot be read: {e}");
+    let length = file.seek(SeekFrom::End(0)).map_err(|e| wrong(&e))?;
+    let header = ChdHeader::read(file)?;
+    let unit = u64::from(header.unit_bytes);
+    let hunk = u64::from(header.hunk_bytes);
+    let Some(max_bytes) = limit(header.kind()) else {
+        return Err(wrong(&match header.kind() {
+            ChdKind::HardDisk => "it is of a hard disk, not of a CD or DVD",
+            ChdKind::Cd | ChdKind::Dvd => "it is of a CD or DVD, not of a hard disk",
+        }));
     };
-    if &header[..8] != b"MComprHD" {
-        return Ok(Err("it is not one"));
+    if unit == 0 || hunk == 0 || hunk > MAX_HUNK || !hunk.is_multiple_of(unit) {
+        return Err(wrong(&"its hunks are not of a CD, a DVD or a hard disk"));
     }
-    if number(12, 4) != 5 {
-        return Ok(Err("only version 5 can be read, which chdman has made since 2012"));
+    if header.logical_bytes > max_bytes {
+        return Err(wrong(&"it is longer than a disc"));
     }
-    let (bytes, map, hunk, unit) = (number(32, 8), number(40, 8), number(56, 4), number(60, 4));
-    let max_bytes = match unit {
-        STRIDE => MAX_BYTES,
-        DVD_STRIDE => MAX_DVD_BYTES,
-        _ => return Ok(Err("it is not of a CD or DVD")),
-    };
-    if hunk == 0 || hunk > MAX_HUNK || !hunk.is_multiple_of(unit) {
-        return Ok(Err("it is not of a CD or DVD"));
-    }
-    if bytes > max_bytes {
-        return Ok(Err("it is longer than a disc"));
+    if header.parent_sha1.is_some() {
+        return Err(wrong(&"it holds only the differences from another CHD"));
     }
     // A map that is packed starts with its length. Without a way to pack hunks, it is not
-    if number(16, 4) != 0 {
-        if map > length - 4 {
-            return Ok(Err("its map is not in it"));
+    if header.packed {
+        let map = u64::from_be_bytes({
+            let mut at = [0; 8];
+            file.seek(SeekFrom::Start(40)).map_err(|e| wrong(&e))?;
+            file.read_exact(&mut at).map_err(|e| wrong(&e))?;
+            at
+        });
+        if map > length.saturating_sub(4) {
+            return Err(wrong(&"its map is not in it"));
         }
         let mut packed = [0; 4];
-        file.seek(SeekFrom::Start(map))?;
-        file.read_exact(&mut packed)?;
+        file.seek(SeekFrom::Start(map)).map_err(|e| wrong(&e))?;
+        file.read_exact(&mut packed).map_err(|e| wrong(&e))?;
         if u64::from(u32::from_be_bytes(packed)) > length - map {
-            return Ok(Err("its map is not all in it"));
+            return Err(wrong(&"its map is not all in it"));
         }
     }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(Ok(unit))
+    file.seek(SeekFrom::Start(0)).map_err(|e| wrong(&e))?;
+    Ok(header)
 }
 
 pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
     let wrong = |e: &dyn std::fmt::Display| format!("the CHD cannot be read: {e}");
-    let unit = check(&mut file).map_err(|e| wrong(&e))?.map_err(|e| wrong(&e))?;
+    let header = check(&mut file, |kind| match kind {
+        ChdKind::Cd => Some(MAX_BYTES),
+        ChdKind::Dvd => Some(MAX_DVD_BYTES),
+        ChdKind::HardDisk => None,
+    })?;
+    let unit = u64::from(header.unit_bytes);
     let mut chd = Chd::open(file, None).map_err(|e| wrong(&e))?;
-    let size = chd.header().hunk_size() as usize;
     let bytes = chd.header().logical_bytes();
 
     if unit == DVD_STRIDE {
@@ -122,7 +244,7 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
             .ok()
             .filter(|&n| n <= MAX_DVD_DUAL_LAYER_SECTORS)
             .ok_or("it is longer than a disc")?;
-        let mut hunks = Hunks { chd, hunk: vec![0; size], packed: Vec::new(), number: None };
+        let mut hunks = Hunks::new(chd);
         let kind = dvd::detect_dvd_kind(sectors, |lba, buf| {
             hunks.read(0, u64::from(lba) * DVD_STRIDE, buf)
         })
@@ -146,10 +268,7 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
         return Ok(layout.disc(Box::new(hunks)));
     }
 
-    let refs: Result<Vec<_>, _> = chd.metadata_refs().take(MAX_METADATA).collect();
-    let refs = refs.map_err(|e| wrong(&e))?;
-    let all: Result<Vec<Metadata>, _> = refs.iter().map(|entry| entry.read(chd.inner())).collect();
-    let all = all.map_err(|e| wrong(&e))?;
+    let all = read_metadata(&mut chd, MAX_METADATA)?;
 
     let mut layout = Layout::default();
     let mut sector = 0;
@@ -198,7 +317,7 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
     // A pause before the first track is in the two seconds that are not counted
     skip_first_pause(&mut layout, &tracks[0]);
 
-    let hunks = Hunks { chd, hunk: vec![0; size], packed: Vec::new(), number: None };
+    let hunks = Hunks::new(chd);
     Ok(layout.disc(Box::new(hunks)))
 }
 

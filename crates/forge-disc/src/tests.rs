@@ -832,3 +832,99 @@ fn malformed_udf_partition_count_and_info_length_return_err_without_oom() {
     let vol_ext = udf::Volume::open(&mut disc_ext).unwrap();
     assert!(vol_ext.read_path(&mut disc_ext, "/MULTI.BIN").is_err());
 }
+
+/// Makes a hard disk's CHD with this geometry text, each sector filled with its number.
+fn hdd_chd(geometry: &str, sectors: usize) -> Vec<u8> {
+    use ::chd::metadata::KnownMetadata;
+    use ::chd::write::{ChdWriteOptions, ChdWriter};
+
+    let mut bytes: Vec<u8> = (0..sectors)
+        .flat_map(|n| {
+            let mut sector = [n as u8; 512];
+            sector[..4].copy_from_slice(&(n as u32).to_le_bytes());
+            sector
+        })
+        .collect();
+    let options = ChdWriteOptions::hard_disk().logical_bytes(bytes.len() as u64);
+    let hunk = options.sizes().0 as usize;
+    bytes.resize(bytes.len().next_multiple_of(hunk), 0);
+    let mut writer = ChdWriter::new(Cursor::new(Vec::new()), options).unwrap();
+    for hunk in bytes.chunks(hunk) {
+        writer.write_hunk(hunk).unwrap();
+    }
+    let text = format!("{geometry}\0");
+    writer.add_metadata(KnownMetadata::HardDisk, text.as_bytes(), true).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_hard_disk_chd_has_its_geometry_and_its_sectors_in_order() {
+    let image = hdd_chd("CYLS:3,HEADS:2,SECS:5,BPS:512", 30);
+    let mut disk = HardDisk::from_chd_bytes(image).unwrap();
+    let geometry = disk.geometry();
+    assert_eq!((geometry.cylinders, geometry.heads, geometry.sectors), (3, 2, 5));
+    assert_eq!(disk.sectors(), 30);
+    assert_eq!(disk.sector_bytes(), 512);
+    assert_eq!(disk.header().kind(), ChdKind::HardDisk);
+    assert!(disk.ident().is_none());
+    let mut two = [0u8; 1024];
+    disk.read(7, &mut two).unwrap();
+    assert_eq!(&two[..4], &7u32.to_le_bytes());
+    assert_eq!(two[511], 7);
+    assert_eq!(&two[512..516], &8u32.to_le_bytes());
+    // Back to an earlier hunk, after a later one was read.
+    let mut one = [0u8; 512];
+    disk.read(29, &mut one).unwrap();
+    assert_eq!(one[100], 29);
+    disk.read(0, &mut one).unwrap();
+    assert_eq!(&one[..4], &0u32.to_le_bytes());
+}
+
+#[test]
+fn a_hard_disk_reads_no_sector_past_its_end_and_only_whole_sectors() {
+    let image = hdd_chd("CYLS:3,HEADS:2,SECS:5,BPS:512", 30);
+    let mut disk = HardDisk::from_chd_bytes(image).unwrap();
+    let mut one = [0u8; 512];
+    assert!(disk.read(30, &mut one).is_err());
+    let mut two = [0u8; 1024];
+    assert!(disk.read(29, &mut two).is_err());
+    let mut half = [0u8; 256];
+    assert!(disk.read(0, &mut half).is_err());
+}
+
+#[test]
+fn a_chd_header_has_the_sha1_that_the_chd_crate_reads_and_says_what_it_holds() {
+    let image = hdd_chd("CYLS:3,HEADS:2,SECS:5,BPS:512", 30);
+    let header = ChdHeader::read(&mut Cursor::new(&image)).unwrap();
+    let theirs = ::chd::Chd::open(Cursor::new(image.clone()), None).unwrap();
+    assert_eq!(Some(header.sha1), theirs.header().sha1());
+    assert_eq!(Some(header.raw_sha1), theirs.header().raw_sha1());
+    assert_eq!(header.parent_sha1, None);
+    assert_eq!(header.sha1_hex().len(), 40);
+    assert_eq!(header.kind(), ChdKind::HardDisk);
+    assert_eq!(header.logical_bytes, 30 * 512);
+    let cd = chd(&[("TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:4", sectors(1, 4, SECTOR))]);
+    assert_eq!(ChdHeader::read(&mut Cursor::new(cd)).unwrap().kind(), ChdKind::Cd);
+    assert!(ChdHeader::parse(b"not a chd at all").is_err());
+}
+
+#[test]
+fn a_hard_disk_is_not_a_disc_and_a_disc_is_not_a_hard_disk() {
+    let image = hdd_chd("CYLS:3,HEADS:2,SECS:5,BPS:512", 30);
+    let why = Disc::from_chd_bytes(image).unwrap_err();
+    assert!(why.contains("hard disk"), "{why}");
+    let cd = chd(&[("TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:4", sectors(1, 4, SECTOR))]);
+    let why = HardDisk::from_chd_bytes(cd).unwrap_err();
+    assert!(why.contains("not of a hard disk"), "{why}");
+}
+
+#[test]
+fn a_hard_disk_whose_geometry_is_larger_than_its_chd_is_refused() {
+    let image = hdd_chd("CYLS:4,HEADS:2,SECS:5,BPS:512", 30);
+    assert!(HardDisk::from_chd_bytes(image).unwrap_err().contains("not all in"));
+    assert!(Geometry::parse("CYLS:0,HEADS:2,SECS:5,BPS:512").is_none());
+    assert_eq!(
+        Geometry::parse("CYLS:419,HEADS:13,SECS:47,BPS:512\0").map(|g| g.total_sectors()),
+        Some(256_009)
+    );
+}

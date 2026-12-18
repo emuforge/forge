@@ -8,10 +8,12 @@
 //!   128-byte RAM, and 16-bit free-running timer with input capture, output compare, and overflow
 //!   interrupts);
 //! - Hitachi *HD6301 / HD63701 Microcomputer Handbook* (`AIM`, `OIM`, `EIM`, `TIM`, `XGDX`,
-//!   `SLP`, and illegal-opcode `TRAP` vector).
+//!   `SLP`, and illegal-opcode `TRAP` vector);
+//! - Motorola *M68HC11 Reference Manual*, `CLI`: a `CLI` that clears `I` lets the next
+//!   instruction run before a pending maskable interrupt is taken.
 //!
 //! Safe Rust (`#![forbid(unsafe_code)]`), zero per-step heap allocations, and full `forge-state`
-//! serialization (`6800` v1).
+//! serialization (`6800` v2).
 
 #![forbid(unsafe_code)]
 
@@ -226,6 +228,10 @@ pub struct Cpu {
     ocr_inhibit: bool,
     /// Previous timer input pin (`TIN`) level for edge-triggered Input Capture.
     tin_prev: bool,
+    /// Set by a `CLI` that clears `I`: a pending maskable interrupt waits one more instruction
+    /// (Motorola M68HC11 Reference Manual, `CLI`: "one E-clock cycle delay in the clearing
+    /// mechanism", the following instruction always runs first).
+    cli_delay: bool,
 }
 
 impl Default for Cpu {
@@ -249,6 +255,7 @@ impl Cpu {
             cc: cc::FIXED | cc::I,
             wai: false,
             sleeping: false,
+            cli_delay: false,
             irq_line: false,
             nmi_pending: false,
             nmi_prev: false,
@@ -298,6 +305,7 @@ impl Cpu {
         self.cc = cc::FIXED | cc::I;
         self.wai = false;
         self.sleeping = false;
+        self.cli_delay = false;
         self.irq_line = false;
         self.nmi_pending = false;
         self.nmi_prev = false;
@@ -627,6 +635,7 @@ impl Cpu {
 
     /// Executes a single instruction or pending interrupt and returns E-clock cycles elapsed.
     pub fn step(&mut self, bus: &mut impl Bus) -> u32 {
+        let cli_delay = core::mem::take(&mut self.cli_delay);
         // 1. Check pending NMI (highest priority maskable/non-maskable runtime interrupt).
         if self.nmi_pending {
             self.nmi_pending = false;
@@ -646,7 +655,7 @@ impl Cpu {
         // 2. Check maskable interrupts (external IRQ, then 6801/6803/HD63701 timer ICF/OCF/TOF).
         let pending_maskable = self.highest_maskable_vector();
         if let Some(vec_addr) = pending_maskable {
-            if !self.flag(cc::I) {
+            if !self.flag(cc::I) && !cli_delay {
                 self.sleeping = false;
                 if !self.wai {
                     self.push_interrupt_frame(bus);
@@ -713,9 +722,9 @@ impl Cpu {
 }
 
 impl Stateful for Cpu {
-    /// Section `6800`, version 1.
+    /// Section `6800`, version 2 (version 1 has no `cli_delay`).
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"6800", 1, |io, _| {
+        io.section(*b"6800", 2, |io, ver| {
             let mut variant_id = match self.variant {
                 Variant::M6800 => 0u8,
                 Variant::M6802 => 1,
@@ -770,6 +779,11 @@ impl Stateful for Cpu {
             self.tcsr_read_flags.state(io);
             self.ocr_inhibit.state(io);
             self.tin_prev.state(io);
+            if ver >= 2 {
+                self.cli_delay.state(io);
+            } else if io.loading() {
+                self.cli_delay = false;
+            }
 
             if io.loading() {
                 self.cc |= cc::FIXED;

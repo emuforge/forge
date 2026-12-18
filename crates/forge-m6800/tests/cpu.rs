@@ -1,6 +1,6 @@
 //! Unit and integration tests for `forge-m6800` covering MC6800, MC6802, MC6808, MC6801,
 //! MC6803, and Hitachi HD63701 variants, ALU/flags, 16-bit D ops, HD63701 bit ops, internal RAM,
-//! 16-bit free-running timer/IRQ, external interrupts, and `6800` v1 savestate roundtrip.
+//! 16-bit free-running timer/IRQ, external interrupts, the `CLI` delay, and `6800` savestates.
 
 use forge_m6800::{Bus, Cpu, Variant, cc, tcsr, vector};
 use forge_state::{StateIo, Stateful};
@@ -546,5 +546,22 @@ fn state_roundtrip_and_damaged_state_rejection() {
 fn state_layout_hash_is_pinned() {
     let mut io = StateIo::probe();
     Cpu::new(Variant::M6800).state(&mut io);
-    assert_eq!(io.shape_hash(), 14_175_862_358_703_288_870, "{}", io.shape());
+    assert_eq!(io.shape_hash(), 17_081_925_971_810_848_760, "{}", io.shape());
+}
+
+#[test]
+fn cli_runs_the_next_instruction_before_a_pending_irq() {
+    let mut bus = FlatBus::new();
+    bus.set_vec(vector::RESET, 0x1000);
+    bus.set_vec(vector::IRQ, 0x2000);
+    bus.load(0x1000, &[0x8E, 0x01, 0xFF, 0x0E, 0x86, 0x42, 0x01]); // LDS; CLI; LDAA #$42; NOP
+    let mut cpu = Cpu::new(Variant::M6802);
+    cpu.reset(&mut bus);
+    cpu.set_irq(true);
+    cpu.step(&mut bus); // LDS (I set since reset)
+    cpu.step(&mut bus); // CLI
+    cpu.step(&mut bus); // LDAA #$42 runs before the interrupt
+    assert_eq!((cpu.a, cpu.pc), (0x42, 0x1006));
+    cpu.step(&mut bus); // the interrupt
+    assert_eq!(cpu.pc, 0x2000);
 }

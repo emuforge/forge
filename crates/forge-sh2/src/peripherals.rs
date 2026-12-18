@@ -587,6 +587,8 @@ impl Sh2 {
     #[cold]
     #[inline(never)]
     pub(crate) fn sync_timers_cold(&mut self) {
+        // An asking for an idle-loop skip (`note_back`) is dropped here, outside `Sh2::run`.
+        self.spin.ask = false;
         self.sync_timers();
     }
 

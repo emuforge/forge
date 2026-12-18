@@ -13,6 +13,9 @@
 //!   (`0xFFFF_FE00..=0xFFFF_FFFF`): INTC, FRT (with deferred O(1) cycle accumulation and `SLEEP`
 //!   fast-forward), WDT, DIVU (32/32 and 64/32 signed divider), 2-channel DMAC (auto-request and
 //!   external DREQ), `CCR`, and BSC/SCI/UBC register state.
+//! - An exact idle-loop skip in [`Sh2::run`] for boards that name their plain memory
+//!   ([`Bus::plain`]): whole periods of a loop that waits for an interrupt, with the same result
+//!   as running them.
 //! - Instruction text for developer tools ([`disasm`]).
 //! - Safe Rust (`#![forbid(unsafe_code)]`), zero per-step heap allocations, optional `dyn-bus`
 //!   development feature, and versioned `forge-state` serialization (`SH2\0` v1).
@@ -22,6 +25,7 @@
 pub mod disasm;
 mod execute;
 pub mod peripherals;
+mod spin;
 mod state;
 
 pub use peripherals::{DmaChannel, Peripherals};
@@ -174,6 +178,28 @@ pub trait Bus {
     /// Optional acknowledge callback invoked when the CPU accepts an external IRL interrupt.
     #[inline]
     fn ack_irq(&mut self, _level: u8, _vector: u8, _at: u64) {}
+
+    /// What the idle-loop skip ([`Sh2::run`]) may assume of the byte at `addr` while one run
+    /// lasts. The default, [`Plain::No`], keeps every loop that touches it running instruction by
+    /// instruction. A board declares its RAM and ROM here, and only those.
+    #[inline(always)]
+    fn plain(&self, _addr: u32) -> Plain {
+        Plain::No
+    }
+}
+
+/// What the idle-loop skip may assume of a byte of memory while one [`Sh2::run`] lasts
+/// ([`Bus::plain`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plain {
+    /// Anything: a read or a write may have an effect, or the value may change by itself.
+    No,
+    /// Fetching or reading it, at any width, has no effect and gives the same value until this
+    /// CPU writes it (ROM, or code that nothing writes during a run).
+    Read,
+    /// As [`Plain::Read`], and writing it only stores the value (RAM that only this CPU writes
+    /// during a run).
+    ReadWrite,
 }
 
 /// Blanket bus forwarding for mutable references, enabling `&mut dyn Bus` under `dyn-bus`.
@@ -247,6 +273,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     fn ack_irq(&mut self, level: u8, vector: u8, at: u64) {
         (**self).ack_irq(level, vector, at)
     }
+
+    #[inline(always)]
+    fn plain(&self, addr: u32) -> Plain {
+        (**self).plain(addr)
+    }
 }
 
 /// Hitachi SH-2 (SH7604) 32-bit RISC processor state.
@@ -291,6 +322,8 @@ pub struct Sh2 {
     /// Whether an interrupt could have become pending since the last check: set by every
     /// bus access, `SR` write, peripheral or IRL change and run entry (derived, not saved).
     pub(crate) irq_check: bool,
+    /// Idle loops seen and proved (derived, not saved).
+    pub(crate) spin: spin::SpinState,
 }
 
 impl Default for Sh2 {
@@ -324,6 +357,7 @@ impl Sh2 {
             internal_irq_level: 0,
             next_event_cycle: u64::MAX,
             irq_check: true,
+            spin: spin::SpinState::new(),
         }
     }
 
@@ -354,6 +388,7 @@ impl Sh2 {
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn reset_body<B: Bus>(&mut self, bus: &mut B, manual: bool) {
+        self.spin.clear();
         self.vbr = 0;
         self.sr = sr::I_MASK;
         self.delay_pc = 0;
@@ -463,7 +498,7 @@ impl Sh2 {
         self.irq_check = true;
         while self.cycles < until {
             if self.cycles >= self.next_event_cycle {
-                self.sync_timers_cold();
+                self.event_cold(bus, until);
             }
             // Whether an interrupt is pending can change only where `irq_check` is set, or
             // when a delay slot ends: in between, the answer is the one before.

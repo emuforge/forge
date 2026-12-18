@@ -398,7 +398,9 @@ impl Adsp21xx {
                 let is_or = (sf & 1) != 0;
                 let is_lo = (sf & 2) != 0;
                 let is_norm = sf >= 0x8;
-                let is_arith = sf >= 0x4;
+                // ASHIFT (0x4..=0x7) and NORM HI (0x8..=0x9) are arithmetic; LSHIFT (0x0..=0x3)
+                // and NORM LO (0xA..=0xB) are logical (zero-extended into bits 31..16).
+                let is_arith = (0x4..=0x9).contains(&sf);
 
                 let exp = if let Some(e) = imm_exp {
                     i32::from(e)

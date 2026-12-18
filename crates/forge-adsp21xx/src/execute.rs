@@ -139,6 +139,10 @@ impl Adsp21xx {
                     let force = ((val >> 8) as u8) & imask::MASK;
                     self.irq_latch = (self.irq_latch & !clear) | force;
                 }
+                13 => {
+                    // OWRCNTR: overwrite CNTR without pushing onto the Count stack.
+                    self.cntr = val & 0x3FFF;
+                }
                 14 => self.push_pc(val), // TOPPCSTACK write pushes PC stack
                 _ => {}
             },
@@ -157,9 +161,10 @@ impl Adsp21xx {
 
         match top_byte {
             // Type 1: ALU/MAC + Dual DM & PM Read (bits 23..22 = 11)
+            // Bits 21..20 = PM dest (AY0, AY1, MY0, MY1); bits 19..18 = DM dest (AX0, AX1, MX0, MX1).
             0xC0..=0xFF => {
-                let dreg_dm = ((op >> 20) & 3) as u8; // AX0, AX1, MX0, MX1
-                let dreg_pm = 4 + ((op >> 18) & 3) as u8; // AY0, AY1, MY0, MY1
+                let dreg_pm = 4 + ((op >> 20) & 3) as u8; // AY0, AY1, MY0, MY1
+                let dreg_dm = ((op >> 18) & 3) as u8; // AX0, AX1, MX0, MX1
                 let amf = ((op >> 13) & 0x1F) as u8;
                 let yop = ((op >> 11) & 3) as u8;
                 let xop = ((op >> 8) & 7) as u8;
@@ -269,14 +274,14 @@ impl Adsp21xx {
                 self.write_reg(grp, reg, data);
             }
 
-            // Type 8: ALU/MAC + Internal DREG Move (bits 23..19 = 00101)
+            // Type 8: ALU/MAC + Internal DREG Move (bits 23..19 = 00101; bits 7..4 = dst, 3..0 = src)
             0x28..=0x2F => {
                 let z_fb = ((op >> 18) & 1) != 0;
                 let amf = ((op >> 13) & 0x1F) as u8;
                 let yop = ((op >> 11) & 3) as u8;
                 let xop = ((op >> 8) & 7) as u8;
-                let src = ((op >> 4) & 0xF) as u8;
-                let dst = (op & 0xF) as u8;
+                let dst = ((op >> 4) & 0xF) as u8;
+                let src = (op & 0xF) as u8;
 
                 let src_val = self.read_dreg(src);
                 self.exec_alu_mac(z_fb, amf, yop, xop);
@@ -362,12 +367,12 @@ impl Adsp21xx {
                 }
             }
 
-            // Type 14: Shift + Internal DREG Move (bits 23..15 = 0001 0000 0)
+            // Type 14: Shift + Internal DREG Move (bits 23..15 = 0001 0000 0; bits 7..4 = dst, 3..0 = src)
             0x10 => {
                 let sf = ((op >> 11) & 0xF) as u8;
                 let xop = ((op >> 8) & 7) as u8;
-                let src = ((op >> 4) & 0xF) as u8;
-                let dst = (op & 0xF) as u8;
+                let dst = ((op >> 4) & 0xF) as u8;
+                let src = (op & 0xF) as u8;
 
                 let src_val = self.read_dreg(src);
                 self.exec_shift(sf, xop, None);
@@ -393,11 +398,12 @@ impl Adsp21xx {
             }
 
             // Type 17: Internal Register-to-Register Move (all groups, bits 23..12 = 0000 1101 0000)
+            // Bits 11..10 = dgp, 9..8 = sgp, 7..4 = dst, 3..0 = src.
             0x0D => {
                 let dgp = ((op >> 10) & 3) as u8;
                 let sgp = ((op >> 8) & 3) as u8;
-                let src = ((op >> 4) & 0xF) as u8;
-                let dst = (op & 0xF) as u8;
+                let dst = ((op >> 4) & 0xF) as u8;
+                let src = (op & 0xF) as u8;
                 let val = self.read_reg(sgp, src);
                 self.write_reg(dgp, dst, val);
             }

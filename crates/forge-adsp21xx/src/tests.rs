@@ -366,7 +366,7 @@ fn sport1_autobuffer_dma_timer_idle_fastforward_and_savestate() {
         0x0010,
         &[
             op_alu_mac(false, 0x11, 0, 0, 0xF), // AR = AY0 + 1
-            0x0D_00A4,                          // AY0 = AR (Type 17: grp 0->0, src=0xA, dst=0x4)
+            0x0D_004A,                          // AY0 = AR (Type 17: grp 0->0, dst=0x4, src=0xA)
             0x0A_001F,                          // RTI (Type 20: T=1, cond=TRUE)
         ],
     );
@@ -375,7 +375,7 @@ fn sport1_autobuffer_dma_timer_idle_fastforward_and_savestate() {
         0x0018,
         &[
             op_alu_mac(false, 0x11, 1, 0, 0xF), // AR = AY1 + 1
-            0x0D_00A5,                          // AY1 = AR
+            0x0D_005A,                          // AY1 = AR (Type 17: grp 0->0, dst=0x5, src=0xA)
             0x0A_001F,                          // RTI
         ],
     );
@@ -496,4 +496,48 @@ fn call_rts_indirect_jump_ifc_and_flag_out() {
     assert_eq!(bus.flags_log, vec![0b101]);
     assert_ne!(cpu.irq_latch & imask::IRQ2, 0);
     assert!(cpu.trapped);
+}
+
+#[test]
+fn type1_type8_type14_type17_owrcntr_and_norm_lo() {
+    let mut bus = TestDspBus::new();
+    bus.dm[0x0100] = 0x1234;
+    bus.pm[0x0200] = 0x5678_00; // PM word (high 16 bits = 0x5678)
+
+    // Test Type 1 dual data move (0xC0..=0xFF): bits 21..18 = dreg_dm (AX0=0), bits 17..16 = dreg_pm (AY0=0)
+    //   dreg_dm = AX0 (0), dreg_pm = AY0 (0), i1 = I0 (0), m1 = M0 (0), i2 = I4 (0), m2 = M4 (0), alu = NOP (0)
+    //   0xC0_0000: AX0 = DM(I0, M0), AY0 = PM(I4, M4)
+    // Test Type 8 register move with ALU (0x0D_xxxx): dst in bits 7..4, src in bits 3..0
+    //   0x0D_0010: AX1 = AX0 (dst=1, src=0)
+    // Test Type 14 (non-data reg to/from reg): grp3 reg 13 (OWRCNTR) = AX0 without pushing CNTR stack
+    //   First load CNTR = 5 via reg load (grp=3, reg=2), then OWRCNTR = AX1 (Type 17: 0x0D_30D1 -> dst_grp=3, src_grp=0, dst=13, src=1)
+    // Test NORM (LO) (sf=0xA, HI=0 -> logical shift of SR0/SI)
+    bus.load_pm(
+        0x0000,
+        &[
+            op_load_reg(1, 0, 0x0100), // I0 = 0x0100
+            op_load_reg(1, 4, 1),      // M0 = 1
+            op_load_reg(2, 0, 0x0200), // I4 = 0x0200
+            op_load_reg(2, 4, 1),      // M4 = 1
+            0xC0_0000,                 // Type 1: AX0 = DM(I0, M0), AY0 = PM(I4, M4)
+            0x0D_0010,                 // Type 17: AX1 = AX0 (dst=1, src=0)
+            op_load_reg(3, 2, 0x0005), // CNTR = 5 (pushes old CNTR)
+            0x0D_0CD1,                 // Type 17: OWRCNTR = AX1 (dgp=3<<10=0x0C00, dst=13, src=1)
+            // Type 16 conditional NORM (LO): 0x0E_0000 | (sf << 11) | (xop << 8) | cond
+            //   sf = 0xA (NORM LO, no OR), xop = 0 (SI), cond = 0xF (TRUE)
+            op_load_dreg(0x8, 0x8000), // SI = 0x8000
+            op_load_dreg(0x9, 0x0004), // SE = +4 => NORM shifts by -SE = -4 (logical right shift 4)
+            0x0E_500F,                 // SR = NORM SI (LO) -> logical 0x8000 >> 4 => SR0 = 0x0800, SR1 = 0
+        ],
+    );
+
+    let mut cpu = Adsp21xx::new();
+    cpu.run(&mut bus, 11);
+
+    assert_eq!(cpu.regs().ax0, 0x1234);
+    assert_eq!(cpu.regs().ay0, 0x5678);
+    assert_eq!(cpu.regs().ax1, 0x1234);
+    assert_eq!(cpu.cntr, 0x1234);
+    assert_eq!(cpu.regs().sr0, 0x0800);
+    assert_eq!(cpu.regs().sr1, 0x0000);
 }

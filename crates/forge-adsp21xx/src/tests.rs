@@ -527,7 +527,7 @@ fn type1_type8_type14_type17_owrcntr_and_norm_lo() {
             //   sf = 0xA (NORM LO, no OR), xop = 0 (SI), cond = 0xF (TRUE)
             op_load_dreg(0x8, 0x8000), // SI = 0x8000
             op_load_dreg(0x9, 0x0004), // SE = +4 => NORM shifts by -SE = -4 (logical right shift 4)
-            0x0E_500F,                 // SR = NORM SI (LO) -> logical 0x8000 >> 4 => SR0 = 0x0800, SR1 = 0
+            0x0E_500F, // SR = NORM SI (LO) -> logical 0x8000 >> 4 => SR0 = 0x0800, SR1 = 0
         ],
     );
 

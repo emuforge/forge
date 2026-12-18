@@ -53,11 +53,7 @@ const PCM_FRAC_MASK: u32 = (1 << PCM_FRAC_BITS) - 1;
 #[inline(always)]
 const fn group_from_nibble(n: u8) -> Option<usize> {
     let low = n & 0x03;
-    if low == 3 {
-        None
-    } else {
-        Some((((n >> 2) & 0x03) as usize) * 3 + (low as usize))
-    }
+    if low == 3 { None } else { Some((((n >> 2) & 0x03) as usize) * 3 + (low as usize)) }
 }
 
 /// Status 1 register bit flags (port `0x00` read).
@@ -524,9 +520,9 @@ impl PcmVoice {
         let base = u64::from(fns & 0x0FFF) << 6; // 1024 << 6 = 65536 = 1.0x
         let raw = if oct >= 0 { base << ((oct as u32) & 7) } else { base >> ((-oct) as u32) };
         let scaled = match ctrl & 0x03 {
-            1 => raw >> 1,               // 22.05 kHz base
-            2 => (raw * 47_555) >> 16,   // 32.00 kHz base (32000 / 44100 * 65536)
-            _ => raw,                    // 44.10 kHz base
+            1 => raw >> 1,             // 22.05 kHz base
+            2 => (raw * 47_555) >> 16, // 32.00 kHz base (32000 / 44100 * 65536)
+            _ => raw,                  // 44.10 kHz base
         };
         scaled.min(u64::from(u32::MAX)) as u32
     }

@@ -178,7 +178,13 @@ impl Tms34010 {
                 // TMS34020 RPIX Rd: replicate low PSIZE-bit pixel across all 32 bits of Rd.
                 let v = self.reg(b_file, rd);
                 let res = match self.pixel_size() {
-                    1 => if (v & 1) != 0 { 0xFFFF_FFFF } else { 0 },
+                    1 => {
+                        if (v & 1) != 0 {
+                            0xFFFF_FFFF
+                        } else {
+                            0
+                        }
+                    }
                     2 => (v & 0x3).wrapping_mul(0x5555_5555),
                     4 => (v & 0xF).wrapping_mul(0x1111_1111),
                     8 => (v & 0xFF).wrapping_mul(0x0101_0101),

@@ -100,6 +100,27 @@ impl CompanionFiles {
         None
     }
 
+    /// Opens a companion file to be read in place, a part at a time, without reading it whole:
+    /// for disk images too large to keep in memory, such as an arcade set's
+    /// `kinst/kinst.chd`. `name` is a path under the game's folder, and each of its parts is
+    /// matched without regard to case. A file held in memory is matched by its whole path only.
+    /// Path traversal (`..` or absolute paths) is refused.
+    #[must_use]
+    pub fn open(&self, name: &str) -> Option<Box<dyn forge_disc::Source>> {
+        if name.is_empty() || !is_safe_rel_path(name) {
+            return None;
+        }
+        let norm = normalize_rel(name);
+        if let Some((_, bytes)) = self.memory.iter().find(|(n, _)| normalize_rel(n) == norm) {
+            return Some(Box::new(io::Cursor::new(Arc::clone(bytes))));
+        }
+        let dir = self.dir.as_ref()?;
+        let file = forge_disc::opened::open(&dir.join(name))
+            .ok()
+            .or_else(|| forge_disc::opened::open(&find_ignoring_case(dir, &norm)?).ok())?;
+        Some(Box::new(io::BufReader::new(file)))
+    }
+
     /// Lists known companion filenames (in-memory names plus top-level files in the backing dir).
     #[must_use]
     pub fn list(&self) -> Vec<String> {
@@ -136,6 +157,24 @@ fn is_safe_rel_path(name: &str) -> bool {
         return false;
     }
     !name.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// The path under `dir` whose parts are those of `norm` (lowercase, `/` between them) in any case.
+fn find_ignoring_case(dir: &Path, norm: &str) -> Option<PathBuf> {
+    let mut at = dir.to_path_buf();
+    for part in norm.split('/').filter(|part| !part.is_empty() && *part != ".") {
+        let exact = at.join(part);
+        at = if exact.exists() {
+            exact
+        } else {
+            std::fs::read_dir(&at)
+                .ok()?
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(part))?
+                .path()
+        };
+    }
+    at.is_file().then_some(at)
 }
 
 fn normalize_rel(name: &str) -> String {
@@ -502,5 +541,27 @@ mod tests {
         assert!(comp.read("/etc/passwd").is_none());
         assert_eq!(comp.find_by_ext("msu"), vec!["Game.msu"]);
         assert_eq!(comp.find_by_ext("pcm"), vec!["tracks/game-1.pcm"]);
+    }
+
+    #[test]
+    fn a_companion_in_a_folder_is_opened_in_place_in_any_case_and_never_outside() {
+        use std::io::Read;
+        let dir = folder("companion-open");
+        std::fs::create_dir_all(dir.join("Kinst")).unwrap();
+        std::fs::write(dir.join("Kinst/KINST.chd"), b"MComprHD disk").unwrap();
+        let comp = CompanionFiles::from_dir(dir.clone())
+            .with_memory(vec![("other/disk.chd".into(), Arc::from(&b"in memory"[..]))]);
+        let mut text = String::new();
+        comp.open("kinst/kinst.chd").unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "MComprHD disk");
+        text.clear();
+        comp.open("Other/Disk.chd").unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "in memory");
+        // A file in memory is found by its whole path, not by its name in another folder.
+        assert!(comp.open("disk.chd").is_none());
+        assert!(comp.open("kinst/missing.chd").is_none());
+        assert!(comp.open("kinst").is_none());
+        assert!(comp.open("../companion-open/Kinst/KINST.chd").is_none());
+        assert!(comp.open(&dir.join("Kinst/KINST.chd").to_string_lossy()).is_none());
     }
 }

@@ -538,3 +538,40 @@ fn a_savestate_restores_the_same_run() {
     }
     assert_eq!(a, (cpu2.reg(1), cpu2.pc(), cpu2.cycles()));
 }
+
+#[test]
+fn a_counting_poll_loop_runs_ahead_exactly_and_sees_the_pin_rise() {
+    let prog = [
+        addiu(4, 0, 0),
+        0x4003_6800, // mfc0 r3, Cause
+        NOP,
+        i(0x0C, 3, 3, 0x0400), // andi r3, r3, 0x400 (IP2, pin Int0)
+        i(0x04, 3, 0, 0xFFFC), // beq r3, r0, -4
+        addiu(4, 4, 1),        // delay slot: counts
+        NOP,
+    ];
+    let (mut cpu, mut ram) = run_with(false, &prog, 0, |_| {});
+    cpu.run(&mut ram, 10_000);
+    // One instruction, then 1,999 passes of 5, then 4 of the next: stopped before its delay slot.
+    assert_eq!(cpu.cycles(), 10_000);
+    assert_eq!(cpu.reg(4), 1999);
+    assert_eq!(cpu.pc(), KSEG0 + u64::from(BASE) + 0x14);
+    cpu.set_irq_line(0, true);
+    for _ in 0..6 {
+        cpu.step(&mut ram);
+    }
+    assert_eq!(cpu.reg(4), 2001);
+    assert_eq!(cpu.pc(), KSEG0 + u64::from(BASE) + 0x18);
+}
+
+#[test]
+fn a_loop_whose_delay_slot_changes_its_condition_leaves_on_time() {
+    let prog = [
+        i(0x04, 2, 0, 0xFFFF), // beq r2, r0, -1 (itself)
+        ori(2, 0, 1),          // delay slot ends the loop
+        addiu(5, 0, 7),
+    ];
+    let (mut cpu, mut ram) = run_with(false, &prog, 0, |_| {});
+    cpu.run(&mut ram, 100);
+    assert_eq!(cpu.reg(5), 7);
+}

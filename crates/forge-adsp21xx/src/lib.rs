@@ -18,6 +18,10 @@
 //! - On-chip peripherals mapped at `DM 0x3FE0..=0x3FFF`: SPORT1 (and SPORT0 on 2101/2115) with
 //!   TX/RX autobuffer DMA and wrap IRQ (used by Midway DCS sound hardware), Programmable Timer
 //!   (`TSCALE`/`TCOUNT`/`TPERIOD`), `SYSCTRL`, `MEMWAIT`, and `IDLE` cycle fast-forward.
+//! - Busy loops run ahead, with the same result as each cycle: a one-instruction `NOP`
+//!   `DO ... UNTIL CE` delay loop, and a short polling loop of register-only instructions once
+//!   an iteration leaves the registers as the one before, each up to the next timer
+//!   or SPORT event and the end of the run.
 //! - Safe Rust (`#![forbid(unsafe_code)]`), fast generic [`Bus`] with optional `dyn-bus` feature,
 //!   and `forge-state` serialization.
 
@@ -27,6 +31,7 @@ mod compute;
 mod dag;
 mod execute;
 mod peripherals;
+mod spin;
 mod state;
 
 #[cfg(test)]
@@ -467,6 +472,13 @@ pub struct Adsp21xx {
     status_overflow: bool,
     /// `true` while halted in `IDLE` waiting for an unmasked interrupt.
     pub idle: bool,
+    /// A one-instruction `DO ... UNTIL CE` loop of `NOP` just went round: whole iterations of it
+    /// can be run at once. Derived, never saved.
+    nop_loop: bool,
+    /// A backward `JUMP` just ran (from `spin.from`); derived, never saved.
+    jump_back: bool,
+    /// The polling loop being watched ([`spin`]); derived, never saved.
+    spin: spin::SpinTrack,
     /// `true` if a `TRAP` instruction was executed (cleared on reset).
     pub trapped: bool,
     /// On-chip peripheral state (Timer, SPORT1, SPORT0, control regs).
@@ -577,6 +589,9 @@ impl Adsp21xx {
             status_sp: 0,
             status_overflow: false,
             idle: false,
+            nop_loop: false,
+            jump_back: false,
+            spin: spin::SpinTrack::NONE,
             trapped: false,
             periph: PeripheralState::new(),
             cycles: 0,
@@ -749,6 +764,7 @@ impl Adsp21xx {
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn run_body<B: Bus>(&mut self, bus: &mut B, target_cycles: u32) -> u32 {
         let mut remaining = target_cycles;
+        self.forget_poll_loop();
         while remaining > 0 {
             if self.idle {
                 if !self.has_serviceable_irq() {
@@ -775,8 +791,38 @@ impl Adsp21xx {
             self.tick_peripherals_one(bus);
             self.cycles = self.cycles.wrapping_add(1);
             remaining -= 1;
+            if self.nop_loop {
+                remaining -= self.run_nop_loop(bus, remaining);
+            }
+            if self.jump_back {
+                self.jump_back = false;
+                remaining -= self.run_poll_loop(bus, self.spin.from, remaining);
+            }
         }
         target_cycles
+    }
+
+    /// Runs whole iterations of a one-instruction `NOP` loop that counts down `CNTR`, as many
+    /// as `remaining` allows and stopping before the last one and at the next timer or SPORT
+    /// event. Each iteration is a cycle that decrements `CNTR` and ticks the peripherals, as
+    /// `IDLE` ticks them. Returns the cycles run.
+    #[cold]
+    #[inline(never)]
+    fn run_nop_loop<B: Bus>(&mut self, bus: &mut B, remaining: u32) -> u32 {
+        self.nop_loop = false;
+        if (self.irq_latch & self.imask) != 0 || (self.irq_lines != 0 && self.imask != 0) {
+            return 0;
+        }
+        // Iterations that go round again: the one that finds CNTR at 1 ends the loop.
+        let again = u32::from(self.cntr.wrapping_sub(1) & 0x3FFF);
+        let n = again.min(remaining).min(self.cycles_until_next_peripheral_event());
+        if n == 0 {
+            return 0;
+        }
+        self.cntr = self.cntr.wrapping_sub(n as u16) & 0x3FFF;
+        self.tick_peripherals(bus, n);
+        self.cycles = self.cycles.wrapping_add(u64::from(n));
+        n
     }
 
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
@@ -798,6 +844,8 @@ impl Adsp21xx {
         }
 
         self.execute_one(bus);
+        self.nop_loop = false;
+        self.jump_back = false;
         self.tick_peripherals_one(bus);
         self.cycles = self.cycles.wrapping_add(1);
         1

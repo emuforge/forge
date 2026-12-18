@@ -315,6 +315,11 @@ impl Mips3 {
     fn branch(&mut self, taken: bool, op: u32) {
         if taken {
             self.npc = self.pc.wrapping_add(simm(op) << 2);
+            if self.npc <= self.cur_pc {
+                self.note_back_branch();
+            }
+        } else {
+            self.note_not_taken();
         }
         self.next_delay = true;
     }
@@ -325,7 +330,11 @@ impl Mips3 {
         if taken {
             self.npc = self.pc.wrapping_add(simm(op) << 2);
             self.next_delay = true;
+            if self.npc <= self.cur_pc {
+                self.note_back_branch();
+            }
         } else {
+            self.note_not_taken();
             self.pc = self.npc;
             self.npc = self.npc.wrapping_add(4);
         }
@@ -541,7 +550,10 @@ impl Mips3 {
                 0x06 => self.tlbwr(),
                 0x08 => self.tlbp(),
                 0x18 => self.eret(),
-                0x20 => self.waiting = true,
+                0x20 => {
+                    self.waiting = true;
+                    self.refresh_stop();
+                }
                 _ => self.reserved(),
             },
             _ => self.reserved(),

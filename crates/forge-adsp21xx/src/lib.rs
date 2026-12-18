@@ -379,6 +379,10 @@ pub(crate) struct PeripheralState {
     pub rx0: u16,
     /// `true` when `TX0` is active.
     pub tx0_active: bool,
+    /// Cached internal-clock `SPORT1` word period in DSP cycles (`0` when disabled or external).
+    pub(crate) sport1_period: u32,
+    /// Cached internal-clock `SPORT0` word period in DSP cycles (`0` when disabled or external).
+    pub(crate) sport0_period: u32,
 }
 
 impl PeripheralState {
@@ -394,6 +398,8 @@ impl PeripheralState {
             tx0: 0,
             rx0: 0,
             tx0_active: false,
+            sport1_period: 0,
+            sport0_period: 0,
         }
     }
 }
@@ -744,18 +750,31 @@ impl Adsp21xx {
     fn run_body<B: Bus>(&mut self, bus: &mut B, target_cycles: u32) -> u32 {
         let mut remaining = target_cycles;
         while remaining > 0 {
-            if self.idle && !self.has_serviceable_irq() {
-                let jump = self.cycles_until_next_peripheral_event().min(remaining);
-                self.tick_peripherals(bus, jump);
-                self.cycles = self.cycles.wrapping_add(u64::from(jump));
-                remaining -= jump;
-                if self.has_serviceable_irq() {
-                    self.idle = false;
+            if self.idle {
+                if !self.has_serviceable_irq() {
+                    let jump = self.cycles_until_next_peripheral_event().min(remaining);
+                    self.tick_peripherals(bus, jump);
+                    self.cycles = self.cycles.wrapping_add(u64::from(jump));
+                    remaining -= jump;
+                    if self.has_serviceable_irq() {
+                        self.idle = false;
+                    }
+                    continue;
                 }
-            } else {
-                let cyc = self.step_body(bus);
-                remaining = remaining.saturating_sub(cyc);
+                self.idle = false;
             }
+            if ((self.irq_latch & self.imask) != 0 || (self.irq_lines != 0 && self.imask != 0))
+                && self.check_and_service_irq()
+            {
+                self.tick_peripherals_one(bus);
+                self.cycles = self.cycles.wrapping_add(1);
+                remaining -= 1;
+                continue;
+            }
+            self.execute_one(bus);
+            self.tick_peripherals_one(bus);
+            self.cycles = self.cycles.wrapping_add(1);
+            remaining -= 1;
         }
         target_cycles
     }
@@ -763,21 +782,23 @@ impl Adsp21xx {
     #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
     #[cfg_attr(feature = "dyn-bus", inline(never))]
     fn step_body<B: Bus>(&mut self, bus: &mut B) -> u32 {
-        if self.check_and_service_irq() {
+        if ((self.irq_latch & self.imask) != 0 || (self.irq_lines != 0 && self.imask != 0))
+            && self.check_and_service_irq()
+        {
             self.idle = false;
-            self.tick_peripherals(bus, 1);
+            self.tick_peripherals_one(bus);
             self.cycles = self.cycles.wrapping_add(1);
             return 1;
         }
 
         if self.idle {
-            self.tick_peripherals(bus, 1);
+            self.tick_peripherals_one(bus);
             self.cycles = self.cycles.wrapping_add(1);
             return 1;
         }
 
         self.execute_one(bus);
-        self.tick_peripherals(bus, 1);
+        self.tick_peripherals_one(bus);
         self.cycles = self.cycles.wrapping_add(1);
         1
     }

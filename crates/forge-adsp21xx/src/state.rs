@@ -122,6 +122,9 @@ impl Stateful for Adsp21xx {
             self.periph.tx0_active.state(io);
 
             self.cycles.state(io);
+            if io.loading() {
+                self.recompute_sport_periods();
+            }
         });
     }
 }

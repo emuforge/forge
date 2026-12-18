@@ -47,6 +47,15 @@ impl Adsp21xx {
                 mmio::SPORT0_AUTOBUF if self.model.has_sport0() && (val & AUTOBUF_TX_EN) != 0 => {
                     self.periph.tx0_active = true;
                 }
+                mmio::SYSCTRL
+                | mmio::SPORT1_CTRL
+                | mmio::SPORT1_SCLKDIV
+                | mmio::SPORT1_RFSDIV
+                | mmio::SPORT0_CTRL
+                | mmio::SPORT0_SCLKDIV
+                | mmio::SPORT0_RFSDIV => {
+                    self.recompute_sport_periods();
+                }
                 _ => {}
             }
         } else {
@@ -127,6 +136,82 @@ impl Adsp21xx {
         min_cyc
     }
 
+    /// Recomputes cached internal-clock SPORT word periods after MMIO writes or state load.
+    #[inline]
+    pub(crate) fn recompute_sport_periods(&mut self) {
+        self.periph.sport1_period = self
+            .sport_word_cycles(
+                SYSCTRL_SPORT1_EN,
+                mmio::SPORT1_CTRL,
+                mmio::SPORT1_SCLKDIV,
+                mmio::SPORT1_RFSDIV,
+            )
+            .unwrap_or(0);
+        self.periph.sport0_period = if self.model.has_sport0() {
+            self.sport_word_cycles(
+                SYSCTRL_SPORT0_EN,
+                mmio::SPORT0_CTRL,
+                mmio::SPORT0_SCLKDIV,
+                mmio::SPORT0_RFSDIV,
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+    }
+
+    /// Single-cycle hot-path peripheral advance (identical to `tick_peripherals(bus, 1)`).
+    #[inline(always)]
+    pub(crate) fn tick_peripherals_one<B: Bus>(&mut self, bus: &mut B) {
+        if (self.mstat & mstat::TIMER) != 0 {
+            if self.periph.timer_prescale > 0 {
+                self.periph.timer_prescale -= 1;
+            } else {
+                self.tick_timer(1);
+            }
+        }
+        let p1 = self.periph.sport1_period;
+        if p1 != 0 {
+            let next = self.periph.sport1_accum + 1;
+            if next < p1 {
+                self.periph.sport1_accum = next;
+            } else {
+                self.periph.sport1_accum = 0;
+                self.sport1_transfer_word(bus);
+            }
+        }
+        let p0 = self.periph.sport0_period;
+        if p0 != 0 {
+            let next = self.periph.sport0_accum + 1;
+            if next < p0 {
+                self.periph.sport0_accum = next;
+            } else {
+                self.periph.sport0_accum = 0;
+                self.sport0_transfer_word(bus);
+            }
+        }
+    }
+
+    #[cold]
+    fn tick_sports<B: Bus>(&mut self, bus: &mut B, cycles: u32) {
+        let p1 = self.periph.sport1_period;
+        if p1 != 0 {
+            self.periph.sport1_accum = self.periph.sport1_accum.saturating_add(cycles);
+            while self.periph.sport1_accum >= p1 {
+                self.periph.sport1_accum -= p1;
+                self.sport1_transfer_word(bus);
+            }
+        }
+        let p0 = self.periph.sport0_period;
+        if p0 != 0 {
+            self.periph.sport0_accum = self.periph.sport0_accum.saturating_add(cycles);
+            while self.periph.sport0_accum >= p0 {
+                self.periph.sport0_accum -= p0;
+                self.sport0_transfer_word(bus);
+            }
+        }
+    }
+
     /// Advance on-chip Timer and SPORT peripherals by `cycles` DSP clock cycles.
     pub(crate) fn tick_peripherals<B: Bus>(&mut self, bus: &mut B, cycles: u32) {
         if cycles == 0 {
@@ -138,38 +223,13 @@ impl Adsp21xx {
             self.tick_timer(cycles);
         }
 
-        // SPORT1.
-        if let Some(period) = self.sport_word_cycles(
-            SYSCTRL_SPORT1_EN,
-            mmio::SPORT1_CTRL,
-            mmio::SPORT1_SCLKDIV,
-            mmio::SPORT1_RFSDIV,
-        ) {
-            self.periph.sport1_accum = self.periph.sport1_accum.saturating_add(cycles);
-            while self.periph.sport1_accum >= period {
-                self.periph.sport1_accum -= period;
-                self.sport1_transfer_word(bus);
-            }
-        }
-
-        // SPORT0 (2101/2115).
-        if self.model.has_sport0()
-            && let Some(period) = self.sport_word_cycles(
-                SYSCTRL_SPORT0_EN,
-                mmio::SPORT0_CTRL,
-                mmio::SPORT0_SCLKDIV,
-                mmio::SPORT0_RFSDIV,
-            )
-        {
-            self.periph.sport0_accum = self.periph.sport0_accum.saturating_add(cycles);
-            while self.periph.sport0_accum >= period {
-                self.periph.sport0_accum -= period;
-                self.sport0_transfer_word(bus);
-            }
+        if (self.periph.sport1_period | self.periph.sport0_period) != 0 {
+            self.tick_sports(bus, cycles);
         }
     }
 
     /// Advance the Programmable Timer (`TSCALE`, `TCOUNT`, `TPERIOD`) by `cycles` clocks.
+    #[cold]
     fn tick_timer(&mut self, mut cycles: u32) {
         let tscale = self.ctrl_reg(mmio::TSCALE) & 0x00FF;
         let tperiod = self.ctrl_reg(mmio::TPERIOD);
@@ -195,6 +255,7 @@ impl Adsp21xx {
     }
 
     /// Perform one `SPORT1` TX/RX serial word transfer (autobuffer DMA or direct TX1/RX1).
+    #[cold]
     pub(crate) fn sport1_transfer_word<B: Bus>(&mut self, bus: &mut B) {
         let autobuf = self.ctrl_reg(mmio::SPORT1_AUTOBUF);
 
@@ -238,6 +299,7 @@ impl Adsp21xx {
     }
 
     /// Perform one `SPORT0` TX/RX serial word transfer (ADSP-2101 / ADSP-2115).
+    #[cold]
     fn sport0_transfer_word<B: Bus>(&mut self, bus: &mut B) {
         let autobuf = self.ctrl_reg(mmio::SPORT0_AUTOBUF);
 
@@ -304,6 +366,7 @@ impl Adsp21xx {
     }
 
     /// Check for the highest-priority enabled pending interrupt and vector to it if present.
+    #[cold]
     pub(crate) fn check_and_service_irq(&mut self) -> bool {
         let active = self.effective_pending_irqs() & self.imask & imask::MASK;
         if active == 0 {

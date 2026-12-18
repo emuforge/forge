@@ -19,6 +19,7 @@
 #   <id>-<label>-<arch>-windows.zip           portable folder (<id>/<id>.exe, <id>_libretro.dll, docs)
 #   <id>-<label>-<arch>-windows-libretro.zip  standalone libretro core (<id>_libretro.dll + .info)
 #   SHA256SUMS
+# The PDBs, which hold the debug information, are in EMULATOR/target/release-windows/debug/<arch>.
 # Nothing is sent anywhere.
 set -euo pipefail
 # shellcheck source=release/retry.sh
@@ -180,6 +181,7 @@ check_core_exports() {
 }
 
 out=$emulator/target/release-windows
+rm -rf "$out/debug"
 mkdir -p "$out/dist"
 find "$out/dist" -maxdepth 1 -type f \( -name "$id-*" -o -name SHA256SUMS \) -delete
 
@@ -266,6 +268,14 @@ for arch in "${archs[@]}"; do
     check_imports "$core_dll"
     check_core_exports "$core_dll"
   fi
+
+  # The .exe and .dll carry no debug information: it is in their PDBs, which are kept in debug/
+  # for reading crash reports, and not packaged.
+  mkdir -p "$out/debug/$arch"
+  for pdb in "$id" "${id}_libretro" "${id}_core"; do
+    pdb=$out/$target/release/$pdb.pdb
+    [[ ! -f $pdb ]] || cp "$pdb" "$out/debug/$arch/"
+  done
 
   stage=$work/stage-$arch
   pkg=$stage/$id

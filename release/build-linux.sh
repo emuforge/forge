@@ -18,12 +18,15 @@
 # The files are named with <prefix>-... where prefix defaults to <id>-<label> (override via
 # FILE_PREFIX, e.g. FILE_PREFIX=<id> for stable releases without a commit SHA in asset names).
 # The files are in EMULATOR/target/release-linux/dist (glibc) or
-# EMULATOR/target/release-linux-musl/dist (musl). Nothing is sent anywhere.
+# EMULATOR/target/release-linux-musl/dist (musl). Nothing is sent anywhere. What is packaged has no
+# debug information (split-debug.sh): it is in <prefix>-<arch>-linux-<libc>-debug.tar.xz in the
+# debug folder beside dist, which is not published.
 #
 # A program that is not an emulator's app, such as the front end, gives PACKAGE, its Cargo package
 # (its program is still ID). SIBLINGS=1 builds it with the folder that has its checkout as /work,
 # for one that is built against the checkouts beside it (the front end and its cores). CC and CXX,
 # when they are set, are the container's compilers for C and C++ parts (xbemu's want clang).
+# CARGO_BUILD_JOBS, when it is set, is passed on (a machine that others share).
 set -euo pipefail
 # shellcheck source=release/retry.sh
 . "$(dirname "$0")/retry.sh"
@@ -100,6 +103,7 @@ fi
 compilers=()
 [[ -z ${CC:-} ]] || compilers+=(-e "CC=$CC")
 [[ -z ${CXX:-} ]] || compilers+=(-e "CXX=$CXX")
+[[ -z ${CARGO_BUILD_JOBS:-} ]] || compilers+=(-e "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
 # shellcheck disable=SC2016 # the container's shell expands these
 "$engine" run --rm -u "$(id -u):$(id -g)" \
   "${mounts[@]}" -w "$src" "${compilers[@]}" \
@@ -124,7 +128,16 @@ compilers=()
       export LAB="$REL_DIR/release/$ID-lab"
     fi
     cargo build --release --locked "${packages[@]}"
-    /forge/release/package-linux.sh "$ID" "$REL_DIR/release/$ID" \
+    # What is packaged has no debug information; split-debug.sh keeps it in files of their own.
+    built=("$REL_DIR/release/$ID")
+    for file in "$library" "${LAB:-}" "$REL_DIR/release/lib${ID}_core.so"; do
+      [[ -z $file || ! -f $file ]] || built+=("$file")
+    done
+    bin=$REL_DIR/stripped
+    /forge/release/split-debug.sh "$bin" "${built[@]}"
+    library=${library:+$bin/lib${ID}_libretro.so}
+    [[ -z ${LAB:-} ]] || export LAB="$bin/$ID-lab"
+    /forge/release/package-linux.sh "$ID" "$bin/$ID" \
       "$REL_DIR/dist" "$LABEL" $library
 
     core_libc=""
@@ -132,9 +145,9 @@ compilers=()
 
     # The libretro core by itself: what --install-libretro puts in a front end'\''s folder of cores.
     # Run inside the container so musl binaries execute natively even on a glibc host.
-    if [[ -f $REL_DIR/release/lib${ID}_libretro.so ]]; then
+    if [[ -f $bin/lib${ID}_libretro.so ]]; then
       cores=$(mktemp -d)
-      "$REL_DIR/release/$ID" --install-libretro "$cores" >/dev/null
+      "$bin/$ID" --install-libretro "$cores" >/dev/null
       install -m755 /forge/release/install-retroarch.sh "$cores/install-retroarch.sh"
       out_abs=$(readlink -f "$REL_DIR/dist")
       (cd "$cores" && python3 -m zipfile -c "$out_abs/$FILE_PREFIX-$arch-linux$core_libc-libretro.zip" \
@@ -145,8 +158,8 @@ compilers=()
     fi
 
     # Pure forge-c core zip (for live/GPU cores such as xbemu that have apps/<id>-core).
-    if [[ -f $REL_DIR/release/lib${ID}_core.so ]]; then
-      core_so="$REL_DIR/release/lib${ID}_core.so"
+    if [[ -f $bin/lib${ID}_core.so ]]; then
+      core_so="$bin/lib${ID}_core.so"
       if [[ $LIBC == glibc ]]; then
         floor=2.28
         need=$(objdump -T "$core_so" | grep -o "GLIBC_[0-9.]*" | sed "s/GLIBC_//" | sort -Vu | tail -1)
@@ -170,4 +183,11 @@ compilers=()
     fi
   '
 (cd "$out/dist" && sha256sum -- "$prefix"-* >SHA256SUMS)
-echo "build-linux ($arch, $libc): $out/dist"
+# The debug information, for reading a crash report, is not in dist: it is not published with the
+# packages. Unpacked beside the program, its folder joins the package's, and a debugger finds it.
+rm -rf "$out/debug"
+mkdir -p "$out/debug"
+debug=$prefix-$arch-linux-$libc
+XZ_OPT=${XZ_OPT:--T0} tar -C "$out/stripped" --owner=0 --group=0 --transform "s,^debug,$debug," \
+  -cJf "$out/debug/$debug-debug.tar.xz" debug
+echo "build-linux ($arch, $libc): $out/dist, and its debug information in $out/debug"

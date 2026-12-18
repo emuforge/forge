@@ -164,6 +164,14 @@ jobs:
             !emulator/target/release-linux/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
+      # The debug information of what was packaged, for reading crash reports; not published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-linux-x86_64-glibc
+          path: emulator/target/release-linux/debug/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.label.outputs.stable == 'true' && 90 || 14 }}
       # The libretro core's .info, for its Android zip: only an emulator with apps/<id>-libretro.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -208,6 +216,14 @@ jobs:
             !emulator/target/release-linux/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
+      # The debug information of what was packaged, for reading crash reports; not published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-linux-aarch64-glibc
+          path: emulator/target/release-linux/debug/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.label.outputs.stable == 'true' && 90 || 14 }}
   linux-musl:
     name: Linux / x86_64, musl
     if: ${{ inputs.linux_musl && needs.label.outputs.skip_nightly != 'true' }}
@@ -245,6 +261,14 @@ jobs:
             !emulator/target/release-linux-musl/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
+      # The debug information of what was packaged, for reading crash reports; not published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-linux-x86_64-musl
+          path: emulator/target/release-linux-musl/debug/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.label.outputs.stable == 'true' && 90 || 14 }}
   linux-arm64-musl:
     name: Linux / arm64, musl
     if: ${{ inputs.linux_arm64 && inputs.linux_musl && needs.label.outputs.skip_nightly != 'true' }}
@@ -282,6 +306,14 @@ jobs:
             !emulator/target/release-linux-musl/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
+      # The debug information of what was packaged, for reading crash reports; not published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-linux-aarch64-musl
+          path: emulator/target/release-linux-musl/debug/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.label.outputs.stable == 'true' && 90 || 14 }}
   android:
     name: Android / arm64
     if: ${{ needs.label.outputs.skip_nightly != 'true' }}
@@ -544,6 +576,13 @@ jobs:
           path: emulator/target/release-windows/dist/*.zip
           if-no-files-found: error
           retention-days: 7
+      # The PDBs of what was packaged, for reading crash reports; not published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-windows
+          path: emulator/target/release-windows/debug/
+          if-no-files-found: ignore
+          retention-days: ${{ needs.label.outputs.stable == 'true' && 90 || 14 }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libretro-windows

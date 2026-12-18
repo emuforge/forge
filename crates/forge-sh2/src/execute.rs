@@ -594,6 +594,7 @@ impl Sh2 {
             0x0E => {
                 // LDC Rm, SR
                 self.sr = self.r[n] & sr::VALID_MASK;
+                self.irq_check = true;
                 1
             }
             0x10 => {

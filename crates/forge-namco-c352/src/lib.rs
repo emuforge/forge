@@ -38,17 +38,17 @@ pub const DIVIDER_288: u32 = 288;
 /// Alternate internal clock divider (`clock / 292`).
 pub const DIVIDER_292: u32 = 292;
 
-/// Global control register byte offset (`0x200`).
-pub const REG_CONTROL: u16 = 0x200;
+/// Global control register byte offset (`0x400`, word index `0x200`).
+pub const REG_CONTROL: u16 = 0x400;
 
-/// Global key-on / key-off apply trigger register byte offset (`0x202`).
-pub const REG_KEYON_APPLY: u16 = 0x202;
+/// Global key-on / key-off apply trigger register byte offset (`0x404`, word index `0x202`).
+pub const REG_KEYON_APPLY: u16 = 0x404;
 
-/// Global LFSR random / status readback register byte offset (`0x204`).
-pub const REG_RANDOM: u16 = 0x204;
+/// Global LFSR random / status readback register byte offset (`0x408`, word index `0x204`).
+pub const REG_RANDOM: u16 = 0x408;
 
-/// Global auxiliary control register byte offset (`0x206`).
-pub const REG_AUX: u16 = 0x206;
+/// Global auxiliary control register byte offset (`0x40C`, word index `0x206`).
+pub const REG_AUX: u16 = 0x40C;
 
 /// Voice flag bit definitions (voice word 3, byte offset `voice * 16 + 0x06`).
 pub mod flag {
@@ -354,24 +354,24 @@ impl NamcoC352 {
         self.last_sample
     }
 
-    /// Reads a 16-bit register by **byte offset** (`0x000..=0x207`, aligned to even word).
+    /// Reads a 16-bit register by **byte offset** (`0x000..=0x7FF`, aligned to even word).
     ///
-    /// Voice registers occupy `0x000..=0x1FF` (16 bytes / 8 words per voice), and global
-    /// registers occupy `0x200..=0x207`.
+    /// Voice registers occupy `0x000..=0x1FF` (16 bytes / 8 words per voice, word indices
+    /// `0x000..=0x0FF`), and global registers occupy `0x400..=0x40F` (word indices `0x200..=0x207`).
     #[must_use]
     pub fn read_u16(&self, byte_addr: u16) -> u16 {
-        self.read_word((byte_addr & 0x3FE) >> 1)
+        self.read_word((byte_addr & 0x7FE) >> 1)
     }
 
-    /// Writes a 16-bit register by **byte offset** (`0x000..=0x207`, aligned to even word).
+    /// Writes a 16-bit register by **byte offset** (`0x000..=0x7FF`, aligned to even word).
     ///
-    /// Writing to `0x202` ([`REG_KEYON_APPLY`]) commits all pending `flag::KEYON` and
-    /// `flag::KEYOFF` requests across all 32 voices.
+    /// Writing to `0x404` ([`REG_KEYON_APPLY`], word `0x202`) commits all pending `flag::KEYON`
+    /// and `flag::KEYOFF` requests across all 32 voices.
     pub fn write_u16(&mut self, byte_addr: u16, val: u16) {
-        self.write_word((byte_addr & 0x3FE) >> 1, val);
+        self.write_word((byte_addr & 0x7FE) >> 1, val);
     }
 
-    /// Reads a 16-bit register by **word index** (`0x000..=0x103`).
+    /// Reads a 16-bit register by **word index** (`0x000..=0x3FF`).
     #[must_use]
     pub fn read_word(&self, word_idx: u16) -> u16 {
         let idx = usize::from(word_idx);
@@ -379,14 +379,14 @@ impl NamcoC352 {
             return self.voices[idx >> 3].read_word(idx & 7);
         }
         match idx {
-            0x100 => self.control,
-            0x101 | 0x102 => self.noise_lfsr,
-            0x103 => self.aux_reg,
+            0x200 => self.control,
+            0x202..=0x205 => self.noise_lfsr,
+            0x206 => self.aux_reg,
             _ => 0,
         }
     }
 
-    /// Writes a 16-bit register by **word index** (`0x000..=0x103`).
+    /// Writes a 16-bit register by **word index** (`0x000..=0x3FF`).
     pub fn write_word(&mut self, word_idx: u16, val: u16) {
         let idx = usize::from(word_idx);
         if idx < NUM_VOICES * 8 {
@@ -394,26 +394,27 @@ impl NamcoC352 {
             return;
         }
         match idx {
-            0x100 => self.control = val,
-            0x101 => self.apply_key_events(),
-            0x103 => self.aux_reg = val,
+            0x200 => self.control = val,
+            0x202 => self.apply_key_events(),
+            0x206 => self.aux_reg = val,
             _ => {}
         }
     }
 
-    /// Reads one byte from the big-endian register space (`0x000..=0x207`).
+    /// Reads one byte from the big-endian register space (`0x000..=0x7FF`).
     #[must_use]
     pub fn read_u8(&self, byte_addr: u16) -> u8 {
         let word = self.read_u16(byte_addr);
         if (byte_addr & 1) == 0 { (word >> 8) as u8 } else { (word & 0xFF) as u8 }
     }
 
-    /// Writes one byte to the big-endian register space (`0x000..=0x207`).
+    /// Writes one byte to the big-endian register space (`0x000..=0x7FF`).
     ///
-    /// Writing either byte of `0x202..=0x203` triggers deferred key-on/key-off application.
+    /// Writing either byte of `0x404..=0x405` (word `0x202`) triggers deferred key-on/key-off
+    /// application.
     pub fn write_u8(&mut self, byte_addr: u16, val: u8) {
-        let word_idx = (byte_addr & 0x3FE) >> 1;
-        if word_idx == 0x101 {
+        let word_idx = (byte_addr & 0x7FE) >> 1;
+        if word_idx == 0x202 {
             self.apply_key_events();
             return;
         }
@@ -489,7 +490,6 @@ impl NamcoC352 {
                     self.voices[idx].sample = decoded;
 
                     let v = &mut self.voices[idx];
-                    let bank_hi = pos & 0xFFFF_0000;
                     let cur_off = (pos & 0xFFFF) as u16;
 
                     if !v.dir_reverse {
@@ -503,7 +503,7 @@ impl NamcoC352 {
                                     v.dir_reverse = true;
                                     v.bidir_bounced = true;
                                     if v.wave_end != v.wave_loop {
-                                        v.pos = bank_hi | u32::from(cur_off.wrapping_sub(1));
+                                        v.pos = pos.wrapping_sub(1);
                                     }
                                 } else {
                                     v.pos = (u32::from(v.wave_bank) << 16) | u32::from(v.wave_loop);
@@ -512,7 +512,7 @@ impl NamcoC352 {
                                 v.flags &= !flag::BUSY;
                             }
                         } else {
-                            v.pos = bank_hi | u32::from(cur_off.wrapping_add(1));
+                            v.pos = pos.wrapping_add(1);
                         }
                     } else {
                         let lower_bound = if v.bidir_bounced { v.wave_loop } else { v.wave_end };
@@ -523,7 +523,7 @@ impl NamcoC352 {
                                     v.dir_reverse = false;
                                     v.bidir_bounced = false;
                                     if v.wave_end != v.wave_loop {
-                                        v.pos = bank_hi | u32::from(cur_off.wrapping_add(1));
+                                        v.pos = pos.wrapping_add(1);
                                     }
                                 } else {
                                     v.pos = (u32::from(v.wave_bank) << 16) | u32::from(v.wave_loop);
@@ -532,7 +532,7 @@ impl NamcoC352 {
                                 v.flags &= !flag::BUSY;
                             }
                         } else {
-                            v.pos = bank_hi | u32::from(cur_off.wrapping_sub(1));
+                            v.pos = pos.wrapping_sub(1);
                         }
                     }
                 }

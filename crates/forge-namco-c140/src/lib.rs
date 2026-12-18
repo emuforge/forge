@@ -463,7 +463,7 @@ impl NamcoC140 {
                             c.loop_pos = u32::from(lp) << 1;
                         }
                     }
-                    c.frac = 0xFFFF;
+                    c.frac = 0x7FFF;
                     c.prev_sample = 0;
                     c.cur_sample = 0;
                     c.active = true;
@@ -565,12 +565,12 @@ impl NamcoC140 {
             }
 
             let freq = self.channels[ch].freq;
-            let next_frac = u32::from(self.channels[ch].frac) + u32::from(freq);
+            let mut next_frac = u32::from(self.channels[ch].frac) + u32::from(freq);
             let is_noise =
                 self.variant == Variant::C219 && (self.channels[ch].mode & mode_c219::NOISE) != 0;
 
-            if next_frac >= 0x1_0000 {
-                self.channels[ch].frac = (next_frac & 0xFFFF) as u16;
+            while next_frac >= 0x8000 {
+                next_frac -= 0x8000;
                 self.channels[ch].prev_sample = self.channels[ch].cur_sample;
                 let sample = self.fetch_channel_sample(ch, mem);
                 self.channels[ch].cur_sample = sample;
@@ -585,14 +585,14 @@ impl NamcoC140 {
                             c.pos = c.loop_pos & addr_mask;
                         } else {
                             c.active = false;
+                            break;
                         }
                     } else {
                         c.pos = pos.wrapping_add(1) & addr_mask;
                     }
                 }
-            } else {
-                self.channels[ch].frac = next_frac as u16;
             }
+            self.channels[ch].frac = (next_frac & 0x7FFF) as u16;
 
             let c = &self.channels[ch];
             let sample = if is_noise || c.freq == 0 {
@@ -601,7 +601,7 @@ impl NamcoC140 {
                 let prev = i64::from(c.prev_sample);
                 let cur = i64::from(c.cur_sample);
                 let frac = i64::from(c.frac);
-                (prev + (((cur - prev) * frac) >> 16)) as i32
+                (prev + (((cur - prev) * frac) >> 15)) as i32
             };
 
             let l_contrib = (sample * i32::from(c.lvol)) / 256;
@@ -741,8 +741,8 @@ mod tests {
         rom[0x11] = 64u8;
 
         let mut chip = NamcoC140::new(Variant::C140);
-        // Channel 0: L=255, R=128, freq=0xFFFF (~1 sample/step), start=0x10, end=0x11, one-shot.
-        setup_channel(&mut chip, 0, 255, 128, 0xFFFF, 0, 0x0010, 0x0011, 0x0010, mode_c140::KEYON);
+        // Channel 0: L=255, R=128, freq=0x7FFF (~1 sample/step), start=0x10, end=0x11, one-shot.
+        setup_channel(&mut chip, 0, 255, 128, 0x7FFF, 0, 0x0010, 0x0011, 0x0010, mode_c140::KEYON);
         assert!(chip.is_channel_active(0));
         assert_ne!(chip.read_reg(0x05) & mode_c140::KEYON, 0);
 
@@ -780,7 +780,7 @@ mod tests {
             2,
             255,
             255,
-            0xFFFF,
+            0x7FFF,
             0,
             0x0000,
             0x0001,
@@ -832,7 +832,7 @@ mod tests {
             23,
             200,
             200,
-            0xFFFF,
+            0x7FFF,
             1,
             0x0000,
             0x0001,

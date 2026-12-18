@@ -160,23 +160,21 @@ pub mod sfr_addr {
     pub const TABSR: u8 = 0x40;
     /// One-shot start flag (`0x42`).
     pub const ONSF: u8 = 0x42;
-    /// Trigger select register (`0x44`).
-    pub const TRGSR: u8 = 0x44;
-    /// Up-down flag (`0x46`).
-    pub const UDF: u8 = 0x46;
-    /// Timer A0 reload/counter base (`0x48`, 8 x 16-bit LE through `0x57`).
-    pub const TA0: u8 = 0x48;
-    /// Timer A0 mode register base (`0x58..=0x5F` for `TA0MR..TB2MR`).
-    pub const TA0MR: u8 = 0x58;
+    /// Up-down flag (`0x44`).
+    pub const UDF: u8 = 0x44;
+    /// Timer A0 reload/counter base (`0x46`, 8 x 16-bit LE through `0x55`).
+    pub const TA0: u8 = 0x46;
+    /// Timer A0 mode register base (`0x56..=0x5D` for `TA0MR..TB2MR`).
+    pub const TA0MR: u8 = 0x56;
+    /// Processor mode register 0 (`0x5E`).
+    pub const PM0: u8 = 0x5E;
+    /// Processor mode register 1 (`0x5F`).
+    pub const PM1: u8 = 0x5F;
     /// Watchdog timer register (`0x60`).
     pub const WDT: u8 = 0x60;
     /// Watchdog timer frequency select (`0x61`).
     pub const WDCF: u8 = 0x61;
-    /// Processor mode register 0 (`0x62`).
-    pub const PM0: u8 = 0x62;
-    /// Processor mode register 1 (`0x63`).
-    pub const PM1: u8 = 0x63;
-    /// Interrupt Control Register base (`0x70..=0x7F`: `ADIC` .. `INT0IC`).
+    /// Interrupt Control Register base (`0x70..=0x7F`: `ADIC` .. `INT2IC`).
     pub const ICR_BASE: u8 = 0x70;
 }
 
@@ -190,6 +188,21 @@ pub enum Variant {
     M37702,
 }
 
+impl Variant {
+    /// Returns the inclusive end address of internal RAM in Bank 0 for this variant.
+    ///
+    /// - `M37702` (512 bytes): `0x000080..=0x00027F`
+    /// - `M37710` (2 KiB): `0x000080..=0x00087F`
+    #[inline]
+    #[must_use]
+    pub const fn internal_ram_end(self) -> u32 {
+        match self {
+            Self::M37702 => INTERNAL_RAM_START + 0x0200 - 1,
+            Self::M37710 => INTERNAL_RAM_END,
+        }
+    }
+}
+
 /// Maskable hardware interrupt sources mapped to ICRs `0x0070..=0x007F` and vectors
 /// `0x00FFD6..=0x00FFF4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,36 +210,36 @@ pub enum Variant {
 pub enum IrqSource {
     /// A/D converter (`0x0070`, vector `0xFFD6`).
     Adc = 0,
-    /// UART1 transmit (`0x0071`, vector `0xFFD8`).
-    Uart1Tx = 1,
-    /// UART1 receive (`0x0072`, vector `0xFFDA`).
-    Uart1Rx = 2,
-    /// UART0 transmit (`0x0073`, vector `0xFFDC`).
-    Uart0Tx = 3,
-    /// UART0 receive (`0x0074`, vector `0xFFDE`).
-    Uart0Rx = 4,
-    /// Timer B2 (`0x0075`, vector `0xFFE0`).
-    TimerB2 = 5,
-    /// Timer B1 (`0x0076`, vector `0xFFE2`).
-    TimerB1 = 6,
-    /// Timer B0 (`0x0077`, vector `0xFFE4`).
-    TimerB0 = 7,
-    /// Timer A4 (`0x0078`, vector `0xFFE6`).
-    TimerA4 = 8,
-    /// Timer A3 (`0x0079`, vector `0xFFE8`).
-    TimerA3 = 9,
-    /// Timer A2 (`0x007A`, vector `0xFFEA`).
-    TimerA2 = 10,
-    /// Timer A1 (`0x007B`, vector `0xFFEC`).
-    TimerA1 = 11,
-    /// Timer A0 (`0x007C`, vector `0xFFEE`).
-    TimerA0 = 12,
-    /// External `INT2` pin (`0x007D`, vector `0xFFF0`).
-    Int2 = 13,
+    /// UART0 transmit (`0x0071`, vector `0xFFDC`).
+    Uart0Tx = 1,
+    /// UART0 receive (`0x0072`, vector `0xFFDE`).
+    Uart0Rx = 2,
+    /// UART1 transmit (`0x0073`, vector `0xFFD8`).
+    Uart1Tx = 3,
+    /// UART1 receive (`0x0074`, vector `0xFFDA`).
+    Uart1Rx = 4,
+    /// Timer A0 (`0x0075`, vector `0xFFEE`).
+    TimerA0 = 5,
+    /// Timer A1 (`0x0076`, vector `0xFFEC`).
+    TimerA1 = 6,
+    /// Timer A2 (`0x0077`, vector `0xFFEA`).
+    TimerA2 = 7,
+    /// Timer A3 (`0x0078`, vector `0xFFE8`).
+    TimerA3 = 8,
+    /// Timer A4 (`0x0079`, vector `0xFFE6`).
+    TimerA4 = 9,
+    /// Timer B0 (`0x007A`, vector `0xFFE4`).
+    TimerB0 = 10,
+    /// Timer B1 (`0x007B`, vector `0xFFE2`).
+    TimerB1 = 11,
+    /// Timer B2 (`0x007C`, vector `0xFFE0`).
+    TimerB2 = 12,
+    /// External `INT0` pin (`0x007D`, vector `0xFFF4`).
+    Int0 = 13,
     /// External `INT1` pin (`0x007E`, vector `0xFFF2`).
     Int1 = 14,
-    /// External `INT0` pin (`0x007F`, vector `0xFFF4`).
-    Int0 = 15,
+    /// External `INT2` pin (`0x007F`, vector `0xFFF0`).
+    Int2 = 15,
 }
 
 impl IrqSource {
@@ -248,7 +261,7 @@ impl IrqSource {
     #[inline]
     #[must_use]
     pub const fn vector(self) -> u16 {
-        vector::AD + (self as u16) * 2
+        sfr::icr_index_to_vector(self as usize)
     }
 }
 
@@ -473,7 +486,7 @@ impl M37710 {
         if a < 0x0000_0080 {
             return self.sfr.read(bus, a as u8);
         }
-        if self.internal_ram_enabled && a <= INTERNAL_RAM_END {
+        if self.internal_ram_enabled && a <= self.variant.internal_ram_end() {
             return self.internal_ram[(a - INTERNAL_RAM_START) as usize];
         }
         bus.read_u8(a)
@@ -488,7 +501,7 @@ impl M37710 {
             self.sfr.write(bus, a as u8, val);
             return;
         }
-        if self.internal_ram_enabled && a <= INTERNAL_RAM_END {
+        if self.internal_ram_enabled && a <= self.variant.internal_ram_end() {
             self.internal_ram[(a - INTERNAL_RAM_START) as usize] = val;
             return;
         }
@@ -695,7 +708,7 @@ mod tests {
                 0xA9,
                 0x99, // LDA #$99 -> A must be 0x1299 (high byte preserved!)
                 0xE2,
-                flag::X, // SEP #$10 (X=1) -> X high byte cleared to 0x0078
+                flag::X, // SEP #$10 (X=1): Mitsubishi 7700 preserves XH (0x5678 stays 0x5678)
                 0xE2,
                 flag::D, // SEP #$08 (D=1, BCD)
                 0x18,    // CLC
@@ -716,7 +729,7 @@ mod tests {
             cpu.step(&mut bus);
         }
         assert_eq!(cpu.a, 0x1000);
-        assert_eq!(cpu.x, 0x0078);
+        assert_eq!(cpu.x, 0x5678);
         assert_ne!(cpu.p & flag::C, 0);
     }
 
@@ -813,9 +826,9 @@ mod tests {
                 0xEA, 0xEA, // skipped
                 0x34, 0x00, 0x01, 0x02, // BBC #$01, dp($00), +2 (taken! skips 2 NOPs)
                 0xEA, 0xEA, // skipped
-                // MVN copy 4 bytes from Bank 1 $0000 to Bank 2 $0010
+                // MVN copy 4 bytes from Bank 1 $0000 to Bank 2 $0010 (exact count in A = 4)
                 0xD8, // CLM
-                0xA9, 0x03, 0x00, // LDA #3 (count - 1 = 3 -> 4 bytes)
+                0xA9, 0x04, 0x00, // LDA #4 (exact byte count = 4)
                 0xA2, 0x00, 0x00, // LDX #$0000
                 0xA0, 0x10, 0x00, // LDY #$0010
                 0x54, 0x02, 0x01, // MVN dst=2, src=1
@@ -830,7 +843,7 @@ mod tests {
         assert_eq!(cpu.read_mem(&mut bus, 0x0080), 0x84);
         assert_eq!(bus.mem[0x2_0010..0x2_0014], [0xAA, 0xBB, 0xCC, 0xDD]);
         assert_eq!(cpu.dt, 0x02);
-        assert_eq!(cpu.a, 0xFFFF);
+        assert_eq!(cpu.a, 0x0000);
     }
 
     #[test]
@@ -1028,8 +1041,8 @@ mod tests {
                 0xDB, // STP
             ],
         );
-        // Bank 1 subroutine at $01:8000: INC A, RTL
-        bus.load(0x1_8000, &[0x1A, 0x6B]);
+        // Bank 1 subroutine at $01:8000: INC A (0x3A on Mitsubishi 7700), RTL
+        bus.load(0x1_8000, &[0x3A, 0x6B]);
         // BRK ISR at $00:8500: INC X, RTI
         bus.load(0x8500, &[0xE8, 0x40]);
         // INT1 ISR (level 2): CLI (allows higher priority INT0 to nest!), NOP, INC Y, RTI

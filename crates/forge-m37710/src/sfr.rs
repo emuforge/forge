@@ -1,7 +1,7 @@
 //! Internal Special Function Registers (SFRs `0x000000..=0x00007F`), timers, ports, ADC, UART,
 //! and Interrupt Control Registers for the Mitsubishi M37710 / M37702.
 
-use crate::{Bus, IrqSource, sfr_addr as sfr};
+use crate::{Bus, IrqSource, sfr_addr as sfr, vector};
 
 /// Number of hardware timers (`TA0..TA4` = `0..5`, `TB0..TB2` = `5..8`).
 pub const NUM_TIMERS: usize = 8;
@@ -34,11 +34,12 @@ pub struct Timer {
 }
 
 impl Timer {
-    /// Returns the clock prescaler divisor configured in bits `7..6` of the mode register:
-    /// - `00`: `f/1`
-    /// - `01`: `f/8`
-    /// - `10`: `f/32`
-    /// - `11`: `f/64`
+    /// Returns the clock prescaler divisor configured in bits `7..6` of the mode register
+    /// (relative to the internal `f2` timer clock):
+    /// - `00`: `f2` (`/1`)
+    /// - `01`: `f16` (`/8`)
+    /// - `10`: `f64` (`/32`)
+    /// - `11`: `f512` (`/256`)
     #[inline]
     #[must_use]
     pub const fn prescaler(&self) -> u32 {
@@ -46,8 +47,17 @@ impl Timer {
             0 => 1,
             1 => 8,
             2 => 32,
-            _ => 64,
+            _ => 256,
         }
+    }
+
+    /// Returns `true` if this timer counts the internal clock (`TMOD1..0` is `0b00` timer mode
+    /// or `0b10` one-shot/pulse-period mode), as opposed to external event-counter (`0b01`) or
+    /// PWM (`0b11`) modes.
+    #[inline]
+    #[must_use]
+    pub const fn counts_internal_clock(&self) -> bool {
+        (self.mode & 0x01) == 0
     }
 
     /// Returns `true` if this timer is configured in one-shot mode (`TMOD1..0 == 0b10`).
@@ -57,11 +67,12 @@ impl Timer {
         (self.mode & 0x03) == 0x02
     }
 
-    /// Cycles remaining until the next underflow, or [`NO_TIMER_EVENT`] if stopped.
+    /// Cycles remaining until the next underflow, or [`NO_TIMER_EVENT`] if stopped or not driven
+    /// by the internal clock.
     #[inline]
     #[must_use]
     pub const fn cycles_until_underflow(&self) -> u32 {
-        if !self.running {
+        if !self.running || !self.counts_internal_clock() {
             return NO_TIMER_EVENT;
         }
         let pre = self.prescaler();
@@ -73,7 +84,7 @@ impl Timer {
     /// Advances this timer by `elapsed` CPU cycles. Returns `true` if at least one underflow
     /// occurred (generating a timer interrupt request).
     pub fn advance(&mut self, elapsed: u32) -> bool {
-        if !self.running || elapsed == 0 {
+        if !self.running || !self.counts_internal_clock() || elapsed == 0 {
             return false;
         }
         let pre = self.prescaler();
@@ -219,7 +230,7 @@ impl SfrState {
         let mut next = NO_TIMER_EVENT;
         for idx in 0..NUM_TIMERS {
             if elapsed > 0 && self.timers[idx].advance(elapsed) {
-                // Timer ICR index: TA0=12 (0x7C), TA1=11 (0x7B), ..., TB2=5 (0x75).
+                // Timer ICR index: TA0=5 (0x75), TA1=6 (0x76), ..., TB2=12 (0x7C).
                 let icr_idx = timer_to_icr_index(idx);
                 self.icr[icr_idx] |= 0x08;
                 if !self.timers[idx].running {
@@ -266,25 +277,30 @@ impl SfrState {
     /// Finds the highest-priority pending maskable interrupt whose priority level (`ILVL`) is
     /// strictly greater than `ipl`. Returns `Some((icr_index, ilvl))`.
     ///
-    /// Hardware tie-breaking favors higher ICR index (`INT0` = 15 highest, `AD` = 0 lowest).
+    /// Hardware tie-breaking favors higher vector address (`INT0` `0xFFF4` highest down to `AD`
+    /// `0xFFD6` lowest).
     #[inline]
     #[must_use]
     pub fn highest_pending_irq(&self, ipl: u8) -> Option<(usize, u8)> {
-        let mut best: Option<(usize, u8)> = None;
-        for idx in (0..NUM_ICRS).rev() {
-            let reg = self.icr[idx];
+        let mut best: Option<(usize, u8, u16)> = None;
+        for (idx, &reg) in self.icr.iter().enumerate() {
             if (reg & 0x08) != 0 {
                 let lvl = reg & 0x07;
                 if lvl > ipl {
+                    let vec = icr_index_to_vector(idx);
                     match best {
-                        None => best = Some((idx, lvl)),
-                        Some((_, best_lvl)) if lvl > best_lvl => best = Some((idx, lvl)),
+                        None => best = Some((idx, lvl, vec)),
+                        Some((_, best_lvl, best_vec))
+                            if lvl > best_lvl || (lvl == best_lvl && vec > best_vec) =>
+                        {
+                            best = Some((idx, lvl, vec));
+                        }
                         _ => {}
                     }
                 }
             }
         }
-        best
+        best.map(|(idx, lvl, _)| (idx, lvl))
     }
 
     /// Performs an immediate A/D conversion on the configured channel(s) via [`Bus::read_adc`].
@@ -363,21 +379,20 @@ impl SfrState {
                 self.flush_timers();
                 self.onsf
             }
-            sfr::TRGSR => self.trgsr,
             sfr::UDF => self.udf,
-            0x48..=0x57 => {
+            0x46..=0x55 => {
                 self.flush_timers();
-                let idx = usize::from((addr - 0x48) >> 1);
+                let idx = usize::from((addr - 0x46) >> 1);
                 let val = self.timers[idx].counter;
                 if (addr & 1) == 0 { (val & 0xFF) as u8 } else { (val >> 8) as u8 }
             }
-            0x58..=0x5F => self.timers[usize::from(addr - 0x58)].mode,
+            0x56..=0x5D => self.timers[usize::from(addr - 0x56)].mode,
 
-            // Watchdog & processor mode.
-            sfr::WDT => self.wdt,
-            sfr::WDCF => self.wdcf,
+            // Processor mode & watchdog.
             sfr::PM0 => self.pm[0],
             sfr::PM1 => self.pm[1],
+            sfr::WDT => self.wdt,
+            sfr::WDCF => self.wdcf,
 
             // Interrupt Control Registers (0x70..=0x7F).
             0x70..=0x7F => {
@@ -397,22 +412,22 @@ impl SfrState {
             // Parallel I/O ports & direction registers.
             sfr::P0 => self.write_port_reg(bus, 0, val),
             sfr::P1 => self.write_port_reg(bus, 1, val),
-            sfr::P0D => self.port_dir[0] = val,
-            sfr::P1D => self.port_dir[1] = val,
+            sfr::P0D => self.write_port_dir(bus, 0, val),
+            sfr::P1D => self.write_port_dir(bus, 1, val),
             sfr::P2 => self.write_port_reg(bus, 2, val),
             sfr::P3 => self.write_port_reg(bus, 3, val),
-            sfr::P2D => self.port_dir[2] = val,
-            sfr::P3D => self.port_dir[3] = val,
+            sfr::P2D => self.write_port_dir(bus, 2, val),
+            sfr::P3D => self.write_port_dir(bus, 3, val),
             sfr::P4 => self.write_port_reg(bus, 4, val),
             sfr::P5 => self.write_port_reg(bus, 5, val),
-            sfr::P4D => self.port_dir[4] = val,
-            sfr::P5D => self.port_dir[5] = val,
+            sfr::P4D => self.write_port_dir(bus, 4, val),
+            sfr::P5D => self.write_port_dir(bus, 5, val),
             sfr::P6 => self.write_port_reg(bus, 6, val),
             sfr::P7 => self.write_port_reg(bus, 7, val),
-            sfr::P6D => self.port_dir[6] = val,
-            sfr::P7D => self.port_dir[7] = val,
+            sfr::P6D => self.write_port_dir(bus, 6, val),
+            sfr::P7D => self.write_port_dir(bus, 7, val),
             sfr::P8 => self.write_port_reg(bus, 8, val),
-            sfr::P8D => self.port_dir[8] = val,
+            sfr::P8D => self.write_port_dir(bus, 8, val),
 
             // A/D converter control.
             sfr::ADCON0 => {
@@ -484,11 +499,10 @@ impl SfrState {
                 }
                 self.recompute_next_event();
             }
-            sfr::TRGSR => self.trgsr = val,
             sfr::UDF => self.udf = val,
-            0x48..=0x57 => {
+            0x46..=0x55 => {
                 self.flush_timers();
-                let idx = usize::from((addr - 0x48) >> 1);
+                let idx = usize::from((addr - 0x46) >> 1);
                 let t = &mut self.timers[idx];
                 if (addr & 1) == 0 {
                     t.reload = (t.reload & 0xFF00) | u16::from(val);
@@ -500,18 +514,18 @@ impl SfrState {
                 }
                 self.recompute_next_event();
             }
-            0x58..=0x5F => {
+            0x56..=0x5D => {
                 self.flush_timers();
-                let idx = usize::from(addr - 0x58);
+                let idx = usize::from(addr - 0x56);
                 self.timers[idx].mode = val;
                 self.recompute_next_event();
             }
 
-            // Watchdog & processor mode.
-            sfr::WDT => self.wdt = val,
-            sfr::WDCF => self.wdcf = val,
+            // Processor mode & watchdog.
             sfr::PM0 => self.pm[0] = val,
             sfr::PM1 => self.pm[1] = val,
+            sfr::WDT => self.wdt = val,
+            sfr::WDCF => self.wdcf = val,
 
             // Interrupt Control Registers (0x70..=0x7F).
             0x70..=0x7F => {
@@ -539,12 +553,46 @@ impl SfrState {
         self.port_latch[port] = val;
         bus.write_port(port as u8, val & self.port_dir[port]);
     }
+
+    #[inline]
+    fn write_port_dir(&mut self, bus: &mut impl Bus, port: usize, val: u8) {
+        self.port_dir[port] = val;
+        if val != 0 {
+            bus.write_port(port as u8, self.port_latch[port] & val);
+        }
+    }
 }
 
 /// Maps timer index (`0..5` = `TA0..TA4`, `5..8` = `TB0..TB2`) to its ICR index in `0..16`.
 #[inline]
 #[must_use]
 pub const fn timer_to_icr_index(timer_idx: usize) -> usize {
-    // TA0=0 -> ICR 12 (0x7C), TA1=1 -> 11 (0x7B), ..., TB2=7 -> 5 (0x75).
-    12 - timer_idx
+    // TA0=0 -> ICR 5 (0x75), TA1=1 -> 6 (0x76), ..., TB2=7 -> 12 (0x7C).
+    5 + timer_idx
+}
+
+/// Maps an ICR index (`0..16`, corresponding to `0x0070..=0x007F`) to its Bank 0 interrupt
+/// vector address (`0xFFD6..=0xFFF4`).
+#[inline]
+#[must_use]
+pub const fn icr_index_to_vector(icr_idx: usize) -> u16 {
+    const TABLE: [u16; NUM_ICRS] = [
+        vector::AD,       // 0x70: ADIC
+        vector::UART0_TX, // 0x71: S0TIC
+        vector::UART0_RX, // 0x72: S0RIC
+        vector::UART1_TX, // 0x73: S1TIC
+        vector::UART1_RX, // 0x74: S1RIC
+        vector::TIMER_A0, // 0x75: TA0IC
+        vector::TIMER_A1, // 0x76: TA1IC
+        vector::TIMER_A2, // 0x77: TA2IC
+        vector::TIMER_A3, // 0x78: TA3IC
+        vector::TIMER_A4, // 0x79: TA4IC
+        vector::TIMER_B0, // 0x7A: TB0IC
+        vector::TIMER_B1, // 0x7B: TB1IC
+        vector::TIMER_B2, // 0x7C: TB2IC
+        vector::INT0,     // 0x7D: INT0IC
+        vector::INT1,     // 0x7E: INT1IC
+        vector::INT2,     // 0x7F: INT2IC
+    ];
+    TABLE[icr_idx]
 }

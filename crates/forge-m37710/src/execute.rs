@@ -97,15 +97,42 @@ impl M37710 {
         }
     }
 
-    /// Updates `P` and enforces the hardware rule that setting `X == 1` zeroes `X` and `Y` high
-    /// bytes.
+    /// Reads `X` respecting `flag::X` (zero-extended 8-bit `XL` when `X == 1`, full 16-bit when `X == 0`).
+    #[inline(always)]
+    fn x_val(&self) -> u16 {
+        if self.flag_x() { self.x & 0x00FF } else { self.x }
+    }
+
+    /// Reads `Y` respecting `flag::X` (zero-extended 8-bit `YL` when `X == 1`, full 16-bit when `X == 0`).
+    #[inline(always)]
+    fn y_val(&self) -> u16 {
+        if self.flag_x() { self.y & 0x00FF } else { self.y }
+    }
+
+    /// Writes `X` respecting `flag::X` (preserves `XH` when `X == 1`, per Mitsubishi 7700 manual).
+    #[inline(always)]
+    fn set_x_m(&mut self, val: u16) {
+        if self.flag_x() {
+            self.x = (self.x & 0xFF00) | (val & 0x00FF);
+        } else {
+            self.x = val;
+        }
+    }
+
+    /// Writes `Y` respecting `flag::X` (preserves `YH` when `X == 1`, per Mitsubishi 7700 manual).
+    #[inline(always)]
+    fn set_y_m(&mut self, val: u16) {
+        if self.flag_x() {
+            self.y = (self.y & 0xFF00) | (val & 0x00FF);
+        } else {
+            self.y = val;
+        }
+    }
+
+    /// Updates `P`. Unlike the 65816, Mitsubishi 7700 preserves `XH` and `YH` when `X == 1`.
     #[inline(always)]
     fn set_p(&mut self, val: u8) {
         self.p = val;
-        if self.flag_x() {
-            self.x &= 0x00FF;
-            self.y &= 0x00FF;
-        }
     }
 
     #[inline(always)]
@@ -263,13 +290,13 @@ impl M37710 {
     #[inline(always)]
     fn ea_dp_x(&mut self, bus: &mut impl Bus) -> u32 {
         let off = u16::from(self.fetch_u8(bus));
-        u32::from(self.dpr.wrapping_add(off).wrapping_add(self.x))
+        u32::from(self.dpr.wrapping_add(off).wrapping_add(self.x_val()))
     }
 
     #[inline(always)]
     fn ea_dp_y(&mut self, bus: &mut impl Bus) -> u32 {
         let off = u16::from(self.fetch_u8(bus));
-        u32::from(self.dpr.wrapping_add(off).wrapping_add(self.y))
+        u32::from(self.dpr.wrapping_add(off).wrapping_add(self.y_val()))
     }
 
     #[inline(always)]
@@ -291,7 +318,7 @@ impl M37710 {
         let dp = self.ea_dp(bus) as u16;
         let ptr = self.read_u16_bank0(bus, dp);
         let base = (u32::from(self.dt) << 16) | u32::from(ptr);
-        base.wrapping_add(u32::from(self.y)) & 0x00FF_FFFF
+        base.wrapping_add(u32::from(self.y_val())) & 0x00FF_FFFF
     }
 
     #[inline(always)]
@@ -303,7 +330,7 @@ impl M37710 {
     #[inline(always)]
     fn ea_dp_ind_long_y(&mut self, bus: &mut impl Bus) -> u32 {
         let base = self.ea_dp_ind_long(bus);
-        base.wrapping_add(u32::from(self.y)) & 0x00FF_FFFF
+        base.wrapping_add(u32::from(self.y_val())) & 0x00FF_FFFF
     }
 
     #[inline(always)]
@@ -317,7 +344,7 @@ impl M37710 {
         let sr = self.ea_sr_s(bus) as u16;
         let ptr = self.read_u16_bank0(bus, sr);
         let base = (u32::from(self.dt) << 16) | u32::from(ptr);
-        base.wrapping_add(u32::from(self.y)) & 0x00FF_FFFF
+        base.wrapping_add(u32::from(self.y_val())) & 0x00FF_FFFF
     }
 
     #[inline(always)]
@@ -329,13 +356,13 @@ impl M37710 {
     #[inline(always)]
     fn ea_abs_x(&mut self, bus: &mut impl Bus) -> u32 {
         let base = self.ea_abs(bus);
-        base.wrapping_add(u32::from(self.x)) & 0x00FF_FFFF
+        base.wrapping_add(u32::from(self.x_val())) & 0x00FF_FFFF
     }
 
     #[inline(always)]
     fn ea_abs_y(&mut self, bus: &mut impl Bus) -> u32 {
         let base = self.ea_abs(bus);
-        base.wrapping_add(u32::from(self.y)) & 0x00FF_FFFF
+        base.wrapping_add(u32::from(self.y_val())) & 0x00FF_FFFF
     }
 
     #[inline(always)]
@@ -345,7 +372,7 @@ impl M37710 {
 
     #[inline(always)]
     fn ea_long_x(&mut self, bus: &mut impl Bus) -> u32 {
-        self.fetch_u24(bus).wrapping_add(u32::from(self.x)) & 0x00FF_FFFF
+        self.fetch_u24(bus).wrapping_add(u32::from(self.x_val())) & 0x00FF_FFFF
     }
 
     /// Reads an operand according to `mode` and returns `(value, base_cycles)`.
@@ -750,8 +777,10 @@ impl M37710 {
             if den == 0 {
                 return self.take_exception_vector(bus, vector::ZERO_DIV);
             }
+            // M=1 (8-bit mode): 16-bit dividend is (B_lo << 8) | A_lo -> Q in A_lo, R in B_lo.
+            let num_u16 = ((self.b & 0x00FF) << 8) | (self.a & 0x00FF);
             if signed {
-                let num = i32::from(self.a as i16);
+                let num = i32::from(num_u16 as i16);
                 let d = i32::from(den as i8);
                 let q = num / d;
                 let r = num % d;
@@ -763,7 +792,7 @@ impl M37710 {
                 }
                 self.set_nz(self.a, true);
             } else {
-                let num = u32::from(self.a);
+                let num = u32::from(num_u16);
                 let d = u32::from(den);
                 let q = num / d;
                 let r = num % d;
@@ -896,7 +925,7 @@ impl M37710 {
         let (icr_idx, ilvl) = self.sfr.highest_pending_irq(self.ipl)?;
         // Clear pending IR flag in the selected ICR.
         self.sfr.icr[icr_idx] &= !0x08;
-        let vec = vector::AD.wrapping_add((icr_idx as u16) * 2);
+        let vec = crate::sfr::icr_index_to_vector(icr_idx);
         let cycles = self.take_exception_vector(bus, vec);
         self.ipl = ilvl;
         Some(cycles)
@@ -955,9 +984,9 @@ impl M37710 {
                     return base + if self.flag_m() { 10 } else { 16 };
                 }
                 (0, true) | (2, _) => {
-                    // Note: 0x89 0x49 is RLA #imm8 when !b_prefix (handled below if op == 0x49).
+                    // Note: 0x89 0x49 is RLA #imm (1 byte when M=1, 2 bytes when M=0).
                     if op == 0x49 {
-                        let count = self.fetch_u8(bus);
+                        let count = self.fetch_m(bus) as u8;
                         self.op_rla(acc, count);
                         return 4;
                     }
@@ -1313,13 +1342,15 @@ impl M37710 {
             }
 
             0x1A => {
-                let r = self.get_acc(acc).wrapping_add(1);
+                // DEC A / DEC B (Mitsubishi 7700 swaps 0x1A/0x3A relative to 65C02/65816).
+                let r = self.get_acc(acc).wrapping_sub(1);
                 self.set_acc_m(acc, r);
                 self.set_nz(r, self.flag_m());
                 2
             }
             0x3A => {
-                let r = self.get_acc(acc).wrapping_sub(1);
+                // INC A / INC B (Mitsubishi 7700 swaps 0x1A/0x3A relative to 65C02/65816).
+                let r = self.get_acc(acc).wrapping_add(1);
                 self.set_acc_m(acc, r);
                 self.set_nz(r, self.flag_m());
                 2
@@ -1383,62 +1414,72 @@ impl M37710 {
 
             // ---- Index Loads / Stores / Compares / Inc / Dec ----
             0xA2 => {
-                self.x = self.fetch_x(bus);
-                self.set_nz(self.x, self.flag_x());
+                let v = self.fetch_x(bus);
+                self.set_x_m(v);
+                self.set_nz(v, self.flag_x());
                 2 + extra_x
             }
             0xA6 => {
                 let ea = self.ea_dp(bus);
-                self.x = self.read_x(bus, ea);
-                self.set_nz(self.x, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_x_m(v);
+                self.set_nz(v, self.flag_x());
                 3 + extra_x
             }
             0xB6 => {
                 let ea = self.ea_dp_y(bus);
-                self.x = self.read_x(bus, ea);
-                self.set_nz(self.x, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_x_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
             0xAE => {
                 let ea = self.ea_abs(bus);
-                self.x = self.read_x(bus, ea);
-                self.set_nz(self.x, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_x_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
             0xBE => {
                 let ea = self.ea_abs_y(bus);
-                self.x = self.read_x(bus, ea);
-                self.set_nz(self.x, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_x_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
 
             0xA0 => {
-                self.y = self.fetch_x(bus);
-                self.set_nz(self.y, self.flag_x());
+                let v = self.fetch_x(bus);
+                self.set_y_m(v);
+                self.set_nz(v, self.flag_x());
                 2 + extra_x
             }
             0xA4 => {
                 let ea = self.ea_dp(bus);
-                self.y = self.read_x(bus, ea);
-                self.set_nz(self.y, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_y_m(v);
+                self.set_nz(v, self.flag_x());
                 3 + extra_x
             }
             0xB4 => {
                 let ea = self.ea_dp_x(bus);
-                self.y = self.read_x(bus, ea);
-                self.set_nz(self.y, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_y_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
             0xAC => {
                 let ea = self.ea_abs(bus);
-                self.y = self.read_x(bus, ea);
-                self.set_nz(self.y, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_y_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
             0xBC => {
                 let ea = self.ea_abs_x(bus);
-                self.y = self.read_x(bus, ea);
-                self.set_nz(self.y, self.flag_x());
+                let v = self.read_x(bus, ea);
+                self.set_y_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
 
@@ -1511,38 +1552,26 @@ impl M37710 {
             }
 
             0xE8 => {
-                self.x = if self.flag_x() {
-                    (self.x.wrapping_add(1)) & 0x00FF
-                } else {
-                    self.x.wrapping_add(1)
-                };
+                let next = self.x.wrapping_add(1);
+                self.set_x_m(next);
                 self.set_nz(self.x, self.flag_x());
                 2
             }
             0xCA => {
-                self.x = if self.flag_x() {
-                    (self.x.wrapping_sub(1)) & 0x00FF
-                } else {
-                    self.x.wrapping_sub(1)
-                };
+                let next = self.x.wrapping_sub(1);
+                self.set_x_m(next);
                 self.set_nz(self.x, self.flag_x());
                 2
             }
             0xC8 => {
-                self.y = if self.flag_x() {
-                    (self.y.wrapping_add(1)) & 0x00FF
-                } else {
-                    self.y.wrapping_add(1)
-                };
+                let next = self.y.wrapping_add(1);
+                self.set_y_m(next);
                 self.set_nz(self.y, self.flag_x());
                 2
             }
             0x88 => {
-                self.y = if self.flag_x() {
-                    (self.y.wrapping_sub(1)) & 0x00FF
-                } else {
-                    self.y.wrapping_sub(1)
-                };
+                let next = self.y.wrapping_sub(1);
+                self.set_y_m(next);
                 self.set_nz(self.y, self.flag_x());
                 2
             }
@@ -1580,7 +1609,7 @@ impl M37710 {
                 5
             }
             0x7C => {
-                let ptr = self.fetch_u16(bus).wrapping_add(self.x);
+                let ptr = self.fetch_u16(bus).wrapping_add(self.x_val());
                 let addr = (u32::from(self.pg) << 16) | u32::from(ptr);
                 self.pc = self.read_u16(bus, addr);
                 6
@@ -1593,35 +1622,37 @@ impl M37710 {
                 6
             }
             0x20 => {
+                // JSR abs: Mitsubishi 7700 pushes PC pointing to the next instruction (no -1).
                 let target = self.fetch_u16(bus);
-                let ret = self.pc.wrapping_sub(1);
-                self.push_u16(bus, ret);
+                self.push_u16(bus, self.pc);
                 self.pc = target;
                 6
             }
             0x22 => {
+                // JSL long: pushes PG then PC of next instruction (no -1).
                 let target = self.fetch_u24(bus);
-                let ret = self.pc.wrapping_sub(1);
                 self.push_u8(bus, self.pg);
-                self.push_u16(bus, ret);
+                self.push_u16(bus, self.pc);
                 self.pc = (target & 0xFFFF) as u16;
                 self.pg = (target >> 16) as u8;
                 8
             }
             0xFC => {
-                let ptr = self.fetch_u16(bus).wrapping_add(self.x);
-                let ret = self.pc.wrapping_sub(1);
-                self.push_u16(bus, ret);
+                // JSR (abs,X): pushes PC of next instruction (no -1).
+                let ptr = self.fetch_u16(bus).wrapping_add(self.x_val());
+                self.push_u16(bus, self.pc);
                 let addr = (u32::from(self.pg) << 16) | u32::from(ptr);
                 self.pc = self.read_u16(bus, addr);
                 8
             }
             0x60 => {
-                self.pc = self.pull_u16(bus).wrapping_add(1);
+                // RTS: Mitsubishi 7700 restores PC directly (no +1).
+                self.pc = self.pull_u16(bus);
                 6
             }
             0x6B => {
-                let ret = self.pull_u16(bus).wrapping_add(1);
+                // RTL: Mitsubishi 7700 restores PC directly then PG (no +1).
+                let ret = self.pull_u16(bus);
                 self.pg = self.pull_u8(bus);
                 self.pc = ret;
                 6
@@ -1641,13 +1672,18 @@ impl M37710 {
 
             // ---- Stack Operations ----
             0x08 => {
+                // PHP: Push 11-bit Processor Status (PSH/IPL high byte, then PSL low byte).
+                self.push_u8(bus, self.ipl & 0x07);
                 self.push_u8(bus, self.p);
-                3
+                4
             }
             0x28 => {
-                let p = self.pull_u8(bus);
-                self.set_p(p);
-                4
+                // PLP: Pull 11-bit Processor Status (PSL low byte, then PSH/IPL high byte).
+                let psl = self.pull_u8(bus);
+                let psh = self.pull_u8(bus);
+                self.set_p(psl);
+                self.ipl = psh & 0x07;
+                5
             }
             0x48 => {
                 self.push_m(bus, self.get_acc(acc));
@@ -1664,8 +1700,9 @@ impl M37710 {
                 3 + extra_x
             }
             0xFA => {
-                self.x = self.pull_x(bus);
-                self.set_nz(self.x, self.flag_x());
+                let v = self.pull_x(bus);
+                self.set_x_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
             0x5A => {
@@ -1673,8 +1710,9 @@ impl M37710 {
                 3 + extra_x
             }
             0x7A => {
-                self.y = self.pull_x(bus);
-                self.set_nz(self.y, self.flag_x());
+                let v = self.pull_x(bus);
+                self.set_y_m(v);
+                self.set_nz(v, self.flag_x());
                 4 + extra_x
             }
             0x0B => {
@@ -1770,11 +1808,13 @@ impl M37710 {
                     cyc += 1 + extra_m;
                 }
                 if (mask & 0x04) != 0 {
-                    self.x = self.pull_x(bus);
+                    let v = self.pull_x(bus);
+                    self.set_x_m(v);
                     cyc += 1 + extra_x;
                 }
                 if (mask & 0x08) != 0 {
-                    self.y = self.pull_x(bus);
+                    let v = self.pull_x(bus);
+                    self.set_y_m(v);
                     cyc += 1 + extra_x;
                 }
                 if (mask & 0x10) != 0 {
@@ -1800,50 +1840,54 @@ impl M37710 {
             0xAA => {
                 // TAX / TBX
                 let v = self.get_acc(acc);
-                self.x = if self.flag_x() { v & 0x00FF } else { v };
+                self.set_x_m(v);
                 self.set_nz(self.x, self.flag_x());
                 2
             }
             0x8A => {
                 // TXA / TXB
-                self.set_acc_m(acc, self.x);
+                let v = self.x_val();
+                self.set_acc_m(acc, v);
                 self.set_nz(self.get_acc(acc), self.flag_m());
                 2
             }
             0xA8 => {
                 // TAY / TBY
                 let v = self.get_acc(acc);
-                self.y = if self.flag_x() { v & 0x00FF } else { v };
+                self.set_y_m(v);
                 self.set_nz(self.y, self.flag_x());
                 2
             }
             0x98 => {
                 // TYA / TYB
-                self.set_acc_m(acc, self.y);
+                let v = self.y_val();
+                self.set_acc_m(acc, v);
                 self.set_nz(self.get_acc(acc), self.flag_m());
                 2
             }
             0x9B => {
                 // TXY
-                self.y = self.x;
+                let v = self.x_val();
+                self.set_y_m(v);
                 self.set_nz(self.y, self.flag_x());
                 2
             }
             0xBB => {
                 // TYX
-                self.x = self.y;
+                let v = self.y_val();
+                self.set_x_m(v);
                 self.set_nz(self.x, self.flag_x());
                 2
             }
             0xBA => {
                 // TSX
-                self.x = if self.flag_x() { self.s & 0x00FF } else { self.s };
+                self.set_x_m(self.s);
                 self.set_nz(self.x, self.flag_x());
                 2
             }
             0x9A => {
                 // TXS
-                self.s = self.x;
+                self.s = self.x_val();
                 2
             }
             0x1B => {
@@ -1917,30 +1961,32 @@ impl M37710 {
             }
 
             // ---- Block Moves (MVP / MVN) ----
+            // Mitsubishi 7700: A (or A_lo when M=1) is exact byte count; 0 transfers nothing.
             0x44 | 0x54 => {
                 let dst_bank = self.fetch_u8(bus);
                 let src_bank = self.fetch_u8(bus);
                 self.dt = dst_bank;
-                let src = (u32::from(src_bank) << 16) | u32::from(self.x);
-                let dst = (u32::from(dst_bank) << 16) | u32::from(self.y);
+                let rem = if self.flag_m() { self.a & 0x00FF } else { self.a };
+                if rem == 0 {
+                    return 6;
+                }
+                let src = (u32::from(src_bank) << 16) | u32::from(self.x_val());
+                let dst = (u32::from(dst_bank) << 16) | u32::from(self.y_val());
                 let byte = self.read_mem(bus, src);
                 self.write_mem(bus, dst, byte);
 
                 if op == 0x54 {
                     // MVN: increment X and Y.
-                    self.x = self.x.wrapping_add(1);
-                    self.y = self.y.wrapping_add(1);
+                    self.set_x_m(self.x.wrapping_add(1));
+                    self.set_y_m(self.y.wrapping_add(1));
                 } else {
                     // MVP: decrement X and Y.
-                    self.x = self.x.wrapping_sub(1);
-                    self.y = self.y.wrapping_sub(1);
+                    self.set_x_m(self.x.wrapping_sub(1));
+                    self.set_y_m(self.y.wrapping_sub(1));
                 }
-                if self.flag_x() {
-                    self.x &= 0x00FF;
-                    self.y &= 0x00FF;
-                }
-                self.a = self.a.wrapping_sub(1);
-                if self.a != 0xFFFF {
+                let next_rem = rem.wrapping_sub(1);
+                self.set_acc_m(Acc::A, next_rem);
+                if next_rem != 0 {
                     // Loop back to re-execute block move for next byte.
                     self.pc = self.pc.wrapping_sub(3);
                 }

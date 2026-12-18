@@ -223,6 +223,17 @@ impl V60 {
                 let list = self.read_op(bus, op1, Size::W);
                 let mut tcb = self.read_op(bus, op2, Size::W);
                 self.write_preg(preg::TR, tcb);
+                // Task context block: TKCW, the level stack pointers SYCW bits 8..=11 select
+                // (L0SP..L3SP), then the listed registers.
+                self.preg[preg::TKCW] = self.mem_read_u32(bus, tcb);
+                tcb = tcb.wrapping_add(4);
+                for level in 0..4usize {
+                    if self.preg[preg::SYCW] & (0x100 << level) != 0 {
+                        self.preg[preg::L0SP + level] = self.mem_read_u32(bus, tcb);
+                        tcb = tcb.wrapping_add(4);
+                    }
+                }
+                self.r[reg::SP] = self.preg[Self::active_sp_slot(self.psw)];
                 for i in 0..31usize {
                     if (list >> i) & 1 != 0 {
                         self.r[i] = self.mem_read_u32(bus, tcb);
@@ -317,9 +328,13 @@ impl V60 {
                 self.write_op(bus, op2, Size::W, v);
                 4
             }
-            // LDPR src.w, regID.w (0x12)
+            // LDPR src.w, regID.w (0x12). A memory source loads its effective address: System 32
+            // boot code loads SBR from a direct-address operand that names its vector table.
             0x12 => {
-                let val = self.read_op(bus, op1, Size::W);
+                let val = match op1 {
+                    Operand::Mem(ea) => ea,
+                    _ => self.read_op(bus, op1, Size::W),
+                };
                 let idx = match op2 {
                     Operand::Reg(r) => r,
                     _ => self.read_op(bus, op2, Size::W) as usize,
@@ -866,6 +881,16 @@ impl V60 {
                 let op = self.decode_am(bus, m, Size::W, inst_pc);
                 let list = self.read_op(bus, op, Size::W);
                 let mut tcb = self.read_preg(preg::TR);
+                // Same block layout as LDTASK: TKCW, SYCW-selected level stack pointers, list.
+                self.flush_sp();
+                self.mem_write_u32(bus, tcb, self.preg[preg::TKCW]);
+                tcb = tcb.wrapping_add(4);
+                for level in 0..4usize {
+                    if self.preg[preg::SYCW] & (0x100 << level) != 0 {
+                        self.mem_write_u32(bus, tcb, self.preg[preg::L0SP + level]);
+                        tcb = tcb.wrapping_add(4);
+                    }
+                }
                 for i in 0..31usize {
                     if (list >> i) & 1 != 0 {
                         let val = self.r[i];

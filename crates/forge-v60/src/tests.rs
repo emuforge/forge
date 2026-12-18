@@ -353,3 +353,57 @@ fn dec_inc_cy_flag_and_isp_independence() {
     cpu.step(&mut bus);
     assert_eq!(cpu.r[4], 0x0FF0, "STPR ISP must read ISP into R4");
 }
+
+#[test]
+fn ldpr_memory_source_loads_its_address() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = V60::new();
+    cpu.pc = 0x0100;
+    bus.write_u32_at(0x8000, 0x1234_5678);
+    // LDPR /0x8000, SBR (both operands general modes, m=0): 12 80 F3 <addr32> E5
+    bus.load(0x0100, &[0x12, 0x80, 0xF3, 0x00, 0x80, 0x00, 0x00, 0xE5]);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.preg[preg::SBR], 0x8000);
+}
+
+#[test]
+fn movcd_names_lowest_element_and_moves_last_first() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = V60::new();
+    cpu.pc = 0x0100;
+    bus.load(0x8000, &[1, 0, 2, 0, 3, 0, 4, 0]);
+    // MOVCD.H /0x8000, #3, /0x8002, #3: an overlapping move up by one element.
+    bus.load(
+        0x0100,
+        &[0x5A, 0x09, 0xF3, 0x00, 0x80, 0x00, 0x00, 0x03, 0xF3, 0x02, 0x80, 0x00, 0x00, 0x03],
+    );
+    cpu.step(&mut bus);
+    assert_eq!(&bus.mem[0x8000..0x8008], &[1, 0, 1, 0, 2, 0, 3, 0]);
+}
+
+#[test]
+fn ldtask_and_sttask_use_tkcw_and_sycw_selected_stacks() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = V60::new();
+    cpu.pc = 0x0100;
+    cpu.set_psw(0); // level 0, on L0SP
+    cpu.preg[preg::SYCW] = 0x0970; // L0SP and L3SP are part of the task context
+    for (i, v) in [0xE000u32, 0x3000, 0x4000, 0x11, 0x22].iter().enumerate() {
+        bus.write_u32_at(0x9000 + 4 * i as u32, *v);
+    }
+    // LDTASK #0x8001 (R0, R15), #0x9000
+    bus.load(0x0100, &[0x01, 0x80, 0xF4, 0x01, 0x80, 0x00, 0x00, 0xF4, 0x00, 0x90, 0x00, 0x00]);
+    // STTASK #0x8001
+    bus.load(0x010C, &[0xFC, 0xF4, 0x01, 0x80, 0x00, 0x00]);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.preg[preg::TR], 0x9000);
+    assert_eq!(cpu.preg[preg::TKCW], 0xE000);
+    assert_eq!(cpu.preg[preg::L0SP], 0x3000);
+    assert_eq!(cpu.preg[preg::L3SP], 0x4000);
+    assert_eq!((cpu.r[0], cpu.r[15]), (0x11, 0x22));
+    assert_eq!(cpu.r[reg::SP], 0x3000, "running at level 0 on L0SP");
+    cpu.r[15] = 0x33;
+    cpu.step(&mut bus);
+    assert_eq!(bus.read_u32_at(0x9000), 0xE000);
+    assert_eq!(bus.read_u32_at(0x9010), 0x33);
+}

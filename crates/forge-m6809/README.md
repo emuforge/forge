@@ -16,3 +16,20 @@ Motorola MC6809 / MC68A09 8-bit microprocessor core, written from scratch from p
 ## What it does not use
 
 No other emulator's source code or 6809 CPU core in any language or form, and no HDL/FPGA cores.
+
+## Wait loops
+
+A board that steps the CPU asks `Cpu::branched_back` after each step and, when it holds, calls
+`Cpu::pass_wait` with the cycles it would still step before anything outside can change
+(`src/spin.rs`). The loop from the branch's target is run once for real on a bus that watches it.
+It is a wait when every address it reads or fetches is one for which the board's
+`Bus::read_is_pure` holds, it writes nothing, no interrupt is due, and it comes back to its start
+with every register as it was but for the cycle count; an inner loop that comes back to the same
+start up to 32 instructions before the state repeats is part of one iteration. Whole iterations
+are then counted as cycles up to the limit; the board steps the rest. Fewer than 64 cycles are
+always stepped. `read_is_pure` is `false` by
+default, and a board that opts in promises that those reads change nothing in the board and that
+it sets the interrupt lines only between its steps in answer to writes, or outside the cycles it
+gives. A loop found not to be a wait is looked at again after 1,024 more branches back to it.
+`cargo test -p forge-m6809` runs a poll, an interrupt that ends it and a counted loop against the
+same program stepped.

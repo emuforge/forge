@@ -1246,6 +1246,13 @@ impl Session {
         }
     }
 
+    /// How the game is played: each control on a gamepad and what it does in this game
+    /// ([`super::Console::hints`]).
+    #[must_use]
+    pub fn hints(&self) -> Vec<(String, String)> {
+        self.console.hints()
+    }
+
     /// The console's memory, by name, for tools and scripts.
     #[must_use]
     pub fn memory(&self) -> &'static [super::Memory] {

@@ -77,6 +77,8 @@ const GAP: usize = 4;
 const STAR: usize = 2;
 /// The fewest letters that a label keeps beside a value that is too long.
 const LABEL_LEAST: usize = 12;
+/// The most letters of a control on the page of how the game is played.
+const HINT_ROOM: usize = 18;
 /// The most letters of information.
 const INFO_ROOM: usize = 16;
 /// The most letters of what a status line is.
@@ -172,6 +174,7 @@ impl Menu {
             Page::Controls(row, column, waits) => {
                 self.render_controls(&mut p, row, column, waits);
             }
+            Page::Hints => self.render_hints(&mut p),
         }
     }
 
@@ -376,6 +379,23 @@ impl Menu {
                 let is = if chosen && waits { "..." } else { &control.is[c] };
                 p.text(x + 4, y + 2, &seen(is, CELL_ROOM, if chosen { at } else { 0 }), ink);
             }
+        }
+    }
+}
+
+impl Menu {
+    /// How the game is played: each control at the left, and what it does after the longest.
+    fn render_hints(&self, p: &mut Painter<'_, '_>) {
+        p.page("How to play", "B/Backspace back", FAINT);
+        let longest = self.hints.iter().map(|(is, _)| is.chars().count()).max().unwrap_or(0);
+        let left_room = longest.min(HINT_ROOM);
+        let right = LEFT + (left_room + 2) as i32 * GLYPH_W;
+        let right_room = WHOLE_ROOM.saturating_sub(left_room + 2);
+        for (y, (is, does)) in
+            (ROWS_Y + 1..).step_by(ROW_H as usize).zip(&self.hints).take(MOST_ROWS)
+        {
+            p.text(LEFT, y, &fit(is, left_room), TEXT);
+            p.text(right, y, &fit(does, right_room), FAINT);
         }
     }
 }

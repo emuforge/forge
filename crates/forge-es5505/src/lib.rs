@@ -227,8 +227,9 @@ impl Voice {
     /// ES5506: poles 1 and 2 are low-pass with `K1`; `LP3`/`LP4` pick poles 3 and 4: neither
     /// set = high-pass, high-pass (`K2`); `LP3` = low-pass (`K1`), high-pass (`K2`); `LP4` =
     /// low-pass, low-pass (`K2`); both = low-pass (`K1`), low-pass (`K2`).
-    /// ES5505: poles 1 and 2 are low-pass with `K2`; poles 3 and 4 use `K1`, low-pass while
-    /// `LP3`/`LP4` is clear and high-pass while set.
+    /// ES5505: this crate's own convention, which a board maps the chip's bits onto: poles 1
+    /// and 2 are low-pass with `K2`; poles 3 and 4 use `K1`, low-pass while `LP3`/`LP4` is clear
+    /// and high-pass while set.
     /// A high-pass pole is `y = x - x[n-1] + K * y[n-1]`, its product rounded toward zero so
     /// that it settles at 0 and removes DC.
     #[inline]

@@ -385,6 +385,7 @@ impl Cpu {
             }
             0x0E => {
                 // CLI
+                self.cli_delay = self.flag(cc::I);
                 self.set_flag(cc::I, false);
                 if is_63701 { 1 } else { 2 }
             }

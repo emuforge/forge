@@ -1,0 +1,23 @@
+[package]
+name = "forge-ata"
+description = "An ATA (IDE) hard disk as a board sees it: the task file, IDENTIFY DEVICE, PIO and DMA transfers, over a CHD that is never written."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+forge-disc = { path = "../forge-disc" }
+forge-state = { path = "../forge-state" }
+
+[dev-dependencies]
+chd = { version = "0.4", features = ["encode"] }

@@ -71,6 +71,11 @@ impl V60 {
             let down = (op & 1) != 0;
             let is_skip = (op & 2) != 0;
             let mut src_ea = self.operand_ea(op1);
+            // The operand names the lowest element; the descending forms start at the last one
+            // (System 32 programs find the top of a list stack with SKPCD).
+            if down && slen > 0 {
+                src_ea = src_ea.wrapping_add((slen - 1) * step);
+            }
             let mut found = false;
             let mut i = 0u32;
             while i < slen {
@@ -186,9 +191,15 @@ impl V60 {
                 self.r[27] = dst_ea;
                 12u32.saturating_add(i.saturating_mul(4))
             }
-            // MOVCU (0x08) / MOVCD (0x09)
+            // MOVCU (0x08) / MOVCD (0x09). Both operands name the lowest element; the descending
+            // form moves the last element first (System 32 programs copy a table with MOVCD
+            // to just above a pointer they set one instruction before).
             0x08 | 0x09 => {
                 let n = slen.min(dlen);
+                if down && n > 0 {
+                    src_ea = src_ea.wrapping_add((n - 1) * step);
+                    dst_ea = dst_ea.wrapping_add((n - 1) * step);
+                }
                 for _ in 0..n {
                     let v = read_elem(self, bus, src_ea);
                     write_elem(self, bus, dst_ea, v);
@@ -203,6 +214,24 @@ impl V60 {
             0x0A | 0x0B => {
                 let fill = self.r[26] & sz.mask();
                 let copy_n = slen.min(dlen);
+                if down {
+                    // Lowest elements named as for MOVCD: the fill at the top goes first.
+                    let mut d = dst_ea.wrapping_add(dlen.saturating_sub(1) * step);
+                    for _ in copy_n..dlen {
+                        write_elem(self, bus, d, fill);
+                        d = d.wrapping_sub(step);
+                    }
+                    let mut s = src_ea.wrapping_add(copy_n.saturating_sub(1) * step);
+                    for _ in 0..copy_n {
+                        let v = read_elem(self, bus, s);
+                        write_elem(self, bus, d, v);
+                        s = s.wrapping_sub(step);
+                        d = d.wrapping_sub(step);
+                    }
+                    self.r[28] = s;
+                    self.r[27] = d;
+                    return 12u32.saturating_add(dlen.saturating_mul(4));
+                }
                 for _ in 0..copy_n {
                     let v = read_elem(self, bus, src_ea);
                     write_elem(self, bus, dst_ea, v);

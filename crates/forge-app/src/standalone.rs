@@ -468,6 +468,13 @@ pub trait Console {
         None
     }
 
+    /// **How the game is played,** for the menu: each control on a gamepad and what it does in
+    /// this game, a line each, such as `("R2 or A", "gas")`. It is asked when the console is
+    /// turned on. With none (the default), the menu has no page of them.
+    fn hints(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Which of its buttons, by their places in [`Emulator::buttons`], say how far they are
     /// pressed ([`Input::pressure`], in this order): at most [`ANALOG`]. It is asked when the
     /// console is turned on.
@@ -1682,6 +1689,7 @@ impl App {
         }
         // A console runs when it is turned on.
         self.running = true;
+        self.menu.set_hints(self.session.console.hints());
         let about = self.session.console.about();
         self.menu.set_status([("Title", self.session.name.clone()), about]);
         if self.session.console.sound_rate() != rate && self.audio.is_some() {
@@ -2549,6 +2557,7 @@ pub(crate) fn open(
     let rows =
         settings::menu(emulator.settings, session.rumbles, |i| session.console.shows_setting(i));
     let mut menu = Menu::new(emulator.name, &rows, &session.settings.0);
+    menu.set_hints(session.console.hints());
     menu.set_status([("Title", session.name.clone()), session.console.about()]);
     let (mut memory, mut scratch) = (Vec::new(), Vec::new());
     let mut screen = Screen::new(None, &mut memory, &mut scratch);

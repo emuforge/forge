@@ -21,12 +21,13 @@ const ITEMS: [Item; 9] = [
 fn main() -> std::io::Result<()> {
     let folder = std::env::args().nth(1).unwrap_or_else(|| ".".into());
     use Press::{Down, Right, Select};
-    let pages: [(&str, &[Press]); 5] = [
+    let pages: [(&str, &[Press]); 6] = [
         ("main", &[Down, Down, Down, Down, Down, Down]),
-        ("ask", &[Down, Down, Down, Down, Down, Down, Down, Select, Right]),
+        ("ask", &[Down, Down, Down, Down, Down, Down, Down, Down, Select, Right]),
         ("slots", &[Down, Select]),
-        ("controls", &[Down, Down, Select, Down]),
-        ("listen", &[Down, Down, Select, Right, Select]),
+        ("controls", &[Down, Down, Down, Select, Down]),
+        ("listen", &[Down, Down, Down, Select, Right, Select]),
+        ("hints", &[Down, Down, Select]),
     ];
     for (name, presses) in pages {
         let mut menu = Menu::new("emulator", &ITEMS, &[0, 1, 1, 60]);
@@ -58,6 +59,16 @@ fn main() -> std::io::Result<()> {
             }),
             "Kept until the emulator is closed",
         );
+        let hint = |is: &str, does: &str| (is.to_owned(), does.to_owned());
+        menu.set_hints(vec![
+            hint("Left stick", "steer"),
+            hint("R2 or A", "gas"),
+            hint("L2 or B", "brake"),
+            hint("R1 / L1", "gear up / down"),
+            hint("X", "turbo"),
+            hint("Select", "coin"),
+            hint("Start", "start"),
+        ]);
         menu.open();
         presses.iter().for_each(|&press| {
             menu.press(press);

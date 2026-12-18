@@ -483,6 +483,7 @@ pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value
                     "id": session.id(),
                     "path": session.path().to_string_lossy(),
                 },
+                "hints": session.hints().into_iter().map(|(control, does)| json!({"control": control, "does": does})).collect::<Vec<_>>(),
                 "paused": host.paused(),
                 "stopped": session.stopped(),
                 "frame": host.frame(),

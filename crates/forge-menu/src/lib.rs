@@ -164,6 +164,8 @@ pub enum Row {
     Slots,
     /// Opens the controls.
     Controls,
+    /// Opens how the game is played: what each control does in it ([`Menu::set_hints`]).
+    Hints,
     /// Changes a setting, which has this number.
     Setting(usize, Values),
     /// Shows information, which has this number. It cannot be selected.
@@ -223,6 +225,7 @@ enum Page {
     Slots(usize),
     /// The row, the column, and whether it waits for a button.
     Controls(usize, usize, bool),
+    Hints,
 }
 
 /// The menu.
@@ -241,6 +244,8 @@ pub struct Menu {
     /// Settings that are shown at the top of the controls, such as what is plugged into a controller: rows of [`Row::Setting`].
     pads: Vec<Item>,
     controls: Vec<Control>,
+    /// How the game is played: a control and what it does, a line each.
+    hints: Vec<(String, String)>,
     slots: [Option<Slot>; SLOTS],
     /// What is said under the savestates.
     slots_note: &'static str,
@@ -281,6 +286,7 @@ impl Menu {
             info: Vec::new(),
             pads: Vec::new(),
             controls: Vec::new(),
+            hints: Vec::new(),
             slots: Default::default(),
             slots_note: "",
             slots_shape: None,
@@ -361,6 +367,39 @@ impl Menu {
     /// Follows the controls.
     pub fn set_controls(&mut self, controls: Vec<Control>) {
         self.controls = controls;
+        self.dirty = true;
+    }
+
+    /// Sets how the game is played: a control and what it does in this game, a line each, such
+    /// as `("R2 or A", "gas")`. With any, a "How to play" row comes before "Controls" (or
+    /// last) and opens a page of them, of which [`MOST_ROWS`] are shown. Without, there is no
+    /// such row.
+    pub fn set_hints(&mut self, hints: Vec<(String, String)>) {
+        let row = self.items.iter().position(|(_, row)| *row == Row::Hints);
+        match (row, hints.is_empty()) {
+            (Some(at), true) => {
+                self.items.remove(at);
+                if self.selected >= at && self.selected > 0 {
+                    self.selected -= 1;
+                }
+            }
+            (None, false) => {
+                let at = self
+                    .items
+                    .iter()
+                    .position(|(_, row)| *row == Row::Controls)
+                    .unwrap_or(self.items.len());
+                self.items.insert(at, ("How to play", Row::Hints));
+                if self.selected >= at && at > 0 {
+                    self.selected += 1;
+                }
+            }
+            _ => {}
+        }
+        if self.page == Some(Page::Hints) && hints.is_empty() {
+            self.page = Some(Page::Main);
+        }
+        self.hints = hints;
         self.dirty = true;
     }
 
@@ -462,6 +501,12 @@ impl Menu {
                 Outcome::None
             }
             Page::Controls(row, column, _) => self.press_controls(press, row, column),
+            Page::Hints => {
+                if matches!(press, Press::Select | Press::Back) {
+                    self.go(Some(Page::Main));
+                }
+                Outcome::None
+            }
         }
     }
 
@@ -492,6 +537,7 @@ impl Menu {
             }
             (Press::Select, Row::Slots) => self.go(Some(Page::Slots(0))),
             (Press::Select, Row::Controls) => self.go(Some(Page::Controls(0, 0, false))),
+            (Press::Select, Row::Hints) => self.go(Some(Page::Hints)),
             (Press::Select, Row::Ask(number, question)) => {
                 self.go(Some(Page::Ask(question, number, false)));
             }
@@ -630,6 +676,25 @@ mod tests {
         menu.press(Press::Down);
         assert_eq!(menu.press(Press::Select), Outcome::Changed(1, 1));
         assert_eq!(menu.press(Press::Select), Outcome::Changed(1, 0));
+    }
+
+    #[test]
+    fn hints_add_a_row_before_the_controls_that_opens_them_and_none_removes_it() {
+        let mut menu = menu();
+        let hints = vec![("R2 or A".to_owned(), "gas".to_owned())];
+        menu.set_hints(hints.clone());
+        menu.set_hints(hints);
+        let rows: Vec<Row> = menu.items.iter().map(|item| item.1).collect();
+        assert_eq!(&rows[..4], [Row::Resume, Row::Slots, Row::Hints, Row::Controls]);
+        select(&mut menu, 2);
+        assert_eq!(menu.press(Press::Select), Outcome::None);
+        assert_eq!(menu.page, Some(Page::Hints));
+        assert_eq!(menu.press(Press::Down), Outcome::None);
+        assert_eq!(menu.press(Press::Back), Outcome::None);
+        assert_eq!(menu.page, Some(Page::Main));
+        menu.set_hints(Vec::new());
+        assert!(menu.items.iter().all(|item| item.1 != Row::Hints));
+        assert_eq!(menu.items[menu.selected].1, Row::Slots);
     }
 
     #[test]

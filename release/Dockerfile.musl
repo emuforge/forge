@@ -6,7 +6,7 @@
 FROM alpine:3.21
 
 # The libraries that forge-app links (alsa-lib, eudev), what makes the AppImage and tarballs
-# (squashfs-tools, file, GNU tar), and what builds C/C++ crates (build-base, clang, lld, cmake,
+# (squashfs-tools-ng, file, GNU tar), and what builds C/C++ crates (build-base, clang, lld, cmake,
 # ninja, python3).
 RUN apk add --no-cache \
         alsa-lib-dev \
@@ -26,6 +26,7 @@ RUN apk add --no-cache \
         pkgconf \
         python3 \
         squashfs-tools \
+        squashfs-tools-ng \
         tar \
         zlib-dev
 

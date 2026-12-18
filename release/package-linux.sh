@@ -92,7 +92,14 @@ cp -R "${texts[@]}" "$app/usr/share/licenses/$id/"
 install -m644 "packaging/linux/$id.desktop" "packaging/linux/$id.png" "$app/"
 ln -s "$id.png" "$app/.DirIcon"
 ln -s "usr/bin/$id" "$app/AppRun"
-mksquashfs "$app" "$work/payload" -root-owned -noappend -comp gzip >/dev/null
+# zstd in 1 MiB blocks: smaller than gzip and quicker for the runtime to read (which reads only zlib
+# and zstd). gensquashfs (squashfs-tools-ng) writes it; mksquashfs 4.3 in the glibc image cannot,
+# and is used, with gzip, only in an image without gensquashfs.
+if command -v gensquashfs >/dev/null; then
+  gensquashfs -q -f --all-root -c zstd -X level=19 -b 1048576 -D "$app" "$work/payload"
+else
+  mksquashfs "$app" "$work/payload" -root-owned -noappend -comp gzip >/dev/null
+fi
 cat "$runtime" "$work/payload" >"$out/$name.AppImage"
 chmod 755 "$out/$name.AppImage"
 ls -l "$out/$name".*

@@ -745,13 +745,16 @@ impl M37710 {
     // ---- Hardware Multiply / Divide ----
 
     fn op_mpy(&mut self, operand: u16, signed: bool) {
+        self.p &= !flag::C;
         if self.flag_m() {
+            // M=1 (8-bit mode): 8-bit AL * 8-bit operand -> 16-bit product in B_lo (high) : A_lo (low).
             let prod: u16 = if signed {
                 (i16::from(self.a as i8) * i16::from(operand as i8)) as u16
             } else {
                 u16::from(self.a as u8) * u16::from(operand as u8)
             };
-            self.a = prod;
+            self.a = (self.a & 0xFF00) | (prod & 0x00FF);
+            self.b = (self.b & 0xFF00) | ((prod >> 8) & 0x00FF);
             self.set_nz(prod, false);
         } else {
             let prod: u32 = if signed {

@@ -804,6 +804,28 @@ mod tests {
         assert_eq!(cpu.a, 0xDEAD);
         cpu.step(&mut bus);
         assert_eq!(cpu.pc, saved_pc_after_div);
+
+        // Verify 8-bit MPY (M=1) puts high byte in B_lo, low byte in A_lo, and clears C.
+        bus.load(
+            0x8100,
+            &[
+                0x38, // SEC (set carry before MPY)
+                0xF8, // SEM (8-bit M)
+                0xA9, 0x20, // LDA #$20
+                0x89, 0x09, 0x15, // MPY #$15 -> 0x02A0 => B_lo=0x02, A_lo=0xA0, C=0
+            ],
+        );
+        cpu.pc = 0x8100;
+        cpu.a = 0x1200;
+        cpu.b = 0x3400;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_ne!(cpu.p & flag::C, 0);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.a, 0x12A0);
+        assert_eq!(cpu.b, 0x3402);
+        assert_eq!(cpu.p & flag::C, 0);
     }
 
     #[test]

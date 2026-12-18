@@ -48,6 +48,18 @@ const PCM_FRAC_BITS: u32 = 16;
 /// Mask for PCM 16-bit fractional position.
 const PCM_FRAC_MASK: u32 = (1 << PCM_FRAC_BITS) - 1;
 
+/// Maps a 4-bit YMF271 slot/group register low nibble (`0,1,2, 4,5,6, 8,9,10, 12,13,14`)
+/// to its dense `0..12` index. Indices with `(n & 3) == 3` (`3, 7, 11, 15`) are unused.
+#[inline(always)]
+const fn group_from_nibble(n: u8) -> Option<usize> {
+    let low = n & 0x03;
+    if low == 3 {
+        None
+    } else {
+        Some((((n >> 2) & 0x03) as usize) * 3 + (low as usize))
+    }
+}
+
 /// Status 1 register bit flags (port `0x00` read).
 pub mod status_bits {
     /// Bit 0: Timer A overflow flag.
@@ -286,10 +298,10 @@ impl Default for Slot {
 impl Slot {
     /// Recomputes 24-bit phase increment per 44.1 kHz sample from `fns`, `block`, `dt`, `mul`.
     fn recompute_phase_inc(&mut self) {
-        // At fns = 2048, block = 4, mul = 1: ~440 Hz on 24-bit accumulator at 44,100 Hz.
-        // Formula: base = (fns << (block & 7)) (shifted to align 24-bit wrap = 16,777,216).
+        // Yamaha OPX 12-bit FNS + 3-bit block on a 24-bit phase accumulator at 44,100 Hz:
+        // freq = Fs * FNS * 2^(block - 1) / 2^21  =>  inc24 = (FNS << block) << 2.
         let oct = self.block & 7;
-        let base = (u32::from(self.fns & 0x0FFF) << oct) << 1;
+        let base = (u32::from(self.fns & 0x0FFF) << oct) << 2;
         let dt_mag = u32::from(self.dt & 3) * (1u32 << oct.min(5));
         let detuned =
             if (self.dt & 4) != 0 { base.wrapping_sub(dt_mag) } else { base.wrapping_add(dt_mag) };
@@ -503,14 +515,20 @@ impl PcmVoice {
         }
     }
 
-    /// Computes the 16.16 fixed-point step per 44.1 kHz sample from `(fns, block)`.
+    /// Computes the 16.16 fixed-point step per 44.1 kHz sample from `(fns, block)` and `fs`.
     #[inline]
-    fn step_for_pitch(fns: u16, block: u8) -> u32 {
-        // Signed 4-bit octave (`-8..=+7`): block 0, fns 0 -> 1.0x (65536).
+    fn step_for_pitch(fns: u16, block: u8, ctrl: u8) -> u32 {
+        // Signed 4-bit octave (`-8..=+7`): block 0, fns 0x400 (1024) -> 1.0x (65536 = 44.1 kHz).
         let oct =
             if (block & 0x08) != 0 { ((block & 0x0F) | 0xF0) as i8 } else { (block & 0x07) as i8 };
-        let base = (4096u32 + u32::from(fns & 0x0FFF)) << 4; // 4096 << 4 = 65536 = 1.0x
-        if oct >= 0 { base << ((oct as u32) & 7) } else { base >> ((-oct) as u32) }
+        let base = u64::from(fns & 0x0FFF) << 6; // 1024 << 6 = 65536 = 1.0x
+        let raw = if oct >= 0 { base << ((oct as u32) & 7) } else { base >> ((-oct) as u32) };
+        let scaled = match ctrl & 0x03 {
+            1 => raw >> 1,               // 22.05 kHz base
+            2 => (raw * 47_555) >> 16,   // 32.00 kHz base (32000 / 44100 * 65536)
+            _ => raw,                    // 44.10 kHz base
+        };
+        scaled.min(u64::from(u32::MAX)) as u32
     }
 
     /// Advances the PCM voice by one sample and returns `(sample_14bit, hit_end)`.
@@ -530,17 +548,9 @@ impl PcmVoice {
         };
 
         let (p_fns, p_blk) = if self.has_own_pitch { (self.fns, self.block) } else { (fns, block) };
-        let step = u64::from(Self::step_for_pitch(p_fns, p_blk).max(1));
-        let end_len = if self.end_addr > self.start_addr {
-            self.end_addr - self.start_addr
-        } else {
-            self.end_addr
-        };
-        let loop_off = if self.loop_addr >= self.start_addr && self.end_addr > self.start_addr {
-            self.loop_addr - self.start_addr
-        } else {
-            self.loop_addr
-        };
+        let step = u64::from(Self::step_for_pitch(p_fns, p_blk, self.ctrl));
+        let end_len = self.end_addr;
+        let loop_off = self.loop_addr;
         let end_fp = u64::from(end_len) << PCM_FRAC_BITS;
         let loop_fp = u64::from(loop_off.min(end_len)) << PCM_FRAC_BITS;
         let cur = u64::from(self.pos);
@@ -550,16 +560,14 @@ impl PcmVoice {
             let next = cur + step;
             if end_fp > 0 && next >= end_fp {
                 hit_end = true;
-                if self.loop_en {
+                if self.loop_en && loop_fp < end_fp {
                     if self.alt_loop {
                         self.reverse = true;
                         let over = next - end_fp;
                         self.pos = end_fp.saturating_sub(over).max(loop_fp) as u32;
-                    } else if loop_fp < end_fp {
+                    } else {
                         let span = end_fp - loop_fp;
                         self.pos = (loop_fp + ((next - loop_fp) % span)) as u32;
-                    } else {
-                        self.pos = 0;
                     }
                 } else {
                     self.active = false;
@@ -692,10 +700,11 @@ impl Ymf271 {
         NATIVE_SAMPLE_RATE
     }
 
-    /// Returns `true` if either Timer A or Timer B has an active IRQ pending.
+    /// Returns `true` if either Timer A or Timer B has an enabled, active IRQ pending.
     #[must_use]
     pub const fn irq_pending(&self) -> bool {
-        (self.status & (status_bits::TIMER_A | status_bits::TIMER_B)) != 0
+        ((self.status & status_bits::TIMER_A) != 0 && (self.timer_ctrl & 0x04) != 0)
+            || ((self.status & status_bits::TIMER_B) != 0 && (self.timer_ctrl & 0x08) != 0)
     }
 
     /// Returns Status 1 (`BUSY = 0`, bit 1 = Timer B flag, bit 0 = Timer A flag).
@@ -744,14 +753,13 @@ impl Ymf271 {
         byte
     }
 
-    /// Writes a byte to one of the 7 YMF271 address/data port pairs (`0x00..=0x0D`):
-    /// - `0x00` / `0x01`: Bank 0 (Timer / Group / External Memory Control)
-    /// - `0x02` / `0x03`: Bank 1 (`FM1`: slots `0..=11`)
-    /// - `0x04` / `0x05`: Bank 2 (`FM2`: slots `12..=23`)
-    /// - `0x06` / `0x07`: Bank 3 (`FM3`: slots `24..=35`)
-    /// - `0x08` / `0x09`: Bank 4 (`FM4`: slots `36..=47`)
-    /// - `0x0A` / `0x0B`: Bank 5 (`PCM`: PCM slots `0..=11`)
-    /// - `0x0C` / `0x0D`: Bank 6 (External Memory / Group control)
+    /// Writes a byte to one of the YMF271 address/data port pairs (`0x00..=0x0D`):
+    /// - `0x00` / `0x01`: Bank 0 (`FM1`: slots `0..=11`)
+    /// - `0x02` / `0x03`: Bank 1 (`FM2`: slots `12..=23`)
+    /// - `0x04` / `0x05`: Bank 2 (`FM3`: slots `24..=35`)
+    /// - `0x06` / `0x07`: Bank 3 (`FM4`: slots `36..=47`)
+    /// - `0x08` / `0x09`: Bank 4 (`PCM`: PCM slots `0..=11`)
+    /// - `0x0C` / `0x0D`: Bank 6 (Timer / Group / External Memory control)
     pub fn write(&mut self, offset: u8, data: u8) {
         let off = offset & 0x0F;
         if off >= 0x0E {
@@ -764,22 +772,23 @@ impl Ymf271 {
         }
         let reg = self.addr_latch[bank];
         match bank {
-            0 | 6 => self.write_timer_group(reg, data),
-            1 => self.write_fm_bank(0, reg, data),
-            2 => self.write_fm_bank(1, reg, data),
-            3 => self.write_fm_bank(2, reg, data),
-            4 => self.write_fm_bank(3, reg, data),
-            5 => self.write_pcm_reg(reg, data),
+            0 => self.write_fm_bank(0, reg, data),
+            1 => self.write_fm_bank(1, reg, data),
+            2 => self.write_fm_bank(2, reg, data),
+            3 => self.write_fm_bank(3, reg, data),
+            4 => self.write_pcm_reg(reg, data),
+            6 => self.write_timer_group(reg, data),
             _ => {}
         }
     }
 
     fn write_timer_group(&mut self, reg: u8, data: u8) {
         match reg {
-            0x00..=0x0B => {
-                let g = usize::from(reg);
-                self.groups[g].sync = data & 0x03;
-                self.groups[g].pfm = (data & 0x80) != 0;
+            0x00..=0x0E => {
+                if let Some(g) = group_from_nibble(reg) {
+                    self.groups[g].sync = data & 0x03;
+                    self.groups[g].pfm = (data & 0x80) != 0;
+                }
             }
             0x10 => {
                 self.timer_a_reload = (self.timer_a_reload & 0x0003) | (u16::from(data) << 2);
@@ -826,10 +835,9 @@ impl Ymf271 {
     }
 
     fn write_fm_bank(&mut self, op_bank: usize, reg: u8, data: u8) {
-        let g = usize::from(reg & 0x0F);
-        if g >= NUM_GROUPS {
+        let Some(g) = group_from_nibble(reg & 0x0F) else {
             return;
-        }
+        };
         let slot_idx = op_bank * NUM_GROUPS + g;
         let param = reg & 0xF0;
 
@@ -842,36 +850,63 @@ impl Ymf271 {
             slot.ext_out = (data >> 2) & 0x07;
             slot.set_key(on);
 
-            // In 4-op FM or hybrid modes, key-on on slot 0 broadcasts to synchronized group slots
-            // and triggers the group's PCM voice when PCM is active.
-            if op_bank == 0 {
-                if sync == GroupSync::Fm4Op {
-                    for k in 1..4 {
-                        self.slots[k * NUM_GROUPS + g].set_key(on);
-                    }
-                } else if sync == GroupSync::Fm2x2Op {
-                    self.slots[NUM_GROUPS + g].set_key(on);
-                } else if sync == GroupSync::FmPcmHybrid {
-                    self.slots[NUM_GROUPS + g].set_key(on);
-                    self.slots[2 * NUM_GROUPS + g].set_key(on);
-                    if on && !was_on {
-                        self.trigger_pcm(g);
-                    } else if !on {
-                        self.pcm[g].active = false;
-                    }
-                } else if sync == GroupSync::Pcm {
-                    if on && !was_on {
-                        self.trigger_pcm(g);
-                    } else if !on {
-                        self.pcm[g].active = false;
+            // Key-on synchronization per group mode:
+            // - Fm4Op: FM1 key-on broadcasts to FM2..FM4 and propagates pitch/pan.
+            // - Fm2x2Op: FM1 broadcasts to FM2; FM3 broadcasts to FM4.
+            // - FmPcmHybrid: FM1 triggers PCM voice (for PCM-capable groups 0, 4, 8) + FM2..FM3.
+            // - Pcm (4xPCM): each of FM1..FM4 independently triggers its own PCM voice on groups 0, 4, 8.
+            match sync {
+                GroupSync::Fm4Op => {
+                    if op_bank == 0 {
+                        let (fns, blk, ch_lvl) = (
+                            self.slots[slot_idx].fns,
+                            self.slots[slot_idx].block,
+                            self.slots[slot_idx].ch_level,
+                        );
+                        for k in 1..4 {
+                            let dst = &mut self.slots[k * NUM_GROUPS + g];
+                            dst.fns = fns;
+                            dst.block = blk;
+                            dst.ch_level = ch_lvl;
+                            dst.recompute_phase_inc();
+                            dst.set_key(on);
+                        }
                     }
                 }
-            } else if op_bank == 2 && sync == GroupSync::Fm2x2Op {
-                self.slots[3 * NUM_GROUPS + g].set_key(on);
+                GroupSync::Fm2x2Op => {
+                    if op_bank == 0 || op_bank == 2 {
+                        let (fns, blk, ch_lvl) = (
+                            self.slots[slot_idx].fns,
+                            self.slots[slot_idx].block,
+                            self.slots[slot_idx].ch_level,
+                        );
+                        let dst = &mut self.slots[(op_bank + 1) * NUM_GROUPS + g];
+                        dst.fns = fns;
+                        dst.block = blk;
+                        dst.ch_level = ch_lvl;
+                        dst.recompute_phase_inc();
+                        dst.set_key(on);
+                    }
+                }
+                GroupSync::FmPcmHybrid => {
+                    if op_bank == 0 {
+                        self.slots[NUM_GROUPS + g].set_key(on);
+                        self.slots[2 * NUM_GROUPS + g].set_key(on);
+                        if g % 4 == 0 && on && !was_on {
+                            self.trigger_pcm(g / 4);
+                        }
+                    }
+                }
+                GroupSync::Pcm => {
+                    if g % 4 == 0 && on && !was_on {
+                        self.trigger_pcm(op_bank * 3 + (g / 4));
+                    }
+                }
             }
             return;
         }
 
+        let sync = GroupSync::from_bits(self.groups[g].sync);
         let slot = &mut self.slots[slot_idx];
         match param {
             0x10 => slot.lfo_freq = data,
@@ -899,11 +934,37 @@ impl Ymf271 {
             0x90 => {
                 slot.fns = (slot.fns & 0x0F00) | u16::from(data);
                 slot.recompute_phase_inc();
+                let fns = slot.fns;
+                if sync == GroupSync::Fm4Op && op_bank == 0 {
+                    for k in 1..4 {
+                        let dst = &mut self.slots[k * NUM_GROUPS + g];
+                        dst.fns = fns;
+                        dst.recompute_phase_inc();
+                    }
+                } else if sync == GroupSync::Fm2x2Op && (op_bank == 0 || op_bank == 2) {
+                    let dst = &mut self.slots[(op_bank + 1) * NUM_GROUPS + g];
+                    dst.fns = fns;
+                    dst.recompute_phase_inc();
+                }
             }
             0xA0 => {
                 slot.block = (data >> 4) & 0x0F;
                 slot.fns = (slot.fns & 0x00FF) | (u16::from(data & 0x0F) << 8);
                 slot.recompute_phase_inc();
+                let (fns, blk) = (slot.fns, slot.block);
+                if sync == GroupSync::Fm4Op && op_bank == 0 {
+                    for k in 1..4 {
+                        let dst = &mut self.slots[k * NUM_GROUPS + g];
+                        dst.fns = fns;
+                        dst.block = blk;
+                        dst.recompute_phase_inc();
+                    }
+                } else if sync == GroupSync::Fm2x2Op && (op_bank == 0 || op_bank == 2) {
+                    let dst = &mut self.slots[(op_bank + 1) * NUM_GROUPS + g];
+                    dst.fns = fns;
+                    dst.block = blk;
+                    dst.recompute_phase_inc();
+                }
             }
             0xB0 => {
                 slot.acc_on = (data & 0x80) != 0;
@@ -916,21 +977,40 @@ impl Ymf271 {
             0xD0 => {
                 slot.ch_level[0] = data & 0x0F;
                 slot.ch_level[1] = (data >> 4) & 0x0F;
+                let (c0, c1) = (slot.ch_level[0], slot.ch_level[1]);
+                if sync == GroupSync::Fm4Op && op_bank == 0 {
+                    for k in 1..4 {
+                        self.slots[k * NUM_GROUPS + g].ch_level[0] = c0;
+                        self.slots[k * NUM_GROUPS + g].ch_level[1] = c1;
+                    }
+                } else if sync == GroupSync::Fm2x2Op && (op_bank == 0 || op_bank == 2) {
+                    self.slots[(op_bank + 1) * NUM_GROUPS + g].ch_level[0] = c0;
+                    self.slots[(op_bank + 1) * NUM_GROUPS + g].ch_level[1] = c1;
+                }
             }
             0xE0 => {
                 slot.ch_level[2] = data & 0x0F;
                 slot.ch_level[3] = (data >> 4) & 0x0F;
+                let (c2, c3) = (slot.ch_level[2], slot.ch_level[3]);
+                if sync == GroupSync::Fm4Op && op_bank == 0 {
+                    for k in 1..4 {
+                        self.slots[k * NUM_GROUPS + g].ch_level[2] = c2;
+                        self.slots[k * NUM_GROUPS + g].ch_level[3] = c3;
+                    }
+                } else if sync == GroupSync::Fm2x2Op && (op_bank == 0 || op_bank == 2) {
+                    self.slots[(op_bank + 1) * NUM_GROUPS + g].ch_level[2] = c2;
+                    self.slots[(op_bank + 1) * NUM_GROUPS + g].ch_level[3] = c3;
+                }
             }
             _ => {}
         }
     }
 
     fn write_pcm_reg(&mut self, reg: u8, data: u8) {
-        let g = usize::from(reg & 0x0F);
-        if g >= NUM_GROUPS {
+        let Some(p_idx) = group_from_nibble(reg & 0x0F) else {
             return;
-        }
-        let p = &mut self.pcm[g];
+        };
+        let p = &mut self.pcm[p_idx];
         match reg & 0xF0 {
             0x00 => p.start_addr = (p.start_addr & 0x007F_FF00) | u32::from(data),
             0x10 => p.start_addr = (p.start_addr & 0x007F_00FF) | (u32::from(data) << 8),
@@ -940,12 +1020,14 @@ impl Ymf271 {
             0x50 => p.end_addr = (p.end_addr & 0x0000_FFFF) | (u32::from(data & 0x7F) << 16),
             0x60 => p.loop_addr = (p.loop_addr & 0x007F_FF00) | u32::from(data),
             0x70 => p.loop_addr = (p.loop_addr & 0x007F_00FF) | (u32::from(data) << 8),
-            0x80 => p.loop_addr = (p.loop_addr & 0x0000_FFFF) | (u32::from(data & 0x7F) << 16),
+            0x80 => {
+                p.alt_loop = (data & 0x80) != 0;
+                p.loop_addr = (p.loop_addr & 0x0000_FFFF) | (u32::from(data & 0x7F) << 16);
+            }
             0x90 => {
                 p.ctrl = data;
-                p.is_12bit = (data & 0x01) != 0;
-                p.alt_loop = (data & 0x02) != 0;
-                p.loop_en = (data & 0x04) != 0;
+                p.is_12bit = (data & 0x04) != 0;
+                p.loop_en = true;
             }
             0xA0 => {
                 p.fns = (p.fns & 0x0F00) | u16::from(data);
@@ -960,12 +1042,13 @@ impl Ymf271 {
         }
     }
 
-    fn trigger_pcm(&mut self, g: usize) {
-        let p = &mut self.pcm[g];
+    fn trigger_pcm(&mut self, p_idx: usize) {
+        let p = &mut self.pcm[p_idx];
         p.pos = 0;
         p.reverse = false;
         p.active = true;
-        self.pcm_end_flags &= !(1u16 << g);
+        p.loop_en = p.loop_addr < p.end_addr;
+        self.pcm_end_flags &= !(1u16 << p_idx);
     }
 
     /// Advances Timers A and B by one native 44,100 Hz sample tick.
@@ -973,9 +1056,7 @@ impl Ymf271 {
         if (self.timer_ctrl & 0x01) != 0 {
             if self.timer_a_counter <= 1 {
                 self.timer_a_counter = 1024 - self.timer_a_reload;
-                if (self.timer_ctrl & 0x04) != 0 {
-                    self.status |= status_bits::TIMER_A;
-                }
+                self.status |= status_bits::TIMER_A;
             } else {
                 self.timer_a_counter -= 1;
             }
@@ -986,9 +1067,7 @@ impl Ymf271 {
                 self.timer_b_sub = 0;
                 if self.timer_b_counter <= 1 {
                     self.timer_b_counter = 256 - u16::from(self.timer_b_reload);
-                    if (self.timer_ctrl & 0x08) != 0 {
-                        self.status |= status_bits::TIMER_B;
-                    }
+                    self.status |= status_bits::TIMER_B;
                 } else {
                     self.timer_b_counter -= 1;
                 }
@@ -1231,22 +1310,27 @@ impl Ymf271 {
                 }
                 GroupSync::FmPcmHybrid => {
                     // PCM voice plus 2-op/3-op FM; if `pfm` is set, PCM output modulates FM slot 1.
-                    let (fns0, blk0) = (self.slots[idx[0]].fns, self.slots[idx[0]].block);
-                    let (pcm_raw, hit_end) = self.pcm[g].step(rom, fns0, blk0);
-                    if hit_end {
-                        self.pcm_end_flags |= 1u16 << g;
-                    }
-                    let att0 = self.slots[idx[0]]
-                        .env_level
-                        .saturating_add(u16::from(self.slots[idx[0]].tl) << 3)
-                        .saturating_add(am[0])
-                        .min(ENV_MAX_ATT);
-                    let pcm_scaled = (pcm_raw * tables.att[usize::from(att0)]) >> 14;
+                    let pcm_scaled = if g % 4 == 0 {
+                        let p_idx = g / 4;
+                        let (fns0, blk0) = (self.slots[idx[0]].fns, self.slots[idx[0]].block);
+                        let (pcm_raw, hit_end) = self.pcm[p_idx].step(rom, fns0, blk0);
+                        if hit_end {
+                            self.pcm_end_flags |= 1u16 << p_idx;
+                        }
+                        let att0 = self.slots[idx[0]]
+                            .env_level
+                            .saturating_add(u16::from(self.slots[idx[0]].tl) << 3)
+                            .saturating_add(am[0])
+                            .min(ENV_MAX_ATT);
+                        (pcm_raw * tables.att[usize::from(att0)]) >> 14
+                    } else {
+                        0
+                    };
 
                     let mod_in = if pfm { pcm_scaled >> 1 } else { 0 };
                     let o1 = self.slots[idx[1]].eval(&tables, mod_in + pm[1], am[1]);
                     let o2 = self.slots[idx[2]].eval(&tables, (o1 >> 1) + pm[2], am[2]);
-                    if !pfm {
+                    if !pfm && g % 4 == 0 {
                         Self::mix_into_bus(
                             &mut bus,
                             pcm_scaled,
@@ -1257,23 +1341,34 @@ impl Ymf271 {
                     Self::mix_into_bus(&mut bus, o2, &self.slots[idx[2]].ch_level, &tables.ch_lvl);
                 }
                 GroupSync::Pcm => {
-                    let (fns0, blk0) = (self.slots[idx[0]].fns, self.slots[idx[0]].block);
-                    let (pcm_raw, hit_end) = self.pcm[g].step(rom, fns0, blk0);
-                    if hit_end {
-                        self.pcm_end_flags |= 1u16 << g;
+                    if g % 4 == 0 {
+                        let pcm_col = g / 4;
+                        for op_bank in 0..4 {
+                            let s_idx = idx[op_bank];
+                            let p_idx = op_bank * 3 + pcm_col;
+                            if self.slots[s_idx].env_state == EnvState::Off {
+                                self.pcm[p_idx].active = false;
+                                continue;
+                            }
+                            let (fns, blk) = (self.slots[s_idx].fns, self.slots[s_idx].block);
+                            let (pcm_raw, hit_end) = self.pcm[p_idx].step(rom, fns, blk);
+                            if hit_end {
+                                self.pcm_end_flags |= 1u16 << p_idx;
+                            }
+                            let att = self.slots[s_idx]
+                                .env_level
+                                .saturating_add(u16::from(self.slots[s_idx].tl) << 3)
+                                .saturating_add(am[op_bank])
+                                .min(ENV_MAX_ATT);
+                            let pcm_scaled = (pcm_raw * tables.att[usize::from(att)]) >> 14;
+                            Self::mix_into_bus(
+                                &mut bus,
+                                pcm_scaled,
+                                &self.slots[s_idx].ch_level,
+                                &tables.ch_lvl,
+                            );
+                        }
                     }
-                    let att0 = self.slots[idx[0]]
-                        .env_level
-                        .saturating_add(u16::from(self.slots[idx[0]].tl) << 3)
-                        .saturating_add(am[0])
-                        .min(ENV_MAX_ATT);
-                    let pcm_scaled = (pcm_raw * tables.att[usize::from(att0)]) >> 14;
-                    Self::mix_into_bus(
-                        &mut bus,
-                        pcm_scaled,
-                        &self.slots[idx[0]].ch_level,
-                        &tables.ch_lvl,
-                    );
                 }
             }
         }
@@ -1315,12 +1410,22 @@ mod tests {
         assert_eq!(chip.read(0x00, &[]), 0x00);
 
         // Timer A: reload = 1020 -> expires after 4 native samples.
-        write_bank(&mut chip, 0x00, 0x10, (1020 >> 2) as u8);
-        write_bank(&mut chip, 0x00, 0x11, (1020 & 3) as u8);
+        write_bank(&mut chip, 0x0C, 0x10, (1020 >> 2) as u8);
+        write_bank(&mut chip, 0x0C, 0x11, (1020 & 3) as u8);
         // Timer B: reload = 255 -> expires after 16 native samples.
-        write_bank(&mut chip, 0x00, 0x12, 255);
-        // Load & Enable both timers + IRQ enable (bits 3..0 = 0x0F).
-        write_bank(&mut chip, 0x00, 0x13, 0x0F);
+        write_bank(&mut chip, 0x0C, 0x12, 255);
+        // Load & Enable both timers WITHOUT IRQ enable (0x03): status flags must still latch.
+        write_bank(&mut chip, 0x0C, 0x13, 0x03);
+        for _ in 0..4 {
+            chip.step_sample(&[]);
+        }
+        assert_eq!(chip.status1(), status_bits::TIMER_A);
+        assert!(!chip.irq_pending());
+
+        // Reset flags and enable both timers + IRQ enable (bits 3..0 = 0x0F).
+        write_bank(&mut chip, 0x0C, 0x13, 0x30);
+        assert_eq!(chip.status1(), 0);
+        write_bank(&mut chip, 0x0C, 0x13, 0x0F);
 
         for _ in 0..3 {
             chip.step_sample(&[]);
@@ -1336,7 +1441,7 @@ mod tests {
         assert_eq!(chip.status1(), status_bits::TIMER_A | status_bits::TIMER_B);
 
         // Reset both flags via bits 4 and 5 of reg 0x13.
-        write_bank(&mut chip, 0x00, 0x13, 0x3F);
+        write_bank(&mut chip, 0x0C, 0x13, 0x3F);
         assert_eq!(chip.status1(), 0);
         assert!(!chip.irq_pending());
     }
@@ -1344,23 +1449,24 @@ mod tests {
     #[test]
     fn four_op_fm_produces_pitched_stereo_audio_and_panning() {
         let mut chip = Ymf271::new();
-        // Group 0: 4-op FM (sync = 0).
-        write_bank(&mut chip, 0x00, 0x00, 0x00);
-        // Algorithm 7 (all 4 carriers) on FM1 slot 0; configure Op4 (FM4 slot 0) only.
-        write_bank(&mut chip, 0x02, 0xC0, 0x07);
-        // FM4 (ports 0x08/0x09), group 0: MUL=1, TL=0, AR=31, D1R=0, FNS=1024, BLOCK=4, WF=0.
-        write_bank(&mut chip, 0x08, 0x30, 0x01);
-        write_bank(&mut chip, 0x08, 0x40, 0x00);
-        write_bank(&mut chip, 0x08, 0x50, 0x1F);
-        write_bank(&mut chip, 0x08, 0x90, 0x00);
-        write_bank(&mut chip, 0x08, 0xA0, 0x44); // block=4, fns_hi=4 -> fns=1024
-        write_bank(&mut chip, 0x08, 0xB0, 0x00); // sine
+        // Group 0: 4-op FM (sync = 0) via Timer/Group bank (ports 0x0C/0x0D).
+        write_bank(&mut chip, 0x0C, 0x00, 0x00);
+        // Algorithm 7 (all 4 carriers) on FM1 slot 0 (ports 0x00/0x01);
+        // pitch & pan written to FM1 propagate to FM2..FM4.
+        write_bank(&mut chip, 0x00, 0xC0, 0x07);
+        write_bank(&mut chip, 0x00, 0x90, 0x00);
+        write_bank(&mut chip, 0x00, 0xA0, 0x44); // block=4, fns_hi=4 -> fns=1024
         // Ch0 (Left) = 0 (loudest), Ch1 (Right) = 15 (muted), Ch2/Ch3 = 15 (muted).
-        write_bank(&mut chip, 0x08, 0xD0, 0xF0);
-        write_bank(&mut chip, 0x08, 0xE0, 0xFF);
+        write_bank(&mut chip, 0x00, 0xD0, 0xF0);
+        write_bank(&mut chip, 0x00, 0xE0, 0xFF);
+        // Configure Op4 (FM4, ports 0x06/0x07), group 0: MUL=1, TL=0, AR=31, WF=0.
+        write_bank(&mut chip, 0x06, 0x30, 0x01);
+        write_bank(&mut chip, 0x06, 0x40, 0x00);
+        write_bank(&mut chip, 0x06, 0x50, 0x1F);
+        write_bank(&mut chip, 0x06, 0xB0, 0x00); // sine
 
         // Key on Group 0 via FM1 slot 0.
-        write_bank(&mut chip, 0x02, 0x00, 0x01);
+        write_bank(&mut chip, 0x00, 0x00, 0x01);
 
         let mut peak_l = 0i16;
         let mut peak_r = 0i16;
@@ -1392,20 +1498,21 @@ mod tests {
         assert_eq!(chip.read(0x02, &rom), 0xAB);
         assert_eq!(chip.read(0x0D, &rom), 0xCD);
 
-        // Configure Group 1 in pure PCM mode (sync = 3), 8-bit one-shot, 0x20..0x28.
-        write_bank(&mut chip, 0x00, 0x01, 0x03);
-        write_bank(&mut chip, 0x0A, 0x01, 0x20); // start = 0x20
-        write_bank(&mut chip, 0x0A, 0x31, 0x28); // end = 0x28 (8 samples)
-        write_bank(&mut chip, 0x0A, 0x91, 0x00); // 8-bit, no loop
-        // Slot 1 (FM1 group 1): TL=0, AR=31, center pan Ch0=0, Ch1=0, FNS=0, BLOCK=0 (1.0x).
-        write_bank(&mut chip, 0x02, 0x41, 0x00);
-        write_bank(&mut chip, 0x02, 0x51, 0x1F);
-        write_bank(&mut chip, 0x02, 0x91, 0x00);
-        write_bank(&mut chip, 0x02, 0xA1, 0x00);
-        write_bank(&mut chip, 0x02, 0xD1, 0x00);
-        write_bank(&mut chip, 0x02, 0xE1, 0xFF);
-        // Key On Group 1.
-        write_bank(&mut chip, 0x02, 0x01, 0x01);
+        // Configure Group 0 in 4xPCM mode (sync = 3), 8-bit one-shot at 0x20, length 8.
+        write_bank(&mut chip, 0x0C, 0x00, 0x03);
+        write_bank(&mut chip, 0x08, 0x00, 0x20); // start = 0x20
+        write_bank(&mut chip, 0x08, 0x30, 0x08); // relative end = 8 samples
+        write_bank(&mut chip, 0x08, 0x60, 0x08); // loop == end -> one-shot stop
+        write_bank(&mut chip, 0x08, 0x90, 0x00); // 8-bit, 44.1 kHz
+        // Slot 0 (FM1 group 0): TL=0, AR=31, center pan Ch0=0, Ch1=0, FNS=0x800, BLOCK=0 (1.0x).
+        write_bank(&mut chip, 0x00, 0x40, 0x00);
+        write_bank(&mut chip, 0x00, 0x50, 0x1F);
+        write_bank(&mut chip, 0x00, 0x90, 0x00);
+        write_bank(&mut chip, 0x00, 0xA0, 0x04); // block=0, fns=0x400 -> 1.0x
+        write_bank(&mut chip, 0x00, 0xD0, 0x00);
+        write_bank(&mut chip, 0x00, 0xE0, 0xFF);
+        // Key On FM1 Group 0 (PCM voice 0).
+        write_bank(&mut chip, 0x00, 0x00, 0x01);
 
         let mut peak = 0i16;
         for _ in 0..8 {
@@ -1414,9 +1521,28 @@ mod tests {
             peak = peak.max(l);
         }
         assert!(peak > 1500, "expected strong PCM sample, got {peak}");
-        // PCM End flag bit 1 must now be set in Status 2 (port 0x01).
-        assert_ne!(chip.read(0x01, &rom) & 0x02, 0);
+        // PCM End flag bit 0 must now be set in Status 2 (port 0x01).
+        assert_ne!(chip.read(0x01, &rom) & 0x01, 0);
         assert_eq!(chip.step_sample(&rom), (0, 0));
+
+        // Verify independent 4th PCM slot in Group 0 (FM4 -> PCM reg nibble 0x0C, index 9).
+        write_bank(&mut chip, 0x08, 0x0C, 0x20);
+        write_bank(&mut chip, 0x08, 0x3C, 0x08);
+        write_bank(&mut chip, 0x08, 0x6C, 0x08);
+        write_bank(&mut chip, 0x08, 0x9C, 0x00);
+        write_bank(&mut chip, 0x06, 0x40, 0x00);
+        write_bank(&mut chip, 0x06, 0x50, 0x1F);
+        write_bank(&mut chip, 0x06, 0x90, 0x00);
+        write_bank(&mut chip, 0x06, 0xA0, 0x04);
+        write_bank(&mut chip, 0x06, 0xD0, 0x00);
+        write_bank(&mut chip, 0x06, 0xE0, 0xFF);
+        write_bank(&mut chip, 0x06, 0x00, 0x01);
+        let mut peak4 = 0i16;
+        for _ in 0..8 {
+            peak4 = peak4.max(chip.step_sample(&rom).0);
+        }
+        assert!(peak4 > 1500, "expected strong FM4 4xPCM sample, got {peak4}");
+        assert_ne!(chip.pcm_end_flags() & (1 << 9), 0);
     }
 
     #[test]
@@ -1432,15 +1558,18 @@ mod tests {
 
         let mut chip = Ymf271::new();
         // Group 0: Hybrid FM+PCM (`sync = 2`), PFM = 0.
-        write_bank(&mut chip, 0x00, 0x00, 0x02);
-        write_bank(&mut chip, 0x0A, 0x00, 0x00); // start = 0
-        write_bank(&mut chip, 0x0A, 0x30, 0x04); // end = 4 samples
-        write_bank(&mut chip, 0x0A, 0x90, 0x05); // 12-bit + loop
-        write_bank(&mut chip, 0x02, 0x40, 0x00); // Slot 0 TL=0
-        write_bank(&mut chip, 0x02, 0x50, 0x1F); // Slot 0 AR=31
-        write_bank(&mut chip, 0x02, 0xD0, 0x00);
-        write_bank(&mut chip, 0x02, 0xE0, 0xFF);
-        write_bank(&mut chip, 0x02, 0x00, 0x01); // Key On
+        write_bank(&mut chip, 0x0C, 0x00, 0x02);
+        write_bank(&mut chip, 0x08, 0x00, 0x00); // start = 0
+        write_bank(&mut chip, 0x08, 0x30, 0x04); // end = 4 samples
+        write_bank(&mut chip, 0x08, 0x60, 0x00); // loop = 0
+        write_bank(&mut chip, 0x08, 0x90, 0x04); // bit 2 = 12-bit
+        write_bank(&mut chip, 0x00, 0x40, 0x00); // Slot 0 TL=0
+        write_bank(&mut chip, 0x00, 0x50, 0x1F); // Slot 0 AR=31
+        write_bank(&mut chip, 0x00, 0x90, 0x00);
+        write_bank(&mut chip, 0x00, 0xA0, 0x04); // block=0, fns=0x400 -> 1.0x
+        write_bank(&mut chip, 0x00, 0xD0, 0x00);
+        write_bank(&mut chip, 0x00, 0xE0, 0xFF);
+        write_bank(&mut chip, 0x00, 0x00, 0x01); // Key On
 
         let s0 = chip.step_sample(&rom).0;
         let s1 = chip.step_sample(&rom).0;
@@ -1450,9 +1579,9 @@ mod tests {
     #[test]
     fn state_roundtrip_preserves_synthesis_output() {
         let mut chip = Ymf271::new();
-        write_bank(&mut chip, 0x00, 0x00, 0x00);
-        write_bank(&mut chip, 0x02, 0xC0, 0x00); // 4-op serial alg 0
-        for bank_port in [0x02u8, 0x04, 0x06, 0x08] {
+        write_bank(&mut chip, 0x0C, 0x00, 0x00);
+        write_bank(&mut chip, 0x00, 0xC0, 0x00); // 4-op serial alg 0
+        for bank_port in [0x00u8, 0x02, 0x04, 0x06] {
             write_bank(&mut chip, bank_port, 0x30, 0x12);
             write_bank(&mut chip, bank_port, 0x40, 0x10);
             write_bank(&mut chip, bank_port, 0x50, 0x1C);
@@ -1461,7 +1590,7 @@ mod tests {
             write_bank(&mut chip, bank_port, 0xB0, 0x31); // feedback + half sine
             write_bank(&mut chip, bank_port, 0xD0, 0x00);
         }
-        write_bank(&mut chip, 0x02, 0x00, 0x01);
+        write_bank(&mut chip, 0x00, 0x00, 0x01);
         for _ in 0..30 {
             chip.step_sample(&[]);
         }
@@ -1485,9 +1614,9 @@ mod tests {
         // Verify all 16 4-op FM algorithms produce audio without overflow or panic.
         for alg in 0..16u8 {
             let mut chip = Ymf271::new();
-            write_bank(&mut chip, 0x00, 0x00, 0x00);
-            write_bank(&mut chip, 0x02, 0xC0, alg);
-            for (idx, bank_port) in [0x02u8, 0x04, 0x06, 0x08].into_iter().enumerate() {
+            write_bank(&mut chip, 0x0C, 0x00, 0x00);
+            write_bank(&mut chip, 0x00, 0xC0, alg);
+            for (idx, bank_port) in [0x00u8, 0x02, 0x04, 0x06].into_iter().enumerate() {
                 write_bank(&mut chip, bank_port, 0x30, 0x01);
                 write_bank(&mut chip, bank_port, 0x40, 0x00);
                 write_bank(&mut chip, bank_port, 0x50, 0x1F);
@@ -1496,7 +1625,7 @@ mod tests {
                 write_bank(&mut chip, bank_port, 0xB0, ((idx as u8) & 7) | 0x20);
                 write_bank(&mut chip, bank_port, 0xD0, 0x00);
             }
-            write_bank(&mut chip, 0x02, 0x00, 0x01);
+            write_bank(&mut chip, 0x00, 0x00, 0x01);
             let mut peak = 0i16;
             for _ in 0..64 {
                 peak = peak.max(chip.step_sample(&[]).0.abs());
@@ -1506,15 +1635,15 @@ mod tests {
 
         // Verify 2x2-op mode (`sync = 1`) and AccOn waveform distortion.
         let mut chip = Ymf271::new();
+        write_bank(&mut chip, 0x0C, 0x00, 0x01);
+        write_bank(&mut chip, 0x00, 0xC0, 0x01); // parallel 2-op pair A
+        write_bank(&mut chip, 0x00, 0x30, 0x01);
+        write_bank(&mut chip, 0x00, 0x40, 0x00);
+        write_bank(&mut chip, 0x00, 0x50, 0x1F);
+        write_bank(&mut chip, 0x00, 0xA0, 0x44);
+        write_bank(&mut chip, 0x00, 0xB0, 0x86); // AccOn + square wave
+        write_bank(&mut chip, 0x00, 0xD0, 0x00);
         write_bank(&mut chip, 0x00, 0x00, 0x01);
-        write_bank(&mut chip, 0x02, 0xC0, 0x01); // parallel 2-op pair A
-        write_bank(&mut chip, 0x02, 0x30, 0x01);
-        write_bank(&mut chip, 0x02, 0x40, 0x00);
-        write_bank(&mut chip, 0x02, 0x50, 0x1F);
-        write_bank(&mut chip, 0x02, 0xA0, 0x44);
-        write_bank(&mut chip, 0x02, 0xB0, 0x86); // AccOn + square wave
-        write_bank(&mut chip, 0x02, 0xD0, 0x00);
-        write_bank(&mut chip, 0x02, 0x00, 0x01);
         let mut peak = 0i16;
         for _ in 0..32 {
             peak = peak.max(chip.step_sample(&[]).0.abs());
@@ -1524,15 +1653,18 @@ mod tests {
         // Verify bidirectional PCM looping flips direction cleanly.
         let rom: Vec<u8> = (0..16u8).map(|i| i * 6).collect();
         let mut chip = Ymf271::new();
-        write_bank(&mut chip, 0x00, 0x00, 0x03);
-        write_bank(&mut chip, 0x0A, 0x00, 0x00);
-        write_bank(&mut chip, 0x0A, 0x30, 0x08);
-        write_bank(&mut chip, 0x0A, 0x60, 0x00);
-        write_bank(&mut chip, 0x0A, 0x90, 0x06); // loop + alt_loop, 8-bit
-        write_bank(&mut chip, 0x02, 0x40, 0x00);
-        write_bank(&mut chip, 0x02, 0x50, 0x1F);
-        write_bank(&mut chip, 0x02, 0xD0, 0x00);
-        write_bank(&mut chip, 0x02, 0x00, 0x01);
+        write_bank(&mut chip, 0x0C, 0x00, 0x03);
+        write_bank(&mut chip, 0x08, 0x00, 0x00);
+        write_bank(&mut chip, 0x08, 0x30, 0x08);
+        write_bank(&mut chip, 0x08, 0x60, 0x00);
+        write_bank(&mut chip, 0x08, 0x80, 0x80); // bit 7 = alt_loop
+        write_bank(&mut chip, 0x08, 0x90, 0x00); // 8-bit
+        write_bank(&mut chip, 0x00, 0x40, 0x00);
+        write_bank(&mut chip, 0x00, 0x50, 0x1F);
+        write_bank(&mut chip, 0x00, 0x90, 0x00);
+        write_bank(&mut chip, 0x00, 0xA0, 0x04); // block=0, fns=0x400 -> 1.0x
+        write_bank(&mut chip, 0x00, 0xD0, 0x00);
+        write_bank(&mut chip, 0x00, 0x00, 0x01);
         let mut saw_rev = false;
         for _ in 0..20 {
             chip.step_sample(&rom);

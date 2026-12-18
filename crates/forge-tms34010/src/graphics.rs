@@ -205,6 +205,19 @@ impl Tms34010 {
             return;
         }
 
+        // When DPYCTL.SRT is set, VRAM pixel writes perform shift-register-to-memory
+        // transfers directly without a read-modify-write cycle.
+        if (self.io[io_reg::DPYCTL] & crate::dpyctl::SRT) != 0 {
+            let s = src_pixel & p_mask;
+            if transparent && s == 0 {
+                return;
+            }
+            let base = dst_addr & !15;
+            if bus.shiftreg_write(base) {
+                return;
+            }
+        }
+
         let old_dst = self.read_field(bus, dst_addr, psize, false);
         let processed = Self::apply_ppop(ppop, src_pixel, old_dst, p_mask);
         if transparent && processed == 0 {

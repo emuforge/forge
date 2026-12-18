@@ -225,6 +225,27 @@ impl Tms34010 {
         }
     }
 
+    /// Write a partial or full 16-bit word on a CPU data cycle.
+    ///
+    /// When `DPYCTL.SRT` is set, VRAM write cycles execute a shift-register-to-memory
+    /// transfer directly without a read-modify-write cycle (which would erroneously trigger
+    /// `shiftreg_read` and clobber the shift register with destination VRAM).
+    #[inline(always)]
+    fn write_masked_word<B: Bus>(&mut self, bus: &mut B, aligned: u32, mask: u16, val: u16) {
+        if mask == 0xFFFF {
+            self.write_word_data(bus, aligned, val);
+        } else if mask != 0 {
+            if (self.io[io_reg::DPYCTL] & dpyctl::SRT) != 0
+                && self.io_index(aligned).is_none()
+                && bus.shiftreg_write(aligned)
+            {
+                return;
+            }
+            let old = self.read_word_data(bus, aligned);
+            self.write_word_data(bus, aligned, (old & !mask) | val);
+        }
+    }
+
     /// Write an arbitrary bit-aligned field of `width` bits (`1..=32`) starting at `bit_addr`.
     #[inline]
     pub fn write_field<B: Bus>(&mut self, bus: &mut B, bit_addr: u32, width: u32, val: u32) {
@@ -246,36 +267,25 @@ impl Tms34010 {
         let shifted_mask = mask64 << offset;
         let shifted_val = (u64::from(val) & mask64) << offset;
 
-        let m0 = shifted_mask as u16;
-        let v0 = shifted_val as u16;
-        if m0 == 0xFFFF {
-            self.write_word_data(bus, base, v0);
-        } else if m0 != 0 {
-            let old = self.read_word_data(bus, base);
-            self.write_word_data(bus, base, (old & !m0) | v0);
-        }
+        self.write_masked_word(bus, base, shifted_mask as u16, shifted_val as u16);
 
         let end = offset + width;
         if end > 16 {
-            let addr1 = base.wrapping_add(16);
-            let m1 = (shifted_mask >> 16) as u16;
-            let v1 = (shifted_val >> 16) as u16;
-            if m1 == 0xFFFF {
-                self.write_word_data(bus, addr1, v1);
-            } else if m1 != 0 {
-                let old = self.read_word_data(bus, addr1);
-                self.write_word_data(bus, addr1, (old & !m1) | v1);
-            }
+            self.write_masked_word(
+                bus,
+                base.wrapping_add(16),
+                (shifted_mask >> 16) as u16,
+                (shifted_val >> 16) as u16,
+            );
         }
 
         if end > 32 {
-            let addr2 = base.wrapping_add(32);
-            let m2 = (shifted_mask >> 32) as u16;
-            let v2 = (shifted_val >> 32) as u16;
-            if m2 != 0 {
-                let old = self.read_word_data(bus, addr2);
-                self.write_word_data(bus, addr2, (old & !m2) | v2);
-            }
+            self.write_masked_word(
+                bus,
+                base.wrapping_add(32),
+                (shifted_mask >> 32) as u16,
+                (shifted_val >> 32) as u16,
+            );
         }
     }
 }

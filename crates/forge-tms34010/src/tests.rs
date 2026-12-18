@@ -698,3 +698,96 @@ fn movx_movy_trap_status_and_34020_extensions() {
     cpu20.advance_scanline();
     assert_eq!(cpu20.io[io_reg34020::VCOUNT], 21);
 }
+
+#[test]
+fn srt_subword_write_does_not_clobber_shiftreg() {
+    struct SrtBus {
+        vram: Vec<u16>,
+        shiftreg: [u16; 16],
+        reads: Vec<u32>,
+        writes: Vec<u32>,
+        code: Vec<u16>,
+    }
+
+    impl Bus for SrtBus {
+        fn read_u16(&mut self, addr: u32) -> u16 {
+            if addr >= 0x0100_0000 {
+                let idx = ((addr - 0x0100_0000) >> 4) as usize;
+                return self.code.get(idx).copied().unwrap_or(0);
+            }
+            let idx = (addr >> 4) as usize;
+            self.vram.get(idx).copied().unwrap_or(0)
+        }
+
+        fn write_u16(&mut self, addr: u32, val: u16) {
+            if addr < 0x0040_0000 {
+                let idx = (addr >> 4) as usize;
+                if let Some(slot) = self.vram.get_mut(idx) {
+                    *slot = val;
+                }
+            }
+        }
+
+        fn shiftreg_read(&mut self, addr: u32) -> bool {
+            if addr < 0x0040_0000 {
+                self.reads.push(addr);
+                let base = (addr >> 4) as usize;
+                self.shiftreg.copy_from_slice(&self.vram[base..base + 16]);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn shiftreg_write(&mut self, addr: u32) -> bool {
+            if addr < 0x0040_0000 {
+                self.writes.push(addr);
+                let base = (addr >> 4) as usize;
+                self.vram[base..base + 16].copy_from_slice(&self.shiftreg);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let mut bus = SrtBus {
+        vram: vec![0xBEEF; 64],
+        shiftreg: [0x1234; 16],
+        reads: Vec::new(),
+        writes: Vec::new(),
+        // FILL L (0x0FC0)
+        code: vec![0x0FC0],
+    };
+    // Blank row 0 in VRAM; rows 1..3 hold non-zero stale pixels.
+    bus.vram[0..16].fill(0x0000);
+
+    let mut cpu = Tms34010::new();
+    cpu.io[io_reg::DPYCTL] = dpyctl::SRT;
+    cpu.io[io_reg::PSIZE] = 8;
+    cpu.io[io_reg::CONTROL] = 0;
+
+    // Load blank row 0 into shift register via 8-bit read.
+    let _ = cpu.read_field(&mut bus, 0x0000_0000, 8, false);
+    assert_eq!(bus.reads, vec![0x0000_0000]);
+    assert_eq!(bus.shiftreg, [0x0000; 16]);
+
+    // Write 8-bit field to row 1 while SRT=1: must NOT trigger shiftreg_read on row 1.
+    cpu.write_field(&mut bus, 0x0000_0100, 8, 0xFF);
+    assert_eq!(bus.reads, vec![0x0000_0000]);
+    assert_eq!(bus.writes, vec![0x0000_0100]);
+    assert_eq!(&bus.vram[16..32], &[0x0000; 16]);
+
+    // Execute FILL L across rows 2..3 with PSIZE=8 and non-zero PPOP while SRT=1.
+    cpu.pc = 0x0100_0000;
+    cpu.io[io_reg::CONTROL] = 1 << 10; // PPOP != 0 to exercise non-fast path too
+    cpu.b[breg::DADDR] = 0x0000_0200;
+    cpu.b[breg::DPTCH] = 0x0000_0100;
+    cpu.b[breg::DYDX] = (2 << 16) | 1;
+    cpu.b[breg::COLOR1] = 0xFF;
+    cpu.step(&mut bus);
+
+    assert_eq!(bus.reads, vec![0x0000_0000]);
+    assert_eq!(bus.writes, vec![0x0000_0100, 0x0000_0200, 0x0000_0300]);
+    assert_eq!(&bus.vram[32..64], &[0x0000; 32]);
+}

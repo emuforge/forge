@@ -708,7 +708,7 @@ impl Ym2608 {
             if rch.sample != 0 {
                 let ch_att = usize::from(31u8.saturating_sub(rch.level & 0x1F));
                 let gain = rtables.vol_lut[(master_att + ch_att).min(127)];
-                let scaled = (i32::from(rch.sample) * gain) >> 8;
+                let scaled = (i32::from(rch.sample) * gain) >> 9;
                 if rch.pan_l {
                     left += scaled;
                 }
@@ -723,8 +723,8 @@ impl Ym2608 {
         if eos && (self.flag_mask & status1_bits::EOS) == 0 {
             self.status1 |= status1_bits::EOS;
         }
-        left += bl >> 1;
-        right += br >> 1;
+        left += bl >> 2;
+        right += br >> 2;
 
         (left.clamp(-32768, 32767) as i16, right.clamp(-32768, 32767) as i16)
     }
@@ -998,5 +998,35 @@ mod tests {
         chip.step_sample(&mut ram);
         assert_eq!(ram[8], 0xA5);
         assert_eq!(ram[9], 0x5A);
+    }
+
+    #[test]
+    fn adpcm_b_x8_rom_mode_uses_256_byte_address_units() {
+        let mut chip = Ym2608::new();
+        let mut rom = vec![0u8; 128 * 1024];
+        // Place a non-zero ADPCM-B nibble stream at 0x18900..0x18A00 (start = 0x0189 << 8).
+        for b in &mut rom[0x18900..0x18A00] {
+            *b = 0x77;
+        }
+        // Control 2 = 0xC1: L+R pan, x8 ROM/RAM addressing (bit 0 = 1 -> 256-byte units).
+        write_b(&mut chip, 0x01, 0xC1);
+        write_b(&mut chip, 0x02, 0x89); // start = 0x0189 -> 0x18900
+        write_b(&mut chip, 0x03, 0x01);
+        write_b(&mut chip, 0x04, 0x89); // end = 0x0189 -> 0x189FF
+        write_b(&mut chip, 0x05, 0x01);
+        write_b(&mut chip, 0x0C, 0xFF);
+        write_b(&mut chip, 0x0D, 0xFF);
+        write_b(&mut chip, 0x09, 0xFF);
+        write_b(&mut chip, 0x0A, 0xFF);
+        write_b(&mut chip, 0x0B, 0xFF);
+        write_b(&mut chip, 0x00, 0xA0); // START=1, MEMDATA=1
+
+        let mut peak = 0i16;
+        for _ in 0..64 {
+            let (l, r) = chip.step_sample(&mut rom);
+            assert_eq!(l, r);
+            peak = peak.max(l.abs());
+        }
+        assert!(peak > 500, "expected audible x8 ROM ADPCM-B output at 0x18900, got {peak}");
     }
 }

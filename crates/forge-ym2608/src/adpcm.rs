@@ -104,12 +104,18 @@ impl AdpcmB {
         }
     }
 
-    /// Returns the address bit shift (`2` = 4-byte blocks for 256 KiB 1-bit DRAM, `5` = 32-byte
-    /// blocks for 8-bit RAM/ROM).
+    /// Returns the address bit shift (`8` = 256-byte blocks for 8-bit ROM/RAM when `x8` bit 0 is
+    /// set, `5` = 32-byte blocks when `RAMTYPE` bit 1 is set, `2` = 4-byte blocks for 1-bit DRAM).
     #[inline]
     #[must_use]
     pub const fn addr_shift(&self) -> u32 {
-        if (self.control2 & 0x06) != 0 { 5 } else { 2 }
+        if (self.control2 & 0x01) != 0 {
+            8
+        } else if (self.control2 & 0x06) != 0 {
+            5
+        } else {
+            2
+        }
     }
 
     /// Computes start byte address from `start_reg`.

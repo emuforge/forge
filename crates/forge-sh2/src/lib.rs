@@ -457,15 +457,21 @@ impl Sh2 {
                 continue;
             }
             if self.sleeping {
-                let target = until.min(self.next_event_cycle);
-                if target > self.cycles {
-                    self.cycles = target;
-                } else {
-                    self.cycles = self.cycles.wrapping_add(1);
-                }
+                self.advance_sleep(until);
                 continue;
             }
             self.exec_one(bus);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_sleep(&mut self, until: u64) {
+        let target = until.min(self.next_event_cycle);
+        if target > self.cycles {
+            self.cycles = target;
+        } else {
+            self.cycles = self.cycles.wrapping_add(1);
         }
     }
 
@@ -549,12 +555,12 @@ impl Sh2 {
         if self.in_delay_slot {
             return false;
         }
-        if self.nmi_pending {
-            return true;
+        let ext = bus.irq_level();
+        if (ext | self.ext_irl | self.internal_irq_level | u8::from(self.nmi_pending)) == 0 {
+            return false;
         }
-        let ext = bus.irq_level().min(15).max(self.ext_irl);
-        let level = ext.max(self.internal_irq_level);
-        level > self.imask()
+        self.nmi_pending
+            || ext.min(15).max(self.ext_irl).max(self.internal_irq_level) > self.imask()
     }
 
     /// Arbitrates and dispatches the highest-priority pending interrupt (NMI, external IRL, or
@@ -607,6 +613,7 @@ impl Sh2 {
         if let Some(level) = new_imask {
             self.sr = (self.sr & !sr::I_MASK) | ((u32::from(level & 0x0F)) << sr::I_SHIFT);
         }
+        self.in_delay_slot = false;
         let vec_addr = self.vbr.wrapping_add(u32::from(vector_num) << 2);
         self.pc = self.read_u32_internal(bus, vec_addr);
     }
@@ -620,38 +627,47 @@ impl Sh2 {
         let op = self.fetch_u16_internal(bus, instr_pc);
         self.pc = instr_pc.wrapping_add(2);
 
-        match self.execute_opcode(bus, op, instr_pc, was_delay) {
-            Ok(cycles) => {
-                if was_delay {
-                    self.pc = target;
-                    self.in_delay_slot = false;
-                }
-                self.cycles = self.cycles.wrapping_add(cycles);
-            }
-            Err(cycles) => {
-                self.cycles = self.cycles.wrapping_add(cycles);
-            }
+        let cycles = self.execute_opcode(bus, op);
+        if was_delay && self.in_delay_slot {
+            self.pc = target;
+            self.in_delay_slot = false;
         }
+        self.cycles = self.cycles.wrapping_add(cycles);
     }
 
     #[inline(always)]
     fn fetch_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
-            if let Some(op) = bus.fetch_internal_ram(addr, &self.internal_ram, self.cycles) {
-                return op;
-            }
-            let off = (addr & 0x0FFE) as usize;
-            return u16::from_be_bytes([self.internal_ram[off], self.internal_ram[off + 1]]);
+        if (addr & 0xFFFF_F000) != 0xC000_0000 {
+            return bus.fetch_u16(addr, self.cycles);
         }
-        bus.fetch_u16(addr, self.cycles)
+        self.fetch_u16_internal_ram(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fetch_u16_internal_ram<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
+        if let Some(op) = bus.fetch_internal_ram(addr, &self.internal_ram, self.cycles) {
+            return op;
+        }
+        let off = (addr & 0x0FFE) as usize;
+        u16::from_be_bytes([self.internal_ram[off], self.internal_ram[off + 1]])
     }
 
     #[inline(always)]
     pub(crate) fn dma_read_u8_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
+        if addr < 0xC000_0000 {
+            return bus.dma_read_u8(addr, self.cycles);
+        }
+        self.dma_read_u8_high(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dma_read_u8_high<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
         if addr >= 0xFFFF_FE00 {
             return self.periph_read_u8(addr);
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             return self.internal_ram[(addr & 0x0FFF) as usize];
         }
         bus.dma_read_u8(addr, self.cycles)
@@ -659,10 +675,19 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn dma_read_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
+        if addr < 0xC000_0000 {
+            return bus.dma_read_u16(addr, self.cycles);
+        }
+        self.dma_read_u16_high(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dma_read_u16_high<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
         if addr >= 0xFFFF_FE00 {
             return self.periph_read_u16(addr);
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             let off = (addr & 0x0FFE) as usize;
             return u16::from_be_bytes([self.internal_ram[off], self.internal_ram[off + 1]]);
         }
@@ -671,10 +696,19 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn dma_read_u32_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
+        if addr < 0xC000_0000 {
+            return bus.dma_read_u32(addr, self.cycles);
+        }
+        self.dma_read_u32_high(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dma_read_u32_high<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
         if addr >= 0xFFFF_FE00 {
             return self.periph_read_u32(addr);
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             let off = (addr & 0x0FFC) as usize;
             return u32::from_be_bytes([
                 self.internal_ram[off],
@@ -688,10 +722,19 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn read_u8_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
+        if addr < 0xC000_0000 {
+            return bus.read_u8(addr, self.cycles);
+        }
+        self.read_u8_high(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_u8_high<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u8 {
         if addr >= 0xFFFF_FE00 {
             return self.periph_read_u8(addr);
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             return self.internal_ram[(addr & 0x0FFF) as usize];
         }
         bus.read_u8(addr, self.cycles)
@@ -699,10 +742,19 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn read_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
+        if addr < 0xC000_0000 {
+            return bus.read_u16(addr, self.cycles);
+        }
+        self.read_u16_high(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_u16_high<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
         if addr >= 0xFFFF_FE00 {
             return self.periph_read_u16(addr);
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             let off = (addr & 0x0FFE) as usize;
             return u16::from_be_bytes([self.internal_ram[off], self.internal_ram[off + 1]]);
         }
@@ -711,10 +763,19 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn read_u32_internal<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
+        if addr < 0xC000_0000 {
+            return bus.read_u32(addr, self.cycles);
+        }
+        self.read_u32_high(bus, addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_u32_high<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u32 {
         if addr >= 0xFFFF_FE00 {
             return self.periph_read_u32(addr);
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             let off = (addr & 0x0FFC) as usize;
             return u32::from_be_bytes([
                 self.internal_ram[off],
@@ -728,11 +789,21 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn write_u8_internal<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u8) {
+        if addr < 0xC000_0000 {
+            bus.write_u8(addr, val, self.cycles);
+            return;
+        }
+        self.write_u8_high(bus, addr, val);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u8_high<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u8) {
         if addr >= 0xFFFF_FE00 {
             self.periph_write_u8(bus, addr, val);
             return;
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             self.internal_ram[(addr & 0x0FFF) as usize] = val;
             return;
         }
@@ -741,11 +812,21 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn write_u16_internal<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u16) {
+        if addr < 0xC000_0000 {
+            bus.write_u16(addr, val, self.cycles);
+            return;
+        }
+        self.write_u16_high(bus, addr, val);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u16_high<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u16) {
         if addr >= 0xFFFF_FE00 {
             self.periph_write_u16(bus, addr, val);
             return;
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             let off = (addr & 0x0FFE) as usize;
             let [hi, lo] = val.to_be_bytes();
             self.internal_ram[off] = hi;
@@ -757,11 +838,21 @@ impl Sh2 {
 
     #[inline(always)]
     pub(crate) fn write_u32_internal<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u32) {
+        if addr < 0xC000_0000 {
+            bus.write_u32(addr, val, self.cycles);
+            return;
+        }
+        self.write_u32_high(bus, addr, val);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_u32_high<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u32) {
         if addr >= 0xFFFF_FE00 {
             self.periph_write_u32(bus, addr, val);
             return;
         }
-        if (0xC000_0000..=0xC000_0FFF).contains(&addr) {
+        if (addr & 0xFFFF_F000) == 0xC000_0000 {
             let off = (addr & 0x0FFC) as usize;
             let bytes = val.to_be_bytes();
             self.internal_ram[off..off + 4].copy_from_slice(&bytes);

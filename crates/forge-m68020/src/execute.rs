@@ -1213,11 +1213,9 @@ impl Cpu {
                 count += 1;
             }
         }
-        // MC68020 rule: if An is in the loaded register list, the loaded memory value
-        // is kept instead of being overwritten by the post-incremented address.
-        if let Some(an) = postinc
-            && mask & (1u16 << (8 + an)) == 0
-        {
+        // M68000PRM MOVEM: when the addressing register is also in the list, the value
+        // loaded from memory is ignored and An gets the post-incremented address.
+        if let Some(an) = postinc {
             self.set_a(an, addr);
         }
         self.add_cycles(6 + ea_cyc + count * 4);

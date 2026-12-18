@@ -740,8 +740,7 @@ impl Tms34010 {
         self.run_body(bus, target_cycles)
     }
 
-    #[cfg_attr(not(feature = "dyn-bus"), inline(always))]
-    #[cfg_attr(feature = "dyn-bus", inline(never))]
+    #[inline(never)]
     fn run_body<B: Bus>(&mut self, bus: &mut B, target_cycles: u32) -> u32 {
         if self.is_halted() {
             self.cycles = self.cycles.wrapping_add(u64::from(target_cycles));
@@ -754,7 +753,13 @@ impl Tms34010 {
                 self.cycles = self.cycles.wrapping_add(u64::from(rem));
                 return target_cycles;
             }
-            elapsed = elapsed.saturating_add(self.step_body(bus));
+            let cyc = if self.has_pending_interrupt() {
+                self.take_pending_interrupt(bus)
+            } else {
+                self.execute_one(bus)
+            };
+            self.cycles = self.cycles.wrapping_add(u64::from(cyc));
+            elapsed = elapsed.saturating_add(cyc);
         }
         elapsed
     }
@@ -767,18 +772,40 @@ impl Tms34010 {
             return 1;
         }
 
-        if let Some(cyc) = self.check_interrupts(bus) {
-            self.cycles = self.cycles.wrapping_add(u64::from(cyc));
-            return cyc;
-        }
-
-        let cyc = self.execute_one(bus);
+        let cyc = if self.has_pending_interrupt() {
+            self.take_pending_interrupt(bus)
+        } else {
+            self.execute_one(bus)
+        };
         self.cycles = self.cycles.wrapping_add(u64::from(cyc));
         cyc
     }
 
-    /// Service any pending NMI or enabled maskable interrupt.
-    fn check_interrupts<B: Bus>(&mut self, bus: &mut B) -> Option<u32> {
+    /// Hot-path check for NMI or enabled maskable interrupt, preserving level-sensitive
+    /// `INTPEND` refresh semantics when `ST.IE == 1`.
+    #[inline(always)]
+    fn has_pending_interrupt(&mut self) -> bool {
+        if self.nmi_pending {
+            return true;
+        }
+        if (self.st & st::IE) == 0 {
+            return false;
+        }
+        if self.irq1_line || self.irq2_line {
+            if self.irq1_line {
+                self.io[io_reg::INTPEND] |= int_bit::X1;
+            }
+            if self.irq2_line {
+                self.io[io_reg::INTPEND] |= int_bit::X2;
+            }
+        }
+        (self.io[io_reg::INTPEND] & self.io[io_reg::INTENB] & int_bit::MASK) != 0
+    }
+
+    /// Cold-path interrupt dispatch (called only when `has_pending_interrupt()` is true).
+    #[cold]
+    #[inline(never)]
+    fn take_pending_interrupt<B: Bus>(&mut self, bus: &mut B) -> u32 {
         if self.nmi_pending {
             self.nmi_pending = false;
             let skip_push = (self.io[io_reg::HSTCTLH] & hstctl::NMIM) != 0;
@@ -788,26 +815,10 @@ impl Tms34010 {
             }
             self.st = st::RESET;
             self.pc = self.read_u32_aligned(bus, 0xFFFF_FEE0) & !0xF;
-            return Some(16);
-        }
-
-        if (self.st & st::IE) == 0 {
-            return None;
-        }
-
-        // Refresh level-sensitive external IRQ lines.
-        if self.irq1_line {
-            self.io[io_reg::INTPEND] |= int_bit::X1;
-        }
-        if self.irq2_line {
-            self.io[io_reg::INTPEND] |= int_bit::X2;
+            return 16;
         }
 
         let active = self.io[io_reg::INTPEND] & self.io[io_reg::INTENB] & int_bit::MASK;
-        if active == 0 {
-            return None;
-        }
-
         // Priority order per SPVU001B Table 8-1: INT1 (1) > INT2 (2) > HI (9) > DI (10) > WV (11).
         let trap_num: u32 = if (active & int_bit::X1) != 0 {
             1
@@ -822,7 +833,7 @@ impl Tms34010 {
         };
 
         self.take_trap(bus, trap_num);
-        Some(16)
+        16
     }
 
     /// Push `PC` and `ST`, reset `ST` to `0x0000_0010` (`FS0=16, FS1=32, IE=0`), and vector to trap `n` (`0..=31`).

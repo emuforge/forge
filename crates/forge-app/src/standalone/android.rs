@@ -50,6 +50,8 @@ use crate::video::Video;
 use crate::{basics, logger};
 
 pub mod documents;
+#[cfg(feature = "scan")]
+mod scan;
 
 /// The bits of an input source that say it is a gamepad, and a joystick (Android's
 /// `SOURCE_GAMEPAD` and `SOURCE_JOYSTICK`).
@@ -566,23 +568,35 @@ impl Activity {
     /// it starts again ([`documents`] reads the folder, and [`documents::release`] gives the
     /// grant back).
     pub fn pick_folder(&mut self) -> Option<PickedFolder> {
-        let tree = self.ask_java("pickFolder", "takePickedFolder")?;
+        let tree = self.ask_java("pickFolder", None, "takePickedFolder")?;
         let name = documents::name(&tree).unwrap_or_else(|| tree.clone());
         Some(PickedFolder { tree, name })
     }
 
-    /// Calls `start` of the activity, which opens a picker of the system's, and then `take`
-    /// until it answers: the answer, or `None` for none.
-    fn ask_java(&mut self, start: &str, take: &str) -> Option<String> {
+    /// **Reads a QR code with the camera**, or takes what the player pastes instead; `None` when they
+    /// left. `hint` is what the camera's screen says. It is in the APK with `ANDROID_SCAN=1`.
+    #[cfg(feature = "scan")]
+    pub fn scan_code(&mut self, hint: &str) -> Option<String> {
+        self.ask_java("scanCode", Some(hint), "takeScanned")
+    }
+
+    /// Calls `start` of the activity, with a text if it takes one, which opens another screen, and
+    /// then `take` until it answers: the answer, or `None` for none.
+    fn ask_java(&mut self, start: &str, with: Option<&str>, take: &str) -> Option<String> {
         use jni::objects::{JObject, JString};
         let app = self.app.clone();
         let vm = VM.get()?;
-        let call = |method: &str, signature: &str| -> Option<Option<String>> {
+        let call = |method: &str, with: Option<&str>, signature: &str| -> Option<Option<String>> {
             let mut env = vm.attach_current_thread().ok()?;
+            let with = match with {
+                Some(text) => Some(JObject::from(env.new_string(text).ok()?)),
+                None => None,
+            };
+            let with: Vec<_> = with.iter().map(jni::objects::JValue::Object).collect();
             // SAFETY: the reference is the activity's own global one, which lives as long as
             // `app`.
             let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
-            let value = env.call_method(&activity, method, signature, &[]);
+            let value = env.call_method(&activity, method, signature, &with);
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
                 return None;
@@ -598,7 +612,8 @@ impl Activity {
             let text: String = env.get_string(&JString::from(object)).ok()?.into();
             Some(Some(text))
         };
-        if call(start, "()V").is_none() {
+        let signature = if with.is_some() { "(Ljava/lang/String;)V" } else { "()V" };
+        if call(start, with, signature).is_none() {
             log::error!(target: "app", "this activity has no {start}");
             return None;
         }
@@ -615,7 +630,7 @@ impl Activity {
             if let Ok(mut events) = app.input_events_iter() {
                 while events.next(|_| InputStatus::Unhandled) {}
             }
-            match call(take, "()Ljava/lang/String;")? {
+            match call(take, None, "()Ljava/lang/String;")? {
                 Some(answer) if answer.is_empty() => return None,
                 Some(answer) => return Some(answer),
                 None => continue,
@@ -1004,13 +1019,26 @@ impl Activity {
             }
             // An activity has all of the screen.
             let _ = view.fullscreen();
+            let mut away = false;
             if view.pick_folder() {
                 let picked = self.pick_folder();
                 if self.destroyed {
                     return false;
                 }
                 view.picked_folder(picked);
-                // The window was the picker's meanwhile (and may have rotated).
+                away = true;
+            }
+            #[cfg(feature = "scan")]
+            if let Some(hint) = view.scan_code() {
+                let text = self.scan_code(&hint);
+                if self.destroyed {
+                    return false;
+                }
+                view.scanned_code(text);
+                away = true;
+            }
+            if away {
+                // The window was the other screen's meanwhile (and may have rotated).
                 came(&mut video);
                 let m = query_display_metrics(&app);
                 if m != last_metrics {

@@ -8,6 +8,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Insets;
 import android.net.Uri;
@@ -30,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public class ForgeActivity extends NativeActivity {
     private static final int PICK = 0x6f70;
     private static final int PICK_FOLDER = 0x6f71;
+    private static final int SCAN = 0x6f72;
 
     /** What separates the parts of a document's line in listDocuments(): no name has it. */
     private static final String SEPARATOR = "\u001f";
@@ -41,6 +43,9 @@ public class ForgeActivity extends NativeActivity {
     /** What the picker gave: null while it is open, "" when nothing was picked, or else the
      *  file's name. */
     private volatile String picked = "";
+
+    /** What the camera's screen read: null while it is open, "" for nothing. */
+    private volatile String scanned = "";
 
     /** The file that was picked last. */
     private volatile Uri pickedUri;
@@ -269,6 +274,37 @@ public class ForgeActivity extends NativeActivity {
         return answer;
     }
 
+    /** Opens the camera's screen, which reads a QR code, or takes what is in the clipboard. The app
+     *  reads what it gave with takeScanned(). */
+    public void scanCode(String hint) {
+        scanned = null;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Bundle about = getPackageManager().getActivityInfo(
+                            getComponentName(), PackageManager.GET_META_DATA).metaData;
+                    Intent intent = new Intent();
+                    intent.setClassName(getPackageName(), "org.emuforge.app.ScanActivity");
+                    intent.putExtra("library", about.getString("android.app.lib_name"));
+                    intent.putExtra("hint", hint);
+                    startActivityForResult(intent, SCAN);
+                } catch (Exception e) {
+                    scanned = "";
+                }
+            }
+        });
+    }
+
+    /** null while the camera's screen is open; else what it gave, once. */
+    public String takeScanned() {
+        String answer = scanned;
+        if (answer != null) {
+            scanned = "";
+        }
+        return answer;
+    }
+
     /** The files and folders in a folder of a tree: its top for "", or another folder by its id.
      *  Each is a line of its kind ("d" or "f"), size, time of change in milliseconds, id and
      *  name, by SEPARATOR; null when it cannot be read. */
@@ -341,6 +377,11 @@ public class ForgeActivity extends NativeActivity {
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
+        if (request == SCAN) {
+            String text = result == RESULT_OK && data != null ? data.getStringExtra("text") : null;
+            scanned = text == null ? "" : text;
+            return;
+        }
         if (request == PICK_FOLDER) {
             Uri uri = data == null ? null : data.getData();
             if (result == RESULT_OK && uri != null) {

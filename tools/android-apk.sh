@@ -59,6 +59,21 @@ if [ "${ANDROID_INTERNET:-0}" = 1 ]; then
     internet='
   <uses-permission android:name="android.permission.INTERNET" />'
 fi
+# **The camera:** ANDROID_SCAN=1 has the screen that reads a QR code (tools/android/ScanActivity.java),
+# for an app whose forge-app has the feature `scan`.
+camera=
+scan=
+sources=("$(cd "$(dirname "$0")" && pwd)/android/ForgeActivity.java")
+if [ "${ANDROID_SCAN:-0}" = 1 ]; then
+    camera='
+  <uses-permission android:name="android.permission.CAMERA" />
+  <uses-feature android:name="android.hardware.camera.any" android:required="false" />'
+    scan='
+    <activity android:name="org.emuforge.app.ScanActivity" android:exported="false"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize" />'
+    sources+=("$(cd "$(dirname "$0")" && pwd)/android/ScanActivity.java")
+fi
 profileable=
 if [ "${ANDROID_PROFILEABLE:-0}" = 1 ]; then
     profileable='
@@ -125,7 +140,7 @@ fi
 # The activity, in Java: NativeActivity and the file picker.
 forge=$(cd "$(dirname "$0")" && pwd)
 javac -nowarn -Xlint:-options --release 11 -classpath "$platform/android.jar" -d "$work/classes" \
-    "$forge/android/ForgeActivity.java"
+    "${sources[@]}"
 find "$work/classes" -name '*.class' -print0 |
     xargs -0 "$tools/d8" --release --min-api "$min_api" --lib "$platform/android.jar" --output "$work"
 
@@ -162,7 +177,7 @@ cat > "$work/AndroidManifest.xml" <<EOF
   <uses-sdk android:minSdkVersion="$min_api" android:targetSdkVersion="${platform##*-}" />
   <uses-feature android:glEsVersion="0x00030000" android:required="true" />
   <!-- The gamepads' motors. -->
-  <uses-permission android:name="android.permission.VIBRATE" />$internet
+  <uses-permission android:name="android.permission.VIBRATE" />$internet$camera
   <uses-feature android:name="android.hardware.gamepad" android:required="false" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <application android:label="$label" android:hasCode="true" android:isGame="true"$icon_attr
@@ -177,7 +192,7 @@ cat > "$work/AndroidManifest.xml" <<EOF
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
-    </activity>
+    </activity>$scan
   </application>
 </manifest>
 EOF

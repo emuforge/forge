@@ -14,6 +14,10 @@ missing_docs = "warn"
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 
+[features]
+# Android: reads QR codes with the camera (`Activity::scan_code`). The APK needs ANDROID_SCAN=1.
+scan = ["dep:rqrr"]
+
 [dependencies]
 forge-disc = { path = "../forge-disc" }
 forge-menu = { path = "../forge-menu" }
@@ -78,6 +82,8 @@ forge-pulse = { path = "../forge-pulse" }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 ndk = { version = "0.9.0", features = ["rwh_06"] }
 jni = "0.21.1"
+# MIT OR Apache-2.0: finds and reads QR codes.
+rqrr = { version = "0.10", default-features = false, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 chd = { version = "0.4", features = ["encode"] }

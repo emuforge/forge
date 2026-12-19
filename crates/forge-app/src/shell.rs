@@ -705,6 +705,17 @@ pub trait View {
         false
     }
 
+    /// **Whether it wants a QR code now,** on Android with the feature `scan`: what the camera's screen
+    /// says to the player. [`View::scanned_code`] has the answer. Elsewhere it is not asked.
+    fn scan_code(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The text of the code, or what the player pasted instead; `None` when they left.
+    fn scanned_code(&mut self, text: Option<String>) {
+        let _ = text;
+    }
+
     /// What the folder picker gave, or `None` when nothing was picked.
     fn picked_folder(&mut self, folder: Option<PickedFolder>) {
         let _ = folder;

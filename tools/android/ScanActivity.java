@@ -10,6 +10,8 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.Insets;
@@ -20,6 +22,7 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.media.Image;
 import android.media.ImageReader;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -33,6 +36,8 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
@@ -80,7 +85,8 @@ public class ScanActivity extends Activity implements SurfaceHolder.Callback {
         buttons.setBackgroundColor(0x99000000);
         buttons.setPadding(edge, edge / 2, edge, edge / 2);
         buttons.addView(button("Cancel", view -> finish()));
-        buttons.addView(button("Paste Instead", view -> answer(clipboard())));
+        buttons.addView(button("From Image", view -> pickImage()));
+        buttons.addView(button("Paste", view -> answer(clipboard())));
         FrameLayout over = new FrameLayout(this);
         over.addView(hint, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         over.addView(buttons, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
@@ -273,6 +279,81 @@ public class ScanActivity extends Activity implements SurfaceHolder.Callback {
         } catch (IllegalStateException e) {
             // It was closed meanwhile.
         }
+    }
+
+    private void pickImage() {
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        try {
+            startActivityForResult(intent, 2);
+        } catch (Exception e) {
+            hint.setText("There is no app to choose a picture with.");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        if (request != 2 || result != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        Uri image = data.getData();
+        new Thread(() -> {
+            String text = null;
+            try {
+                text = read(image);
+            } catch (Exception | OutOfMemoryError e) {
+                // It is no picture that can be read.
+            }
+            String found = text;
+            runOnUiThread(() -> {
+                if (found != null) {
+                    answer(found);
+                } else {
+                    hint.setText("There is no QR code in that picture that can be read.");
+                }
+            });
+        }).start();
+    }
+
+    /** The code of a picture that somebody sent. */
+    private String read(Uri image) throws IOException {
+        BitmapFactory.Options how = new BitmapFactory.Options();
+        how.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(image)) {
+            BitmapFactory.decodeStream(in, null, how);
+        }
+        how.inJustDecodeBounds = false;
+        how.inSampleSize = 1;
+        while (Math.max(how.outWidth, how.outHeight) / how.inSampleSize > 3200) {
+            how.inSampleSize *= 2;
+        }
+        Bitmap picture;
+        try (InputStream in = getContentResolver().openInputStream(image)) {
+            picture = BitmapFactory.decodeStream(in, null, how);
+        }
+        if (picture == null) {
+            return null;
+        }
+        int width = picture.getWidth();
+        int height = picture.getHeight();
+        ByteBuffer pixels = ByteBuffer.allocateDirect(width * height);
+        int[] row = new int[width];
+        for (int y = 0; y < height; y++) {
+            picture.getPixels(row, 0, width, 0, y, width, 1);
+            for (int at : row) {
+                int light = (Color.red(at) * 77 + Color.green(at) * 150 + Color.blue(at) * 29) >> 8;
+                // What is seen through is on white.
+                int seen = Color.alpha(at);
+                pixels.put((byte) ((light * seen + 255 * (255 - seen)) / 255));
+            }
+        }
+        // Each time it is turned a little further, as the camera's pictures are.
+        String text = null;
+        for (int i = 0; i < 4 && text == null; i++) {
+            text = decode(pixels, width, height, width);
+        }
+        return text;
     }
 
     private void failed() {

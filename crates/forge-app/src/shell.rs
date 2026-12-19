@@ -26,7 +26,6 @@
 //!   Android, `Activity::show` has it until the view leaves.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 #[cfg(not(target_family = "wasm"))]
@@ -74,9 +73,7 @@ pub(crate) fn initial_window_size() -> Option<(u32, u32)> {
 }
 
 /// How long a button is held before it repeats, and how often it does then.
-#[cfg(not(target_family = "wasm"))]
 const DELAY: Duration = Duration::from_millis(400);
-#[cfg(not(target_family = "wasm"))]
 const INTERVAL: Duration = Duration::from_millis(90);
 
 /// How often the gamepads are looked at while at least one is connected.
@@ -180,7 +177,6 @@ pub enum Button {
     Select,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Button {
     /// Every button, in the order of their bits.
     const ALL: [Self; 14] = [
@@ -200,7 +196,9 @@ impl Button {
         Self::Select,
     ];
 
-    fn bit(self) -> u16 {
+    /// Its bit, where several are held.
+    #[must_use]
+    pub fn bit(self) -> u16 {
         1 << Self::ALL.iter().position(|&b| b == self).unwrap_or(0)
     }
 
@@ -776,10 +774,9 @@ pub trait View {
     }
 }
 
-/// Which buttons are held, and when they repeat.
-#[cfg(not(target_family = "wasm"))]
+/// **Which buttons are held, and when they repeat**: the same in the app's window and in a page.
 #[derive(Default)]
-pub(crate) struct Held {
+pub struct Held {
     held: u16,
     since: Option<Instant>,
     repeated: Option<Instant>,
@@ -788,19 +785,17 @@ pub(crate) struct Held {
 }
 
 /// How long a gamepad rests at least after a game, as what it holds may only be read a moment later.
-#[cfg(not(target_family = "wasm"))]
 const REST: Duration = Duration::from_millis(250);
 
-#[cfg(not(target_family = "wasm"))]
 impl Held {
     /// What is held now is no press, and nothing is one until all of it was let go: the buttons
     /// that ended a game are for the game.
-    pub(crate) fn rest(&mut self, now: Instant) {
+    pub fn rest(&mut self, now: Instant) {
         *self = Self { resting: Some(now), ..Self::default() };
     }
 
-    /// What was pressed or repeats, from what is held now.
-    pub(crate) fn update(&mut self, now_held: u16, now: Instant) -> Vec<Button> {
+    /// What was pressed or repeats, from what is held now ([`Button::bit`] of each).
+    pub fn update(&mut self, now_held: u16, now: Instant) -> Vec<Button> {
         if let Some(since) = self.resting {
             self.held = now_held;
             if now_held == 0 && now.duration_since(since) >= REST {

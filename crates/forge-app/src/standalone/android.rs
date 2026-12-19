@@ -283,6 +283,8 @@ impl Activity {
             .touch_override
             .clone()
             .unwrap_or_else(|| TouchLayout::read(&self.home, core.emulator.name));
+        touch_layout.follow(state.session.console.controller().as_deref());
+        let mut last_asked = Instant::now();
         let mut touch_vp: Option<ViewportLayout> = None;
         let mut touch_renderer = TouchOverlayRenderer::default();
         let mut touch_overlay_on = false;
@@ -406,10 +408,20 @@ impl Activity {
                     .touch_override
                     .clone()
                     .unwrap_or_else(|| TouchLayout::read(&self.home, core.emulator.name));
+                touch_layout.follow(state.session.console.controller().as_deref());
                 touch_vp = None;
                 touch_renderer.invalidate();
                 touch_overlay_on = false;
                 state.touch_pad.mark_dirty();
+            }
+            // A game that goes over to another controller gets its controls.
+            if last_asked.elapsed() >= crate::touch_controls::ASK_AGAIN {
+                last_asked = Instant::now();
+                if touch_layout.follow(state.session.console.controller().as_deref()) {
+                    state.touch_pad.clear();
+                    state.touch_pad.mark_dirty();
+                    touch_vp = None;
+                }
             }
             // Hide touch controls only when the player actively uses a physical gamepad during
             // gameplay; tapping the screen brings them right back.

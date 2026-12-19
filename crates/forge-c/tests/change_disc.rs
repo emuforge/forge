@@ -80,6 +80,9 @@ impl Console for Drive {
     fn changes_discs(&self) -> bool {
         true
     }
+    fn controller(&self) -> Option<String> {
+        (self.sound[0] == 2).then(|| "dualshock".to_owned())
+    }
     fn insert_disc(&mut self, disc: Disc) -> Result<(), String> {
         self.disc = disc;
         Ok(())
@@ -129,8 +132,10 @@ fn another_disc_is_put_in_while_the_game_runs() {
     assert!(session.insert_disc(&folder.join("3.cue")).is_err());
     assert_eq!((heard(&mut session), session.id()), (1, first.as_str()));
 
+    assert_eq!(session.console_ref().controller(), None, "it does not say");
     session.insert_disc(&two).unwrap();
     assert_eq!((heard(&mut session), session.id()), (2, second.as_str()));
+    assert_eq!(session.console_ref().controller().as_deref(), Some("dualshock"));
     assert_eq!((session.path(), session.title()), (two.as_path(), "2"));
     assert!(session.load_slot(0).is_err(), "the state is of the other disc");
     session.save_slot(0, ((2, 2), &[255; 16])).unwrap();

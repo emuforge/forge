@@ -178,6 +178,12 @@ double emuforge_frame_rate(emuforge_session *session);
 double emuforge_square(emuforge_session *session);
 double emuforge_preferred_shape(emuforge_session *session);
 
+/* Which of its system's controllers the game reads now ("digital", "dualshock"), for the controls on a
+ * touch screen. Writes at most `size` bytes of its name into `name`, without a zero at the end, and
+ * returns its length, or 0 when the core does not say. It can change while the game runs. Optional,
+ * since 0.3. */
+size_t emuforge_controller(emuforge_session *session, char *name, size_t size);
+
 /* --- Rumble, Plugs, Settings & Reset --- */
 
 void emuforge_plug(emuforge_session *session, uint32_t players);

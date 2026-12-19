@@ -12,42 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_family = "wasm"))]
-use gilrs::{Axis as PadAxis, Button as PadButton};
-
-#[cfg(not(target_family = "wasm"))]
-use crate::basics::PadRead;
-
-#[cfg(target_family = "wasm")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(missing_docs, dead_code)]
-pub enum PadAxis {
-    LeftStickX,
-    LeftStickY,
-    RightStickX,
-    RightStickY,
-}
-
-#[cfg(target_family = "wasm")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(missing_docs, dead_code)]
-pub enum PadButton {
-    DPadDown,
-    DPadLeft,
-    DPadRight,
-    DPadUp,
-    East,
-    LeftTrigger,
-    LeftTrigger2,
-    North,
-    RightTrigger,
-    RightTrigger2,
-    Select,
-    South,
-    Start,
-    Unknown,
-    West,
-}
+use crate::names::{PadAxis, PadButton, PadRead};
 
 /// Visual presentation mode for on-screen touch controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,11 +177,56 @@ pub struct ScreenPlacement {
     pub scale: f32,
 }
 
+/// **One of the controllers that a system has**, with a layout of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchPad {
+    /// Its name, which a core says ([`crate::standalone::Console::controller`]) and files have.
+    pub id: &'static str,
+    /// What a player calls it.
+    pub label: &'static str,
+}
+
+/// How often a game is asked which controller it reads.
+pub const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The controllers of a system that has several. The first one is shown until a game says which it
+/// reads. A system with one controller has none here.
+#[must_use]
+pub fn pads(system: &str) -> &'static [TouchPad] {
+    match canonical_system(system) {
+        "psx" => &[
+            TouchPad { id: "digital", label: "Digital Pad" },
+            TouchPad { id: "dualshock", label: "DualShock" },
+        ],
+        _ => &[],
+    }
+}
+
+/// Where everything is for one controller, in both orientations.
+#[derive(Clone, Debug, PartialEq)]
+struct PadMap {
+    pad: &'static str,
+    portrait: Vec<ControlPlacement>,
+    landscape: Vec<ControlPlacement>,
+    portrait_screen: Option<ScreenPlacement>,
+    landscape_screen: Option<ScreenPlacement>,
+    portrait_bezel: Option<f32>,
+    landscape_bezel: Option<f32>,
+}
+
 /// Complete per-system touch controller configuration and coordinate maps.
+///
+/// A system with several controllers ([`pads`]) has a map for each of them. The fields are those of
+/// the one that is shown ([`TouchLayout::pad`]), and the others are kept aside.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TouchLayout {
     /// Canonical system folder id (`"nes"`, `"snes"`, `"md"`, `"n64"`, `"xbox"`, ...).
     pub system: String,
+    /// The controller that is shown, or `""` for a system with only one.
+    pad: &'static str,
+    /// Whether it is the one that the game reads, and not one that the player chose.
+    auto: bool,
+    others: Vec<PadMap>,
     /// Hard per-system toggle for on-screen touch controls (`false` disables them completely,
     /// e.g. for Nintendo DS touch gameplay or physical-gamepad-only setups).
     pub enabled: bool,
@@ -278,6 +288,8 @@ pub fn canonical_system(id: &str) -> &'static str {
         "nds" | "ds" | "dsemu" => "nds",
         "sms" | "gg" | "msemu" | "mastersystem" => "sms",
         "sg1000" | "sgemu" => "sg1000",
+        "psx" | "ps1" | "ps1emu" | "playstation" => "psx",
+        "arcade" | "cabemu" => "arcade",
         "pcengine" | "pce" | "pcemu" | "tg16" => "pcengine",
         "neogeo" | "ng" | "ngemu" => "neogeo",
         "ngp" | "ngpc" | "ngpemu" => "ngp",
@@ -318,6 +330,18 @@ pub fn console_theme(system: &str) -> ConsoleTheme {
             shell: [34, 37, 44],
             panel: [48, 52, 62],
             accent: [46, 128, 230],
+            aspect: 4.0 / 3.0,
+        },
+        "psx" => ConsoleTheme {
+            shell: [48, 49, 55],
+            panel: [66, 68, 76],
+            accent: [84, 132, 214],
+            aspect: 4.0 / 3.0,
+        },
+        "arcade" => ConsoleTheme {
+            shell: [24, 22, 30],
+            panel: [40, 36, 48],
+            accent: [236, 172, 40],
             aspect: 4.0 / 3.0,
         },
         "xbox" => ConsoleTheme {
@@ -625,6 +649,12 @@ fn compute_viewport_inner(
     }
 }
 
+/// The PlayStation's four symbols, which are drawn and are no letters.
+const TRIANGLE: &str = "\u{25b3}";
+const SQUARE: &str = "\u{25a1}";
+const CIRCLE: &str = "\u{25cb}";
+const CROSS: &str = "\u{2715}";
+
 fn c_dpad(x: f32, y: f32) -> ControlPlacement {
     ControlPlacement { id: "dpad".into(), kind: ControlKind::Dpad, x, y, scale: 1.0 }
 }
@@ -720,12 +750,118 @@ fn c_menu(x: f32, y: f32) -> ControlPlacement {
     ControlPlacement { id: "menu".into(), kind: ControlKind::Menu, x, y, scale: 1.0 }
 }
 
-impl TouchLayout {
-    /// Curated real-controller default layout for any of the 20 emuforge systems.
-    #[must_use]
-    pub fn default_for(system: &str) -> Self {
-        let sys = canonical_system(system);
-        let (portrait, landscape) = match sys {
+/// The PlayStation's two controllers. On the Digital Pad the thumbs are on the directions and the
+/// four buttons. On the DualShock the left thumb is on the stick, which its games are played with,
+/// and the directions and the right stick are below, where a thumb reaches them.
+fn playstation(dualshock: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
+    const GREY: [u8; 3] = [92, 94, 104];
+    const DARK: [u8; 3] = [58, 60, 70];
+    let shoulders = |y: f32, outer: f32, inner: f32| {
+        [
+            c_sh("l1", "L1", PadButton::LeftTrigger, GREY, outer, y),
+            c_sh("l2", "L2", PadButton::LeftTrigger2, GREY, inner, y),
+            c_sh("r2", "R2", PadButton::RightTrigger2, GREY, 1.0 - inner, y),
+            c_sh("r1", "R1", PadButton::RightTrigger, GREY, 1.0 - outer, y),
+        ]
+    };
+    let shapes = |x: f32, y: f32, dx: f32, dy: f32, scale: f32| {
+        [
+            c_btn("triangle", TRIANGLE, PadButton::North, DARK, x, y - dy, scale),
+            c_btn("square", SQUARE, PadButton::West, DARK, x - dx, y, scale),
+            c_btn("circle", CIRCLE, PadButton::East, DARK, x + dx, y, scale),
+            c_btn("cross", CROSS, PadButton::South, DARK, x, y + dy, scale),
+        ]
+    };
+    let sized = |mut control: ControlPlacement, scale: f32| {
+        control.scale = scale;
+        control
+    };
+    let select = |x, y| c_pill("select", "SELECT", PadButton::Select, GREY, x, y);
+    let start = |x, y| c_pill("start", "START", PadButton::Start, GREY, x, y);
+    let mut portrait: Vec<_> = shoulders(0.585, 0.115, 0.32).into();
+    let mut landscape = shoulders(0.09, 0.055, 0.163).map(|control| sized(control, 0.89)).to_vec();
+    portrait.push(c_menu(0.50, 0.585));
+    landscape.push(c_menu(0.105, 0.225));
+    if !dualshock {
+        portrait.extend(shapes(0.79, 0.755, 0.125, 0.062, 0.97));
+        portrait.extend([c_dpad(0.21, 0.755), select(0.40, 0.925), start(0.60, 0.925)]);
+        landscape.extend(shapes(0.895, 0.555, 0.056, 0.13, 0.95));
+        landscape.extend([c_dpad(0.105, 0.555), select(0.105, 0.89), start(0.895, 0.89)]);
+        return (portrait, landscape);
+    }
+    // The real one's button turns the sticks on in a game that does not do so by itself. It is the
+    // core's own (`Emulator::buttons`), which no gamepad has.
+    let analog = |x, y| c_pill("analog", "ANALOG", PadButton::Unknown, DARK, x, y);
+    let press = |id, label, button, x, y| sized(c_btn(id, label, button, GREY, x, y, 1.0), 0.68);
+    let (left, right) = (PadButton::LeftThumb, PadButton::RightThumb);
+    portrait.extend(shapes(0.79, 0.712, 0.125, 0.059, 0.93));
+    portrait.extend([
+        c_stick("stick_l", StickId::Left, false, 0.21, 0.715),
+        sized(c_dpad(0.21, 0.89), 0.78),
+        sized(c_stick("stick_r", StickId::Right, false, 0.79, 0.89), 0.85),
+        press("l3", "L3", left, 0.375, 0.79),
+        press("r3", "R3", right, 0.625, 0.79),
+        select(0.50, 0.80),
+        start(0.50, 0.855),
+        analog(0.50, 0.91),
+    ]);
+    landscape.extend(shapes(0.895, 0.43, 0.054, 0.12, 0.90));
+    landscape.extend([
+        c_stick("stick_l", StickId::Left, false, 0.105, 0.46),
+        sized(c_dpad(0.105, 0.79), 0.72),
+        sized(c_stick("stick_r", StickId::Right, false, 0.895, 0.79), 0.78),
+        press("l3", "L3", left, 0.185, 0.64),
+        press("r3", "R3", right, 0.815, 0.64),
+        select(0.05, 0.955),
+        analog(0.15, 0.955),
+        start(0.95, 0.955),
+    ]);
+    (portrait, landscape)
+}
+
+impl PadMap {
+    /// The one that a layout shows.
+    fn of(layout: &TouchLayout) -> Self {
+        Self {
+            pad: layout.pad,
+            portrait: layout.portrait.clone(),
+            landscape: layout.landscape.clone(),
+            portrait_screen: layout.portrait_screen,
+            landscape_screen: layout.landscape_screen,
+            portrait_bezel: layout.portrait_bezel,
+            landscape_bezel: layout.landscape_bezel,
+        }
+    }
+
+    /// Its lines in a file, each with `name` before it.
+    fn write(&self, out: &mut String, name: &str) {
+        let sides = [
+            (TouchOrientation::Portrait, &self.portrait, self.portrait_screen, self.portrait_bezel),
+            (
+                TouchOrientation::Landscape,
+                &self.landscape,
+                self.landscape_screen,
+                self.landscape_bezel,
+            ),
+        ];
+        for (side, controls, screen, bezel) in sides {
+            let at = format!("{name}{}", side.prefix());
+            if let Some(ScreenPlacement { x, y, scale }) = screen {
+                let _ = writeln!(out, "{at}.screen = {x:.4}, {y:.4}, {scale:.2}");
+            }
+            if let Some(ratio) = bezel {
+                let _ = writeln!(out, "{at}.bezel = {ratio:.4}");
+            }
+            for ControlPlacement { id, x, y, scale, .. } in controls {
+                let _ = writeln!(out, "{at}.{id} = {x:.4}, {y:.4}, {scale:.2}");
+            }
+        }
+    }
+
+    /// Curated real-controller default layout of a system's controller.
+    fn default_for(system: &'static str, pad: &'static str) -> Self {
+        let (portrait, landscape) = match system {
+            "psx" => playstation(pad == "dualshock"),
             "nes" => (
                 vec![
                     c_dpad(0.22, 0.74),
@@ -938,12 +1074,12 @@ impl TouchLayout {
                 ],
             ),
             "gb" | "ngp" | "pcengine" => {
-                let (b_lbl, a_lbl, col) = match sys {
+                let (b_lbl, a_lbl, col) = match system {
                     "gb" => ("B", "A", [168, 42, 92]),
                     "pcengine" => ("II", "I", [224, 92, 48]),
                     _ => ("B", "A", [64, 152, 224]),
                 };
-                let start_lbl = if sys == "pcengine" { "RUN" } else { "START" };
+                let start_lbl = if system == "pcengine" { "RUN" } else { "START" };
                 (
                     vec![
                         c_dpad(0.22, 0.74),
@@ -1089,7 +1225,7 @@ impl TouchLayout {
                 ],
             ),
             "sms" | "sg1000" | "lynx" | "atari2600" | "colecovision" | "odyssey2" => {
-                let (b1, b2, col) = match sys {
+                let (b1, b2, col) = match system {
                     "sms" => ("1", "2", [214, 58, 52]),
                     "sg1000" => ("1", "2", [56, 172, 188]),
                     "lynx" => ("B", "A", [216, 114, 42]),
@@ -1161,16 +1297,108 @@ impl TouchLayout {
             ),
         };
         Self {
-            system: sys.to_owned(),
-            enabled: true,
-            mode: TouchMode::Overlay,
-            opacity: 0.64,
+            pad,
             portrait,
             landscape,
             portrait_screen: None,
             landscape_screen: None,
             portrait_bezel: None,
             landscape_bezel: None,
+        }
+    }
+}
+
+impl TouchLayout {
+    /// The default layout of a system, with its first controller.
+    #[must_use]
+    pub fn default_for(system: &str) -> Self {
+        let system = canonical_system(system);
+        let all = pads(system);
+        let first = PadMap::default_for(system, all.first().map_or("", |pad| pad.id));
+        Self {
+            system: system.to_owned(),
+            pad: first.pad,
+            auto: true,
+            others: all.iter().skip(1).map(|pad| PadMap::default_for(system, pad.id)).collect(),
+            enabled: true,
+            mode: TouchMode::Overlay,
+            opacity: 0.64,
+            portrait: first.portrait,
+            landscape: first.landscape,
+            portrait_screen: None,
+            landscape_screen: None,
+            portrait_bezel: None,
+            landscape_bezel: None,
+        }
+    }
+
+    /// The controller that is shown, or nothing for a system with only one.
+    #[must_use]
+    pub fn pad(&self) -> Option<TouchPad> {
+        pads(&self.system).iter().find(|pad| pad.id == self.pad).copied()
+    }
+
+    /// The controller that the player chose, or nothing when the game decides.
+    #[must_use]
+    pub fn chosen(&self) -> Option<TouchPad> {
+        if self.auto { None } else { self.pad() }
+    }
+
+    /// What the player's choice is called: a controller, or Auto with the one that is shown.
+    #[must_use]
+    pub fn choice_label(&self) -> String {
+        match (self.pad(), self.auto) {
+            (Some(pad), true) => format!("Auto ({})", pad.label),
+            (Some(pad), false) => pad.label.to_owned(),
+            (None, _) => String::new(),
+        }
+    }
+
+    /// The player's next choice: Auto, and then each controller.
+    pub fn choose_next(&mut self) {
+        let all = pads(&self.system);
+        let next = match self.chosen() {
+            None => all.first(),
+            Some(pad) => all.iter().skip_while(|one| **one != pad).nth(1),
+        };
+        self.choose(next.map(|pad| pad.id));
+    }
+
+    /// Shows this controller from now on, or the one that the game reads.
+    pub fn choose(&mut self, pad: Option<&str>) {
+        self.auto = !pad.is_some_and(|pad| self.show(pad));
+    }
+
+    /// **Shows the controller that the game reads**, unless the player chose one. `true` when that
+    /// is another one than before: what is pressed and drawn is not its.
+    pub fn follow(&mut self, game: Option<&str>) -> bool {
+        let before = self.pad;
+        self.auto && game.is_some_and(|pad| self.show(pad)) && self.pad != before
+    }
+
+    /// Puts a controller's map into the fields, and the one that was there aside.
+    fn show(&mut self, pad: &str) -> bool {
+        if self.pad == pad {
+            return !pad.is_empty();
+        }
+        let Some(at) = self.others.iter().position(|map| map.pad == pad) else { return false };
+        let map = self.others.remove(at);
+        let shown = self.put(map);
+        self.others.push(shown);
+        self.others.sort_by_key(|map| pads(&self.system).iter().position(|pad| pad.id == map.pad));
+        true
+    }
+
+    /// Takes a map into the fields, and gives the one that was there.
+    fn put(&mut self, map: PadMap) -> PadMap {
+        PadMap {
+            pad: std::mem::replace(&mut self.pad, map.pad),
+            portrait: std::mem::replace(&mut self.portrait, map.portrait),
+            landscape: std::mem::replace(&mut self.landscape, map.landscape),
+            portrait_screen: std::mem::replace(&mut self.portrait_screen, map.portrait_screen),
+            landscape_screen: std::mem::replace(&mut self.landscape_screen, map.landscape_screen),
+            portrait_bezel: std::mem::replace(&mut self.portrait_bezel, map.portrait_bezel),
+            landscape_bezel: std::mem::replace(&mut self.landscape_bezel, map.landscape_bezel),
         }
     }
 
@@ -1237,7 +1465,7 @@ impl TouchLayout {
 
     /// Resets placements, screen position, and bezel size for `orientation` back to default.
     pub fn reset_orientation(&mut self, orientation: TouchOrientation) {
-        let def = Self::default_for(&self.system);
+        let def = PadMap::default_for(canonical_system(&self.system), self.pad);
         match orientation {
             TouchOrientation::Portrait => {
                 self.portrait = def.portrait;
@@ -1289,46 +1517,63 @@ impl TouchLayout {
                         layout.opacity = op.clamp(0.25, 0.95);
                     }
                 }
-                _ => {
-                    let (orient, id) = if let Some(id) = k.strip_prefix("portrait.") {
-                        (TouchOrientation::Portrait, id)
-                    } else if let Some(id) = k.strip_prefix("landscape.") {
-                        (TouchOrientation::Landscape, id)
-                    } else {
-                        continue;
-                    };
-                    let parts: Vec<f32> =
-                        v.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
-                    if id == "screen" && parts.len() >= 2 && parts.iter().all(|n| n.is_finite()) {
-                        let scale = parts.get(2).copied().unwrap_or(1.0).clamp(0.25, 1.0);
-                        layout.set_screen(
-                            orient,
-                            Some(ScreenPlacement {
-                                x: parts[0].clamp(0.0, 1.0),
-                                y: parts[1].clamp(0.0, 1.0),
-                                scale,
-                            }),
-                        );
-                    } else if id == "bezel"
-                        && let Some(&ratio) = parts.first()
-                        && ratio.is_finite()
-                    {
-                        layout.set_bezel_ratio(orient, Some(ratio));
-                    } else if parts.len() >= 2
-                        && parts.iter().all(|n| n.is_finite())
-                        && let Some(ctrl) =
-                            layout.controls_mut(orient).iter_mut().find(|c| c.id == id)
-                    {
-                        ctrl.x = parts[0].clamp(0.03, 0.97);
-                        ctrl.y = parts[1].clamp(0.03, 0.97);
-                        if let Some(&sc) = parts.get(2) {
-                            ctrl.scale = sc.clamp(0.55, 1.75);
-                        }
+                "controller" => layout.choose((v != "auto").then_some(v)),
+                // A controller's own lines have its name first. Those of a system with only one
+                // have none, and neither do old files, whose controls are others.
+                _ => match k.split_once('.') {
+                    Some(("portrait", id)) if layout.pad.is_empty() => {
+                        layout.line(TouchOrientation::Portrait, id, v);
                     }
-                }
+                    Some(("landscape", id)) if layout.pad.is_empty() => {
+                        layout.line(TouchOrientation::Landscape, id, v);
+                    }
+                    Some((pad, rest)) if pads(system).iter().any(|one| one.id == pad) => {
+                        let (chosen, shown) = (layout.auto, layout.pad);
+                        layout.show(pad);
+                        match rest.split_once('.') {
+                            Some(("portrait", id)) => {
+                                layout.line(TouchOrientation::Portrait, id, v);
+                            }
+                            Some(("landscape", id)) => {
+                                layout.line(TouchOrientation::Landscape, id, v);
+                            }
+                            _ => {}
+                        }
+                        layout.show(shown);
+                        layout.auto = chosen;
+                    }
+                    _ => {}
+                },
             }
         }
         layout
+    }
+
+    /// One line of the shown controller's map: where something is, or how large.
+    fn line(&mut self, orient: TouchOrientation, id: &str, value: &str) {
+        let parts: Vec<f32> =
+            value.split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+        if !parts.iter().all(|n| n.is_finite()) {
+            return;
+        }
+        match (id, parts.as_slice()) {
+            ("screen", &[x, y, ref rest @ ..]) => {
+                let scale = rest.first().copied().unwrap_or(1.0).clamp(0.25, 1.0);
+                let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                self.set_screen(orient, Some(ScreenPlacement { x, y, scale }));
+            }
+            ("bezel", &[ratio, ..]) => self.set_bezel_ratio(orient, Some(ratio)),
+            (_, &[x, y, ref rest @ ..]) => {
+                if let Some(ctrl) = self.controls_mut(orient).iter_mut().find(|c| c.id == id) {
+                    ctrl.x = x.clamp(0.03, 0.97);
+                    ctrl.y = y.clamp(0.03, 0.97);
+                    if let Some(scale) = rest.first() {
+                        ctrl.scale = scale.clamp(0.55, 1.75);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Formats the coordinate map into its portable text representation.
@@ -1339,31 +1584,15 @@ impl TouchLayout {
         let _ = writeln!(out, "enabled = {}", if self.enabled { "true" } else { "false" });
         let _ = writeln!(out, "mode = {}", self.mode.as_str());
         let _ = writeln!(out, "opacity = {:.2}", self.opacity.clamp(0.25, 0.95));
-        for orient in [TouchOrientation::Portrait, TouchOrientation::Landscape] {
-            if let Some(sc) = self.screen(orient) {
-                let _ = writeln!(
-                    out,
-                    "{}.screen = {:.4}, {:.4}, {:.2}",
-                    orient.prefix(),
-                    sc.x,
-                    sc.y,
-                    sc.scale
-                );
-            }
-            if let Some(ratio) = self.bezel_ratio(orient) {
-                let _ = writeln!(out, "{}.bezel = {:.4}", orient.prefix(), ratio);
-            }
-            for ctrl in self.controls(orient) {
-                let _ = writeln!(
-                    out,
-                    "{}.{} = {:.4}, {:.4}, {:.2}",
-                    orient.prefix(),
-                    ctrl.id,
-                    ctrl.x,
-                    ctrl.y,
-                    ctrl.scale
-                );
-            }
+        let shown = PadMap::of(self);
+        if self.pad.is_empty() {
+            shown.write(&mut out, "");
+            return out;
+        }
+        let _ = writeln!(out, "controller = {}", if self.auto { "auto" } else { self.pad });
+        for pad in pads(&self.system) {
+            let map = self.others.iter().find(|map| map.pad == pad.id).unwrap_or(&shown);
+            map.write(&mut out, &format!("{}.", pad.id));
         }
         out
     }
@@ -1421,6 +1650,8 @@ pub struct TouchPadState {
     fingers: HashMap<i32, (String, (f32, f32))>,
     /// Currently held digital pad buttons.
     buttons: HashSet<PadButton>,
+    /// The held controls that are a button of the core's own, which no gamepad has, by its name.
+    own: HashSet<String>,
     /// Currently pressed control IDs (for live press glow rendering).
     pressed_ids: HashSet<String>,
     /// Live stick deflections `(x, y)` in `-1.0..=1.0` (up and right positive).
@@ -1435,10 +1666,17 @@ impl TouchPadState {
         if !self.fingers.is_empty() || !self.pressed_ids.is_empty() {
             self.fingers.clear();
             self.buttons.clear();
+            self.own.clear();
             self.pressed_ids.clear();
             self.sticks = [[0.0; 2]; 2];
             self.dirty = true;
         }
+    }
+
+    /// Whether a button of the core's own is held, by its name.
+    #[must_use]
+    pub fn holds(&self, button: &str) -> bool {
+        self.own.contains(button)
     }
 
     /// Whether the visual overlay should be redrawn without clearing the flag.
@@ -1529,6 +1767,7 @@ impl TouchPadState {
         let prev_sticks = self.sticks;
         let prev_dpad = self.dpad_bits();
         self.buttons.clear();
+        self.own.clear();
         self.pressed_ids.clear();
         self.sticks = [[0.0; 2]; 2];
 
@@ -1583,7 +1822,7 @@ impl TouchPadState {
                                 PadAxis::LeftStickY => self.sticks[0][1] = v,
                                 PadAxis::RightStickX => self.sticks[1][0] = v,
                                 PadAxis::RightStickY => self.sticks[1][1] = v,
-                                #[cfg(not(target_family = "wasm"))]
+                                #[allow(unreachable_patterns, reason = "a browser has no others")]
                                 _ => {}
                             }
                         } else if button != PadButton::Unknown {
@@ -1598,6 +1837,8 @@ impl TouchPadState {
                         self.pressed_ids.insert(ctrl.id.clone());
                         if button != PadButton::Unknown {
                             self.buttons.insert(button);
+                        } else {
+                            self.own.insert(ctrl.id.clone());
                         }
                     }
                 }
@@ -1613,7 +1854,6 @@ impl TouchPadState {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl PadRead for TouchPadState {
     fn is_pressed(&self, button: PadButton) -> bool {
         self.buttons.contains(&button)
@@ -1625,6 +1865,7 @@ impl PadRead for TouchPadState {
             PadAxis::LeftStickY => self.sticks[0][1],
             PadAxis::RightStickX => self.sticks[1][0],
             PadAxis::RightStickY => self.sticks[1][1],
+            #[allow(unreachable_patterns, reason = "a browser has no others")]
             _ => 0.0,
         }
     }
@@ -1913,6 +2154,60 @@ impl<'a> Painter<'a> {
         self.rounded_outline(cx, cy, r, r, r, thick, col);
     }
 
+    /// A line with round ends.
+    fn line(&mut self, from: (f32, f32), to: (f32, f32), thick: f32, col: [u8; 4]) {
+        let half = thick * 0.5;
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = (dx * dx + dy * dy).max(1e-6);
+        let low = (from.0.min(to.0) - half - 1.0, from.1.min(to.1) - half - 1.0);
+        let high = (from.0.max(to.0) + half + 1.0, from.1.max(to.1) + half + 1.0);
+        let (x0, y0, x1, y1) = self.clip;
+        for y in (low.1.floor() as i32).max(y0)..(high.1.ceil() as i32).min(y1) {
+            for x in (low.0.floor() as i32).max(x0)..(high.0.ceil() as i32).min(x1) {
+                let at = (x as f32 + 0.5 - from.0, y as f32 + 0.5 - from.1);
+                let along = ((at.0 * dx + at.1 * dy) / length).clamp(0.0, 1.0);
+                let off = (at.0 - along * dx).hypot(at.1 - along * dy);
+                let cover = (half + 0.5 - off).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let alpha = (f32::from(col[3]) * cover).round() as u8;
+                    self.blend_px_unchecked(x, y, [col[0], col[1], col[2], alpha]);
+                }
+            }
+        }
+    }
+
+    /// One of the PlayStation's symbols in its colour, `size` from its middle to its edge. `false`
+    /// when the text is none of them.
+    fn draw_symbol(&mut self, (x, y): (f32, f32), text: &str, size: f32, alpha: u8) -> bool {
+        let thick = (size * 0.24).max(1.2);
+        let colour = |rgb: [u8; 3]| [rgb[0], rgb[1], rgb[2], alpha];
+        match text {
+            TRIANGLE => {
+                let (top, low) = ((x, y - size), y + size * 0.72);
+                let (left, right) = ((x - size * 1.02, low), (x + size * 1.02, low));
+                for (from, to) in [(top, left), (top, right), (left, right)] {
+                    self.line(from, to, thick, colour([84, 208, 168]));
+                }
+            }
+            SQUARE => {
+                let (l, t, r, b) = (x - size * 0.86, y - size * 0.86, x + size * 0.86, y + size * 0.86);
+                for (from, to) in
+                    [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))]
+                {
+                    self.line(from, to, thick, colour([236, 146, 198]));
+                }
+            }
+            CIRCLE => self.ring(x, y, size + thick * 0.5, thick, colour([240, 98, 92])),
+            CROSS => {
+                let s = size * 0.84;
+                self.line((x - s, y - s), (x + s, y + s), thick, colour([132, 170, 244]));
+                self.line((x - s, y + s), (x + s, y - s), thick, colour([132, 170, 244]));
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn draw_label(&mut self, cx: f32, cy: f32, text: &str, scale: f32, col: [u8; 4]) {
         let px = scale.max(1.0).round() as i32;
         let chars: Vec<char> = text.chars().collect();
@@ -2168,7 +2463,9 @@ fn render_control(
             } else {
                 2.35 * s
             };
-            p.draw_label(cx, cy, label, gscale, ink);
+            if !p.draw_symbol((cx, cy), label, r * 0.46, ink[3]) {
+                p.draw_label(cx, cy, label, gscale, ink);
+            }
         }
         ControlKind::Pill { label, color, .. } => {
             let fill = if pressed {
@@ -2183,7 +2480,8 @@ fn render_control(
             };
             p.rounded_rect(cx, cy, rx, ry, ry, fill);
             p.rounded_outline(cx, cy, rx, ry, ry, (1.6 * s).max(1.0), [255, 255, 255, a(85)]);
-            p.draw_label(cx, cy, label, 1.35 * s, [248, 250, 255, a(240)]);
+            let size = if label.len() > 5 { 1.12 } else { 1.35 };
+            p.draw_label(cx, cy, label, size * s, [248, 250, 255, a(240)]);
         }
         ControlKind::Shoulder { label, color, .. } => {
             let fill = if pressed {
@@ -2317,6 +2615,7 @@ pub struct TouchOverlayRenderer {
     last_vp: Option<ViewportLayout>,
     last_mode: Option<TouchMode>,
     last_system: String,
+    last_pad: &'static str,
     last_opacity_q: u16,
     last_pressed: HashSet<String>,
     last_dpad_bits: u8,
@@ -2345,6 +2644,7 @@ impl TouchOverlayRenderer {
         let full_needed = self.last_vp != Some(*vp)
             || self.last_mode != Some(layout.mode)
             || self.last_system != layout.system
+            || self.last_pad != layout.pad
             || self.last_opacity_q != opacity_q;
 
         // Quantize stick deflection to ~1px steps so sub-pixel finger jitter never triggers uploads.
@@ -2384,6 +2684,7 @@ impl TouchOverlayRenderer {
             self.last_vp = Some(*vp);
             self.last_mode = Some(layout.mode);
             self.last_system.clone_from(&layout.system);
+            self.last_pad = layout.pad;
             self.last_opacity_q = opacity_q;
             self.last_pressed.clone_from(&state.pressed_ids);
             self.last_dpad_bits = dpad_bits;
@@ -2483,6 +2784,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
         'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
         'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
         'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
         'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
@@ -2490,6 +2792,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
         'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
         'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
         'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
@@ -2513,6 +2816,126 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_with_several_controllers_follows_the_game_until_the_player_chooses() {
+        let mut layout = TouchLayout::default_for("ps1emu");
+        let has = |layout: &TouchLayout, id: &str| layout.portrait.iter().any(|c| c.id == id);
+        assert_eq!(layout.system, "psx");
+        assert_eq!(layout.choice_label(), "Auto (Digital Pad)");
+        assert!(!has(&layout, "stick_l"));
+
+        assert!(!layout.follow(None), "the game did not say");
+        assert!(!layout.follow(Some("digital")), "it is that one already");
+        assert!(!layout.follow(Some("wheel")), "there is none");
+        assert!(layout.follow(Some("dualshock")));
+        assert!(has(&layout, "stick_l") && has(&layout, "analog"));
+        assert_eq!(layout.choice_label(), "Auto (DualShock)");
+
+        layout.choose_next();
+        assert_eq!(layout.chosen().map(|pad| pad.id), Some("digital"));
+        assert!(!layout.follow(Some("dualshock")), "the player chose");
+        layout.choose_next();
+        assert_eq!(layout.choice_label(), "DualShock");
+        layout.choose_next();
+        assert_eq!(layout.chosen(), None);
+
+        let mut one = TouchLayout::default_for("nes");
+        one.choose_next();
+        assert!(!one.follow(Some("dualshock")) && one.pad().is_none());
+        assert!(!one.to_text().contains("controller ="));
+    }
+
+    #[test]
+    fn each_controller_keeps_its_own_places() {
+        let mut layout = TouchLayout::default_for("psx");
+        let side = TouchOrientation::Landscape;
+        let place = |layout: &TouchLayout, id: &str| {
+            let control = layout.controls(side).iter().find(|c| c.id == id).expect("a control");
+            (control.x * 100.0).round() as i32
+        };
+        let usual = place(&layout, "cross");
+        layout.controls_mut(side).iter_mut().find(|c| c.id == "cross").expect("cross").x = 0.5;
+        layout.choose(Some("dualshock"));
+        layout.controls_mut(side).iter_mut().find(|c| c.id == "cross").expect("cross").x = 0.6;
+        layout.set_screen(side, Some(ScreenPlacement { x: 0.4, y: 0.5, scale: 0.8 }));
+
+        let mut again = TouchLayout::parse("psx", &layout.to_text());
+        assert_eq!(again.choice_label(), "DualShock");
+        assert_eq!(place(&again, "cross"), 60);
+        assert!(again.screen(side).is_some());
+        again.choose(None);
+        assert!(again.follow(Some("digital")));
+        assert_eq!(place(&again, "cross"), 50);
+        assert!(again.screen(side).is_none());
+        again.reset_orientation(side);
+        assert_eq!(place(&again, "cross"), usual);
+        again.choose(Some("dualshock"));
+        assert_eq!(place(&again, "cross"), 60, "only the shown one is reset");
+
+        // A file from when it had another system's controls.
+        let old = TouchLayout::parse("psx", "mode = bezel\nportrait.dpad = 0.5, 0.5, 1.0\n");
+        assert_eq!(old.mode, TouchMode::Bezel);
+        assert_eq!(old.portrait, TouchLayout::default_for("psx").portrait);
+    }
+
+    #[test]
+    fn the_controls_of_the_playstation_are_apart_and_on_the_screen() {
+        let mut wrong = Vec::new();
+        let screens = [(1080, 2400), (1080, 1920), (1344, 2992), (750, 1334)];
+        for pad in pads("psx") {
+            let mut layout = TouchLayout::default_for("psx");
+            layout.choose(Some(pad.id));
+            for (short, long) in screens {
+                for (window, insets) in [
+                    ((short, long), [0.0, 80.0, 0.0, 60.0]),
+                    ((long, short), [80.0, 0.0, 60.0, 0.0]),
+                ] {
+                    let vp = compute_viewport_for(window, insets, 4.0 / 3.0, &layout);
+                    let round = |kind| {
+                        matches!(kind, ControlKind::Circle { .. } | ControlKind::Stick { .. })
+                    };
+                    let all: Vec<_> = (layout.controls(vp.orientation).iter())
+                        .map(|c| (c, TouchLayout::control_bounds(c, &vp)))
+                        .collect();
+                    for (i, (a, (ax, ay, aw, ah))) in all.iter().enumerate() {
+                        let what = format!("{} {} in {window:?}", pad.id, a.id);
+                        let [x, y, w, h] = vp.safe;
+                        let across = ax - aw >= x - 1.0 && ax + aw <= x + w + 1.0;
+                        if !across || ay - ah < y - 1.0 || ay + ah > y + h + 1.0 {
+                            wrong.push(format!("{what} is outside"));
+                        }
+                        for (b, (bx, by, bw, bh)) in &all[i + 1..] {
+                            let (dx, dy) = ((ax - bx).abs(), (ay - by).abs());
+                            let apart = if round(a.kind) && round(b.kind) {
+                                dx.hypot(dy) >= aw + bw
+                            } else {
+                                dx >= aw + bw - 1.0 || dy >= ah + bh - 1.0
+                            };
+                            if !apart {
+                                wrong.push(format!("{what} is on {}", b.id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_control_that_no_gamepad_has_is_a_button_of_the_core() {
+        let mut layout = TouchLayout::default_for("psx");
+        layout.choose(Some("dualshock"));
+        let vp = compute_viewport_for((1080, 2400), [0.0; 4], 4.0 / 3.0, &layout);
+        let analog = layout.portrait.iter().find(|c| c.id == "analog").expect("the button");
+        let (x, y, ..) = TouchLayout::control_bounds(analog, &vp);
+        let mut pad = TouchPadState::default();
+        assert!(!pad.pointer_down(0, (x, y), &layout, &vp));
+        assert!(pad.holds("analog") && !pad.holds("cross"));
+        pad.pointer_up(0, &layout, &vp);
+        assert!(!pad.holds("analog"));
+    }
 
     #[test]
     fn coordinate_map_round_trips_per_system_and_orientation() {

@@ -347,6 +347,20 @@ macro_rules! export {
             unsafe { $crate::ffi::preferred_shape(session) }
         }
 
+        /// Which of its system's controllers the game reads now.
+        ///
+        /// # Safety
+        /// As `emuforge.h` says.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_controller(
+            session: *mut $crate::ffi::Session,
+            name: *mut std::ffi::c_char,
+            size: usize,
+        ) -> usize {
+            // SAFETY: the caller keeps to emuforge.h.
+            unsafe { $crate::ffi::controller(session, name, size) }
+        }
+
         /// Which players are plugged in.
         ///
         /// # Safety

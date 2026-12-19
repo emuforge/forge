@@ -54,6 +54,7 @@ pub struct Table {
     pub frame_rate: unsafe extern "C" fn(*mut Session) -> f64,
     pub square: Option<unsafe extern "C" fn(*mut Session) -> f64>,
     pub preferred_shape: Option<unsafe extern "C" fn(*mut Session) -> f64>,
+    pub controller: Option<unsafe extern "C" fn(*mut Session, *mut c_char, usize) -> usize>,
     pub plug: unsafe extern "C" fn(*mut Session, u32),
     pub set_rumble_enabled: Option<unsafe extern "C" fn(*mut Session, c_int)>,
     pub motors: Option<unsafe extern "C" fn(*mut Session, u32, *mut f32, *mut f32)>,
@@ -102,6 +103,7 @@ macro_rules! table {
             frame_rate: emuforge_frame_rate,
             square: Some(emuforge_square),
             preferred_shape: Some(emuforge_preferred_shape),
+            controller: Some(emuforge_controller),
             plug: emuforge_plug,
             set_rumble_enabled: Some(emuforge_set_rumble_enabled),
             motors: Some(emuforge_motors),
@@ -180,6 +182,7 @@ impl LoadedLib {
             frame_rate: req!("emuforge_frame_rate"),
             square: opt!("emuforge_square"),
             preferred_shape: opt!("emuforge_preferred_shape"),
+            controller: opt!("emuforge_controller"),
             plug: req!("emuforge_plug"),
             set_rumble_enabled: opt!("emuforge_set_rumble_enabled"),
             motors: opt!("emuforge_motors"),
@@ -579,10 +582,13 @@ struct DynamicLoader {
     settings: &'static [Setting],
 }
 
+/// The last number that was given, and the files by their numbers.
+type Numbered = (i64, HashMap<i64, Arc<dyn ReadAt>>);
+
 /// The files that a core has open through [`opened::open_at`].
 #[derive(Default)]
 struct OpenFiles {
-    all: Mutex<(i64, HashMap<i64, Arc<dyn ReadAt>>)>,
+    all: Mutex<Numbered>,
 }
 
 impl OpenFiles {
@@ -596,7 +602,7 @@ impl OpenFiles {
         }
     }
 
-    fn all(&self) -> std::sync::MutexGuard<'_, (i64, HashMap<i64, Arc<dyn ReadAt>>)> {
+    fn all(&self) -> std::sync::MutexGuard<'_, Numbered> {
         self.all.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -1357,6 +1363,15 @@ impl Console for DynamicConsole {
             let r = unsafe { f(self.session) };
             (r > 0.0 && r.is_finite()).then_some(r)
         })
+    }
+
+    fn controller(&self) -> Option<String> {
+        let mut name = [0u8; 32];
+        // SAFETY: `session` is live, and `name` has room for what it says.
+        let length =
+            unsafe { self.loaded.table.controller?(self.session, name.as_mut_ptr().cast(), 32) };
+        let name = std::str::from_utf8(name.get(..length)?).ok()?;
+        (!name.is_empty()).then(|| name.to_owned())
     }
 
     fn sound(&self) -> &[i16] {

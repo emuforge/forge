@@ -500,6 +500,14 @@ pub trait Console {
         Vec::new()
     }
 
+    /// **The controller that the game reads now,** for a system that has several, by its name
+    /// ([`crate::touch_controls::pads`]): the controls on a touch screen are its. It is asked again
+    /// and again while the game runs, so a game can go from one to another. By default, the console
+    /// does not say.
+    fn controller(&self) -> Option<String> {
+        None
+    }
+
     /// Which of its buttons, by their places in [`Emulator::buttons`], say how far they are
     /// pressed ([`Input::pressure`], in this order): at most [`ANALOG`]. It is asked when the
     /// console is turned on.
@@ -923,6 +931,11 @@ impl App {
         if p0_connected {
             input[0] = controls.keyboard(&self.keys);
             input[0] = input[0].with(controls.gamepad(&self.touch_pad));
+            for (bit, button) in self.session.emulator.buttons.iter().enumerate() {
+                if self.touch_pad.holds(button.name) {
+                    input[0].buttons |= 1 << bit;
+                }
+            }
         }
         for (slot, (input, id)) in input.iter_mut().zip(self.players).enumerate() {
             if let Some(ports) = &self.ports
@@ -2196,6 +2209,8 @@ struct WindowTouch {
     using_touch: bool,
     was_host_menu: bool,
     mouse_down: bool,
+    /// When the game was asked which controller it reads.
+    asked: Option<Instant>,
 }
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
@@ -2226,6 +2241,7 @@ impl WindowTouch {
             using_touch: cfg!(target_os = "ios") || crate::shell::mouse_as_touch(),
             was_host_menu: false,
             mouse_down: false,
+            asked: None,
         }
     }
 }
@@ -2283,9 +2299,19 @@ impl App {
             });
             self.win_touch.vp = None;
             self.win_touch.overlay_on = false;
+            self.win_touch.asked = None;
             self.touch_pad.mark_dirty();
         }
         self.win_touch.was_host_menu = self.host_menu;
+        // A game that goes over to another controller gets its controls.
+        if self.win_touch.asked.is_none_or(|at| at + crate::touch_controls::ASK_AGAIN <= now) {
+            self.win_touch.asked = Some(now);
+            if self.win_touch.layout.follow(self.session.console.controller().as_deref()) {
+                self.touch_pad.clear();
+                self.touch_pad.mark_dirty();
+                self.win_touch.vp = None;
+            }
+        }
 
         if self.win_touch.using_touch && !self.host_menu && !self.menu.is_open() {
             let mut active_pad = 0u16;

@@ -1228,6 +1228,23 @@ pub unsafe fn preferred_shape(session: *mut Session) -> f64 {
     guarded(0.0, || session.session.console_ref().preferred_shape().unwrap_or(0.0))
 }
 
+/// `emuforge_controller`.
+///
+/// # Safety
+/// As `emuforge.h` says: `name` has room for `size` bytes.
+pub unsafe fn controller(session: *mut Session, name: *mut c_char, size: usize) -> usize {
+    // SAFETY: the caller keeps to emuforge.h.
+    let Some(session) = (unsafe { session_ref(session) }) else { return 0 };
+    guarded(0, || {
+        let is = session.session.console_ref().controller().unwrap_or_default();
+        if !name.is_null() {
+            // SAFETY: the caller gives room for `size` bytes, and no more are written.
+            unsafe { name.cast::<u8>().copy_from_nonoverlapping(is.as_ptr(), is.len().min(size)) };
+        }
+        is.len()
+    })
+}
+
 /// `emuforge_plug`.
 ///
 /// # Safety

@@ -103,7 +103,7 @@ impl Drop for BridgedPath {
 }
 
 /// More than any cartridge has: the largest of the Nintendo 64's are 64 MiB. It only keeps a file that is not a game from filling memory.
-const LARGEST: u64 = 256 << 20;
+pub(crate) const LARGEST: u64 = 256 << 20;
 
 /// More than any compressed CD CHD image read into memory (such as on WebAssembly).
 pub(crate) const LARGEST_DISC: u64 = 1 << 30;

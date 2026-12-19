@@ -7,6 +7,7 @@
 //! What can be done with it from outside is [`crate::control`]'s calls, which a host answers with
 //! a session and what it has of its own.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -570,6 +571,61 @@ impl Session {
             (Game::File(rom), inner_name, zip_companions)
         };
         let companions = companions.with_memory(zip_companions);
+        Self::open_in_memory(emulator, game, Path::new(name), game_name, settings, companions)
+    }
+
+    /// **Opens a game from files that the host reads** ([`forge_disc::opened::provide_sources`]),
+    /// without any on disk: a disc's are read as they are needed. `path` is under what was
+    /// provided. What the game keeps stays in memory, as with [`Session::open_bytes`].
+    ///
+    /// # Errors
+    /// As [`Session::open_bytes`].
+    pub fn open_files(
+        core: Core,
+        path: &Path,
+        settings: &[(usize, i32)],
+        companions: CompanionFiles,
+    ) -> Result<Self, String> {
+        let end = path.extension().unwrap_or_default();
+        let is_disc = DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc));
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Opens::Discs(load) = core.opens else {
+            return Self::open_whole(core, path, &name, settings, companions);
+        };
+        if !is_disc && !Disc::is_in_zip(path) {
+            return Self::open_whole(core, path, &name, settings, companions);
+        }
+        let game = Game::Disc(path.to_owned(), load);
+        let mut session =
+            Self::open_in_memory(core.emulator, game, path, name, settings, companions)?;
+        if end.eq_ignore_ascii_case("m3u") {
+            session.discs = forge_disc::playlist(path).unwrap_or_default();
+        }
+        Ok(session)
+    }
+
+    fn open_whole(
+        core: Core,
+        path: &Path,
+        name: &str,
+        settings: &[(usize, i32)],
+        companions: CompanionFiles,
+    ) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        forge_disc::opened::open_source(path)
+            .and_then(|file| Read::take(file, files::LARGEST).read_to_end(&mut bytes))
+            .map_err(|e| format!("cannot read {name}: {e}"))?;
+        Self::open_bytes_with_companions(core, &bytes, name, settings, companions)
+    }
+
+    fn open_in_memory(
+        emulator: &'static Emulator,
+        game: Game,
+        path: &Path,
+        game_name: String,
+        settings: &[(usize, i32)],
+        companions: CompanionFiles,
+    ) -> Result<Self, String> {
         let saved = Settings::read(emulator, "");
         let mut now = saved.clone();
         for &(setting, value) in settings {
@@ -595,16 +651,14 @@ impl Session {
             console.set_rumble(now.is_on(settings::rumble(emulator.settings)));
         }
         let title = console.title().unwrap_or_else(|| {
-            Path::new(name)
-                .file_stem()
-                .map_or_else(|| name.to_owned(), |s| s.to_string_lossy().into_owned())
+            path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
         });
         let battery_hash = console.battery().or_else(|| console.card(0)).map(fnv1a);
         let mut session = Self {
             emulator,
             game,
-            path: PathBuf::from(name),
-            opened: PathBuf::from(name),
+            path: path.to_owned(),
+            opened: path.to_owned(),
             other_disc: false,
             discs: Vec::new(),
             game_name,

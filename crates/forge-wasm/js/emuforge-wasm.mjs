@@ -57,6 +57,135 @@ export async function loadCore(source) {
   return new Core(instance.exports);
 }
 
+// (module (import "e" "r" (func (param i32 f64 i32 i32) (result i32))) (export "r" (func 0)))
+const PASS_ON = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x01, 0x60, 0x04, 0x7f, 0x7c, 0x7f, 0x7f,
+  0x01, 0x7f, 0x02, 0x07, 0x01, 0x01, 0x65, 0x01, 0x72, 0x00, 0x00, 0x07, 0x05, 0x01, 0x01, 0x72, 0x00, 0x00,
+]);
+
+const BLOCK = 256 * 1024;
+
+/**
+ * Files that a core reads as it needs them, for `Core.openFiles()`. Each is
+ * `{ name, size, url }`, read over HTTP in ranges, or `{ name, bytes }`.
+ *
+ * Blocks are kept in memory, up to `most` bytes, and those after a read are fetched ahead. Only a
+ * block that is not there yet makes the core wait, with a synchronous request: that works in a
+ * worker, and nowhere else.
+ */
+export class FileReader {
+  constructor(files, { most = 192 << 20, ahead = 8, onWait } = {}) {
+    this._files = new Map(files.map((f) => [f.name, { ...f, size: f.bytes ? f.bytes.byteLength : f.size }]));
+    this._blocks = new Map();
+    this._coming = new Map();
+    this._most = Math.max(16, Math.floor(most / BLOCK));
+    this._ahead = ahead;
+    this._last = new Map();
+    this._onWait = onWait;
+  }
+
+  list() {
+    return [...this._files.values()].map(({ name, size }) => ({ name, size }));
+  }
+
+  /** Reads exactly `into.length` bytes from `offset` on. `false` when it cannot. */
+  read(name, offset, into) {
+    const file = this._files.get(name);
+    if (!file || offset + into.length > file.size) return false;
+    if (file.bytes) {
+      into.set(new Uint8Array(file.bytes.buffer || file.bytes, (file.bytes.byteOffset || 0) + offset, into.length));
+      return true;
+    }
+    const first = Math.floor(offset / BLOCK);
+    const last = Math.floor((offset + Math.max(into.length, 1) - 1) / BLOCK);
+    for (let block = first; block <= last; block++) {
+      const data = this._block(file, block);
+      const start = block * BLOCK;
+      const from = Math.max(offset, start);
+      const to = Math.min(offset + into.length, start + data.length);
+      into.set(data.subarray(from - start, to - start), from - offset);
+    }
+    const before = this._last.get(name);
+    this._last.set(name, last);
+    if (last !== before) this._fetchAhead(file, last, before === undefined || last === before + 1);
+    return true;
+  }
+
+  _block(file, block) {
+    const key = `${file.name}:${block}`;
+    let data = this._blocks.get(key);
+    if (data) {
+      // The ones that were read last stay longest.
+      this._blocks.delete(key);
+      this._blocks.set(key, data);
+      return data;
+    }
+    const started = performance.now();
+    const start = block * BLOCK;
+    const end = Math.min(file.size, start + BLOCK) - 1;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const request = new XMLHttpRequest();
+        request.open("GET", file.url, false);
+        request.responseType = "arraybuffer";
+        request.setRequestHeader("Range", `bytes=${start}-${end}`);
+        request.send();
+        if (request.status !== 206 && !(request.status === 200 && start === 0)) throw new Error(`HTTP ${request.status}`);
+        data = new Uint8Array(request.response);
+        if (data.length < end - start + 1) throw new Error("it did not come whole");
+        break;
+      } catch (e) {
+        if (attempt >= 4) throw e;
+        const until = performance.now() + (250 << attempt);
+        while (performance.now() < until);
+      }
+    }
+    this._onWait?.(performance.now() - started);
+    this._keep(key, data);
+    return data;
+  }
+
+  _keep(key, data) {
+    this._blocks.set(key, data);
+    while (this._blocks.size > this._most) this._blocks.delete(this._blocks.keys().next().value);
+  }
+
+  // Two requests at a time, of a megabyte each: reading on takes more than reading here and there.
+  _fetchAhead(file, after, on) {
+    const last = Math.min(Math.ceil(file.size / BLOCK) - 1, after + (on ? this._ahead : 2));
+    let block = after + 1;
+    while (block <= last && this._coming.size < 8) {
+      const has = (b) => this._blocks.has(`${file.name}:${b}`) || this._coming.has(`${file.name}:${b}`);
+      if (has(block)) {
+        block++;
+        continue;
+      }
+      let count = 1;
+      while (count < 4 && block + count <= last && !has(block + count)) count++;
+      this._fetch(file, block, count);
+      block += count;
+    }
+  }
+
+  async _fetch(file, block, count) {
+    const keys = Array.from({ length: count }, (_, i) => `${file.name}:${block + i}`);
+    for (const key of keys) this._coming.set(key, true);
+    try {
+      const end = Math.min(file.size, (block + count) * BLOCK) - 1;
+      const answer = await fetch(file.url, { headers: { Range: `bytes=${block * BLOCK}-${end}` } });
+      if (answer.status !== 206) return;
+      const data = new Uint8Array(await answer.arrayBuffer());
+      keys.forEach((key, i) => {
+        if (!this._blocks.has(key)) this._keep(key, data.slice(i * BLOCK, (i + 1) * BLOCK));
+      });
+    } catch {
+      // The read that needs it asks again.
+    } finally {
+      for (const key of keys) this._coming.delete(key);
+    }
+  }
+}
+
 /** One loaded emuforge WebAssembly core. Can open one or more independent sessions. */
 export class Core {
   constructor(exports) {
@@ -163,6 +292,82 @@ export class Core {
       throw this._readLastError();
     }
     return new Session(this, handle);
+  }
+
+  /** Whether `openFiles()` can be used: a core built before it only opens bytes. */
+  get readsFiles() {
+    const w = this._w;
+    return typeof w.emuforge_open_files === "function" && w.__indirect_function_table instanceof WebAssembly.Table;
+  }
+
+  /**
+   * Opens a game from files that are read as they are needed, such as a disc with its tracks.
+   * `name` is the game's own file in `files` (see `FileReader`). Options are as for `open()`.
+   * A read waits until the bytes are there, so this belongs in a worker.
+   */
+  openFiles(files, name, options = {}) {
+    if (!this.readsFiles) {
+      throw new EmuforgeError("not_supported", "this build of the core cannot read files as it needs them");
+    }
+    if (options.files) {
+      this.clearMounts();
+      for (const [fname, fdata] of Object.entries(options.files)) this.mountFile(fname, fdata);
+    }
+    const now = new Date();
+    this.setTime(options.time ?? Math.floor((now.getTime() - now.getTimezoneOffset() * 60_000) / 1000));
+    const settings = options.settings ? encoder.encode(JSON.stringify(options.settings)) : new Uint8Array(0);
+    const handle = this._withFiles(files, name, (...args) => {
+      const ptr = this._writeTemp(settings);
+      try {
+        return this._w.emuforge_open_files(...args, ptr, settings.length);
+      } finally {
+        this._freeTemp(ptr, settings.length);
+      }
+    });
+    if (!handle) throw this._readLastError();
+    return new Session(this, handle);
+  }
+
+  // Gives `call` the files' list, the reader's place in the function table, and the game's name.
+  _withFiles(files, name, call) {
+    const about = encoder.encode(JSON.stringify(this._number(files)));
+    const nameBytes = encoder.encode(name);
+    const aboutPtr = this._writeTemp(about);
+    const namePtr = this._writeTemp(nameBytes);
+    try {
+      return call(aboutPtr, about.length, this._readerPlace(), namePtr, nameBytes.length);
+    } finally {
+      this._freeTemp(namePtr, nameBytes.length);
+      this._freeTemp(aboutPtr, about.length);
+    }
+  }
+
+  _number(files) {
+    this._files ||= [];
+    return files.list().map(({ name, size }) => {
+      this._files.push((offset, into) => files.read(name, offset, into));
+      return { name, size, file: this._files.length - 1 };
+    });
+  }
+
+  // A function of JavaScript's can only be in the table as a module's: a small one passes it on.
+  _readerPlace() {
+    if (this._reader === undefined) {
+      const read = (file, offset, to, count) => {
+        try {
+          const into = new Uint8Array(this._w.memory.buffer, to >>> 0, count >>> 0);
+          return this._files[file](offset, into) === false ? -1 : 0;
+        } catch (e) {
+          console.warn(`reading the game: ${e.message || e}`);
+          return -1;
+        }
+      };
+      const { exports } = new WebAssembly.Instance(new WebAssembly.Module(PASS_ON), { e: { r: read } });
+      const table = this._w.__indirect_function_table;
+      this._reader = table.grow(1);
+      table.set(this._reader, exports.r);
+    }
+    return this._reader;
   }
 
   _writeTemp(bytes) {
@@ -334,6 +539,21 @@ export class Session {
     } finally {
       this._core._freeTemp(ptr, data.length);
     }
+  }
+
+  /** Whether `insertDiscFiles()` can be used. */
+  get readsFiles() {
+    return this._core.readsFiles;
+  }
+
+  /** Puts another disc in, from files as for `Core.openFiles()`. */
+  insertDiscFiles(files, name) {
+    const h = this._alive();
+    if (!this._core.readsFiles) {
+      throw new EmuforgeError("not_supported", "this build of the core cannot read files as it needs them");
+    }
+    const done = this._core._withFiles(files, name, (...args) => this._w.emuforge_insert_disc_files(h, ...args));
+    if (done !== 0) throw this._core._readLastError();
   }
 
   /** Returns `true` if battery-backed save RAM changed since the last check or load. */

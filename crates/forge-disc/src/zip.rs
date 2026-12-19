@@ -13,7 +13,10 @@ use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use zip::{CompressionMethod, ZipArchive};
+
+/// How a zip says that a file is not packed, and that it is, in the way that there is here.
+const AS_IT_IS: u16 = 0;
+const DEFLATED: u16 = 8;
 
 /// How far the copies of the unpacker are from each other, in unpacked bytes. Each has about
 /// 43 KB.
@@ -28,15 +31,25 @@ const LONGEST_SHEET: u64 = 1 << 20;
 /// More than all files of a disc have.
 const LARGEST: u64 = MAX_SECTORS as u64 * SECTOR as u64;
 
-/// A file in a zip, as its directory says it.
+/// A file in a zip, as its directory says it, and where it starts once that was looked up.
+#[derive(Clone)]
 struct Entry {
     name: String,
-    method: CompressionMethod,
-    encrypted: bool,
+    method: u16,
     start: u64,
     packed: u64,
     size: u64,
     crc: u32,
+    /// Where the zip says that it is.
+    listed: forge_zip::Entry,
+}
+
+impl Entry {
+    /// The same, with where it starts in the zip.
+    fn placed(&self, zip: &mut dyn Source) -> io::Result<Self> {
+        let start = forge_zip::data_start(&mut &mut *zip, &self.listed).map_err(wrong)?;
+        Ok(Self { start, ..self.clone() })
+    }
 }
 
 /// The files in a zip, and the one that is a disc: a cue sheet, or else a CHD.
@@ -56,23 +69,19 @@ fn wrong(what: impl Into<String>) -> io::Error {
 
 impl Zip {
     fn open(path: &Path) -> io::Result<Self> {
-        let mut zip = ZipArchive::new(BufReader::new(crate::opened::open_source(path)?))?;
-        let mut entries = Vec::new();
-        for i in 0..zip.len() {
-            let file = zip.by_index_raw(i)?;
-            // One without a place or a name that can be read is not one of a disc's
-            if let (Some(start), Ok(name)) = (file.data_start(), file.name()) {
-                entries.push(Entry {
-                    name: name.into_owned(),
-                    method: file.compression(),
-                    encrypted: file.encrypted(),
-                    start,
-                    packed: file.compressed_size(),
-                    size: file.size(),
-                    crc: file.crc32(),
-                });
-            }
-        }
+        let mut file = BufReader::new(crate::opened::open_source(path)?);
+        let listed = forge_zip::read_directory(&mut file).map_err(wrong)?;
+        let entries: Vec<Entry> = (listed.into_iter())
+            .map(|listed| Entry {
+                name: listed.name().to_owned(),
+                method: listed.method(),
+                start: 0,
+                packed: listed.compressed_size(),
+                size: listed.size(),
+                crc: listed.crc32(),
+                listed,
+            })
+            .collect();
         let first = |end| {
             let these = entries.iter().enumerate().filter(|(_, entry)| ends_with(&entry.name, end));
             these.min_by(|(_, a), (_, b)| a.name.cmp(&b.name)).map(|(i, _)| i)
@@ -84,12 +93,13 @@ impl Zip {
     /// `whole` reads or unpacks all of a file once, and checks it. Without it, only what is asked
     /// for is read.
     fn source(&self, entry: &Entry, whole: bool) -> io::Result<Box<dyn Source>> {
-        if entry.encrypted {
+        if entry.listed.is_encrypted() {
             return Err(wrong(format!("{} has a password", entry.name)));
         }
-        let file = crate::opened::open_source(&self.path)?;
+        let mut file = crate::opened::open_source(&self.path)?;
+        let entry = &entry.placed(&mut file)?;
         match entry.method {
-            CompressionMethod::Stored => {
+            AS_IT_IS => {
                 let length = entry.packed;
                 let mut stored = Stored { file, start: entry.start, length, place: 0 };
                 if whole {
@@ -97,8 +107,8 @@ impl Zip {
                 }
                 Ok(Box::new(BufReader::new(stored)))
             }
-            CompressionMethod::Deflated if whole => Ok(Box::new(Packed::new(file, entry)?)),
-            CompressionMethod::Deflated => Ok(Box::new(Packed::at_start(file, entry)?)),
+            DEFLATED if whole => Ok(Box::new(Packed::new(file, entry)?)),
+            DEFLATED => Ok(Box::new(Packed::at_start(file, entry)?)),
             _ => Err(wrong(format!("{} is packed in a way that is not known", entry.name))),
         }
     }
@@ -131,7 +141,7 @@ pub fn read(path: &Path, whole: bool) -> Result<Disc, String> {
     let disc_entry = &zip.entries[zip.disc.ok_or("there is no .cue, .chd or .iso in it")?];
     let mut disc = if ends_with(&disc_entry.name, "chd") {
         // Its index can be at its end, and a packed file has to be unpacked to get there
-        let whole = whole || disc_entry.method != CompressionMethod::Stored;
+        let whole = whole || disc_entry.method != AS_IT_IS;
         Disc::from_chd(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
     } else if ends_with(&disc_entry.name, "iso") {
         Disc::from_iso(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
@@ -395,6 +405,7 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
+    use zip::CompressionMethod;
     use zip::write::{SimpleFileOptions, ZipWriter};
 
     /// Bytes that can be packed a little, and are different in each place.
@@ -478,8 +489,9 @@ mod tests {
         let bytes = made(BETWEEN as usize * 2, 9);
         let path = folder.zip("a.zip", &[("a.bin", &bytes, PACKED)]);
         let zip = Zip::open(&path).unwrap();
-        let mut packed =
-            Packed::new(Box::new(File::open(&path).unwrap()), &zip.entries[0]).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let entry = zip.entries[0].placed(&mut file).unwrap();
+        let mut packed = Packed::new(Box::new(file), &entry).unwrap();
         for middle in [100_000, BETWEEN, BETWEEN + 100_000] {
             for back in WINDOW as u64 - 2..WINDOW as u64 + 3 {
                 let mut read = [0; 64];

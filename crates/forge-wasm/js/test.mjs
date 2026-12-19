@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import zlib from "node:zlib";
-import { loadCore, EmuforgeError, mapGamepad } from "./emuforge-wasm.mjs";
+import { loadCore, EmuforgeError, FileReader, mapGamepad } from "./emuforge-wasm.mjs";
 
 const wasmPath = process.argv[2];
 if (!wasmPath) {
@@ -116,6 +116,26 @@ assert.equal(
 );
 
 session.close();
+
+// 10a) A game from files that the host reads as they are needed, through the function table.
+{
+  assert.equal(core.readsFiles, true, "the core exports its function table");
+  const files = new FileReader([
+    { name: "Folder/Smoke.TEST", bytes: new Uint8Array([1, 2, 3, 4]) },
+    { name: "other.test", bytes: new Uint8Array([9]) },
+  ]);
+  const same = core.open(new Uint8Array([1, 2, 3, 4]), { name: "smoke.test" });
+  const read = core.openFiles(files, "folder/smoke.test", { settings: { colour: "Red" } });
+  assert.equal(read.call({ call: "info" }).game.id, same.call({ call: "info" }).game.id);
+  read.step();
+  assert.equal(read.picture().width, 256);
+  assert.throws(() => core.openFiles(files, "none.test"), EmuforgeError);
+  const broken = { list: () => [{ name: "a.test", size: 4 }], read: () => false };
+  assert.throws(() => core.openFiles(broken, "a.test"), EmuforgeError);
+  assert.throws(() => read.insertDiscFiles(files, "other.test"), EmuforgeError);
+  read.close();
+  same.close();
+}
 
 // 10b) Opening a deflate-compressed .zip directly in Wasm (zero host imports) and rejecting zipped .cue.
 {

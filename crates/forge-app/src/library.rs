@@ -126,6 +126,26 @@ impl Library {
         let failed = |why: String| Error::new(Code::Failed, why);
         let session = Session::open_bytes_with_companions(core, game, name, &given, companions)
             .map_err(failed)?;
+        Self::with_session(session)
+    }
+
+    /// The same, from files that the host reads ([`Session::open_files`]).
+    ///
+    /// # Errors
+    /// As [`Library::open_bytes`].
+    pub fn open_files(
+        core: Core,
+        path: &std::path::Path,
+        settings: &Map<String, Value>,
+        companions: CompanionFiles,
+    ) -> Result<Self, Error> {
+        let given = settings_by_name(core, settings)?;
+        let failed = |why: String| Error::new(Code::Failed, why);
+        Self::with_session(Session::open_files(core, path, &given, companions).map_err(failed)?)
+    }
+
+    fn with_session(session: Session) -> Result<Self, Error> {
+        let failed = |why: String| Error::new(Code::Failed, why);
         if session.pace() == Pace::Own {
             return Err(Error::new(
                 Code::NotSupported,
@@ -235,6 +255,14 @@ impl Library {
     #[must_use]
     pub fn save_data(&self) -> Option<&[u8]> {
         self.session.own_save()
+    }
+
+    /// Puts another disc in, from a file that the host reads.
+    ///
+    /// # Errors
+    /// Why not, in words for the player. Nothing changed then.
+    pub fn insert_disc(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.session.insert_disc(path)
     }
 
     /// Puts another disc in: the bytes of a `.chd`, for a game that was opened from bytes.

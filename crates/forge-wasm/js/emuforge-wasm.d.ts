@@ -67,6 +67,23 @@ export class Core {
   mountFile(name: string, data: Uint8Array | ArrayBuffer): void;
   clearMounts(): void;
   open(rom: Uint8Array | ArrayBuffer, options?: OpenOptions): Session;
+  readonly readsFiles: boolean;
+  openFiles(files: GameFiles, name: string, options?: OpenOptions): Session;
+}
+
+/** What `Core.openFiles()` reads from: `FileReader`, or your own. */
+export interface GameFiles {
+  list(): { name: string; size: number }[];
+  /** Fills `into` from `offset` on before it returns, or returns `false`. */
+  read(name: string, offset: number, into: Uint8Array): boolean | void;
+}
+
+export type HostFile = { name: string; size: number; url: string } | { name: string; bytes: Uint8Array | ArrayBuffer };
+
+export class FileReader implements GameFiles {
+  constructor(files: HostFile[], options?: { most?: number; ahead?: number; onWait?: (ms: number) => void });
+  list(): { name: string; size: number }[];
+  read(name: string, offset: number, into: Uint8Array): boolean;
 }
 
 export class Session {
@@ -84,6 +101,8 @@ export class Session {
   saveData(): Uint8Array | null;
   loadSaveData(bytes: Uint8Array | ArrayBuffer): boolean;
   insertDisc(bytes: Uint8Array | ArrayBuffer): void;
+  readonly readsFiles: boolean;
+  insertDiscFiles(files: GameFiles, name: string): void;
   saveDataDirty(): boolean;
   call(message: Record<string, unknown> | string): unknown;
   nextEvent(): Record<string, unknown> | null;

@@ -1,12 +1,17 @@
 //! Flat WebAssembly ABI functions backed by [`forge_app::library::Library`].
 
 use std::alloc::{Layout, alloc as rust_alloc, dealloc as rust_dealloc};
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::slice;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use forge_app::control::{Code, Error};
 use forge_app::library::Library;
 use forge_app::standalone::{CompanionFiles, Core, Input, PLAYERS, Pointer};
+use forge_disc::opened::{self, ReadAt, SourceOpener};
 use serde_json::{Map, Value, json};
 
 /// The version of the emuforge interface: major version in the upper 16 bits (`0.1`).
@@ -20,6 +25,8 @@ pub struct Session {
     save_buf: Vec<u8>,
     call_buf: Vec<u8>,
     event_buf: Vec<u8>,
+    /// Dropped after the library, which reads through them.
+    files: Vec<Files>,
 }
 
 static HELLO: Mutex<Vec<(&'static str, &'static [u8])>> = Mutex::new(Vec::new());
@@ -170,26 +177,29 @@ pub unsafe fn open(
     let settings_raw = unsafe { bytes(settings_ptr, settings_len) };
 
     let name = std::str::from_utf8(name_raw).unwrap_or("game");
-    let settings = if settings_raw.is_empty() {
-        Map::new()
-    } else {
-        match std::str::from_utf8(settings_raw)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        {
-            Some(Value::Object(map)) => map,
-            _ => {
-                set_error(&Error::new(Code::BadRequest, "settings must be a UTF-8 JSON object"));
-                return std::ptr::null_mut();
-            }
-        }
-    };
+    let Some(settings) = settings_of(settings_raw) else { return std::ptr::null_mut() };
+    given(Library::open_bytes_with_companions(core(), rom, name, &settings, mounted()), Vec::new())
+}
 
-    let companions = {
-        let mounts = MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-        CompanionFiles::from_memory(mounts.clone())
-    };
-    match Library::open_bytes_with_companions(core(), rom, name, &settings, companions) {
+fn settings_of(raw: &[u8]) -> Option<Map<String, Value>> {
+    if raw.is_empty() {
+        return Some(Map::new());
+    }
+    let settings = serde_json::from_slice(raw).ok();
+    if settings.is_none() {
+        set_error(&Error::new(Code::BadRequest, "settings must be a UTF-8 JSON object"));
+    }
+    settings
+}
+
+fn mounted() -> CompanionFiles {
+    let mounts = MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    CompanionFiles::from_memory(mounts.clone())
+}
+
+/// The session that is given to the host, or null, with why not.
+fn given(library: Result<Library, Error>, files: Vec<Files>) -> *mut Session {
+    match library {
         Ok(library) => {
             LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner).clear();
             Box::into_raw(Box::new(Session {
@@ -199,11 +209,141 @@ pub unsafe fn open(
                 save_buf: Vec::new(),
                 call_buf: Vec::new(),
                 event_buf: Vec::new(),
+                files,
             }))
         }
         Err(err) => {
             set_error(&err);
             std::ptr::null_mut()
+        }
+    }
+}
+
+/// **The host's function that reads a file**, by its number in what it gave: from an offset, this
+/// many bytes to this place. It returns when they are there, with 0, or with -1 when they cannot be
+/// read. The host puts it in the module's function table and gives its place there, so that the
+/// module needs no import.
+pub type Reader = extern "C" fn(file: u32, offset: f64, to: *mut u8, count: usize) -> i32;
+
+/// One of the host's files.
+struct HostFile {
+    number: u32,
+    size: u64,
+    read: Reader,
+}
+
+impl ReadAt for HostFile {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        let inside = offset.checked_add(bytes.len() as u64).is_some_and(|end| end <= self.size);
+        if !inside {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        match (self.read)(self.number, offset as f64, bytes.as_mut_ptr(), bytes.len()) {
+            0 => Ok(()),
+            _ => Err(io::Error::other("the host could not read it")),
+        }
+    }
+}
+
+/// The files that a host gave, in a folder of their own, for as long as this is.
+struct Files {
+    root: PathBuf,
+    opener: SourceOpener,
+}
+
+impl Files {
+    /// `about` is a list of `{"name", "size", "file"}`: a path in the game's folder, its size in
+    /// bytes, and its number for `read`.
+    fn new(about: &[u8], read: Reader) -> Result<Self, Error> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let all: Vec<Value> = serde_json::from_slice(about)
+            .map_err(|_| Error::new(Code::BadRequest, "the files are not a JSON list"))?;
+        let mut files: HashMap<String, Arc<dyn ReadAt>> = HashMap::new();
+        for file in &all {
+            let (Some(name), Some(size), Some(number)) =
+                (file["name"].as_str(), file["size"].as_u64(), file["file"].as_u64())
+            else {
+                return Err(Error::new(Code::BadRequest, "a file needs a name, size and file"));
+            };
+            // Sheets made on Windows can have other capitals than their files.
+            let file = HostFile { number: number as u32, size, read };
+            files.insert(name.to_lowercase(), Arc::new(file));
+        }
+        let root = PathBuf::from(format!("/host/{}", COUNT.fetch_add(1, Ordering::Relaxed)));
+        let under = root.clone();
+        let opener: SourceOpener = Arc::new(move |path: &Path| {
+            let name = path.strip_prefix(&under).map_err(io::Error::other)?;
+            let name = name.to_string_lossy().to_lowercase();
+            files.get(&name).cloned().ok_or_else(|| io::ErrorKind::NotFound.into())
+        });
+        opened::provide_sources(&root, opener.clone());
+        Ok(Self { root, opener })
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        opened::withdraw_sources(&self.root, &self.opener);
+    }
+}
+
+/// Opens a game from files that the host reads, such as a disc with its tracks.
+///
+/// # Safety
+/// Caller must ensure all `(ptr, len)` pairs are readable or null when `len == 0`, and that `read`
+/// is a [`Reader`].
+pub unsafe fn open_files(
+    core: fn() -> Core,
+    (files_ptr, files_len): (*const u8, usize),
+    read: Reader,
+    (name_ptr, name_len): (*const u8, usize),
+    (settings_ptr, settings_len): (*const u8, usize),
+) -> *mut Session {
+    // SAFETY: caller guarantees valid readable slices for all non-empty buffers.
+    let (about, name, settings) = unsafe {
+        (bytes(files_ptr, files_len), bytes(name_ptr, name_len), bytes(settings_ptr, settings_len))
+    };
+    let Some(settings) = settings_of(settings) else { return std::ptr::null_mut() };
+    let files = match Files::new(about, read) {
+        Ok(files) => files,
+        Err(why) => {
+            set_error(&why);
+            return std::ptr::null_mut();
+        }
+    };
+    let path = files.root.join(String::from_utf8_lossy(name).as_ref());
+    given(Library::open_files(core(), &path, &settings, mounted()), vec![files])
+}
+
+/// Puts another disc in, from files that the host reads. Returns `0` on success, `-1` on failure.
+///
+/// # Safety
+/// `session` must be live, and the rest as for [`open_files`].
+pub unsafe fn insert_disc_files(
+    session: *mut Session,
+    (files_ptr, files_len): (*const u8, usize),
+    read: Reader,
+    (name_ptr, name_len): (*const u8, usize),
+) -> i32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else { return -1 };
+    // SAFETY: caller guarantees valid readable slices for all non-empty buffers.
+    let (about, name) = unsafe { (bytes(files_ptr, files_len), bytes(name_ptr, name_len)) };
+    let done = Files::new(about, read).and_then(|files| {
+        let path = files.root.join(String::from_utf8_lossy(name).as_ref());
+        s.library.insert_disc(&path).map_err(|why| Error::new(Code::Failed, why))?;
+        s.files.push(files);
+        Ok(())
+    });
+    match done {
+        Ok(()) => 0,
+        Err(why) => {
+            set_error(&why);
+            -1
         }
     }
 }

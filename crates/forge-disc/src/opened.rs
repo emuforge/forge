@@ -159,7 +159,8 @@ pub fn beside(folder: &Path, name: &str) -> PathBuf {
     let same = |file: &std::ffi::OsString| {
         file.to_str().is_some_and(|file| file.to_lowercase() == name.to_lowercase())
     };
-    let mut files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.file_name());
+    let mut files =
+        std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.file_name());
     files.find(same).map_or(path, |file| folder.join(file))
 }
 

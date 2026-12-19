@@ -130,6 +130,61 @@ macro_rules! export {
             }
         }
 
+        /// Opens a game from files that the host reads as they are needed: `files` is a JSON list of
+        /// `{"name", "size", "file"}`, `read` the place of the host's function
+        /// ([`Reader`]($crate::abi::Reader)) in the module's function table, and `name` the game's
+        /// own file. Returns a session handle, or null on error (`emuforge_last_error_*`).
+        ///
+        /// # Safety
+        /// Each `(ptr, len)` pair with `len > 0` must point to valid readable bytes, and `read` be
+        /// the place of a function of that type.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_open_files(
+            files_ptr: *const u8,
+            files_len: usize,
+            read: $crate::abi::Reader,
+            name_ptr: *const u8,
+            name_len: usize,
+            settings_ptr: *const u8,
+            settings_len: usize,
+        ) -> *mut $crate::abi::Session {
+            // SAFETY: caller guarantees valid inputs.
+            unsafe {
+                $crate::abi::open_files(
+                    __forge_wasm_core,
+                    (files_ptr, files_len),
+                    read,
+                    (name_ptr, name_len),
+                    (settings_ptr, settings_len),
+                )
+            }
+        }
+
+        /// Puts another disc in while the game runs, from files as for `emuforge_open_files`.
+        /// Returns `0` on success, `-1` if the core does not change discs or cannot read it.
+        ///
+        /// # Safety
+        /// `session` must be live, and the rest as for `emuforge_open_files`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_insert_disc_files(
+            session: *mut $crate::abi::Session,
+            files_ptr: *const u8,
+            files_len: usize,
+            read: $crate::abi::Reader,
+            name_ptr: *const u8,
+            name_len: usize,
+        ) -> i32 {
+            // SAFETY: caller guarantees valid inputs.
+            unsafe {
+                $crate::abi::insert_disc_files(
+                    session,
+                    (files_ptr, files_len),
+                    read,
+                    (name_ptr, name_len),
+                )
+            }
+        }
+
         /// Closes a session and frees its memory.
         ///
         /// # Safety

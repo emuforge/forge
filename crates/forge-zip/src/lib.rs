@@ -78,6 +78,12 @@ impl Entry {
     pub fn method(&self) -> u16 {
         self.method
     }
+
+    /// Whether it has a password.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
+    }
 }
 
 /// An in-memory ZIP archive parsed from its central directory.
@@ -271,6 +277,20 @@ pub fn read_directory<R: Read + Seek>(file: &mut R) -> Result<Vec<Entry>, String
     parse_central_directory(&cd, 0, cd.len(), count)
 }
 
+/// Where the bytes of `entry`, which [`read_directory`] listed, start in `file`, for a reader that
+/// unpacks them itself.
+///
+/// # Errors
+/// Returns an error if the entry's own header cannot be read or is not valid.
+pub fn data_start<R: Read + Seek>(file: &mut R, entry: &Entry) -> Result<u64, String> {
+    let header = read_range(file, entry.local_header_offset, LOCAL_HEADER_MIN_LEN as u64)?;
+    if read_u32(&header, 0)? != SIG_LOCAL_FILE {
+        return Err(format!("zip entry '{}' has an invalid local header", entry.name));
+    }
+    let skip = u64::from(read_u16(&header, 26)?) + u64::from(read_u16(&header, 28)?);
+    Ok(entry.local_header_offset + LOCAL_HEADER_MIN_LEN as u64 + skip)
+}
+
 /// Decompresses `entry`, which [`read_directory`] listed, reading only its own bytes through
 /// `file`; verifies its CRC-32 and enforces `max_bytes` as [`Archive::read_entry`] does.
 ///
@@ -284,12 +304,7 @@ pub fn read_entry_from<R: Read + Seek>(
     if entry.compressed_size > max_bytes.saturating_mul(2).max(1 << 20) {
         return Err("it is too large for a game".into());
     }
-    let header = read_range(file, entry.local_header_offset, LOCAL_HEADER_MIN_LEN as u64)?;
-    if read_u32(&header, 0)? != SIG_LOCAL_FILE {
-        return Err(format!("zip entry '{}' has an invalid local header", entry.name));
-    }
-    let skip = u64::from(read_u16(&header, 26)?) + u64::from(read_u16(&header, 28)?);
-    let data_at = entry.local_header_offset + LOCAL_HEADER_MIN_LEN as u64 + skip;
+    let data_at = data_start(file, entry)?;
     let compressed = read_range(file, data_at, entry.compressed_size)?;
     let single = Entry { local_header_offset: 0, ..entry.clone() };
     let mut local = Vec::with_capacity(LOCAL_HEADER_MIN_LEN + compressed.len());

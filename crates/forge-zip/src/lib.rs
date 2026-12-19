@@ -6,7 +6,7 @@
 //! `wasm32-unknown-unknown` builds keep zero host imports.
 #![forbid(unsafe_code)]
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
 use flate2::read::DeflateDecoder;
 
@@ -118,65 +118,7 @@ impl<'a> Archive<'a> {
             .checked_add(cd_len)
             .filter(|&end| end <= data.len())
             .ok_or_else(|| "zip central directory is truncated".to_owned())?;
-
-        let max_possible = cd_len / CENTRAL_HEADER_MIN_LEN;
-        let expected = usize::try_from(entry_count).unwrap_or(usize::MAX);
-        if expected > max_possible {
-            return Err("zip central directory entry count exceeds directory size".into());
-        }
-
-        let mut entries = Vec::with_capacity(expected);
-        let mut pos = cd_start;
-        for _ in 0..expected {
-            if pos + CENTRAL_HEADER_MIN_LEN > cd_end {
-                return Err("zip central directory entry is truncated".into());
-            }
-            if read_u32(data, pos)? != SIG_CENTRAL_DIR {
-                return Err("invalid zip central directory header".into());
-            }
-            let flags = read_u16(data, pos + 8)?;
-            let method = read_u16(data, pos + 10)?;
-            let crc32 = read_u32(data, pos + 16)?;
-            let mut compressed_size = u64::from(read_u32(data, pos + 20)?);
-            let mut uncompressed_size = u64::from(read_u32(data, pos + 24)?);
-            let name_len = usize::from(read_u16(data, pos + 28)?);
-            let extra_len = usize::from(read_u16(data, pos + 30)?);
-            let comment_len = usize::from(read_u16(data, pos + 32)?);
-            let mut local_header_offset = u64::from(read_u32(data, pos + 42)?);
-
-            let name_start = pos + CENTRAL_HEADER_MIN_LEN;
-            let extra_start = name_start + name_len;
-            let comment_start = extra_start + extra_len;
-            let next = comment_start + comment_len;
-            if next > cd_end {
-                return Err("zip central directory entry extends past directory".into());
-            }
-
-            if uncompressed_size == 0xFFFF_FFFF
-                || compressed_size == 0xFFFF_FFFF
-                || local_header_offset == 0xFFFF_FFFF
-            {
-                apply_zip64_extra(
-                    &data[extra_start..comment_start],
-                    &mut uncompressed_size,
-                    &mut compressed_size,
-                    &mut local_header_offset,
-                )?;
-            }
-
-            let name = String::from_utf8_lossy(&data[name_start..extra_start]).into_owned();
-            entries.push(Entry {
-                name,
-                method,
-                crc32,
-                compressed_size,
-                uncompressed_size,
-                local_header_offset,
-                encrypted: flags & 1 != 0,
-            });
-            pos = next;
-        }
-
+        let entries = parse_central_directory(data, cd_start, cd_end, entry_count)?;
         Ok(Self { data, entries })
     }
 
@@ -295,6 +237,143 @@ impl<'a> Archive<'a> {
             .ok_or_else(|| format!("zip entry '{name}' not found"))?;
         self.read_entry(index, max_bytes)
     }
+}
+
+/// Reads the central directory of a ZIP file through `file`, without reading its entries: the
+/// end of the file, then the directory itself. Folder-wide indexes of many archives use it.
+///
+/// # Errors
+/// Returns an error message if `file` cannot be read or is not a valid ZIP archive.
+pub fn read_directory<R: Read + Seek>(file: &mut R) -> Result<Vec<Entry>, String> {
+    let len = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let tail_len = len.min((EOCD_MIN_LEN + EOCD_MAX_COMMENT + 20) as u64);
+    let tail = read_range(file, len - tail_len, tail_len)?;
+    let eocd = find_eocd(&tail).ok_or_else(|| "not a valid zip archive".to_owned())?;
+    let (count, cd_size, cd_offset) =
+        if eocd >= 20 && read_u32(&tail, eocd - 20)? == SIG_ZIP64_LOCATOR {
+            let eocd64_at = read_u64(&tail, eocd - 20 + 8)?;
+            let eocd64 = read_range(file, eocd64_at, 56)?;
+            if read_u32(&eocd64, 0)? != SIG_ZIP64_EOCD {
+                return Err("invalid zip64 end-of-central-directory signature".into());
+            }
+            (read_u64(&eocd64, 32)?, read_u64(&eocd64, 40)?, read_u64(&eocd64, 48)?)
+        } else {
+            (
+                u64::from(read_u16(&tail, eocd + 10)?),
+                u64::from(read_u32(&tail, eocd + 12)?),
+                u64::from(read_u32(&tail, eocd + 16)?),
+            )
+        };
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > len) {
+        return Err("zip central directory is truncated".into());
+    }
+    let cd = read_range(file, cd_offset, cd_size)?;
+    parse_central_directory(&cd, 0, cd.len(), count)
+}
+
+/// Decompresses `entry`, which [`read_directory`] listed, reading only its own bytes through
+/// `file`; verifies its CRC-32 and enforces `max_bytes` as [`Archive::read_entry`] does.
+///
+/// # Errors
+/// Returns an error if the entry cannot be read, is too large, or its data or CRC-32 is invalid.
+pub fn read_entry_from<R: Read + Seek>(
+    file: &mut R,
+    entry: &Entry,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if entry.compressed_size > max_bytes.saturating_mul(2).max(1 << 20) {
+        return Err("it is too large for a game".into());
+    }
+    let header = read_range(file, entry.local_header_offset, LOCAL_HEADER_MIN_LEN as u64)?;
+    if read_u32(&header, 0)? != SIG_LOCAL_FILE {
+        return Err(format!("zip entry '{}' has an invalid local header", entry.name));
+    }
+    let skip = u64::from(read_u16(&header, 26)?) + u64::from(read_u16(&header, 28)?);
+    let data_at = entry.local_header_offset + LOCAL_HEADER_MIN_LEN as u64 + skip;
+    let compressed = read_range(file, data_at, entry.compressed_size)?;
+    let single = Entry { local_header_offset: 0, ..entry.clone() };
+    let mut local = Vec::with_capacity(LOCAL_HEADER_MIN_LEN + compressed.len());
+    local.extend_from_slice(&SIG_LOCAL_FILE.to_le_bytes());
+    local.extend_from_slice(&[0; LOCAL_HEADER_MIN_LEN - 4]);
+    local.extend_from_slice(&compressed);
+    Archive { data: &local, entries: vec![single] }.read_entry(0, max_bytes)
+}
+
+fn parse_central_directory(
+    data: &[u8],
+    cd_start: usize,
+    cd_end: usize,
+    entry_count: u64,
+) -> Result<Vec<Entry>, String> {
+    let cd_len = cd_end - cd_start;
+
+    let max_possible = cd_len / CENTRAL_HEADER_MIN_LEN;
+    let expected = usize::try_from(entry_count).unwrap_or(usize::MAX);
+    if expected > max_possible {
+        return Err("zip central directory entry count exceeds directory size".into());
+    }
+
+    let mut entries = Vec::with_capacity(expected);
+    let mut pos = cd_start;
+    for _ in 0..expected {
+        if pos + CENTRAL_HEADER_MIN_LEN > cd_end {
+            return Err("zip central directory entry is truncated".into());
+        }
+        if read_u32(data, pos)? != SIG_CENTRAL_DIR {
+            return Err("invalid zip central directory header".into());
+        }
+        let flags = read_u16(data, pos + 8)?;
+        let method = read_u16(data, pos + 10)?;
+        let crc32 = read_u32(data, pos + 16)?;
+        let mut compressed_size = u64::from(read_u32(data, pos + 20)?);
+        let mut uncompressed_size = u64::from(read_u32(data, pos + 24)?);
+        let name_len = usize::from(read_u16(data, pos + 28)?);
+        let extra_len = usize::from(read_u16(data, pos + 30)?);
+        let comment_len = usize::from(read_u16(data, pos + 32)?);
+        let mut local_header_offset = u64::from(read_u32(data, pos + 42)?);
+
+        let name_start = pos + CENTRAL_HEADER_MIN_LEN;
+        let extra_start = name_start + name_len;
+        let comment_start = extra_start + extra_len;
+        let next = comment_start + comment_len;
+        if next > cd_end {
+            return Err("zip central directory entry extends past directory".into());
+        }
+
+        if uncompressed_size == 0xFFFF_FFFF
+            || compressed_size == 0xFFFF_FFFF
+            || local_header_offset == 0xFFFF_FFFF
+        {
+            apply_zip64_extra(
+                &data[extra_start..comment_start],
+                &mut uncompressed_size,
+                &mut compressed_size,
+                &mut local_header_offset,
+            )?;
+        }
+
+        let name = String::from_utf8_lossy(&data[name_start..extra_start]).into_owned();
+        entries.push(Entry {
+            name,
+            method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+            encrypted: flags & 1 != 0,
+        });
+        pos = next;
+    }
+
+    Ok(entries)
+}
+
+fn read_range<R: Read + Seek>(file: &mut R, at: u64, len: u64) -> Result<Vec<u8>, String> {
+    let len = usize::try_from(len).map_err(|_| "zip range out of range".to_owned())?;
+    file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+    let mut out = vec![0; len];
+    file.read_exact(&mut out).map_err(|_| "unexpected end of zip archive".to_owned())?;
+    Ok(out)
 }
 
 fn find_eocd(data: &[u8]) -> Option<usize> {
@@ -485,5 +564,24 @@ mod tests {
 
         let bytes = make_zip(&[("a.bin", b"1234", CompressionMethod::Stored)], "");
         assert!(Archive::open(&bytes[..bytes.len() - 5]).is_err());
+    }
+
+    #[test]
+    fn a_seekable_file_lists_its_directory_and_reads_one_entry_alone() {
+        let big: Vec<u8> = (0..70_000).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        let bytes = make_zip(
+            &[
+                ("a.bin", b"1234", CompressionMethod::Stored),
+                ("sub/b.bin", &big, CompressionMethod::Deflated),
+            ],
+            "comment",
+        );
+        let mut file = Cursor::new(bytes.clone());
+        let entries = read_directory(&mut file).unwrap();
+        assert_eq!(entries, Archive::open(&bytes).unwrap().entries());
+        assert_eq!(read_entry_from(&mut file, &entries[1], 1 << 20).unwrap(), big);
+        assert_eq!(read_entry_from(&mut file, &entries[0], 16).unwrap(), b"1234");
+        assert!(read_entry_from(&mut file, &entries[1], 1024).is_err(), "over the limit");
+        assert!(read_directory(&mut Cursor::new(b"not a zip".to_vec())).is_err());
     }
 }

@@ -108,17 +108,24 @@ impl Values {
         }
     }
 
-    /// The value one step up or down. At an end it stays, or goes on from the other end.
+    /// The value one step up or down: from one between two steps, to the next of them. At an end it
+    /// stays, or goes on from the other end.
     pub fn step(self, value: i32, up: bool, wrap: bool) -> i32 {
         let (first, last, step) = self.ends();
         let value = value.clamp(first, last);
         match (self, up) {
             (Self::Toggle, _) => 1 - value,
             (_, true) if value == last && wrap => first,
-            (_, true) => (value + step).min(last),
+            (_, true) => (value - (value - first) % step + step).min(last),
             (_, false) if value == first && wrap => last,
-            (_, false) => (value - step).max(first),
+            (_, false) => (value - 1 - (value - first - 1) % step).max(first),
         }
+    }
+
+    /// Whether it is a volume, which a menu shows as a slider.
+    #[must_use]
+    pub fn is_volume(self, id: &str) -> bool {
+        matches!(self, Self::Range(..)) && (id == "volume" || id.ends_with("_volume"))
     }
 
     /// How many letters [`Values::show`] has for a value. It allocates nothing.
@@ -593,6 +600,18 @@ fn next(at: usize, count: usize, down: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_between_two_steps_goes_to_the_next_one() {
+        let volume = Values::Range(0, 100, 5, "%");
+        let step = |value, up| volume.step(value, up, false);
+        assert_eq!((step(43, true), step(43, false)), (45, 40));
+        assert_eq!((step(45, true), step(45, false)), (50, 40));
+        assert_eq!((step(98, true), step(2, false)), (100, 0));
+        assert_eq!((step(100, true), step(0, false)), (100, 0));
+        let from = Values::Range(25, 100, 25, "%");
+        assert_eq!((from.step(50, true, false), from.step(50, false, false)), (75, 25));
+    }
 
     #[test]
     fn files_come_after_the_choices_and_only_they_have_a_path() {

@@ -1143,6 +1143,7 @@ mod desktop {
             menu_touch_id: None,
             menu_dragging: false,
             menu_mouse_touch_down: false,
+            menu_mouse_drags: false,
             modifiers: ModifiersState::empty(),
             pending,
             proxy: game_proxy,
@@ -1182,6 +1183,7 @@ mod desktop {
         menu_touch_id: Option<u64>,
         menu_dragging: bool,
         menu_mouse_touch_down: bool,
+        menu_mouse_drags: bool,
         modifiers: ModifiersState,
         pending: Arc<AtomicBool>,
         /// What a game's console wakes the app with.
@@ -1734,12 +1736,18 @@ mod desktop {
                             app,
                         )
                     } else {
+                        if self.menu_mouse_drags {
+                            let _ = menu.drag(super::DragPhase::Move, at, app);
+                        }
                         MenuFlow::Stay
                     }
                 }
                 WindowEvent::CursorLeft { .. } => {
                     let at = self.pointer.unwrap_or((0.0, 0.0));
                     self.pointer = None;
+                    if std::mem::take(&mut self.menu_mouse_drags) {
+                        let _ = menu.drag(super::DragPhase::End, at, app);
+                    }
                     if self.menu_mouse_touch_down {
                         self.menu_mouse_touch_down = false;
                         handle_menu_touch(
@@ -1758,6 +1766,10 @@ mod desktop {
                 }
                 WindowEvent::Focused(false) => {
                     app.on_window(WindowEvent::Focused(false));
+                    if std::mem::take(&mut self.menu_mouse_drags) {
+                        let at = self.pointer.unwrap_or((0.0, 0.0));
+                        let _ = menu.drag(super::DragPhase::End, at, app);
+                    }
                     if self.menu_mouse_touch_down {
                         let at = self.pointer.unwrap_or((0.0, 0.0));
                         self.menu_mouse_touch_down = false;
@@ -1793,6 +1805,16 @@ mod desktop {
                         app,
                     )
                 }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } if self.menu_mouse_drags => {
+                    self.menu_mouse_drags = false;
+                    let at = self.pointer.unwrap_or((0.0, 0.0));
+                    let _ = menu.drag(super::DragPhase::End, at, app);
+                    MenuFlow::Stay
+                }
                 WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
                     if button == MouseButton::Left
                         && super::mouse_as_touch()
@@ -1809,6 +1831,13 @@ mod desktop {
                             menu,
                             app,
                         )
+                    } else if button == MouseButton::Left
+                        && let Some(at) = self.pointer
+                        && menu.drag(super::DragPhase::Start, at, app)
+                    {
+                        menu.input_source(InputSource::MouseKeyboard);
+                        self.menu_mouse_drags = true;
+                        MenuFlow::Stay
                     } else {
                         menu.input_source(InputSource::MouseKeyboard);
                         match (self.pointer, button) {
@@ -1861,6 +1890,7 @@ mod desktop {
             self.menu.flow(app, flow);
             if !app.host_menu_open() {
                 self.menu_mouse_touch_down = false;
+                self.menu_mouse_drags = false;
                 self.menu_touch_id = None;
                 self.menu_dragging = false;
                 let _ = self.menu_touch.cancel();
@@ -1941,6 +1971,7 @@ mod desktop {
             self.dragging = false;
             let _ = self.touch.cancel();
             self.menu_mouse_touch_down = false;
+            self.menu_mouse_drags = false;
             self.menu_touch_id = None;
             self.menu_dragging = false;
             let _ = self.menu_touch.cancel();

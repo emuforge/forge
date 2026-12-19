@@ -9,7 +9,7 @@ use forge_menu::Values;
 use serde_json::{Value, json};
 
 use crate::control::value_of;
-use crate::session::Session;
+use crate::session::{Owner, Session};
 use crate::standalone::{Axis, 
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting,
 };
@@ -142,7 +142,14 @@ pub fn open(hello: &Value, game: &Game, settings: &[(String, Value)]) -> Result<
     let mut session = Session::open_bytes(core, told.to_string().as_bytes(), &name, &[])?;
     for now in session.settings() {
         let given = settings.iter().find(|(id, _)| id == now.id);
-        if let Some(value) = given.and_then(|(_, value)| value_of(now.values, value)) {
+        // A slider of the app's, such as the volume, also stops between two steps.
+        let values = match now.values {
+            Values::Range(first, last, _, unit) if now.owner == Owner::App => {
+                Values::Range(first, last, 1, unit)
+            }
+            values => values,
+        };
+        if let Some(value) = given.and_then(|(_, value)| value_of(values, value)) {
             session.set(now.index, value);
         }
     }
@@ -257,7 +264,7 @@ mod tests {
             frame_rate: 50.0,
             changes_discs: true,
         };
-        let given = [("palette".to_owned(), json!("cold")), ("volume".to_owned(), json!(40))];
+        let given = [("palette".to_owned(), json!("cold")), ("volume".to_owned(), json!(43))];
         let mut session = open(&hello, &game, &given).expect("a session");
         assert_eq!((session.id(), session.title()), ("0123456789abcdef", "Far Game"));
         assert_eq!(session.emulator().name, "faremu");
@@ -268,7 +275,7 @@ mod tests {
             let found = all.iter().find(|s| s.id == id).expect("a setting");
             crate::control::shown(found.values, found.value)
         };
-        assert_eq!((value("palette"), value("volume"), value("region")), (json!("cold"), json!(40), json!(true)));
+        assert_eq!((value("palette"), value("volume"), value("region")), (json!("cold"), json!(43), json!(true)));
         let again = emulator(&hello).expect("an emulator");
         assert!(std::ptr::eq(again, session.emulator()), "it is made once");
     }

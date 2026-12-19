@@ -955,6 +955,13 @@ impl Session {
             .filter(|s| {
                 !(OWN..rumble).contains(&s.index) || self.console.shows_setting(s.index - OWN)
             })
+            .map(|mut s| {
+                // As it is opened: a console that runs by itself starts in its own shape.
+                if s.index == SHAPE && self.console.pace() == Pace::Own {
+                    s.default = settings::CONSOLE_SHAPE;
+                }
+                s
+            })
             .collect()
     }
 

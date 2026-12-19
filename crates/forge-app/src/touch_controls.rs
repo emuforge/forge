@@ -1586,6 +1586,7 @@ impl TouchPadState {
                                 PadAxis::LeftStickY => self.sticks[0][1] = v,
                                 PadAxis::RightStickX => self.sticks[1][0] = v,
                                 PadAxis::RightStickY => self.sticks[1][1] = v,
+                                #[cfg(not(target_family = "wasm"))]
                                 _ => {}
                             }
                         } else if button != PadButton::Unknown {

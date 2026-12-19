@@ -285,9 +285,11 @@ pub trait Control {
 
     /// Updates the live mobile touch controller layout for this session without touching
     /// global per-system touch files.
-    #[cfg(not(target_family = "wasm"))]
     fn set_touch_layout(&mut self, layout: Option<crate::touch_controls::TouchLayout>) {
+        #[cfg(not(target_family = "wasm"))]
         self.session_mut().set_touch_layout(layout);
+        #[cfg(target_family = "wasm")]
+        let _ = layout;
     }
 
     /// Deletes a savestate slot and its thumbnail.

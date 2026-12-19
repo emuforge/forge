@@ -1410,6 +1410,23 @@ impl App {
                 }
                 return InputStatus::Handled;
             }
+            // Without controls on the screen, a finger is the mouse, as for a console's own touch
+            // screen.
+            if !menu
+                && !touch_layout.enabled
+                && self.session.console.uses_mouse()
+                && let InputEvent::MotionEvent(motion) = event
+                && u32::from(motion.source()) & TOUCHSCREEN == TOUCHSCREEN
+            {
+                let finger = motion.pointer_at_index(0);
+                self.mouse.at = Some((f64::from(finger.x()), f64::from(finger.y())));
+                match motion.action() {
+                    MotionAction::Down => self.mouse.button(0, true),
+                    MotionAction::Up | MotionAction::Cancel => self.mouse.button(0, false),
+                    _ => {}
+                }
+                return InputStatus::Handled;
+            }
             match activity_input(&mut self.gamepads, event) {
                 Heard::Back => {
                     self.toggle_menu();

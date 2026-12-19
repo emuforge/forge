@@ -1366,10 +1366,10 @@ impl Console for DynamicConsole {
     }
 
     fn controller(&self) -> Option<String> {
-        let mut name = [0u8; 32];
+        let mut name = [0u8; 256];
         // SAFETY: `session` is live, and `name` has room for what it says.
         let length =
-            unsafe { self.loaded.table.controller?(self.session, name.as_mut_ptr().cast(), 32) };
+            unsafe { self.loaded.table.controller?(self.session, name.as_mut_ptr().cast(), name.len()) };
         let name = std::str::from_utf8(name.get(..length)?).ok()?;
         (!name.is_empty()).then(|| name.to_owned())
     }

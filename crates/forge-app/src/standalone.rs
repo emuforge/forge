@@ -995,7 +995,16 @@ impl App {
         }
         let seen = self.seen();
         let dot = self.mouse.at.zip(self.video.as_ref()).map(|(at, video)| video.dot_at(at));
-        self.session.console.set_pointer(self.mouse.frame(dot));
+        let mut pointer = self.mouse.frame(dot);
+        // A finger on the picture is the mouse there.
+        if let Some(((x, y), pressed)) = self.touch_pad.tapped() {
+            let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+            pointer = Pointer {
+                dot: Some(((x * width) as i32, (y * height) as i32)),
+                buttons: [pressed, false],
+            };
+        }
+        self.session.console.set_pointer(pointer);
         let keys = self.session.console.keys();
         if !keys.is_empty() {
             self.session.console.set_keys(controls::held_keys(keys, &self.keys));

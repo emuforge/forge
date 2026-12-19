@@ -179,7 +179,8 @@ double emuforge_square(emuforge_session *session);
 double emuforge_preferred_shape(emuforge_session *session);
 
 /* Which of its system's controllers the game reads now ("digital", "dualshock"), for the controls on a
- * touch screen. Writes at most `size` bytes of its name into `name`, without a zero at the end, and
+ * touch screen. "-analog" after it: the game reads a stick's way. After a ';' come those controls that
+ * only some games have, with what they are called: "drive;brake;gear_up;gear_down;x1=turbo". Writes at most `size` bytes of its name into `name`, without a zero at the end, and
  * returns its length, or 0 when the core does not say. It can change while the game runs. Optional,
  * since 0.3. */
 size_t emuforge_controller(emuforge_session *session, char *name, size_t size);

@@ -214,6 +214,22 @@ macro_rules! export {
             unsafe { $crate::abi::set_input(session, player, buttons, ax0, ax1, ax2, ax3) }
         }
 
+        /// How far one player's two triggers (`l2` and `r2`) are pressed, from 0 to 255, for a game
+        /// that reads that, such as a pedal. It holds until it is set again.
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_set_triggers(
+            session: *mut $crate::abi::Session,
+            player: u32,
+            left: u32,
+            right: u32,
+        ) {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::set_triggers(session, player, left, right) }
+        }
+
         /// Sets mouse / light-gun / paddle pointer coordinates in picture pixels and two buttons.
         ///
         /// # Safety

@@ -387,6 +387,28 @@ pub unsafe fn set_input(
     input.axes = [clamp(ax0), clamp(ax1), clamp(ax2), clamp(ax3)];
 }
 
+/// Sets how far one player's triggers are pressed, where the game reads that.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn set_triggers(session: *mut Session, player: u32, left: u32, right: u32) {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return;
+    };
+    let (analog, buttons) = (s.library.session().analog(), s.library.session().emulator().buttons);
+    let Some(input) = usize::try_from(player).ok().and_then(|slot| s.inputs.get_mut(slot)) else {
+        return;
+    };
+    for (pressure, &button) in input.pressure.iter_mut().zip(analog) {
+        match buttons.get(button).map(|button| button.pad) {
+            Some("l2") => *pressure = left.min(255) as u8,
+            Some("r2") => *pressure = right.min(255) as u8,
+            _ => {}
+        }
+    }
+}
+
 /// Sets pointer coordinates (light gun / mouse / paddle) for subsequent frames.
 ///
 /// # Safety

@@ -430,6 +430,13 @@ export class Session {
     );
   }
 
+  /** How far player `0..3` presses the two triggers, from 0 to 1, for a game that reads that. */
+  setTriggers(player, [left = 0, right = 0]) {
+    const far = (value) => Math.round(Math.min(Math.max(value, 0), 1) * 255);
+    // Cores from before 0.3 do not have it.
+    this._w.emuforge_set_triggers?.(this._alive(), player | 0, far(left), far(right));
+  }
+
   /** Sets mouse / light-gun / paddle pointer in picture pixels (`dot = [x, y]` or `null`). */
   setPointer(dot, buttons = [false, false]) {
     const h = this._alive();

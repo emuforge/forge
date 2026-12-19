@@ -103,10 +103,11 @@ pub fn provide_sources(root: &Path, opener: SourceOpener) {
     all.push((root.to_owned(), opener));
 }
 
-/// The files under `root` are no longer read that way.
-pub fn withdraw_sources(root: &Path) {
+/// The files under `root` are no longer read through `opener`. Another one that was provided for
+/// them since then stays.
+pub fn withdraw_sources(root: &Path, opener: &SourceOpener) {
     let mut all = SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    all.retain(|(known, _)| known != root);
+    all.retain(|(known, its)| known != root || !Arc::ptr_eq(its, opener));
 }
 
 fn source_of(path: &Path) -> Option<SourceOpener> {
@@ -238,14 +239,16 @@ mod tests {
         let root = Path::new("/nowhere/server");
         let made: Vec<u8> = (0..70_000u32).map(|n| (n * 7 >> 3) as u8).collect();
         let (bytes, only) = (made.clone(), root.join("a.bin"));
-        provide_sources(
-            root,
-            Arc::new(move |path| {
-                let known = path == only;
-                known.then(|| Arc::new(Made(bytes.clone())) as Arc<dyn ReadAt>)
-                    .ok_or_else(|| io::ErrorKind::NotFound.into())
-            }),
-        );
+        let opener: SourceOpener = Arc::new(move |path| {
+            let known = path == only;
+            known
+                .then(|| Arc::new(Made(bytes.clone())) as Arc<dyn ReadAt>)
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        });
+        let before: SourceOpener = Arc::new(|_| Err(io::ErrorKind::NotFound.into()));
+        provide_sources(root, before.clone());
+        provide_sources(root, opener.clone());
+        withdraw_sources(root, &before);
         let path = root.join("a.bin");
         assert!(has_source(&path) && !has_source(Path::new("/nowhere/a.bin")));
         assert!(open(&path).is_err(), "it is no file");
@@ -261,7 +264,7 @@ mod tests {
         assert!(source.read_exact(&mut four).is_err());
         open_at(&path).expect("a source").read_at(60_000, &mut four).expect("read");
         assert_eq!(four, made[60_000..60_004]);
-        withdraw_sources(root);
+        withdraw_sources(root, &opener);
         assert!(open_source(&path).is_err());
     }
 

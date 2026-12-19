@@ -20,7 +20,7 @@ use forge_app::standalone::{
     ANALOG, AXES, Core, Input as CoreInput, Opens, PLAYERS, Pace, Pointer, SoundFeed, SoundSink,
     Waker,
 };
-use forge_disc::opened::{self, ReadAt};
+use forge_disc::opened::{self, ReadAt, SourceOpener};
 use serde_json::{Map, Value, json};
 
 use crate::{Assets, Identity};
@@ -141,19 +141,20 @@ impl Drop for HostFile {
 }
 
 /// The folder whose files the host reads, until this is dropped.
-struct Provided(PathBuf);
+struct Provided(PathBuf, SourceOpener);
 
 impl Provided {
     fn new(game: &Path, files: HostFiles) -> Self {
         let root = game.parent().unwrap_or(game).to_owned();
-        opened::provide_sources(&root, Arc::new(move |path| files.open(path)));
-        Self(root)
+        let opener: SourceOpener = Arc::new(move |path| files.open(path));
+        opened::provide_sources(&root, opener.clone());
+        Self(root, opener)
     }
 }
 
 impl Drop for Provided {
     fn drop(&mut self) {
-        opened::withdraw_sources(&self.0);
+        opened::withdraw_sources(&self.0, &self.1);
     }
 }
 

@@ -25,14 +25,18 @@ const LARGEST: u64 = 32 << 20;
 #[derive(Clone, Debug)]
 pub struct Slots {
     folder: PathBuf,
-    emulator: &'static str,
+    emulator: String,
     game: String,
 }
 
 impl Slots {
     /// The slots of the game with this id, in the emulator's data folder.
-    pub fn new(data_dir: &Path, emulator: &'static str, game: &str) -> Self {
-        Self { folder: data_dir.join("states").join(game), emulator, game: game.to_owned() }
+    pub fn new(data_dir: &Path, emulator: &str, game: &str) -> Self {
+        Self {
+            folder: data_dir.join("states").join(game),
+            emulator: emulator.to_owned(),
+            game: game.to_owned(),
+        }
     }
 
     fn path(&self, slot: usize, end: &str) -> PathBuf {
@@ -52,6 +56,11 @@ impl Slots {
     /// Whether there is a state in this slot.
     pub fn is_used(&self, slot: usize) -> bool {
         self.path(slot, "state").is_file()
+    }
+
+    /// Whether the state in this slot needs files beside it ([`Slots::files`]).
+    pub fn needs_files(&self, slot: usize) -> bool {
+        self.path(slot, "needs").exists()
     }
 
     /// Deletes a slot's state, picture, and sidecar reference list, cleaning up orphaned files.
@@ -109,7 +118,7 @@ impl Slots {
         }
         let list: String = needs.iter().map(|name| format!("{name}\n")).collect();
         let needs = self.path(slot, "needs");
-        let file = forge_state::pack(self.emulator, &self.game, state);
+        let file = forge_state::pack(&self.emulator, &self.game, state);
         if list.is_empty() {
             replace(&self.path(slot, "state"), &file)?;
             if needs.exists() {
@@ -198,7 +207,7 @@ impl Slots {
             io::ErrorKind::NotFound => LoadError::None,
             _ => LoadError::Other(e.to_string()),
         })?;
-        let state = forge_state::unpack(&file, self.emulator, &self.game);
+        let state = forge_state::unpack(&file, &self.emulator, &self.game);
         state.map(<[u8]>::to_vec).map_err(LoadError::Other)
     }
 

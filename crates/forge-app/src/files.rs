@@ -419,7 +419,20 @@ pub fn screenshot(
 /// # Errors
 /// It cannot be written, in words for whoever asked.
 #[cfg(not(target_family = "wasm"))]
-pub fn write_png(path: &Path, (width, height): (u32, u32), rgba: &[u8]) -> Result<(), String> {
+pub fn write_png(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<(), String> {
+    let data = png_of(size, rgba)?;
+    if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+        fs::create_dir_all(folder).map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
+    }
+    replace(path, &data).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// A picture as a PNG file's bytes. It has four bytes for each dot.
+///
+/// # Errors
+/// It has not as many bytes as its size says.
+#[cfg(not(target_family = "wasm"))]
+pub fn png_of((width, height): (u32, u32), rgba: &[u8]) -> Result<Vec<u8>, String> {
     if rgba.len() != width as usize * height as usize * 4 {
         return Err(format!("a picture of {width} by {height} has {} bytes", rgba.len()));
     }
@@ -430,10 +443,7 @@ pub fn write_png(path: &Path, (width, height): (u32, u32), rgba: &[u8]) -> Resul
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(rgba).map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())?;
-    if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
-        fs::create_dir_all(folder).map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
-    }
-    replace(path, &data).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    Ok(data)
 }
 
 /// A picture as a BMP file of 32 bits. It has four bytes for each dot.

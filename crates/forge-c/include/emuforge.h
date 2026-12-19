@@ -132,7 +132,8 @@ typedef struct emuforge_sound_host {
     size_t (*queued)(void *ctx);
     size_t (*period)(void *ctx);
     size_t (*capacity)(void *ctx);
-    /* Registers a drain notification callback invoked from the host audio thread. */
+    /* Registers a drain notification callback invoked from the host audio thread. The host must
+     * not call it once emuforge_close() is called, and waits for a call that is still running. */
     void (*on_drained)(void *ctx, void (*cb)(void *cb_ctx), void *cb_ctx);
 } emuforge_sound_host;
 

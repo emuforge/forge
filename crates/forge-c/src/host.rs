@@ -13,7 +13,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use forge_app::screen::{Screen, SharedPicture};
 use forge_app::standalone::{
@@ -753,7 +753,7 @@ struct DynamicConsole {
     _bridge: forge_app::files::BridgedPath,
     /// What the core reads its game through, until it closed.
     _files: Option<Box<OpenFiles>>,
-    sound_feed: Option<Box<SoundFeed>>,
+    sound_feed: Option<Box<HostSound>>,
 }
 
 impl DynamicConsole {
@@ -897,6 +897,10 @@ impl DynamicConsole {
 impl Drop for DynamicConsole {
     fn drop(&mut self) {
         if !self.session.is_null() {
+            // The device's thread goes on after the core closed, and must not call into it.
+            if let Some(sound) = &self.sound_feed {
+                sound.close();
+            }
             // Close the core session BEFORE dropping `_waker` or `sound_feed` so background
             // live-core threads can never invoke freed callbacks.
             // SAFETY: `session` was returned by `emuforge_open` and is closed once here.
@@ -1035,7 +1039,7 @@ unsafe extern "C" fn host_sound_push(ctx: *mut c_void, samples: *const i16, len:
         return;
     }
     // SAFETY: `ctx` points to the pinned `SoundFeed` in `DynamicConsole::sound_feed`.
-    let feed = unsafe { &*(ctx.cast::<SoundFeed>()) };
+    let feed = unsafe { &(*ctx.cast::<HostSound>()).feed };
     // SAFETY: `samples` has `len` elements.
     let slice = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(samples, len) } };
     feed.push(slice);
@@ -1045,30 +1049,62 @@ unsafe extern "C" fn host_sound_queued(ctx: *mut c_void) -> usize {
     if ctx.is_null() {
         return 0;
     }
-    // SAFETY: `ctx` points to `SoundFeed`.
-    unsafe { &*(ctx.cast::<SoundFeed>()) }.queued()
+    // SAFETY: `ctx` points to `HostSound`.
+    unsafe { &(*ctx.cast::<HostSound>()).feed }.queued()
 }
 
 unsafe extern "C" fn host_sound_period(ctx: *mut c_void) -> usize {
     if ctx.is_null() {
         return 512;
     }
-    // SAFETY: `ctx` points to `SoundFeed`.
-    unsafe { &*(ctx.cast::<SoundFeed>()) }.period()
+    // SAFETY: `ctx` points to `HostSound`.
+    unsafe { &(*ctx.cast::<HostSound>()).feed }.period()
 }
 
 unsafe extern "C" fn host_sound_capacity(ctx: *mut c_void) -> usize {
     if ctx.is_null() {
         return 16384;
     }
-    // SAFETY: `ctx` points to `SoundFeed`.
-    unsafe { &*(ctx.cast::<SoundFeed>()) }.capacity()
+    // SAFETY: `ctx` points to `HostSound`.
+    unsafe { &(*ctx.cast::<HostSound>()).feed }.capacity()
+}
+
+/// Where a core's sound goes, and the way back by which it is told that the device has taken some.
+struct HostSound {
+    feed: SoundFeed,
+    /// Whether the core is there to be told. The device's thread goes on after a core closed.
+    open: Arc<RwLock<bool>>,
+}
+
+impl HostSound {
+    fn new(feed: SoundFeed) -> Self {
+        Self { feed, open: Arc::new(RwLock::new(true)) }
+    }
+
+    /// The core is told nothing from now on. One that is being told is waited for.
+    fn close(&self) {
+        *self.open.write().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
 }
 
 struct SendDrain {
     cb: unsafe extern "C" fn(*mut c_void),
     ctx: usize,
+    open: Arc<RwLock<bool>>,
 }
+
+impl SendDrain {
+    /// Tells the core. The device's thread never waits here.
+    fn tell(&self) {
+        if let Ok(open) = self.open.try_read()
+            && *open
+        {
+            // SAFETY: the core keeps `cb_ctx` until it is closed, which waits for `open`.
+            unsafe { (self.cb)(self.ctx as *mut c_void) };
+        }
+    }
+}
+
 // SAFETY: core's drain callback is thread-safe per `emuforge.h`.
 unsafe impl Send for SendDrain {}
 // SAFETY: core's drain callback is thread-safe per `emuforge.h`.
@@ -1082,13 +1118,10 @@ unsafe extern "C" fn host_sound_on_drained(
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `ctx` points to `SoundFeed`.
-    let feed = unsafe { &*(ctx.cast::<SoundFeed>()) };
-    let drain = SendDrain { cb, ctx: cb_ctx as usize };
-    feed.on_drained(Arc::new(move || {
-        // SAFETY: core keeps `cb_ctx` alive until session closes.
-        unsafe { (drain.cb)(drain.ctx as *mut c_void) };
-    }));
+    // SAFETY: `ctx` points to `HostSound`.
+    let sound = unsafe { &*(ctx.cast::<HostSound>()) };
+    let drain = SendDrain { cb, ctx: cb_ctx as usize, open: sound.open.clone() };
+    sound.feed.on_drained(Arc::new(move || drain.tell()));
 }
 
 impl Console for DynamicConsole {
@@ -1177,7 +1210,7 @@ impl Console for DynamicConsole {
 
     fn sound_feed(&mut self, feed: SoundFeed) {
         let Some(f) = self.loaded.table.set_sound_host else { return };
-        let boxed = Box::new(feed);
+        let boxed = Box::new(HostSound::new(feed));
         let ptr: *mut c_void = (&raw const *boxed).cast_mut().cast();
         let host = SoundHostC {
             size: size_of::<SoundHostC>() as u32,
@@ -1190,7 +1223,9 @@ impl Console for DynamicConsole {
         };
         // SAFETY: `boxed` stays pinned in `self.sound_feed` until replaced or dropped after `close`.
         unsafe { f(self.session, &raw const host) };
-        self.sound_feed = Some(boxed);
+        if let Some(before) = self.sound_feed.replace(boxed) {
+            before.close();
+        }
     }
 
     fn title(&self) -> Option<String> {
@@ -1510,5 +1545,72 @@ mod tests {
         drop(two);
         assert!(files.all().1.is_empty());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A device that tells its console whenever the test says so.
+    #[derive(Default)]
+    struct Device(Mutex<Option<Arc<dyn Fn() + Send + Sync>>>);
+
+    impl forge_app::standalone::SoundSink for Device {
+        fn push(&self, _: &[i16]) {}
+        fn queued(&self) -> usize {
+            0
+        }
+        fn period(&self) -> usize {
+            512
+        }
+        fn capacity(&self) -> usize {
+            4096
+        }
+        fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>) {
+            *self.0.lock().expect("a device") = Some(drained);
+        }
+    }
+
+    #[test]
+    fn a_core_that_closed_is_not_told_of_the_sound() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        /// What a core keeps until it is closed.
+        struct Kept {
+            there: AtomicBool,
+            told: AtomicU32,
+        }
+        unsafe extern "C" fn told(ctx: *mut c_void) {
+            // SAFETY: the test keeps it for as long as the device.
+            let kept = unsafe { &*ctx.cast::<Kept>() };
+            for _ in 0..50 {
+                assert!(kept.there.load(Ordering::SeqCst), "the core is gone");
+                std::hint::spin_loop();
+            }
+            kept.told.fetch_add(1, Ordering::SeqCst);
+        }
+
+        for _ in 0..200 {
+            let device = Arc::new(Device::default());
+            let sound = HostSound::new(SoundFeed::from_sink(device.clone()));
+            let kept = Kept { there: AtomicBool::new(true), told: AtomicU32::new(0) };
+            let (ctx, its) = ((&raw const sound).cast_mut().cast(), (&raw const kept).cast_mut());
+            // SAFETY: both are here until the device's thread ended.
+            unsafe { host_sound_on_drained(ctx, told, its.cast()) };
+            let end = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let device = scope.spawn(|| {
+                    while !end.load(Ordering::SeqCst) {
+                        let drained = device.0.lock().expect("a device").clone();
+                        drained.expect("a console")();
+                    }
+                });
+                while kept.told.load(Ordering::SeqCst) == 0 {
+                    std::hint::spin_loop();
+                }
+                // As a console is dropped: then what the core kept is gone.
+                sound.close();
+                kept.there.store(false, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                end.store(true, Ordering::SeqCst);
+                device.join().expect("the device's thread goes on");
+            });
+        }
     }
 }

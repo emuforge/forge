@@ -37,7 +37,6 @@ mod picker;
 #[cfg(not(target_family = "wasm"))]
 mod place;
 pub mod screen;
-#[cfg(not(target_family = "wasm"))]
 pub mod shell;
 #[cfg(not(target_family = "wasm"))]
 pub mod slots;
@@ -47,9 +46,7 @@ pub use standalone::session;
 pub mod touch_controls;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 mod ui_gl;
-#[cfg(not(target_family = "wasm"))]
 pub mod ui_gpu;
-#[cfg(not(target_family = "wasm"))]
 pub mod ui_inspect;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 pub mod video;

@@ -26,13 +26,19 @@
 //!   Android, `Activity::show` has it until the view leaves.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(not(target_family = "wasm"))]
+use std::time::Duration;
 
+#[cfg(not(target_family = "wasm"))]
 use forge_menu::stick_nav;
+#[cfg(not(target_family = "wasm"))]
 use gilrs::{Axis, Button as PadButton};
 
+use crate::clock::Instant;
 use crate::control::Control;
-use crate::standalone::{App, Core, PLAYERS, PortTuning, Waker};
+#[cfg(not(target_family = "wasm"))]
+use crate::standalone::App;
+use crate::standalone::{Core, PLAYERS, PortTuning, Waker};
 
 /// Process-wide toggle that translates desktop left-mouse presses and drags into single-finger
 /// touch events (for testing mobile/touch layouts and on-screen touch controls without a phone).
@@ -68,21 +74,26 @@ pub(crate) fn initial_window_size() -> Option<(u32, u32)> {
 }
 
 /// How long a button is held before it repeats, and how often it does then.
+#[cfg(not(target_family = "wasm"))]
 const DELAY: Duration = Duration::from_millis(400);
+#[cfg(not(target_family = "wasm"))]
 const INTERVAL: Duration = Duration::from_millis(90);
 
 /// How often the gamepads are looked at while at least one is connected.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) const PAD_TURN: Duration = Duration::from_millis(16);
 
 /// How often desktop/iOS checks for newly plugged-in gamepads while zero are connected (2 Hz
 /// instead of 62.5 Hz so idle CPU stays near 0%).
+#[cfg(not(target_family = "wasm"))]
 pub(crate) const PAD_HOTPLUG: Duration = Duration::from_millis(500);
 
 /// How far a finger moves before a touch is a drag and not a tap, in pixels.
+#[cfg(not(target_family = "wasm"))]
 const SLOP: f64 = 24.0;
 
 /// Reads plain text from the OS clipboard, when available (Wayland, X11, macOS, Windows).
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
 pub fn read_clipboard() -> Option<String> {
     let run = |cmd: &str, args: &[&str]| -> Option<String> {
         let out = std::process::Command::new(cmd).args(args).output().ok()?;
@@ -130,6 +141,12 @@ pub fn read_clipboard() -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+/// Reads plain text from the clipboard (always `None` on WebAssembly; the host handles paste).
+#[cfg(target_family = "wasm")]
+pub fn read_clipboard() -> Option<String> {
+    None
+}
+
 /// A button of the standard pad, by position, or the key in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Button {
@@ -163,6 +180,7 @@ pub enum Button {
     Select,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Button {
     /// Every button, in the order of their bits.
     const ALL: [Self; 14] = [
@@ -290,6 +308,7 @@ pub struct Game {
     /// Optional initial `controls.txt`-formatted button mapping text for this run.
     pub controls: Option<String>,
     /// Optional initial mobile touch layout for this run.
+    #[cfg(not(target_family = "wasm"))]
     pub touch_layout: Option<crate::touch_controls::TouchLayout>,
     /// When `true`, settings and controls persistence is owned by the front end rather than
     /// `settings.txt` / `controls.txt` inside the core's data folder.
@@ -306,6 +325,7 @@ impl Game {
             ports: None,
             settings: Vec::new(),
             controls: None,
+            #[cfg(not(target_family = "wasm"))]
             touch_layout: None,
             managed_settings: false,
         }
@@ -333,6 +353,7 @@ impl Game {
     }
 
     /// Attaches a mobile touch controller layout for this session.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn with_touch_layout(mut self, layout: Option<crate::touch_controls::TouchLayout>) -> Self {
         self.touch_layout = layout;
@@ -728,6 +749,7 @@ pub trait View {
 }
 
 /// Which buttons are held, and when they repeat.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 pub(crate) struct Held {
     held: u16,
@@ -735,6 +757,7 @@ pub(crate) struct Held {
     repeated: Option<Instant>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Held {
     /// What was pressed or repeats, from what is held now.
     pub(crate) fn update(&mut self, now_held: u16, now: Instant) -> Vec<Button> {
@@ -767,6 +790,7 @@ impl Held {
 
 /// **A view's own menu over a game,** while the game's app has it open: when it opens, what is
 /// pressed in it, and its picture. The same on the desktop and on Android.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 pub(crate) struct MenuHost {
     /// Whether it is open.
@@ -778,6 +802,7 @@ pub(crate) struct MenuHost {
     held: Held,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl MenuHost {
     /// Follows the game's app, which opens and closes the menu with its keys, and says whether
     /// it is open. `held` is what the gamepads hold now ([`pad_held`]), which is no press when
@@ -840,6 +865,7 @@ impl MenuHost {
 }
 
 /// What a gamepad holds, as [`Button`]s' bits, by position.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn pad_held(pad: &(impl crate::basics::PadRead + ?Sized), before: u16) -> u16 {
     let stick = stick_nav(pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY), {
         // The stick's own last state, in the menu's bits (up, down, left, right).
@@ -871,6 +897,7 @@ pub(crate) fn pad_held(pad: &(impl crate::basics::PadRead + ?Sized), before: u16
 
 /// Only physical digital buttons of one gamepad (never mixing Left Stick into D-Pad), for live
 /// controller setup visualizers and analog capture.
+#[cfg(not(target_family = "wasm"))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn pad_digital_buttons(pad: &(impl crate::basics::PadRead + ?Sized)) -> u32 {
     let mut bits = 0u32;
@@ -907,6 +934,7 @@ pub(crate) fn pad_digital_buttons(pad: &(impl crate::basics::PadRead + ?Sized)) 
 }
 
 /// Analog trigger pressure (`0.0..=1.0`), falling back to `1.0` for digital-only trigger buttons.
+#[cfg(not(target_family = "wasm"))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn trigger_pressure(
     pad: &(impl crate::basics::PadRead + ?Sized),
@@ -917,6 +945,7 @@ pub(crate) fn trigger_pressure(
 }
 
 /// Which axis a touch drag locked onto once past slop.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
     Vertical,
@@ -924,6 +953,7 @@ enum DragAxis {
 }
 
 /// A touch that may become a vertical or horizontal drag.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 pub(crate) struct Touch {
     down: Option<(f64, f64)>,
@@ -933,6 +963,7 @@ pub(crate) struct Touch {
 }
 
 /// What a touch did.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) enum Touched {
     Nothing,
     Scroll(f64),
@@ -941,6 +972,7 @@ pub(crate) enum Touched {
     Tap((f64, f64)),
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Touch {
     pub(crate) fn set_scale(&mut self, scale: f32) {
         self.slop = (f64::from(scale.max(1.0)) * 12.0).max(SLOP);
@@ -1001,10 +1033,10 @@ impl Touch {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub use desktop::run;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 mod desktop {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

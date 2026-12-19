@@ -219,6 +219,7 @@ pub fn is_software_renderer(renderer: &str) -> bool {
 }
 
 /// GPU-ready packed instance layout shared by both OpenGL (`video.rs`) and Metal (`video_metal.rs`).
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GpuInstance {
@@ -235,13 +236,20 @@ pub(crate) struct GpuInstance {
 }
 
 /// Packed instance kind constants matching the GLSL and MSL shaders.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const KIND_RECT: f32 = 0.0;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const KIND_GLOW: f32 = 1.0;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const KIND_SHADOW: f32 = 2.0;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const KIND_DOT_GRID: f32 = 3.0;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const KIND_IMAGE: f32 = 4.0;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) const KIND_GLYPH: f32 = 5.0;
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 #[inline]
 pub(crate) fn rgba_f32(c: [u8; 4]) -> [f32; 4] {
     [
@@ -253,6 +261,7 @@ pub(crate) fn rgba_f32(c: [u8; 4]) -> [f32; 4] {
 }
 
 /// Converts a non-clip [`UiCmd`] into a packed [`GpuInstance`] and optional bound texture ID.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn pack_cmd(cmd: UiCmd) -> Option<(GpuInstance, Option<u64>)> {
     match cmd {
         UiCmd::Clip(_) | UiCmd::Unclip => None,

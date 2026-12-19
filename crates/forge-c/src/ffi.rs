@@ -278,11 +278,21 @@ pub struct Session {
     paused: bool,
     frames: u64,
     ended: bool,
-    /// Dropped after the session, which reads through it.
-    _files: Option<Provided>,
+    files: Option<HostFiles>,
+    /// Dropped after the session, which reads through them.
+    provided: Vec<Provided>,
 }
 
 impl Session {
+    /// The host reads the files beside this one too: each disc of a game can have its own folder.
+    fn provide(&mut self, game: &Path) {
+        if let Some(files) = self.files
+            && !opened::has_source(game)
+        {
+            self.provided.push(Provided::new(game, files));
+        }
+    }
+
     fn event(&mut self, event: Event) {
         if self.events.len() == MOST_EVENTS {
             self.events.pop_front();
@@ -708,10 +718,11 @@ pub unsafe fn open(
                 .filter(|files| files.size as usize >= size_of::<FilesC>())
                 // A core that is part of the host's program finds them as the host does.
                 .filter(|_| !opened::has_source(Path::new(game)))
-                .map(|files| Provided::new(Path::new(game), HostFiles(*files)))
+                .map(|files| HostFiles(*files))
         } else {
             None
         };
+        let provided = files.map(|files| Provided::new(Path::new(game), files));
         let core = core();
         let given = settings_by_name(core, &settings)?;
         let failed = |why: String| Error::new(Code::Failed, why);
@@ -734,7 +745,8 @@ pub unsafe fn open(
             paused: false,
             frames: 0,
             ended: false,
-            _files: files,
+            files,
+            provided: provided.into_iter().collect(),
         };
         if s.session.pace() == Pace::Steps {
             s.present_cpu().map_err(failed)?;
@@ -828,6 +840,7 @@ pub unsafe fn session_info(session: *mut Session) -> *mut c_char {
             "pace": match session.session.pace() { Pace::Steps => "steps", Pace::Own => "own" },
             "rumbles": session.session.rumbles(),
             "uses_mouse": c.uses_mouse(),
+            "changes_discs": c.changes_discs(),
             "axes": axes,
             "analog": session.session.analog(),
             "keys": c.keys(),
@@ -1461,7 +1474,16 @@ pub unsafe fn call(session: *mut Session, call: *const c_char) -> *mut c_char {
         return give(r#"{"error":{"code":"bad_request","text":"the call is not UTF-8"}}"#.into());
     };
     let failed = r#"{"error":{"code":"failed","text":"the core panicked"}}"#.to_owned();
-    give(guarded(failed, || control::respond(call, |call| control::answer(session, call))))
+    give(guarded(failed, || {
+        control::respond(call, |call| {
+            if let (Some("insert_disc"), Some(path)) =
+                (call.get("call").and_then(Value::as_str), call.get("path").and_then(Value::as_str))
+            {
+                session.provide(Path::new(path));
+            }
+            control::answer(session, call)
+        })
+    }))
 }
 
 /// `emuforge_next_event`.

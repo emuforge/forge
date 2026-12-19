@@ -985,7 +985,13 @@ impl<'a> AgentHost<'a> {
         for _ in 0..max_steps {
             let _ = self.capture_snapshot();
             if self.playing.is_some() && self.game_menu_open {
-                let Some(menu) = self.view.game_menu() else { break };
+                let (Some(app), Some(menu)) = (&mut self.playing, self.view.game_menu()) else {
+                    break;
+                };
+                if menu.turn(app) == MenuFlow::Resume {
+                    let _ = self.cmd_close_game_menu()?;
+                    break;
+                }
                 if !menu.tick() && menu.next().is_none() {
                     break;
                 }

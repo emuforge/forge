@@ -83,6 +83,7 @@ export class Session {
   loadState(bytes: Uint8Array | ArrayBuffer): void;
   saveData(): Uint8Array | null;
   loadSaveData(bytes: Uint8Array | ArrayBuffer): boolean;
+  insertDisc(bytes: Uint8Array | ArrayBuffer): void;
   saveDataDirty(): boolean;
   call(message: Record<string, unknown> | string): unknown;
   nextEvent(): Record<string, unknown> | null;

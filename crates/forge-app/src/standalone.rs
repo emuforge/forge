@@ -468,6 +468,32 @@ pub trait Console {
         None
     }
 
+    /// Whether another disc can be put in while the game runs ([`Console::insert_disc`]).
+    fn changes_discs(&self) -> bool {
+        false
+    }
+
+    /// **Puts another disc in**, as a player does: the drive opens, the disc is changed, and the
+    /// drive closes after about two seconds of the console's own time, so that the game sees it.
+    /// From now on the [`Console::data`] is the new disc's.
+    ///
+    /// # Errors
+    /// Why not, in words for the player. Nothing changed then.
+    fn insert_disc(&mut self, _disc: Disc) -> Result<(), String> {
+        Err("this console does not change discs".into())
+    }
+
+    /// The same, for a disc by its path. A console opens it, unless it passes the path on.
+    ///
+    /// # Errors
+    /// As [`Console::insert_disc`], or the disc cannot be read.
+    fn insert_disc_at(&mut self, path: &Path) -> Result<(), String> {
+        if !self.changes_discs() {
+            return Err("this console does not change discs".into());
+        }
+        self.insert_disc(Disc::open(path)?)
+    }
+
     /// **How the game is played,** for the menu: each control on a gamepad and what it does in
     /// this game, a line each, such as `("R2 or A", "gas")`. It is asked when the console is
     /// turned on. With none (the default), the menu has no page of them.
@@ -729,7 +755,7 @@ const FAST: u32 = 4;
 const STOPPED: u8 = 3;
 
 /// How the names of discs can end.
-const DISCS: [&str; 2] = ["cue", "chd"];
+const DISCS: [&str; 3] = ["cue", "chd", "m3u"];
 
 /// How an emulator's games are opened. An emulator's library says which (its `OPENS`), so that
 /// a front end with several cores in it can open a game in each the way its own app does.

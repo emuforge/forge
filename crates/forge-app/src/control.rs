@@ -31,7 +31,7 @@ pub const INTERFACE: &str = "0.1";
 
 /// Every call that a running game answers, in the order that `hello` gives them. `--core` has
 /// `load` and `unload` too.
-pub const CALLS: [&str; 18] = [
+pub const CALLS: [&str; 19] = [
     "hello",
     "info",
     "settings",
@@ -45,6 +45,7 @@ pub const CALLS: [&str; 18] = [
     "pause",
     "resume",
     "reset",
+    "insert_disc",
     "screenshot",
     "memory",
     "read_memory",
@@ -369,6 +370,9 @@ pub fn hello_core(core: Core) -> Value {
             push("cue");
         }
         push("chd");
+        if !cfg!(target_family = "wasm") {
+            push("m3u");
+        }
     }
     push("zip");
     hello_with_files(core.emulator, &files)
@@ -491,6 +495,8 @@ pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value
                 "frame": host.frame(),
                 "frame_rate": session_rate(host),
                 "slot": host.slot(),
+                "changes_discs": host.session().changes_discs(),
+                "discs": host.session().discs().iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>(),
             })
         }
         "settings" => Value::Array(settings_of(host).iter().map(setting_json).collect()),
@@ -578,6 +584,15 @@ pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value
             let hard = call.get("hard").and_then(Value::as_bool).unwrap_or(false);
             let how = host.reset(hard).map_err(Error::failed)?;
             json!({ "how": reset_name(how) })
+        }
+        "insert_disc" => {
+            let path = text("path").ok_or(Error::bad("no \"path\""))?;
+            stopped(host)?;
+            if !host.session().changes_discs() {
+                return Err(Error::new(Code::NotSupported, "this core does not change discs"));
+            }
+            host.session_mut().insert_disc(std::path::Path::new(path)).map_err(Error::failed)?;
+            json!({ "id": host.session().id(), "title": host.session().title(), "path": path })
         }
         "screenshot" => {
             #[cfg(not(target_family = "wasm"))]

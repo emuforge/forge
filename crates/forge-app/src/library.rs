@@ -237,6 +237,14 @@ impl Library {
         self.session.own_save()
     }
 
+    /// Puts another disc in: the bytes of a `.chd`, for a game that was opened from bytes.
+    ///
+    /// # Errors
+    /// Why not, in words for the player. Nothing changed then.
+    pub fn insert_disc_bytes(&mut self, disc: Vec<u8>) -> Result<(), String> {
+        self.session.insert_disc_bytes(disc)
+    }
+
     /// Plays on from what [`Library::save_data`] gave before. Give it before the first step.
     pub fn load_save_data(&mut self, data: &[u8]) -> bool {
         self.session.load_own_save(data)

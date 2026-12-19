@@ -1388,7 +1388,7 @@ fn an_aspect_that_the_player_saved_stays_as_it_is_for_a_console_with_a_screen_of
 #[test]
 fn the_window_that_picks_a_game_shows_the_files_that_the_app_opens() {
     assert_eq!(args::game_kinds(&EMULATOR, Games::Files), ["bin", "zip"]);
-    assert_eq!(args::game_kinds(&EMULATOR, Games::Discs), ["bin", "zip", "cue", "chd"]);
+    assert_eq!(args::game_kinds(&EMULATOR, Games::Discs), ["bin", "zip", "cue", "chd", "m3u"]);
     assert_eq!(args::game_kinds(&EMULATOR, Games::Paths), ["bin"]);
 }
 
@@ -1497,7 +1497,7 @@ fn open_bytes_unpacks_zip_passes_raw_zip_for_zip_cores_and_opens_chd_in_memory()
     assert!(disc_session.turn_on_again().is_ok());
 
     // 5) Deduplication in game_kinds, libretro::kinds, and control::hello_core.
-    assert_eq!(args::game_kinds(&RAW_ZIP, Games::Discs), ["neo", "zip", "cue", "chd"]);
+    assert_eq!(args::game_kinds(&RAW_ZIP, Games::Discs), ["neo", "zip", "cue", "chd", "m3u"]);
     let hello =
         crate::control::hello_core(Core { emulator: &RAW_ZIP, opens: Opens::Discs(load_disc) });
     let files: Vec<&str> = hello["emulator"]["files"]

@@ -363,6 +363,21 @@ macro_rules! export {
             unsafe { $crate::abi::load_save_data(session, ptr, len) }
         }
 
+        /// Puts another disc in while the game runs: the bytes of a `.chd`. Returns `0` on
+        /// success, `-1` if the core does not change discs or cannot read it.
+        ///
+        /// # Safety
+        /// `session` must be live and `(ptr, len)` must point to valid readable bytes.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_insert_disc(
+            session: *mut $crate::abi::Session,
+            ptr: *const u8,
+            len: usize,
+        ) -> i32 {
+            // SAFETY: caller guarantees `session` and `(ptr, len)` are valid.
+            unsafe { $crate::abi::insert_disc(session, ptr, len) }
+        }
+
         /// Returns `1` if battery-backed save RAM changed since the last check or load, clearing
         /// the dirty flag; otherwise `0`.
         ///

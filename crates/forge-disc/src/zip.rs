@@ -478,7 +478,8 @@ mod tests {
         let bytes = made(BETWEEN as usize * 2, 9);
         let path = folder.zip("a.zip", &[("a.bin", &bytes, PACKED)]);
         let zip = Zip::open(&path).unwrap();
-        let mut packed = Packed::new(Box::new(File::open(&path).unwrap()), &zip.entries[0]).unwrap();
+        let mut packed =
+            Packed::new(Box::new(File::open(&path).unwrap()), &zip.entries[0]).unwrap();
         for middle in [100_000, BETWEEN, BETWEEN + 100_000] {
             for back in WINDOW as u64 - 2..WINDOW as u64 + 3 {
                 let mut read = [0; 64];

@@ -928,3 +928,29 @@ fn a_hard_disk_whose_geometry_is_larger_than_its_chd_is_refused() {
         Some(256_009)
     );
 }
+
+#[test]
+fn a_playlist_has_the_discs_of_a_game() {
+    let folder = std::env::temp_dir().join(format!("forge-disc-playlist-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("discs")).unwrap();
+    let put = |name: &str, data: &[u8]| {
+        std::fs::write(folder.join(name), data).unwrap();
+        folder.join(name)
+    };
+    for (n, sectors) in [(1, 4), (2, 5)] {
+        let sheet = format!("FILE \"{n}.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n");
+        put(&format!("discs/{n}.cue"), sheet.as_bytes());
+        put(&format!("discs/{n}.bin"), &vec![0; sectors * SECTOR]);
+    }
+    let list = put("a.M3U", "\u{feff}#EXTM3U\r\ndiscs\\1.cue\r\n\r\n discs/2.cue\r\n".as_bytes());
+    let discs = playlist(&list).unwrap();
+    assert_eq!(discs, [folder.join("discs/1.cue"), folder.join("discs/2.cue")]);
+    assert_eq!(Disc::open(&list).unwrap().sectors(), 4, "the first one");
+    assert_eq!(Disc::open(&discs[1]).unwrap().sectors(), 5);
+
+    for wrong in ["", "# nothing", "../a.cue", "/etc/a.cue", "a.M3U"] {
+        let list = put("a.M3U", wrong.as_bytes());
+        assert!(Disc::open(&list).is_err(), "{wrong:?}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}

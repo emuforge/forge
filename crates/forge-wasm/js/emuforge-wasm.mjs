@@ -319,6 +319,23 @@ export class Session {
     }
   }
 
+  /** Puts another disc in while the game runs: the bytes of a `.chd`. */
+  insertDisc(bytes) {
+    const h = this._alive();
+    if (!this._w.emuforge_insert_disc) {
+      throw new EmuforgeError("not_supported", "this core does not change discs");
+    }
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const ptr = this._core._writeTemp(data);
+    try {
+      if (this._w.emuforge_insert_disc(h, ptr, data.length) !== 0) {
+        throw this._core._readLastError();
+      }
+    } finally {
+      this._core._freeTemp(ptr, data.length);
+    }
+  }
+
   /** Returns `true` if battery-backed save RAM changed since the last check or load. */
   saveDataDirty() {
     return this._w.emuforge_save_data_dirty(this._alive()) !== 0;

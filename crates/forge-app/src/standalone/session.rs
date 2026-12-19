@@ -305,10 +305,16 @@ pub fn describe(emulator: &Emulator, values: &[i32], rumbles: bool) -> Vec<Setti
 pub struct Session {
     pub(crate) emulator: &'static Emulator,
     pub(crate) game: Game,
-    /// The game's file.
+    /// The game's file, or the disc that was put in since.
     pub(crate) path: PathBuf,
+    /// The file that it was opened with.
+    opened: PathBuf,
+    /// Whether another disc was put in since it was turned on.
+    other_disc: bool,
     /// Filename (or inner archive entry name) passed to [`Start::game_name`].
     pub(crate) game_name: String,
+    /// The game's discs, if it was opened by a playlist of them.
+    pub(crate) discs: Vec<PathBuf>,
     /// Companion files available alongside the game (persisted across power-cycle resets).
     pub(crate) companions: CompanionFiles,
     pub(crate) console: Box<dyn Console>,
@@ -372,6 +378,10 @@ impl Session {
         let core = Core { emulator, ..core };
         let (game, game_name, zip_companions) =
             Game::read_named_with_companions(path, emulator, core.opens)?;
+        let discs = match path.extension().is_some_and(|end| end.eq_ignore_ascii_case("m3u")) {
+            true => forge_disc::playlist(path).unwrap_or_default(),
+            false => Vec::new(),
+        };
         let companions = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(dir) => CompanionFiles::from_dir(dir.to_path_buf()).with_memory(zip_companions),
             None => CompanionFiles::from_memory(zip_companions),
@@ -476,6 +486,9 @@ impl Session {
             emulator,
             game,
             path: path.to_owned(),
+            opened: path.to_owned(),
+            other_disc: false,
+            discs,
             game_name,
             companions,
             name,
@@ -591,6 +604,9 @@ impl Session {
             emulator,
             game,
             path: PathBuf::from(name),
+            opened: PathBuf::from(name),
+            other_disc: false,
+            discs: Vec::new(),
             game_name,
             companions,
             name: title,
@@ -686,7 +702,60 @@ impl Session {
         &self.id
     }
 
-    /// The game's file.
+    /// The discs of a game that was opened by a playlist (`.m3u`), or nothing.
+    #[must_use]
+    pub fn discs(&self) -> &[PathBuf] {
+        &self.discs
+    }
+
+    /// Whether another disc can be put in while the game runs.
+    #[must_use]
+    pub fn changes_discs(&self) -> bool {
+        self.console.changes_discs()
+    }
+
+    /// **Puts another disc in** ([`Console::insert_disc`]). The session has that disc's id from now
+    /// on, so that a state is loaded with the disc that it was made with. The game's saves stay
+    /// those that it was opened with, and turned off and on again it starts as it was opened.
+    ///
+    /// # Errors
+    /// Why not, in words for the player. Nothing changed then.
+    pub fn insert_disc(&mut self, path: &Path) -> Result<(), String> {
+        self.console.insert_disc_at(path)?;
+        let stem = || path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        self.name = self.console.title().unwrap_or_else(stem);
+        self.disc_is(path.to_owned());
+        self.other_disc = true;
+        Ok(())
+    }
+
+    /// The same, for an image in memory (a `.chd`).
+    ///
+    /// # Errors
+    /// As [`Session::insert_disc`].
+    pub fn insert_disc_bytes(&mut self, disc: Vec<u8>) -> Result<(), String> {
+        if !self.changes_discs() {
+            return Err("this console does not change discs".into());
+        }
+        self.console.insert_disc(Disc::from_chd_bytes(disc)?)?;
+        self.disc_is(self.path.clone());
+        self.other_disc = true;
+        Ok(())
+    }
+
+    /// The console's disc is this one now.
+    fn disc_is(&mut self, path: PathBuf) {
+        self.path = path;
+        let console = &self.console;
+        self.id = console.game_id().unwrap_or_else(|| files::game_id(&console.data()));
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.slots = Slots::new(&self.data_dir, self.emulator.name, &self.id);
+        }
+        log::info!(target: "core", "its disc is {}", &self.id[..self.id.len().min(8)]);
+    }
+
+    /// The game's file, or the disc that was put in since.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -1028,6 +1097,11 @@ impl Session {
             }
             Err(e) => return Err(NotOn::Still(e)),
         };
+        // It has the disc again that it was opened with.
+        let id = match self.other_disc {
+            true => console.game_id().unwrap_or_else(|| files::game_id(&console.data())),
+            false => self.id.clone(),
+        };
         let asked = start.asked();
         if asked.battery.is_none()
             && !console.loads_own_saves()
@@ -1036,7 +1110,7 @@ impl Session {
             console.load_battery(kept);
         }
         if !self.in_memory {
-            let save = self.data_dir.join("saves").join(format!("{}.sav", self.id));
+            let save = self.data_dir.join("saves").join(format!("{id}.sav"));
             let before = std::mem::take(&mut self.kept);
             self.kept = match keep_saves(&mut *console, asked, &self.data_dir, save, before) {
                 Ok(kept) => kept,
@@ -1045,6 +1119,9 @@ impl Session {
         }
         // The old console stops before the new one has the window and the sound.
         drop(std::mem::replace(&mut self.console, console));
+        if std::mem::take(&mut self.other_disc) {
+            self.disc_is(self.opened.clone());
+        }
         self.turned_on_with = own;
         self.pace = self.console.pace();
         self.analog = self.console.analog();

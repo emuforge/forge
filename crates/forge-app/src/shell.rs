@@ -423,6 +423,12 @@ pub trait GameMenu {
     /// It opens over the game, which is held.
     fn open(&mut self, game: &mut dyn Control);
 
+    /// Called over and over while it is open, for what it waits for and then does to the game.
+    fn turn(&mut self, game: &mut dyn Control) -> MenuFlow {
+        let _ = game;
+        MenuFlow::Stay
+    }
+
     /// Whether it has to be drawn again.
     fn changed(&self) -> bool;
 
@@ -848,7 +854,8 @@ impl MenuHost {
             menu.open(app);
             let _ = self.held.update(held, Instant::now());
         }
-        true
+        let flow = menu.turn(app);
+        !self.flow(app, flow)
     }
 
     /// Tells the menu what the gamepads press now.

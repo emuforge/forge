@@ -9,10 +9,10 @@
 //! - Integrator assets (`controller_svg`, `controller_layout`, `icon_png`) and game identification
 //!   (`identify`) are available without opening a game.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use forge_app::screen::{Screen, SharedPicture};
@@ -25,8 +25,8 @@ use serde_json::{Map, Value, json};
 
 use crate::Identity;
 use crate::ffi::{
-    FilesC, INTERFACE, READS_FILES, Input as CInput, Options, ScreenHostC, Session, SharedBufferC, SharedPictureC,
-    SoundHostC,
+    FilesC, INTERFACE, Input as CInput, Options, READS_FILES, ScreenHostC, Session, SharedBufferC,
+    SharedPictureC, SoundHostC,
 };
 
 /// Function table resolved from a dynamic `emuforge_*` library (or an in-process core).
@@ -704,8 +704,10 @@ impl LoadPaths for DynamicLoader {
             return Err("this build of the core is too old to play a game from a server".into());
         }
         let table = files.as_deref().map(OpenFiles::table);
-        let options =
-            Options { files: table.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), ..options };
+        let options = Options {
+            files: table.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            ..options
+        };
         // SAFETY: `options` and pointers stay valid for the duration of `emuforge_open`, and
         // `boxed_waker` stays pinned on the heap inside `DynamicConsole` until after `close`.
         let session = unsafe { (self.loaded.table.open)(&raw const options, &raw mut error_ptr) };
@@ -724,7 +726,13 @@ impl LoadPaths for DynamicLoader {
             };
             return Err(msg);
         }
-        Ok(Box::new(DynamicConsole::new(Arc::clone(&self.loaded), session, boxed_waker, bridged, files)))
+        Ok(Box::new(DynamicConsole::new(
+            Arc::clone(&self.loaded),
+            session,
+            boxed_waker,
+            bridged,
+            files,
+        )))
     }
 }
 
@@ -737,6 +745,7 @@ struct SessionMeta {
     pace: Pace,
     rumbles: bool,
     uses_mouse: bool,
+    changes_discs: bool,
     axes: &'static [Axis],
     analog: &'static [usize],
     keys: &'static [&'static str],
@@ -750,9 +759,10 @@ struct DynamicConsole {
     meta: SessionMeta,
     plugged_mask: u32,
     _waker: Box<Waker>,
-    _bridge: forge_app::files::BridgedPath,
+    /// The game and each disc that was put in since, where the core reads it.
+    bridges: Vec<forge_app::files::BridgedPath>,
     /// What the core reads its game through, until it closed.
-    _files: Option<Box<OpenFiles>>,
+    files: Option<Box<OpenFiles>>,
     sound_feed: Option<Box<HostSound>>,
 }
 
@@ -860,6 +870,7 @@ impl DynamicConsole {
                 pace,
                 rumbles,
                 uses_mouse,
+                changes_discs: info["changes_discs"].as_bool().unwrap_or(false),
                 axes,
                 analog,
                 keys,
@@ -868,8 +879,8 @@ impl DynamicConsole {
             },
             plugged_mask: 1,
             _waker: waker,
-            _files: files,
-            _bridge: bridge,
+            files,
+            bridges: vec![bridge],
             sound_feed: None,
         }
     }
@@ -1156,6 +1167,25 @@ impl Console for DynamicConsole {
                 .unwrap_or_else(|| "the core stopped".into());
             Err(why)
         }
+    }
+
+    fn changes_discs(&self) -> bool {
+        self.meta.changes_discs
+    }
+
+    fn insert_disc_at(&mut self, path: &Path) -> Result<(), String> {
+        if opened::has_source(path) && self.files.is_none() {
+            return Err("the game was not started from the server".into());
+        }
+        let bridged = forge_app::files::BridgedPath::open(path, None)?;
+        let at = bridged.path().to_string_lossy().into_owned();
+        self.bridges.push(bridged);
+        let done = self.call_json(json!({ "call": "insert_disc", "path": at }))?;
+        if let Some(id) = done["id"].as_str() {
+            id.clone_into(&mut self.meta.id);
+        }
+        self.meta.title = done["title"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        Ok(())
     }
 
     fn uses_mouse(&self) -> bool {

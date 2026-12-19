@@ -11,12 +11,12 @@
 //! - Customizable keyboard hotkeys, defaulting to forge-app's standard F-keys (`F1`/`Escape`,
 //!   `F2`, `F4`, `F6`, `F7`, `F9`, `F11`, `F12`, `Tab`).
 
+#[cfg(target_family = "wasm")]
+use crate::clock::Instant;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
-#[cfg(target_family = "wasm")]
-use crate::clock::Instant;
 
 #[cfg(not(target_family = "wasm"))]
 use gilrs::Button as PadButton;
@@ -372,9 +372,7 @@ impl Combo {
                     && PadInput::L1.is_pressed_mask(mask)
                     && PadInput::R1.is_pressed_mask(mask)
             }
-            Self::L3R3 => {
-                PadInput::L3.is_pressed_mask(mask) && PadInput::R3.is_pressed_mask(mask)
-            }
+            Self::L3R3 => PadInput::L3.is_pressed_mask(mask) && PadInput::R3.is_pressed_mask(mask),
             Self::L1R1StartSelect => {
                 PadInput::L1.is_pressed_mask(mask)
                     && PadInput::R1.is_pressed_mask(mask)
@@ -384,20 +382,14 @@ impl Combo {
             Self::StartSelect => {
                 PadInput::Start.is_pressed_mask(mask) && PadInput::Select.is_pressed_mask(mask)
             }
-            Self::L3R1 => {
-                PadInput::L3.is_pressed_mask(mask) && PadInput::R1.is_pressed_mask(mask)
-            }
-            Self::L1R1 => {
-                PadInput::L1.is_pressed_mask(mask) && PadInput::R1.is_pressed_mask(mask)
-            }
+            Self::L3R1 => PadInput::L3.is_pressed_mask(mask) && PadInput::R1.is_pressed_mask(mask),
+            Self::L1R1 => PadInput::L1.is_pressed_mask(mask) && PadInput::R1.is_pressed_mask(mask),
             Self::HoldStart2s => PadInput::Start.is_pressed_mask(mask),
             Self::HoldSelect2s => PadInput::Select.is_pressed_mask(mask),
             Self::DownSelect => {
                 PadInput::Down.is_pressed_mask(mask) && PadInput::Select.is_pressed_mask(mask)
             }
-            Self::L2R2 => {
-                PadInput::L2.is_pressed_mask(mask) && PadInput::R2.is_pressed_mask(mask)
-            }
+            Self::L2R2 => PadInput::L2.is_pressed_mask(mask) && PadInput::R2.is_pressed_mask(mask),
         }
     }
 
@@ -801,9 +793,8 @@ impl HotkeyTracker {
         let any_input = |input: PadInput| {
             input != PadInput::None && masks.iter().any(|&m| input.is_pressed_mask(m))
         };
-        let any_combo = |combo: Combo| {
-            combo != Combo::None && masks.iter().any(|&m| combo.raw_held_mask(m))
-        };
+        let any_combo =
+            |combo: Combo| combo != Combo::None && masks.iter().any(|&m| combo.raw_held_mask(m));
 
         let guide = hotkeys.guide_opens_menu && any_input(PadInput::Guide);
         if guide && !self.guide_held {

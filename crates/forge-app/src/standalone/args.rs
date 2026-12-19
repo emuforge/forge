@@ -31,7 +31,7 @@ pub fn game_kinds(emulator: &Emulator, games: Games) -> Vec<String> {
     match games {
         Games::Files => push("zip"),
         Games::Discs => {
-            for ext in ["zip", "cue", "chd"] {
+            for ext in ["zip", "cue", "chd", "m3u"] {
                 push(ext);
             }
         }

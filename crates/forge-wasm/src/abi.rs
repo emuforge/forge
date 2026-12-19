@@ -459,6 +459,26 @@ pub unsafe fn load_save_data(session: *mut Session, ptr: *const u8, len: usize) 
     if s.library.load_save_data(data) { 0 } else { -1 }
 }
 
+/// Puts another disc in: the bytes of a `.chd`. Returns `0` on success, `-1` on failure.
+///
+/// # Safety
+/// `session` must be live and `(ptr, len)` must point to valid readable bytes.
+pub unsafe fn insert_disc(session: *mut Session, ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return -1;
+    };
+    // SAFETY: caller guarantees `(ptr, len)` is readable.
+    let disc = unsafe { bytes(ptr, len) };
+    match s.library.insert_disc_bytes(disc.to_vec()) {
+        Ok(()) => 0,
+        Err(why) => {
+            set_error(&Error::new(Code::Failed, why));
+            -1
+        }
+    }
+}
+
 /// Returns `1` if battery-backed save RAM changed since the last check or load, else `0`.
 ///
 /// # Safety

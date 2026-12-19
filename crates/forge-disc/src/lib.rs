@@ -153,8 +153,41 @@ impl std::fmt::Debug for Disc {
     }
 }
 
+/// **The discs of a playlist** (`.m3u`), in their order: a line each, by its path from the
+/// playlist's folder, which they are in. There is at least one.
+///
+/// # Errors
+///
+/// It cannot be read, it names nothing or a file in another place, in words for the player.
+pub fn playlist(path: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let says = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let mut text = Vec::new();
+    opened::open_source(path)
+        .and_then(|file| file.take(1 << 20).read_to_end(&mut text))
+        .map_err(|e| says(&e))?;
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let text = String::from_utf8_lossy(&text);
+    let lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
+    let discs: Vec<_> = lines
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        // Written on Windows or not, a folder is a folder.
+        .map(|line| folder.join(if cfg!(windows) { line.into() } else { line.replace('\\', "/") }))
+        .collect();
+    let inside = |disc: &std::path::PathBuf| {
+        use std::path::Component;
+        disc.strip_prefix(folder).is_ok_and(|at| {
+            at.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        })
+    };
+    if let Some(other) = discs.iter().find(|disc| !inside(disc)) {
+        return Err(says(&format!("{} is not in its folder", other.display())));
+    }
+    if discs.is_empty() { Err(says(&"it names no disc")) } else { Ok(discs) }
+}
+
 impl Disc {
-    /// Opens a `.cue` with its files, an `.iso`, a `.chd`, or a `.zip` with one of them. A zip is
+    /// Opens a `.cue` with its files, an `.iso`, a `.chd`, a `.zip` with one of them, or the first
+    /// disc of an `.m3u` ([`playlist`]). A zip is
     /// read through once, to check it and so that any place in it can be read quickly after that.
     ///
     /// # Errors
@@ -178,6 +211,13 @@ impl Disc {
     fn open_with(path: &Path, whole: bool) -> Result<Self, String> {
         let says = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+        if extension == "m3u" {
+            let first = playlist(path)?.swap_remove(0);
+            if first.extension().is_some_and(|end| end.eq_ignore_ascii_case("m3u")) {
+                return Err(says(&"it names another playlist"));
+            }
+            return Self::open_with(&first, whole);
+        }
         let disc = if extension == "chd" {
             let file = opened::open_source(path).map_err(|e| says(&e))?;
             Self::from_chd(Box::new(BufReader::new(file)))
@@ -205,7 +245,7 @@ impl Disc {
                 Err("zip discs are not supported on WebAssembly".into())
             }
         } else {
-            Err("it is not a .cue, an .iso, a .chd or a .zip".into())
+            Err("it is not a .cue, an .iso, a .chd, a .zip or an .m3u".into())
         };
         let mut disc = disc.map_err(|e| says(&e))?;
         if whole

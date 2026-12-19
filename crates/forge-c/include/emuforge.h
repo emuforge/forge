@@ -58,8 +58,8 @@ typedef void (*emuforge_waker_fn)(void *ctx);
 typedef struct emuforge_files {
     uint32_t size; /* sizeof(emuforge_files) */
     void *ctx;
-    /* Opens a file by its path, which is in the game's folder, and writes its length. Returns a
-     * number for it, or -1 when there is none. */
+    /* Opens a file by its path, which is in the folder of the game or of a disc that is put in,
+     * and writes its length. Returns a number for it, or -1 when there is none. */
     int64_t (*open)(void *ctx, const char *path, uint64_t *length);
     /* Reads exactly `count` bytes from `offset` on, and waits until they are there. Returns 0, or
      * -1 when they cannot be read. */

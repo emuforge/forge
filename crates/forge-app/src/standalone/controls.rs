@@ -164,6 +164,62 @@ pub struct Controls {
     trigger_pct: u8,
 }
 
+/// The keys of a machine that takes coins, which are MAME's where MAME has one for every player: 5 to
+/// 8 for the coins and 1 to 4 for the starts. What else is on these keys goes to B and N, beside
+/// the other buttons.
+fn cabinet_keys(button: &str, keys: &mut Vec<KeyCode>) {
+    let of_player = |name: &str, all: [KeyCode; 4]| {
+        let player = match button.strip_prefix(name)? {
+            "" => 1,
+            number => number.parse().ok()?,
+        };
+        all.get(usize::checked_sub(player, 1)?).copied()
+    };
+    let coins = [KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8];
+    let starts = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4];
+    if let Some(key) = of_player("coin", coins).or_else(|| of_player("start", starts)) {
+        keys.retain(|key| !matches!(key, KeyCode::Digit1 | KeyCode::Digit2));
+        keys.insert(0, key);
+        return;
+    }
+    for key in keys {
+        match key {
+            KeyCode::Digit1 => *key = KeyCode::KeyB,
+            KeyCode::Digit2 => *key = KeyCode::KeyN,
+            _ => {}
+        }
+    }
+}
+
+/// Gives each button that is nothing on a gamepad a key of its own: a keypad's number that number, and
+/// the others the next free letter.
+fn keys_for_all(buttons: &[Button], keys: &mut [Vec<KeyCode>]) {
+    let numbers = [
+        KeyCode::Digit0,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    let letters =
+        [KeyCode::KeyG, KeyCode::KeyT, KeyCode::KeyY, KeyCode::KeyU, KeyCode::KeyR, KeyCode::KeyM];
+    for (i, button) in buttons.iter().enumerate() {
+        if !keys[i].is_empty() {
+            continue;
+        }
+        let number = button.name.parse::<usize>().ok().and_then(|n| numbers.get(n));
+        let free = |key: &&KeyCode| !keys.iter().flatten().any(|taken| taken == *key);
+        if let Some(&key) = number.into_iter().chain(&letters).find(free) {
+            keys[i].push(key);
+        }
+    }
+}
+
 impl Controls {
     /// The defaults, which go by position.
     ///
@@ -185,20 +241,26 @@ impl Controls {
             let (_, source) = found.unwrap_or_else(|| panic!("there is no {name} on a gamepad"));
             vec![*source]
         };
+        let cabinet = buttons.iter().any(|button| button.name == "coin");
         let keys = |(i, name): (usize, &&str)| {
             let mut keys = standard_keys(name);
+            if cabinet && let Some(button) = buttons.get(i) {
+                cabinet_keys(button.name, &mut keys);
+            }
             if stick_is_dpad && i < buttons.len() && DIRECTIONS.contains(name) {
                 keys.extend(standard_keys(&format!("left_{name}")));
             }
             keys
         };
-        let (pad, keys) = (names.iter().map(pad).collect(), names.iter().enumerate().map(keys));
+        let pad = names.iter().map(pad).collect();
+        let mut keys: Vec<Vec<KeyCode>> = names.iter().enumerate().map(keys).collect();
+        keys_for_all(buttons, &mut keys);
         let mut controls = Self {
             buttons,
             axes,
             emulator,
             pad,
-            keys: keys.collect(),
+            keys,
             stick_is_dpad,
             read: [false; 4],
             analog: &[],
@@ -253,6 +315,8 @@ impl Controls {
     /// # Errors
     /// Which line is wrong, and why.
     pub fn read(mut self, text: &str) -> Result<Self, String> {
+        // Version 2 had the standard keys only. Those that the player did not change are today's.
+        let old = text.lines().next().is_some_and(|line| line.contains("controls, version 2."));
         for (i, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or_default().trim();
             if line.is_empty() {
@@ -291,18 +355,33 @@ impl Controls {
                     self.pad[control] = find(&PAD, values).map_err(|v| wrong(&v))?;
                     self.find_read();
                 }
-                "key" => self.keys[control] = find(KEYS, values).map_err(|v| wrong(&v))?,
+                "key" => {
+                    let keys = find(KEYS, values).map_err(|v| wrong(&v))?;
+                    if !(old && self.is_old_default(control, &keys)) {
+                        self.keys[control] = keys;
+                    }
+                }
                 _ => return Err(wrong("pad or key comes first")),
             }
         }
         Ok(self)
     }
 
+    /// Whether these were a button's default keys in version 2 of the file.
+    fn is_old_default(&self, control: usize, keys: &[KeyCode]) -> bool {
+        self.buttons.get(control).is_some_and(|button| {
+            let mut standard = standard_keys(button.pad);
+            let same = keys == standard;
+            standard.extend(standard_keys(&format!("left_{}", button.pad)));
+            same || keys == standard
+        })
+    }
+
     /// The controls as a file that explains itself.
     pub fn write(&self) -> String {
         let mut text = format!(
             "\
-# {}'s controls, version 2. A button can have several, with spaces between them.
+# {}'s controls, version 3. A button can have several, with spaces between them.
 # The menu changes this file. Delete it to get the defaults back.
 #
 # Gamepad buttons, by where they are: south (Xbox A, PlayStation cross), east, west, north, up,
@@ -681,6 +760,77 @@ mod tests {
     ];
 
     const NO_STICKS: Sticks = [0.0; 4];
+
+    #[test]
+    fn a_button_that_a_gamepad_does_not_have_has_a_key() {
+        const fn button(name: &'static str, pad: &'static str) -> Button {
+            Button { name, pad }
+        }
+        static ALL: [Button; 5] = [
+            button("a", "south"),
+            button("lid", "none"),
+            button("5", "none"),
+            button("1", "none"),
+            button("fire", "l1"),
+        ];
+        let controls = Controls::new("testemu", &ALL, &[]);
+        let keys = [
+            vec![KeyCode::KeyZ],
+            vec![KeyCode::KeyG],
+            vec![KeyCode::Digit5],
+            vec![KeyCode::KeyT],
+            vec![KeyCode::Digit1],
+        ];
+        assert_eq!(controls.keys, keys, "and no key is two buttons");
+        let old = "# testemu's controls, version 2. A\nkey lid =\nkey 5 =\nkey 1 = KeyP\n";
+        let read = controls.read(old).expect("it is one").keys;
+        assert_eq!((&read[1], &read[2], &read[3]), (&keys[1], &keys[2], &vec![KeyCode::KeyP]));
+    }
+
+    #[test]
+    fn a_machine_with_coins_has_mames_keys_for_them() {
+        const fn button(name: &'static str, pad: &'static str) -> Button {
+            Button { name, pad }
+        }
+        static CABINET: [Button; 8] = [
+            button("up", "up"),
+            button("button1", "south"),
+            button("button5", "l1"),
+            button("button6", "r1"),
+            button("start", "start"),
+            button("coin", "select"),
+            button("start2", "none"),
+            button("coin2", "none"),
+        ];
+        let keys = |controls: &Controls| controls.keys.clone();
+        let controls = Controls::new("cabemu", &CABINET, &[]);
+        assert_eq!(
+            keys(&controls),
+            [
+                vec![KeyCode::ArrowUp, KeyCode::KeyW],
+                vec![KeyCode::KeyZ],
+                vec![KeyCode::KeyB],
+                vec![KeyCode::KeyN],
+                vec![KeyCode::Digit1, KeyCode::Enter, KeyCode::NumpadEnter],
+                vec![KeyCode::Digit5, KeyCode::Backspace],
+                vec![KeyCode::Digit2],
+                vec![KeyCode::Digit6],
+            ]
+        );
+        // What an older file has as it was made is as it is made now, and what was chosen stays.
+        let old = "# cabemu's controls, version 2. A button can have several, with spaces.\n\
+                   key button1 = KeyG\nkey button5 = Digit1\nkey start = Enter NumpadEnter\n\
+                   key coin = Backspace\nkey up = ArrowUp KeyW\n";
+        let read = controls.clone().read(old).expect("it is one");
+        let mut chosen = keys(&controls);
+        chosen[1] = vec![KeyCode::KeyG];
+        assert_eq!(keys(&read), chosen);
+        let again = controls.clone().read(&read.write()).expect("it is one");
+        assert_eq!(keys(&again), chosen);
+        // In a file of today, the old ones are a choice.
+        let today = controls.clone().read("key coin = Backspace\n").expect("it is one");
+        assert_eq!(keys(&today)[5], [KeyCode::Backspace]);
+    }
 
     #[test]
     fn a_button_says_how_far_it_is_pressed_by_a_trigger_a_stick_a_button_or_a_key() {

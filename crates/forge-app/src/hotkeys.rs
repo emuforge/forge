@@ -12,11 +12,15 @@
 //!   `F2`, `F4`, `F6`, `F7`, `F9`, `F11`, `F12`, `Tab`).
 
 use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_family = "wasm"))]
 use gilrs::Button as PadButton;
+#[cfg(not(target_family = "wasm"))]
 use winit::keyboard::{KeyCode, ModifiersState};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::basics::{Action, PadRead};
 
 /// The file name for hotkey settings.
@@ -170,6 +174,7 @@ impl PadInput {
     }
 
     /// Converts from a `gilrs::Button`.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn from_gilrs(button: PadButton) -> Option<Self> {
         Some(match button {
@@ -202,6 +207,7 @@ impl PadInput {
     }
 
     /// Whether this button is currently held on `pad`.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn is_pressed(self, pad: &(impl PadRead + ?Sized)) -> bool {
         let button = match self {
@@ -327,6 +333,7 @@ impl Combo {
     }
 
     /// Whether the buttons required by this combo are currently held.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn raw_held(self, pad: &(impl PadRead + ?Sized)) -> bool {
         let on = |p: PadInput| p.is_pressed(pad);
@@ -436,6 +443,7 @@ impl HotkeyAction {
     }
 
     /// Converts to [`Action`] for standalone dispatch.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub const fn to_action(self) -> Option<Action> {
         Some(match self {
@@ -541,6 +549,7 @@ impl Hotkeys {
     }
 
     /// Resolves a keyboard key press against custom hotkeys, falling back to [`crate::basics::action`].
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn match_key(&self, key: KeyCode, modifiers: ModifiersState) -> Option<Action> {
         // Alt+Enter always toggles fullscreen, and Escape always toggles the menu.
@@ -560,6 +569,7 @@ impl Hotkeys {
     }
 
     /// Whether `key` is the configured Fast-Forward (Hold) key.
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn is_fast_forward_hold_key(&self, key: KeyCode) -> bool {
         let configured = self.key_for(HotkeyAction::FastForwardHold);
@@ -679,9 +689,11 @@ fn shared_path() -> Option<PathBuf> {
 }
 
 /// Duration required for `HoldStart2s` and `HoldSelect2s` combos.
+#[cfg(not(target_family = "wasm"))]
 const HOLD_DURATION: Duration = Duration::from_secs(2);
 
 /// Edge-triggered runtime detector for gamepad hotkey chords and combos.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug, Default)]
 pub struct HotkeyTracker {
     /// How many consecutive polls `enable` has been held.
@@ -711,6 +723,7 @@ pub struct HotkeyPoll {
     pub block_game: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl HotkeyTracker {
     /// Evaluates `hotkeys` against the union of all connected gamepads at `now`.
     pub fn poll(&mut self, hotkeys: &Hotkeys, pads: &[&dyn PadRead], now: Instant) -> HotkeyPoll {

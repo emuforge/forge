@@ -308,7 +308,6 @@ pub struct Game {
     /// Optional initial `controls.txt`-formatted button mapping text for this run.
     pub controls: Option<String>,
     /// Optional initial mobile touch layout for this run.
-    #[cfg(not(target_family = "wasm"))]
     pub touch_layout: Option<crate::touch_controls::TouchLayout>,
     /// When `true`, settings and controls persistence is owned by the front end rather than
     /// `settings.txt` / `controls.txt` inside the core's data folder.
@@ -325,7 +324,6 @@ impl Game {
             ports: None,
             settings: Vec::new(),
             controls: None,
-            #[cfg(not(target_family = "wasm"))]
             touch_layout: None,
             managed_settings: false,
         }
@@ -353,7 +351,6 @@ impl Game {
     }
 
     /// Attaches a mobile touch controller layout for this session.
-    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn with_touch_layout(mut self, layout: Option<crate::touch_controls::TouchLayout>) -> Self {
         self.touch_layout = layout;

@@ -12,9 +12,42 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_family = "wasm"))]
 use gilrs::{Axis as PadAxis, Button as PadButton};
 
+#[cfg(not(target_family = "wasm"))]
 use crate::basics::PadRead;
+
+#[cfg(target_family = "wasm")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs, dead_code)]
+pub enum PadAxis {
+    LeftStickX,
+    LeftStickY,
+    RightStickX,
+    RightStickY,
+}
+
+#[cfg(target_family = "wasm")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs, dead_code)]
+pub enum PadButton {
+    DPadDown,
+    DPadLeft,
+    DPadRight,
+    DPadUp,
+    East,
+    LeftTrigger,
+    LeftTrigger2,
+    North,
+    RightTrigger,
+    RightTrigger2,
+    Select,
+    South,
+    Start,
+    Unknown,
+    West,
+}
 
 /// Visual presentation mode for on-screen touch controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1582,6 +1615,7 @@ impl TouchPadState {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl PadRead for TouchPadState {
     fn is_pressed(&self, button: PadButton) -> bool {
         self.buttons.contains(&button)

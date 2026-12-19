@@ -21,7 +21,6 @@ pub mod desktop;
 pub mod files;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod home_button;
-#[cfg(not(target_family = "wasm"))]
 pub mod hotkeys;
 #[cfg(target_os = "ios")]
 pub(crate) mod ios_scene;
@@ -42,7 +41,6 @@ pub mod shell;
 pub mod slots;
 pub mod standalone;
 pub use standalone::session;
-#[cfg(not(target_family = "wasm"))]
 pub mod touch_controls;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 mod ui_gl;

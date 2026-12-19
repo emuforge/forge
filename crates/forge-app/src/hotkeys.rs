@@ -12,8 +12,11 @@
 //!   `F2`, `F4`, `F6`, `F7`, `F9`, `F11`, `F12`, `Tab`).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(target_family = "wasm")]
+use crate::clock::Instant;
 
 #[cfg(not(target_family = "wasm"))]
 use gilrs::Button as PadButton;
@@ -206,6 +209,32 @@ impl PadInput {
         Self::ALL[(at + by).rem_euclid(Self::ALL.len() as isize) as usize]
     }
 
+    /// Whether this button is set in a standard `PadSnapshot` bitmask (`0..=16`).
+    #[must_use]
+    pub const fn is_pressed_mask(self, mask: u32) -> bool {
+        let bit = match self {
+            Self::None => return false,
+            Self::Up => 0,
+            Self::Down => 1,
+            Self::Left => 2,
+            Self::Right => 3,
+            Self::South => 4,
+            Self::East => 5,
+            Self::West => 6,
+            Self::North => 7,
+            Self::L1 => 8,
+            Self::R1 => 9,
+            Self::L2 => 10,
+            Self::R2 => 11,
+            Self::Start => 12,
+            Self::Select => 13,
+            Self::L3 => 14,
+            Self::R3 => 15,
+            Self::Guide => 16,
+        };
+        (mask & (1 << bit)) != 0
+    }
+
     /// Whether this button is currently held on `pad`.
     #[cfg(not(target_family = "wasm"))]
     #[must_use]
@@ -330,6 +359,46 @@ impl Combo {
     pub fn step(self, by: isize) -> Self {
         let at = Self::ALL.iter().position(|&c| c == self).unwrap_or(0) as isize;
         Self::ALL[(at + by).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+
+    /// Whether the buttons required by this combo are held in a `PadSnapshot` bitmask.
+    #[must_use]
+    pub const fn raw_held_mask(self, mask: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::DownYL1R1 => {
+                PadInput::Down.is_pressed_mask(mask)
+                    && PadInput::West.is_pressed_mask(mask)
+                    && PadInput::L1.is_pressed_mask(mask)
+                    && PadInput::R1.is_pressed_mask(mask)
+            }
+            Self::L3R3 => {
+                PadInput::L3.is_pressed_mask(mask) && PadInput::R3.is_pressed_mask(mask)
+            }
+            Self::L1R1StartSelect => {
+                PadInput::L1.is_pressed_mask(mask)
+                    && PadInput::R1.is_pressed_mask(mask)
+                    && PadInput::Start.is_pressed_mask(mask)
+                    && PadInput::Select.is_pressed_mask(mask)
+            }
+            Self::StartSelect => {
+                PadInput::Start.is_pressed_mask(mask) && PadInput::Select.is_pressed_mask(mask)
+            }
+            Self::L3R1 => {
+                PadInput::L3.is_pressed_mask(mask) && PadInput::R1.is_pressed_mask(mask)
+            }
+            Self::L1R1 => {
+                PadInput::L1.is_pressed_mask(mask) && PadInput::R1.is_pressed_mask(mask)
+            }
+            Self::HoldStart2s => PadInput::Start.is_pressed_mask(mask),
+            Self::HoldSelect2s => PadInput::Select.is_pressed_mask(mask),
+            Self::DownSelect => {
+                PadInput::Down.is_pressed_mask(mask) && PadInput::Select.is_pressed_mask(mask)
+            }
+            Self::L2R2 => {
+                PadInput::L2.is_pressed_mask(mask) && PadInput::R2.is_pressed_mask(mask)
+            }
+        }
     }
 
     /// Whether the buttons required by this combo are currently held.
@@ -689,11 +758,9 @@ fn shared_path() -> Option<PathBuf> {
 }
 
 /// Duration required for `HoldStart2s` and `HoldSelect2s` combos.
-#[cfg(not(target_family = "wasm"))]
 const HOLD_DURATION: Duration = Duration::from_secs(2);
 
 /// Edge-triggered runtime detector for gamepad hotkey chords and combos.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug, Default)]
 pub struct HotkeyTracker {
     /// How many consecutive polls `enable` has been held.
@@ -723,9 +790,88 @@ pub struct HotkeyPoll {
     pub block_game: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl HotkeyTracker {
+    /// Evaluates `hotkeys` against the union of `PadSnapshot` button bitmasks (`0..=16`) at `now`.
+    pub fn poll_masks(&mut self, hotkeys: &Hotkeys, masks: &[u32], now: Instant) -> HotkeyPoll {
+        let mut out = HotkeyPoll::default();
+        if masks.is_empty() {
+            self.reset_state();
+            return out;
+        }
+        let any_input = |input: PadInput| {
+            input != PadInput::None && masks.iter().any(|&m| input.is_pressed_mask(m))
+        };
+        let any_combo = |combo: Combo| {
+            combo != Combo::None && masks.iter().any(|&m| combo.raw_held_mask(m))
+        };
+
+        let guide = hotkeys.guide_opens_menu && any_input(PadInput::Guide);
+        if guide && !self.guide_held {
+            out.triggered.push(HotkeyAction::Menu);
+        }
+        self.guide_held = guide;
+
+        if Self::check_combo(
+            hotkeys.menu_combo,
+            any_combo(hotkeys.menu_combo),
+            now,
+            &mut self.menu_since,
+            &mut self.menu_fired,
+        ) && !out.triggered.contains(&HotkeyAction::Menu)
+        {
+            out.triggered.push(HotkeyAction::Menu);
+        }
+
+        if Self::check_combo(
+            hotkeys.quit_combo,
+            any_combo(hotkeys.quit_combo),
+            now,
+            &mut self.quit_since,
+            &mut self.quit_fired,
+        ) {
+            out.triggered.push(HotkeyAction::Quit);
+        }
+
+        let enable_held = any_input(hotkeys.enable);
+        if enable_held {
+            self.enable_frames = self.enable_frames.saturating_add(1);
+            let mut now_chords: u16 = 0;
+            for (i, action) in HotkeyAction::ALL.into_iter().enumerate() {
+                let btn = hotkeys.pad[i];
+                if btn == PadInput::None || btn == hotkeys.enable {
+                    continue;
+                }
+                if any_input(btn) {
+                    let bit = 1u16 << i;
+                    now_chords |= bit;
+                    if action == HotkeyAction::FastForwardHold {
+                        out.fast_forward_held = true;
+                        self.chord_used = true;
+                    } else if self.chord_held & bit == 0 {
+                        self.chord_used = true;
+                        if !out.triggered.contains(&action) {
+                            out.triggered.push(action);
+                        }
+                    }
+                }
+            }
+            self.chord_held = now_chords;
+            if self.chord_used || self.enable_frames > u16::from(hotkeys.block_delay) {
+                out.block_game = true;
+            }
+        } else {
+            self.enable_frames = 0;
+            self.chord_held = 0;
+            self.chord_used = false;
+        }
+        if !out.triggered.is_empty() {
+            out.block_game = true;
+        }
+        out
+    }
+
     /// Evaluates `hotkeys` against the union of all connected gamepads at `now`.
+    #[cfg(not(target_family = "wasm"))]
     pub fn poll(&mut self, hotkeys: &Hotkeys, pads: &[&dyn PadRead], now: Instant) -> HotkeyPoll {
         let mut out = HotkeyPoll::default();
         if pads.is_empty() {

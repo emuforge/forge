@@ -7,161 +7,13 @@ use std::mem::{offset_of, size_of};
 
 use glow::HasContext;
 
-use crate::ui_gpu::{GpuInstance, UiCmd, UiFrame, UiTextureFormat, UiTextureUpload, pack_cmd};
-
-const UI_VERT: &str = "
-layout(location = 0) in vec4 i_rect;
-layout(location = 1) in vec4 i_uv;
-layout(location = 2) in vec4 i_color0;
-layout(location = 3) in vec4 i_color1;
-layout(location = 4) in vec4 i_params;
-
-uniform vec2 u_viewport;
-
-out vec2 v_pos;
-out vec2 v_local;
-out vec2 v_t;
-flat out vec4 v_rect;
-flat out vec4 v_uv;
-flat out vec4 v_color0;
-flat out vec4 v_color1;
-flat out vec4 v_params;
-
-void main() {
-    vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-    vec2 local = corner * i_rect.zw;
-    vec2 pos = i_rect.xy + local;
-    vec2 ndc = vec2(pos.x / u_viewport.x * 2.0 - 1.0, 1.0 - pos.y / u_viewport.y * 2.0);
-    gl_Position = vec4(ndc, 0.0, 1.0);
-    v_pos = pos;
-    v_local = local;
-    v_t = corner;
-    v_rect = i_rect;
-    v_uv = i_uv;
-    v_color0 = i_color0;
-    v_color1 = i_color1;
-    v_params = i_params;
-}
-";
-
-const UI_FRAG: &str = "
-in vec2 v_pos;
-in vec2 v_local;
-in vec2 v_t;
-flat in vec4 v_rect;
-flat in vec4 v_uv;
-flat in vec4 v_color0;
-flat in vec4 v_color1;
-flat in vec4 v_params;
-
-uniform sampler2D u_tex;
-
-out vec4 o_color;
-
-float rounded_sdf(vec2 p, vec2 half_sz, float radius) {
-    float r = min(radius, min(half_sz.x, half_sz.y));
-    vec2 q = abs(p) - (half_sz - vec2(r));
-    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-}
-
-void main() {
-    int kind = int(v_params.w + 0.5);
-    if (kind == 0) {
-        // Rounded / chamfered filled or outlined rectangle with optional gradient/fade.
-        vec2 half_sz = v_rect.zw * 0.5;
-        vec2 p = v_local - half_sz;
-        float radius = v_params.x;
-        float stroke = v_params.y;
-        float chamfer = v_params.z;
-        float d;
-        if (chamfer > 0.5) {
-            float c = min(chamfer, min(half_sz.x, half_sz.y) * 0.9);
-            float d_box = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
-            float d_diag = (abs(p.x) + abs(p.y) - (half_sz.x + half_sz.y - c)) * 0.70710678;
-            d = max(d_box, d_diag);
-        } else if (radius > 0.5) {
-            d = rounded_sdf(p, half_sz, radius);
-        } else {
-            d = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
-        }
-        float cov = clamp(0.5 - d, 0.0, 1.0);
-        if (stroke > 0.0) {
-            float inner = clamp(0.5 - (d + stroke), 0.0, 1.0);
-            cov = max(cov - inner, 0.0);
-        }
-        if (cov <= 0.001) discard;
-        int grad = int(v_uv.x + 0.5);
-        vec4 col = v_color0;
-        if (grad == 1) {
-            col = mix(v_color0, v_color1, clamp(v_t.y, 0.0, 1.0));
-        } else if (grad == 2) {
-            col = mix(v_color0, v_color1, clamp(v_t.x, 0.0, 1.0));
-        } else if (grad == 3) {
-            col = mix(v_color0, v_color1, smoothstep(0.0, 1.0, clamp(v_t.y, 0.0, 1.0)));
-        } else if (grad == 4) {
-            col = mix(v_color0, v_color1, smoothstep(0.0, 1.0, clamp(v_t.x, 0.0, 1.0)));
-        }
-        o_color = vec4(col.rgb, col.a * cov);
-    } else if (kind == 1) {
-        // Radial spotlight glow.
-        vec2 n = v_t * 2.0 - 1.0;
-        float d2 = dot(n, n);
-        if (d2 >= 1.0) discard;
-        float inv = 1.0 - d2;
-        o_color = vec4(v_color0.rgb, v_color0.a * inv * inv);
-    } else if (kind == 2) {
-        // Soft SDF drop shadow.
-        vec2 p = v_pos - v_uv.xy;
-        vec2 half_sz = v_uv.zw;
-        float d = rounded_sdf(p, half_sz, v_params.x);
-        float spread = max(v_params.y, 1.0);
-        float t = clamp(1.0 - max(d, 0.0) / spread, 0.0, 1.0);
-        float a = v_color0.a * t * t * 0.68;
-        if (a <= 0.002) discard;
-        o_color = vec4(v_color0.rgb, a);
-    } else if (kind == 3) {
-        // Procedural technical dot grid.
-        float sp = max(v_params.x, 4.0);
-        vec2 m = mod(floor(v_pos), sp);
-        if (m.x >= 1.0 || m.y >= 1.0) discard;
-        o_color = v_color0;
-    } else if (kind == 4) {
-        // Textured RGBA image with optional rounded-corner clip and per-edge alpha feathering.
-        vec2 uv = mix(v_uv.xy, v_uv.zw, v_t);
-        vec4 s = texture(u_tex, uv);
-        float cov = 1.0;
-        if (v_params.x > 0.5) {
-            vec2 half_sz = v_rect.zw * 0.5;
-            float d = rounded_sdf(v_local - half_sz, half_sz, v_params.x);
-            cov = clamp(0.5 - d, 0.0, 1.0);
-        }
-        if (v_color1.x > 0.001) cov *= smoothstep(0.0, v_color1.x, v_t.x);
-        if (v_color1.y > 0.001) cov *= smoothstep(0.0, v_color1.y, 1.0 - v_t.x);
-        if (v_color1.z > 0.001) cov *= smoothstep(0.0, v_color1.z, v_t.y);
-        if (v_color1.w > 0.001) cov *= smoothstep(0.0, v_color1.w, 1.0 - v_t.y);
-        if (cov <= 0.001) discard;
-        o_color = vec4(s.rgb * v_color0.rgb, s.a * v_color0.a * cov);
-    } else {
-        // Single-channel R8 font glyph atlas mask.
-        vec2 uv = mix(v_uv.xy, v_uv.zw, v_t);
-        float mask = texture(u_tex, uv).r;
-        if (mask <= 0.002) discard;
-        o_color = vec4(v_color0.rgb, v_color0.a * mask);
-    }
-}
-";
+use crate::ui_gpu::{
+    GpuInstance, UI_FRAG, UI_VERT, UiBatches, UiFrame, UiTextureFormat, UiTextureUpload,
+};
 
 struct UiTex {
     handle: glow::Texture,
     format: UiTextureFormat,
-}
-
-#[derive(Clone, Copy)]
-struct DrawBatch {
-    start: i32,
-    count: i32,
-    tex_id: Option<u64>,
-    clip: Option<[i32; 4]>,
 }
 
 /// GPU 2D UI pipeline and VRAM texture cache bound to an active OpenGL / GLES context.
@@ -173,8 +25,7 @@ pub(crate) struct UiGl {
     vbo: glow::Buffer,
     vbo_cap: usize,
     textures: HashMap<u64, UiTex>,
-    instances: Vec<GpuInstance>,
-    batches: Vec<DrawBatch>,
+    batches: UiBatches,
 }
 
 impl UiGl {
@@ -234,8 +85,7 @@ impl UiGl {
                 vbo,
                 vbo_cap: 0,
                 textures: HashMap::new(),
-                instances: Vec::with_capacity(512),
-                batches: Vec::with_capacity(64),
+                batches: UiBatches::default(),
             })
         }
     }
@@ -395,40 +245,8 @@ impl UiGl {
                 }
             }
 
-            // 3. Batch commands by `(clip, tex_id)` into contiguous instance ranges.
-            // Untextured primitives (`tex_id == None`: rects, outlines, shadows, glows, dot grids)
-            // never sample `u_tex`, so they merge seamlessly into an adjacent textured batch with
-            // the same clip, collapsing interleaved widget shapes and glyph runs into one draw.
-            self.instances.clear();
-            self.batches.clear();
-            let mut cur_clip: Option<[i32; 4]> = None;
-            for &cmd in &frame.commands {
-                match cmd {
-                    UiCmd::Clip(c) => cur_clip = Some(c),
-                    UiCmd::Unclip => cur_clip = None,
-                    other => {
-                        let Some((inst, tex_id)) = pack_cmd(other) else { continue };
-                        let idx = self.instances.len() as i32;
-                        self.instances.push(inst);
-                        if let Some(last) = self.batches.last_mut()
-                            && last.clip == cur_clip
-                            && (tex_id.is_none() || last.tex_id.is_none() || last.tex_id == tex_id)
-                        {
-                            if last.tex_id.is_none() {
-                                last.tex_id = tex_id;
-                            }
-                            last.count += 1;
-                        } else {
-                            self.batches.push(DrawBatch {
-                                start: idx,
-                                count: 1,
-                                tex_id,
-                                clip: cur_clip,
-                            });
-                        }
-                    }
-                }
-            }
+            // 3. Batch the commands.
+            self.batches.fill(frame);
 
             // 4. Upload instance buffer once and render all batches.
             gl.viewport(0, 0, vp.0 as i32, vp.1 as i32);
@@ -442,12 +260,13 @@ impl UiGl {
                 );
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
-            if self.instances.is_empty() {
+            if self.batches.instances.is_empty() {
                 return;
             }
 
-            let byte_len = std::mem::size_of_val(self.instances.as_slice());
-            let bytes = std::slice::from_raw_parts(self.instances.as_ptr().cast::<u8>(), byte_len);
+            let instances = self.batches.instances.as_slice();
+            let byte_len = std::mem::size_of_val(instances);
+            let bytes = std::slice::from_raw_parts(instances.as_ptr().cast::<u8>(), byte_len);
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             if byte_len > self.vbo_cap {
@@ -481,7 +300,7 @@ impl UiGl {
             ];
             let mut active_clip: Option<[i32; 4]> = None;
             let mut active_tex: Option<u64> = None;
-            for batch in &self.batches {
+            for batch in &self.batches.batches {
                 if batch.clip != active_clip {
                     active_clip = batch.clip;
                     if let Some([cx, cy, cw, ch]) = active_clip {

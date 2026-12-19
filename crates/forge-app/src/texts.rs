@@ -142,7 +142,7 @@ mod tests {
         write(&path, "one").expect("written");
         write(&path, "two").expect("written");
         assert_eq!(read(&path).as_deref(), Some("two"));
-        assert_eq!(list(path.parent().expect("a folder")), [path.clone()]);
+        assert_eq!(list(path.parent().expect("a folder")), std::slice::from_ref(&path));
         remove(&path).expect("removed");
         remove(&path).expect("it is gone already");
         assert_eq!(read(&path), None);

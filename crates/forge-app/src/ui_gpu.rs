@@ -351,6 +351,248 @@ pub(crate) fn pack_cmd(cmd: UiCmd) -> Option<(GpuInstance, Option<u64>)> {
     }
 }
 
+/// One draw call: a run of instances with the same clip and texture.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawBatch {
+    pub start: i32,
+    pub count: i32,
+    pub tex_id: Option<u64>,
+    pub clip: Option<[i32; 4]>,
+}
+
+/// **A frame as a GPU takes it**: an instance for each shape, and the draw calls.
+#[derive(Debug, Default)]
+pub struct UiBatches {
+    pub(crate) instances: Vec<GpuInstance>,
+    pub(crate) batches: Vec<DrawBatch>,
+    words: Vec<i32>,
+}
+
+impl UiBatches {
+    /// Batches a frame's commands by clip and texture. Shapes without a texture never sample one, so
+    /// they join the batch before them, whatever its texture is.
+    pub(crate) fn fill(&mut self, frame: &UiFrame) {
+        self.instances.clear();
+        self.batches.clear();
+        let mut clip: Option<[i32; 4]> = None;
+        for &cmd in &frame.commands {
+            match cmd {
+                UiCmd::Clip(c) => clip = Some(c),
+                UiCmd::Unclip => clip = None,
+                other => {
+                    let Some((inst, tex_id)) = pack_cmd(other) else { continue };
+                    let start = self.instances.len() as i32;
+                    self.instances.push(inst);
+                    if let Some(last) = self.batches.last_mut()
+                        && last.clip == clip
+                        && (tex_id.is_none() || last.tex_id.is_none() || last.tex_id == tex_id)
+                    {
+                        if last.tex_id.is_none() {
+                            last.tex_id = tex_id;
+                        }
+                        last.count += 1;
+                    } else {
+                        self.batches.push(DrawBatch { start, count: 1, tex_id, clip });
+                    }
+                }
+            }
+        }
+    }
+
+    /// **A frame for a page's WebGL**, as numbers of 32 bits. First come where the instances are (20
+    /// floats each) and how many, the clear colour (`r`, `g`, `b`, `a`), and how many draw calls,
+    /// uploads and releases follow:
+    ///
+    /// * a draw call: its first instance, how many, its texture or `-1`, and its clip (`x`, `y`, `w`,
+    ///   `h` from the top left), whose width is `-1` without one;
+    /// * an upload: the texture, whether it is a whole one, `x`, `y`, `w`, `h`, the bytes of a
+    ///   pixel (4 or 1), and where its pixels are;
+    /// * a release: the texture.
+    ///
+    /// What it points to is good until the frame is begun again.
+    pub fn for_page(&mut self, frame: &UiFrame) -> &[i32] {
+        self.fill(frame);
+        let place = |at: *const u8| at as usize as u32 as i32;
+        self.words.clear();
+        self.words.extend([place(self.instances.as_ptr().cast()), self.instances.len() as i32]);
+        self.words.extend(frame.clear.map(i32::from));
+        let counts = [self.batches.len(), frame.uploads.len(), frame.releases.len()];
+        self.words.extend(counts.map(|n| n as i32));
+        for batch in &self.batches {
+            self.words.extend([batch.start, batch.count, batch.tex_id.map_or(-1, |id| id as i32)]);
+            self.words.extend(batch.clip.map_or([0, 0, -1, -1], |[x, y, w, h]| [x, y, w.max(0), h.max(0)]));
+        }
+        for upload in &frame.uploads {
+            let (whole, id, at, size, format, pixels) = match upload {
+                UiTextureUpload::Full { id, width, height, format, pixels } => {
+                    (1, id, [0, 0], [*width, *height], format, pixels)
+                }
+                UiTextureUpload::SubRect { id, x, y, width, height, format, pixels } => {
+                    (0, id, [*x, *y], [*width, *height], format, pixels)
+                }
+            };
+            let bytes = if *format == UiTextureFormat::Rgba8 { 4 } else { 1 };
+            self.words.extend([*id as i32, whole]);
+            self.words.extend(at.map(|n| n as i32));
+            self.words.extend(size.map(|n| n as i32));
+            self.words.extend([bytes, place(pixels.as_ptr())]);
+        }
+        self.words.extend(frame.releases.iter().map(|id| *id as i32));
+        &self.words
+    }
+}
+
+/// The vertex and the fragment shader for OpenGL ES 3, which WebGL 2 is. The attributes 0 to 4 are
+/// the five parts of an instance, and the uniforms are `u_viewport` and `u_tex`.
+pub fn shaders() -> [String; 2] {
+    [UI_VERT, UI_FRAG]
+        .map(|code| format!("#version 300 es\nprecision highp float;\nprecision highp int;\n{code}"))
+}
+
+/// Places a quad for each [`GpuInstance`]. It needs no vertices.
+pub(crate) const UI_VERT: &str = "
+layout(location = 0) in vec4 i_rect;
+layout(location = 1) in vec4 i_uv;
+layout(location = 2) in vec4 i_color0;
+layout(location = 3) in vec4 i_color1;
+layout(location = 4) in vec4 i_params;
+
+uniform vec2 u_viewport;
+
+out vec2 v_pos;
+out vec2 v_local;
+out vec2 v_t;
+flat out vec4 v_rect;
+flat out vec4 v_uv;
+flat out vec4 v_color0;
+flat out vec4 v_color1;
+flat out vec4 v_params;
+
+void main() {
+    vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    vec2 local = corner * i_rect.zw;
+    vec2 pos = i_rect.xy + local;
+    vec2 ndc = vec2(pos.x / u_viewport.x * 2.0 - 1.0, 1.0 - pos.y / u_viewport.y * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    v_pos = pos;
+    v_local = local;
+    v_t = corner;
+    v_rect = i_rect;
+    v_uv = i_uv;
+    v_color0 = i_color0;
+    v_color1 = i_color1;
+    v_params = i_params;
+}
+";
+
+/// Draws every kind of instance.
+pub(crate) const UI_FRAG: &str = "
+in vec2 v_pos;
+in vec2 v_local;
+in vec2 v_t;
+flat in vec4 v_rect;
+flat in vec4 v_uv;
+flat in vec4 v_color0;
+flat in vec4 v_color1;
+flat in vec4 v_params;
+
+uniform sampler2D u_tex;
+
+out vec4 o_color;
+
+float rounded_sdf(vec2 p, vec2 half_sz, float radius) {
+    float r = min(radius, min(half_sz.x, half_sz.y));
+    vec2 q = abs(p) - (half_sz - vec2(r));
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    int kind = int(v_params.w + 0.5);
+    if (kind == 0) {
+        // Rounded / chamfered filled or outlined rectangle with optional gradient/fade.
+        vec2 half_sz = v_rect.zw * 0.5;
+        vec2 p = v_local - half_sz;
+        float radius = v_params.x;
+        float stroke = v_params.y;
+        float chamfer = v_params.z;
+        float d;
+        if (chamfer > 0.5) {
+            float c = min(chamfer, min(half_sz.x, half_sz.y) * 0.9);
+            float d_box = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
+            float d_diag = (abs(p.x) + abs(p.y) - (half_sz.x + half_sz.y - c)) * 0.70710678;
+            d = max(d_box, d_diag);
+        } else if (radius > 0.5) {
+            d = rounded_sdf(p, half_sz, radius);
+        } else {
+            d = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
+        }
+        float cov = clamp(0.5 - d, 0.0, 1.0);
+        if (stroke > 0.0) {
+            float inner = clamp(0.5 - (d + stroke), 0.0, 1.0);
+            cov = max(cov - inner, 0.0);
+        }
+        if (cov <= 0.001) discard;
+        int grad = int(v_uv.x + 0.5);
+        vec4 col = v_color0;
+        if (grad == 1) {
+            col = mix(v_color0, v_color1, clamp(v_t.y, 0.0, 1.0));
+        } else if (grad == 2) {
+            col = mix(v_color0, v_color1, clamp(v_t.x, 0.0, 1.0));
+        } else if (grad == 3) {
+            col = mix(v_color0, v_color1, smoothstep(0.0, 1.0, clamp(v_t.y, 0.0, 1.0)));
+        } else if (grad == 4) {
+            col = mix(v_color0, v_color1, smoothstep(0.0, 1.0, clamp(v_t.x, 0.0, 1.0)));
+        }
+        o_color = vec4(col.rgb, col.a * cov);
+    } else if (kind == 1) {
+        // Radial spotlight glow.
+        vec2 n = v_t * 2.0 - 1.0;
+        float d2 = dot(n, n);
+        if (d2 >= 1.0) discard;
+        float inv = 1.0 - d2;
+        o_color = vec4(v_color0.rgb, v_color0.a * inv * inv);
+    } else if (kind == 2) {
+        // Soft SDF drop shadow.
+        vec2 p = v_pos - v_uv.xy;
+        vec2 half_sz = v_uv.zw;
+        float d = rounded_sdf(p, half_sz, v_params.x);
+        float spread = max(v_params.y, 1.0);
+        float t = clamp(1.0 - max(d, 0.0) / spread, 0.0, 1.0);
+        float a = v_color0.a * t * t * 0.68;
+        if (a <= 0.002) discard;
+        o_color = vec4(v_color0.rgb, a);
+    } else if (kind == 3) {
+        // Procedural technical dot grid.
+        float sp = max(v_params.x, 4.0);
+        vec2 m = mod(floor(v_pos), sp);
+        if (m.x >= 1.0 || m.y >= 1.0) discard;
+        o_color = v_color0;
+    } else if (kind == 4) {
+        // Textured RGBA image with optional rounded-corner clip and per-edge alpha feathering.
+        vec2 uv = mix(v_uv.xy, v_uv.zw, v_t);
+        vec4 s = texture(u_tex, uv);
+        float cov = 1.0;
+        if (v_params.x > 0.5) {
+            vec2 half_sz = v_rect.zw * 0.5;
+            float d = rounded_sdf(v_local - half_sz, half_sz, v_params.x);
+            cov = clamp(0.5 - d, 0.0, 1.0);
+        }
+        if (v_color1.x > 0.001) cov *= smoothstep(0.0, v_color1.x, v_t.x);
+        if (v_color1.y > 0.001) cov *= smoothstep(0.0, v_color1.y, 1.0 - v_t.x);
+        if (v_color1.z > 0.001) cov *= smoothstep(0.0, v_color1.z, v_t.y);
+        if (v_color1.w > 0.001) cov *= smoothstep(0.0, v_color1.w, 1.0 - v_t.y);
+        if (cov <= 0.001) discard;
+        o_color = vec4(s.rgb * v_color0.rgb, s.a * v_color0.a * cov);
+    } else {
+        // Single-channel R8 font glyph atlas mask.
+        vec2 uv = mix(v_uv.xy, v_uv.zw, v_t);
+        float mask = texture(u_tex, uv).r;
+        if (mask <= 0.002) discard;
+        o_color = vec4(v_color0.rgb, v_color0.a * mask);
+    }
+}
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +637,50 @@ mod tests {
         .expect("glyph");
         assert_eq!(gtex, Some(1));
         assert_eq!(g.params[3], KIND_GLYPH);
+    }
+
+    #[test]
+    fn a_page_gets_the_draw_calls_and_the_textures() {
+        let rect = |x| UiCmd::Rect {
+            rect: [x, 0.0, 5.0, 5.0],
+            radius: 0.0,
+            chamfer: 0.0,
+            stroke: 0.0,
+            color0: [255; 4],
+            color1: [255; 4],
+            grad: UiGrad::Solid,
+        };
+        let image = |tex_id| UiCmd::Image {
+            rect: [0.0, 0.0, 5.0, 5.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            radius: 0.0,
+            tint: [255; 4],
+            tex_id,
+            mask: false,
+            fade: [0.0; 4],
+        };
+        let mut frame = UiFrame::default();
+        frame.begin((64, 64), 1);
+        frame.clear = [1, 2, 3, 4];
+        let format = UiTextureFormat::Alpha8;
+        frame.uploads.push(UiTextureUpload::SubRect {
+            id: 7,
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 1,
+            format,
+            pixels: vec![9; 3],
+        });
+        frame.releases.push(8);
+        frame.commands.extend([rect(0.0), image(7), rect(9.0), UiCmd::Clip([1, 2, 3, -4]), image(6)]);
+        let mut batches = UiBatches::default();
+        let words = batches.for_page(&frame).to_vec();
+        assert_eq!(words[1..9], [4, 1, 2, 3, 4, 2, 1, 1]);
+        assert_eq!(words[9..16], [0, 3, 7, 0, 0, -1, -1], "the shapes join the image's draw call");
+        assert_eq!(words[16..23], [3, 1, 6, 1, 2, 3, 0]);
+        assert_eq!(words[23..30], [7, 0, 1, 2, 3, 1, 1]);
+        assert_eq!(words[31..], [8]);
+        assert_eq!(size_of::<GpuInstance>(), 20 * 4, "20 floats");
     }
 }

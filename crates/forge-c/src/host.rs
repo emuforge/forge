@@ -12,18 +12,20 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use forge_app::screen::{Screen, SharedPicture};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Files, Input, LoadPaths, Memory, Opens, PLAYERS, Pace,
     Pointer, Setting, SoundFeed, Start, Values, Waker,
 };
+use forge_disc::opened::{self, ReadAt};
 use serde_json::{Map, Value, json};
 
 use crate::Identity;
 use crate::ffi::{
-    INTERFACE, Input as CInput, Options, ScreenHostC, Session, SharedBufferC, SharedPictureC,
+    FilesC, INTERFACE, READS_FILES, Input as CInput, Options, ScreenHostC, Session, SharedBufferC, SharedPictureC,
     SoundHostC,
 };
 
@@ -133,6 +135,13 @@ unsafe impl Send for LoadedLib {}
 unsafe impl Sync for LoadedLib {}
 
 impl LoadedLib {
+    /// Whether the core reads its game through the host's files.
+    fn reads_files(&self) -> bool {
+        // SAFETY: `emuforge_interface` takes no arguments and returns the ABI version u32.
+        let version = unsafe { (self.table.interface)() };
+        version & 0xffff >= READS_FILES
+    }
+
     fn open(path: &Path) -> Result<Self, String> {
         let wrong = |e: &dyn std::fmt::Display| format!("cannot load {}: {e}", path.display());
         // SAFETY: loading a dynamic core library from the cores directory runs its loader init.
@@ -246,6 +255,14 @@ impl std::fmt::Debug for Found {
 }
 
 impl Found {
+    /// Whether it plays a disc that is read through a source
+    /// ([`forge_disc::opened::provide_sources`]), such as from a server. One that does not needs
+    /// the file.
+    #[must_use]
+    pub fn reads_sources(&self) -> bool {
+        self.loaded.reads_files()
+    }
+
     /// Probes a shared library file to check whether it exports a compatible `emuforge_*` core.
     ///
     /// # Errors
@@ -562,6 +579,82 @@ struct DynamicLoader {
     settings: &'static [Setting],
 }
 
+/// The files that a core has open through [`opened::open_at`].
+#[derive(Default)]
+struct OpenFiles {
+    all: Mutex<(i64, HashMap<i64, Arc<dyn ReadAt>>)>,
+}
+
+impl OpenFiles {
+    fn table(&self) -> FilesC {
+        FilesC {
+            size: size_of::<FilesC>() as u32,
+            ctx: (&raw const *self).cast_mut().cast(),
+            open: Some(files_open),
+            read: Some(files_read),
+            close: Some(files_close),
+        }
+    }
+
+    fn all(&self) -> std::sync::MutexGuard<'_, (i64, HashMap<i64, Arc<dyn ReadAt>>)> {
+        self.all.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+unsafe extern "C" fn files_open(ctx: *mut c_void, path: *const c_char, length: *mut u64) -> i64 {
+    // SAFETY: `ctx` is an `OpenFiles` that its console keeps until the core closed.
+    let files = unsafe { &*ctx.cast::<OpenFiles>() };
+    // SAFETY: the core gives a C string.
+    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    match std::panic::catch_unwind(|| opened::open_at(Path::new(&path))) {
+        Ok(Ok(file)) => {
+            // SAFETY: the core gives a place for the length.
+            unsafe { *length = file.size() };
+            let mut all = files.all();
+            all.0 += 1;
+            let number = all.0;
+            all.1.insert(number, file);
+            number
+        }
+        Ok(Err(e)) => {
+            log::debug!(target: "core", "{path}: {e}");
+            -1
+        }
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn files_read(
+    ctx: *mut c_void,
+    number: i64,
+    offset: u64,
+    bytes: *mut u8,
+    count: usize,
+) -> c_int {
+    // SAFETY: as in `files_open`.
+    let files = unsafe { &*ctx.cast::<OpenFiles>() };
+    // The others are not kept waiting while this one reads.
+    let Some(file) = files.all().1.get(&number).cloned() else { return -1 };
+    // SAFETY: the core gives this many bytes to write to.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(bytes, count) };
+    let read = std::panic::AssertUnwindSafe(|| file.read_at(offset, bytes));
+    match std::panic::catch_unwind(read) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            log::warn!(target: "core", "reading the game at {offset:#x}: {e}");
+            -1
+        }
+        Err(_) => -1,
+    }
+}
+
+unsafe extern "C" fn files_close(ctx: *mut c_void, number: i64) {
+    // SAFETY: as in `files_open`.
+    let files = unsafe { &*ctx.cast::<OpenFiles>() };
+    let file = files.all().1.remove(&number);
+    drop(file);
+}
+
 unsafe extern "C" fn waker_trampoline(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -603,8 +696,16 @@ impl LoadPaths for DynamicLoader {
             waker: Some(waker_trampoline),
             waker_ctx: waker_ptr,
             flags: 0,
+            files: std::ptr::null(),
         };
         let mut error_ptr: *mut c_char = std::ptr::null_mut();
+        let files = opened::has_source(path).then(Box::<OpenFiles>::default);
+        if files.is_some() && !self.loaded.reads_files() {
+            return Err("this build of the core is too old to play a game from a server".into());
+        }
+        let table = files.as_deref().map(OpenFiles::table);
+        let options =
+            Options { files: table.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), ..options };
         // SAFETY: `options` and pointers stay valid for the duration of `emuforge_open`, and
         // `boxed_waker` stays pinned on the heap inside `DynamicConsole` until after `close`.
         let session = unsafe { (self.loaded.table.open)(&raw const options, &raw mut error_ptr) };
@@ -623,7 +724,7 @@ impl LoadPaths for DynamicLoader {
             };
             return Err(msg);
         }
-        Ok(Box::new(DynamicConsole::new(Arc::clone(&self.loaded), session, boxed_waker, bridged)))
+        Ok(Box::new(DynamicConsole::new(Arc::clone(&self.loaded), session, boxed_waker, bridged, files)))
     }
 }
 
@@ -650,6 +751,8 @@ struct DynamicConsole {
     plugged_mask: u32,
     _waker: Box<Waker>,
     _bridge: forge_app::files::BridgedPath,
+    /// What the core reads its game through, until it closed.
+    _files: Option<Box<OpenFiles>>,
     sound_feed: Option<Box<SoundFeed>>,
 }
 
@@ -659,6 +762,7 @@ impl DynamicConsole {
         session: *mut Session,
         waker: Box<Waker>,
         bridge: forge_app::files::BridgedPath,
+        files: Option<Box<OpenFiles>>,
     ) -> Self {
         let t = loaded.table;
         let info_val = t.session_info.and_then(|f| {
@@ -764,6 +868,7 @@ impl DynamicConsole {
             },
             plugged_mask: 1,
             _waker: waker,
+            _files: files,
             _bridge: bridge,
             sound_feed: None,
         }
@@ -1368,4 +1473,42 @@ fn decode_hex(hex: &str, into: &mut [u8]) -> Result<(), String> {
         *dst = (nibble(bytes[2 * i])? << 4) | nibble(bytes[2 * i + 1])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_core_reads_the_hosts_files_through_the_c_interface() {
+        let folder = std::env::temp_dir().join(format!("forge-c-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let made: Vec<u8> = (0..9000u32).map(|n| (n >> 2) as u8).collect();
+        let path = folder.join("disc.bin");
+        std::fs::write(&path, &made).expect("a file");
+
+        let files = OpenFiles::default();
+        let core = crate::ffi::HostFiles::new(files.table());
+        assert!(core.open(&folder.join("none.bin")).is_err());
+        let (one, two) = (core.open(&path).expect("a file"), core.open(&path).expect("a file"));
+        assert_eq!(one.size(), 9000);
+        std::thread::scope(|scope| {
+            for file in [&one, &two, &one, &two] {
+                scope.spawn(|| {
+                    for n in 0..200u64 {
+                        let (at, mut bytes) = (n * 43, [0; 400]);
+                        file.read_at(at, &mut bytes).expect("read");
+                        assert!(bytes == made[at as usize..at as usize + 400]);
+                    }
+                });
+            }
+        });
+        assert!(one.read_at(8999, &mut [0; 2]).is_err());
+        assert!(one.read_at(u64::MAX, &mut [0; 2]).is_err());
+        drop(one);
+        assert_eq!(files.all().1.len(), 1);
+        drop(two);
+        assert!(files.all().1.is_empty());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

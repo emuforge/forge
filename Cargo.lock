@@ -737,6 +737,7 @@ name = "forge-c"
 version = "0.2.0"
 dependencies = [
  "forge-app",
+ "forge-disc",
  "forge-menu",
  "libloading",
  "log",

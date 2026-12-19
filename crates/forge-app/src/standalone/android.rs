@@ -1032,7 +1032,7 @@ impl Activity {
                 };
                 // What is held when the game ends is no press.
                 while pads.next_event().is_some() {}
-                let _ = held.update(pad_held, Instant::now());
+                held.rest(Instant::now());
                 touch.cancel();
                 dragging = false;
                 view.ended(ended);

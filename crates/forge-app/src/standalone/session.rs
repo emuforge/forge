@@ -75,7 +75,7 @@ impl Game {
                     let kinds = emulator.files.join(" or .");
                     return Err(format!("{} is not a .{kinds} file", path.display()));
                 }
-                forge_disc::opened::open(path)
+                forge_disc::opened::open_source(path)
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
                 Ok((
                     match opens {

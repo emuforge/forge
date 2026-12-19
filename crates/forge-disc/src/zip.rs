@@ -11,7 +11,6 @@ use crate::{Disc, MAX_SECTORS, SECTOR, Source, subq};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
-use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use zip::{CompressionMethod, ZipArchive};
@@ -57,7 +56,7 @@ fn wrong(what: impl Into<String>) -> io::Error {
 
 impl Zip {
     fn open(path: &Path) -> io::Result<Self> {
-        let mut zip = ZipArchive::new(BufReader::new(crate::opened::open(path)?))?;
+        let mut zip = ZipArchive::new(BufReader::new(crate::opened::open_source(path)?))?;
         let mut entries = Vec::new();
         for i in 0..zip.len() {
             let file = zip.by_index_raw(i)?;
@@ -88,7 +87,7 @@ impl Zip {
         if entry.encrypted {
             return Err(wrong(format!("{} has a password", entry.name)));
         }
-        let file = crate::opened::open(&self.path)?;
+        let file = crate::opened::open_source(&self.path)?;
         match entry.method {
             CompressionMethod::Stored => {
                 let length = entry.packed;
@@ -185,7 +184,7 @@ fn seek(to: SeekFrom, place: u64, size: u64) -> io::Result<u64> {
 
 /// A file that is in the zip as it is.
 struct Stored {
-    file: File,
+    file: Box<dyn Source>,
     start: u64,
     length: u64,
     place: u64,
@@ -258,7 +257,7 @@ impl Unpacker {
 
 /// A packed file.
 struct Packed {
-    file: File,
+    file: Box<dyn Source>,
     start: u64,
     packed: u64,
     size: u64,
@@ -273,7 +272,7 @@ struct Packed {
 
 impl Packed {
     /// Nothing is unpacked or checked yet.
-    fn at_start(file: File, entry: &Entry) -> io::Result<Self> {
+    fn at_start(file: Box<dyn Source>, entry: &Entry) -> io::Result<Self> {
         let mut packed = Self {
             file,
             start: entry.start,
@@ -290,7 +289,7 @@ impl Packed {
     }
 
     /// Unpacks all of the file once, and checks it.
-    fn new(file: File, entry: &Entry) -> io::Result<Self> {
+    fn new(file: Box<dyn Source>, entry: &Entry) -> io::Result<Self> {
         let mut packed = Self::at_start(file, entry)?;
         let damaged = || wrong(format!("{} is damaged", entry.name));
         let mut crc = crc32fast::Hasher::new();
@@ -394,6 +393,7 @@ impl Seek for Packed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     use zip::write::{SimpleFileOptions, ZipWriter};
 
@@ -478,7 +478,7 @@ mod tests {
         let bytes = made(BETWEEN as usize * 2, 9);
         let path = folder.zip("a.zip", &[("a.bin", &bytes, PACKED)]);
         let zip = Zip::open(&path).unwrap();
-        let mut packed = Packed::new(File::open(&path).unwrap(), &zip.entries[0]).unwrap();
+        let mut packed = Packed::new(Box::new(File::open(&path).unwrap()), &zip.entries[0]).unwrap();
         for middle in [100_000, BETWEEN, BETWEEN + 100_000] {
             for back in WINDOW as u64 - 2..WINDOW as u64 + 3 {
                 let mut read = [0; 64];

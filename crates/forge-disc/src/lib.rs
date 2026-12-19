@@ -36,7 +36,6 @@ pub use subq::{
     SUBCODE, SUBQ, encode_subq_interleaved, extract_subq_interleaved, subq_crc, subq_crc_valid,
 };
 
-use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -180,19 +179,19 @@ impl Disc {
         let says = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
         let disc = if extension == "chd" {
-            let file = opened::open(path).map_err(|e| says(&e))?;
+            let file = opened::open_source(path).map_err(|e| says(&e))?;
             Self::from_chd(Box::new(BufReader::new(file)))
         } else if extension == "iso" {
-            let file = opened::open(path).map_err(|e| says(&e))?;
+            let file = opened::open_source(path).map_err(|e| says(&e))?;
             Self::from_iso(Box::new(BufReader::new(file)))
         } else if extension == "cue" {
             let mut sheet = Vec::new();
-            opened::open(path)
+            opened::open_source(path)
                 .and_then(|mut file| file.read_to_end(&mut sheet))
                 .map_err(|e| says(&e))?;
             let folder = path.parent().unwrap_or(Path::new(""));
             Self::from_cue(&String::from_utf8_lossy(&sheet), |name| {
-                let file = BufReader::new(File::open(folder.join(name))?);
+                let file = BufReader::new(opened::open_source(&folder.join(name))?);
                 Ok(Box::new(file) as Box<dyn Source>)
             })
         } else if extension == "zip" {
@@ -569,7 +568,7 @@ fn read_sidecar_sbi(path: &Path) -> Result<Option<Vec<u8>>, String> {
         if candidate == path {
             continue;
         }
-        match opened::open(&candidate) {
+        match opened::open_source(&candidate) {
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take(subq::MAX_SBI_BYTES + 1)

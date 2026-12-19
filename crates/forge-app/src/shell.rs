@@ -766,12 +766,31 @@ pub(crate) struct Held {
     held: u16,
     since: Option<Instant>,
     repeated: Option<Instant>,
+    /// Since when nothing counts until everything is let go. See [`Held::rest`].
+    resting: Option<Instant>,
 }
+
+/// How long a gamepad rests at least after a game, as what it holds may only be read a moment later.
+#[cfg(not(target_family = "wasm"))]
+const REST: Duration = Duration::from_millis(250);
 
 #[cfg(not(target_family = "wasm"))]
 impl Held {
+    /// What is held now is no press, and nothing is one until all of it was let go: the buttons
+    /// that ended a game are for the game.
+    pub(crate) fn rest(&mut self, now: Instant) {
+        *self = Self { resting: Some(now), ..Self::default() };
+    }
+
     /// What was pressed or repeats, from what is held now.
     pub(crate) fn update(&mut self, now_held: u16, now: Instant) -> Vec<Button> {
+        if let Some(since) = self.resting {
+            self.held = now_held;
+            if now_held == 0 && now.duration_since(since) >= REST {
+                self.resting = None;
+            }
+            return Vec::new();
+        }
         let new = now_held & !self.held;
         self.held = now_held;
         let mut pressed: Vec<Button> =
@@ -1894,14 +1913,15 @@ mod desktop {
                 }
                 self.video = Some(video);
             }
-            // What is held when the game ends is no press: A that quit the game plays nothing.
+            // What is held when the game ends is no press: A that quit the game plays nothing, and
+            // Select and Start that did open no menu.
             self.pads.poll();
             while self.pads.next_event().is_some() {}
             let mut held = 0;
             let before = self.pad_held;
             self.pads.each(|_, pad| held |= pad_held(pad, before));
             self.pad_held = held;
-            let _ = self.held.update(held, Instant::now());
+            self.held.rest(Instant::now());
             self.keys_held = 0;
             self.mouse_touch_down = false;
             self.touch_id = None;
@@ -2611,6 +2631,21 @@ mod tests {
         assert!(held.update(0, start + DELAY * 2).is_empty());
         assert_eq!(held.update(south, start + DELAY * 3), vec![Button::South]);
         assert!(held.update(south, start + DELAY * 5).is_empty());
+    }
+
+    #[test]
+    fn the_buttons_that_ended_a_game_press_nothing() {
+        let (start, mut held) = (Instant::now(), Held::default());
+        let at = |ms| start + Duration::from_millis(ms);
+        let (select, both) = (Button::Select.bit(), Button::Select.bit() | Button::Start.bit());
+        held.rest(start);
+        // They are read only a moment later, let go one after the other, and held for long.
+        assert!(held.update(0, at(1)).is_empty());
+        assert!(held.update(both, at(20)).is_empty());
+        assert!(held.update(both | Button::Down.bit(), at(1500)).is_empty());
+        assert!(held.update(select, at(1600)).is_empty());
+        assert!(held.update(0, at(1700)).is_empty());
+        assert_eq!(held.update(Button::Start.bit(), at(1800)), vec![Button::Start]);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io;
 use std::mem::{offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -19,13 +20,17 @@ use forge_app::standalone::{
     ANALOG, AXES, Core, Input as CoreInput, Opens, PLAYERS, Pace, Pointer, SoundFeed, SoundSink,
     Waker,
 };
+use forge_disc::opened::{self, ReadAt};
 use serde_json::{Map, Value, json};
 
 use crate::{Assets, Identity};
 
 /// The version of the interface: major version in the upper 16 bits, minor in the lower 16
 /// (`EMUFORGE_INTERFACE`).
-pub const INTERFACE: u32 = 2;
+pub const INTERFACE: u32 = 3;
+
+/// The first minor version whose cores read their game through [`FilesC`].
+pub const READS_FILES: u32 = 3;
 
 /// Option flag (`emuforge_options.flags`): core reads/writes `settings.txt` and `controls.txt`.
 pub const OPEN_FILES: u32 = 1;
@@ -53,6 +58,103 @@ pub struct Options {
     pub waker_ctx: *mut c_void,
     /// Bitmask of `OPEN_*` flags.
     pub flags: u32,
+    /// What reads the game and the files beside it, or null.
+    pub files: *const FilesC,
+}
+
+/// `emuforge_files`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FilesC {
+    /// `sizeof(emuforge_files)`.
+    pub size: u32,
+    /// Host context pointer, which is thread-safe until the session closes.
+    pub ctx: *mut c_void,
+    /// Opens a file by its path and writes its length. It gives its number, or -1.
+    pub open: Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut u64) -> i64>,
+    /// Reads exactly this many bytes from an offset on. It gives 0, or -1.
+    pub read: Option<unsafe extern "C" fn(*mut c_void, i64, u64, *mut u8, usize) -> c_int>,
+    /// Closes a file.
+    pub close: Option<unsafe extern "C" fn(*mut c_void, i64)>,
+}
+
+/// The host's files, in the core.
+#[derive(Clone, Copy)]
+pub(crate) struct HostFiles(FilesC);
+
+// SAFETY: `emuforge.h` requires the functions and `ctx` to be thread-safe until `emuforge_close`.
+unsafe impl Send for HostFiles {}
+// SAFETY: as above.
+unsafe impl Sync for HostFiles {}
+
+/// A file of the host's.
+struct HostFile {
+    of: HostFiles,
+    number: i64,
+    size: u64,
+}
+
+impl HostFiles {
+    #[cfg(test)]
+    pub(crate) fn new(files: FilesC) -> Self {
+        Self(files)
+    }
+
+    pub(crate) fn open(self, path: &Path) -> io::Result<Arc<dyn ReadAt>> {
+        let path = CString::new(path.to_string_lossy().as_bytes()).map_err(io::Error::other)?;
+        let open = self.0.open.ok_or(io::ErrorKind::Unsupported)?;
+        let mut size = 0;
+        // SAFETY: the host keeps to emuforge.h, and both pointers are ours.
+        let number = unsafe { open(self.0.ctx, path.as_ptr(), &raw mut size) };
+        if number < 0 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(Arc::new(HostFile { of: self, number, size }))
+    }
+}
+
+impl ReadAt for HostFile {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if offset.checked_add(bytes.len() as u64).is_none_or(|end| end > self.size) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let read = self.of.0.read.ok_or(io::ErrorKind::Unsupported)?;
+        // SAFETY: the host keeps to emuforge.h, and writes no more than `bytes` has.
+        match unsafe { read(self.of.0.ctx, self.number, offset, bytes.as_mut_ptr(), bytes.len()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::other("the host cannot read the game")),
+        }
+    }
+}
+
+impl Drop for HostFile {
+    fn drop(&mut self) {
+        if let Some(close) = self.of.0.close {
+            // SAFETY: the number is one that the host gave, and is not used again.
+            unsafe { close(self.of.0.ctx, self.number) };
+        }
+    }
+}
+
+/// The folder whose files the host reads, until this is dropped.
+struct Provided(PathBuf);
+
+impl Provided {
+    fn new(game: &Path, files: HostFiles) -> Self {
+        let root = game.parent().unwrap_or(game).to_owned();
+        opened::provide_sources(&root, Arc::new(move |path| files.open(path)));
+        Self(root)
+    }
+}
+
+impl Drop for Provided {
+    fn drop(&mut self) {
+        opened::withdraw_sources(&self.0);
+    }
 }
 
 impl Options {
@@ -67,6 +169,7 @@ impl Options {
             waker: None,
             waker_ctx: std::ptr::null_mut(),
             flags: 0,
+            files: std::ptr::null(),
         }
     }
 }
@@ -174,6 +277,8 @@ pub struct Session {
     paused: bool,
     frames: u64,
     ended: bool,
+    /// Dropped after the session, which reads through it.
+    _files: Option<Provided>,
 }
 
 impl Session {
@@ -596,6 +701,16 @@ pub unsafe fn open(
         };
         let flags =
             if has(offset_of!(Options, flags) + size_of::<u32>()) { options.flags } else { 0 };
+        let files = if has(offset_of!(Options, files) + size_of::<*const FilesC>()) {
+            // SAFETY: the caller gives null or an `emuforge_files`, which starts with its size.
+            unsafe { options.files.as_ref() }
+                .filter(|files| files.size as usize >= size_of::<FilesC>())
+                // A core that is part of the host's program finds them as the host does.
+                .filter(|_| !opened::has_source(Path::new(game)))
+                .map(|files| Provided::new(Path::new(game), HostFiles(*files)))
+        } else {
+            None
+        };
         let core = core();
         let given = settings_by_name(core, &settings)?;
         let failed = |why: String| Error::new(Code::Failed, why);
@@ -618,6 +733,7 @@ pub unsafe fn open(
             paused: false,
             frames: 0,
             ended: false,
+            _files: files,
         };
         if s.session.pace() == Pace::Steps {
             s.present_cpu().map_err(failed)?;

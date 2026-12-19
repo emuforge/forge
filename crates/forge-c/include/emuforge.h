@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 /* The version of this interface: major version in the upper 16 bits, minor in the lower 16. */
-#define EMUFORGE_INTERFACE ((0u << 16) | 2u)
+#define EMUFORGE_INTERFACE ((0u << 16) | 3u)
 
 /* How many players a session has input for. */
 #define EMUFORGE_PLAYERS 4
@@ -53,6 +53,20 @@ typedef struct emuforge_session emuforge_session;
 /* Waker callback for live (EMUFORGE_PACE_OWN) cores when a new frame is ready. Thread-safe. */
 typedef void (*emuforge_waker_fn)(void *ctx);
 
+/* Files that the host has, such as a server's, for a core that reads its game by its places. The
+ * core calls these from any of its threads, until emuforge_close() returns. Since 0.3. */
+typedef struct emuforge_files {
+    uint32_t size; /* sizeof(emuforge_files) */
+    void *ctx;
+    /* Opens a file by its path, which is in the game's folder, and writes its length. Returns a
+     * number for it, or -1 when there is none. */
+    int64_t (*open)(void *ctx, const char *path, uint64_t *length);
+    /* Reads exactly `count` bytes from `offset` on, and waits until they are there. Returns 0, or
+     * -1 when they cannot be read. */
+    int (*read)(void *ctx, int64_t file, uint64_t offset, uint8_t *bytes, size_t count);
+    void (*close)(void *ctx, int64_t file);
+} emuforge_files;
+
 /* What a session is opened with. Zero-initialize unknown trailing fields. */
 typedef struct emuforge_options {
     uint32_t size;             /* sizeof(emuforge_options) */
@@ -62,6 +76,7 @@ typedef struct emuforge_options {
     emuforge_waker_fn waker;   /* optional waker callback for live cores, or NULL */
     void *waker_ctx;           /* user pointer passed to waker */
     uint32_t flags;            /* bitmask of EMUFORGE_OPEN_* flags */
+    const emuforge_files *files; /* reads the game and the files beside it, or NULL: by their paths */
 } emuforge_options;
 
 /* What one player holds in a frame. */

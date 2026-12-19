@@ -35,7 +35,7 @@ impl BridgedPath {
     /// # Errors
     /// The virtual path could not be opened or bridged.
     pub fn open(path: &Path, fallback_dir: Option<&Path>) -> Result<Self, String> {
-        if path.exists() {
+        if forge_disc::opened::has_source(path) || path.exists() {
             return Ok(Self { path: path.to_path_buf(), cleanup_dir: None, _backing: None });
         }
         let wrong = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());

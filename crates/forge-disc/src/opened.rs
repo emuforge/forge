@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn a_source_is_read_as_a_file_is() {
         let root = Path::new("/nowhere/server");
-        let made: Vec<u8> = (0..70_000u32).map(|n| (n * 7 >> 3) as u8).collect();
+        let made: Vec<u8> = (0..70_000u32).map(|n| ((n * 7) >> 3) as u8).collect();
         let (bytes, only) = (made.clone(), root.join("a.bin"));
         let opener: SourceOpener = Arc::new(move |path| {
             let known = path == only;

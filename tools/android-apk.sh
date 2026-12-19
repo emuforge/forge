@@ -138,7 +138,6 @@ if [ "$need_cpp" = 1 ]; then
 fi
 
 # The activity, in Java: NativeActivity and the file picker.
-forge=$(cd "$(dirname "$0")" && pwd)
 javac -nowarn -Xlint:-options --release 11 -classpath "$platform/android.jar" -d "$work/classes" \
     "${sources[@]}"
 find "$work/classes" -name '*.class' -print0 |

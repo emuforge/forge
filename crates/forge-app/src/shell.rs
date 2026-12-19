@@ -464,6 +464,13 @@ pub trait GameMenu {
     /// spring back smoothly.
     fn scroll_end(&mut self) {}
 
+    /// A pointer moved across the view (`None` when it left the window). Returns `true` when
+    /// hovering over an interactive target so the host can show a pointer cursor.
+    fn hover(&mut self, at: Option<(f64, f64)>) -> bool {
+        let _ = at;
+        false
+    }
+
     /// Direct pointer drag hook (returns `true` on [`DragPhase::Start`] to capture the pointer
     /// for 1:1 dragging inside the in-game menu, e.g. repositioning touch controls).
     fn drag(&mut self, phase: DragPhase, at: (f64, f64), game: &mut dyn Control) -> bool {
@@ -591,6 +598,13 @@ pub trait View {
     /// Called when a touch scroll gesture finishes (finger lifted), so elastic overscroll can
     /// spring back smoothly.
     fn scroll_end(&mut self) {}
+
+    /// A pointer moved across the view (`None` when it left the window). Returns `true` when
+    /// hovering over an interactive target so the host can show a pointer cursor.
+    fn hover(&mut self, at: Option<(f64, f64)>) -> bool {
+        let _ = at;
+        false
+    }
 
     /// Direct pointer drag hook (returns `true` on [`DragPhase::Start`] to capture the pointer
     /// for 1:1 dragging instead of scrolling or tapping).
@@ -2432,9 +2446,15 @@ mod desktop {
                             self.last_cursor = Some(icon);
                             video.set_cursor_icon(icon);
                         }
+                        if edge.is_none() {
+                            let _ = self.view.hover(Some(at));
+                        }
+                    } else {
+                        let _ = self.view.hover(Some(at));
                     }
                 }
                 WindowEvent::CursorLeft { .. } => {
+                    let _ = self.view.hover(None);
                     if self.mouse_touch_down {
                         self.mouse_touch_down = false;
                         let at = self.pointer.unwrap_or((0.0, 0.0));

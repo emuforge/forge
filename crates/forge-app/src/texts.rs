@@ -84,8 +84,7 @@ mod in_memory {
         changed: BTreeSet<String>,
     }
 
-    static KEPT: Mutex<Kept> =
-        Mutex::new(Kept { all: BTreeMap::new(), changed: BTreeSet::new() });
+    static KEPT: Mutex<Kept> = Mutex::new(Kept { all: BTreeMap::new(), changed: BTreeSet::new() });
 
     pub(super) fn with<T>(f: impl FnOnce(&mut Kept) -> T) -> T {
         f(&mut KEPT.lock().unwrap_or_else(PoisonError::into_inner))

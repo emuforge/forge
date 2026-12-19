@@ -420,7 +420,9 @@ impl UiBatches {
         self.words.extend(counts.map(|n| n as i32));
         for batch in &self.batches {
             self.words.extend([batch.start, batch.count, batch.tex_id.map_or(-1, |id| id as i32)]);
-            self.words.extend(batch.clip.map_or([0, 0, -1, -1], |[x, y, w, h]| [x, y, w.max(0), h.max(0)]));
+            self.words.extend(
+                batch.clip.map_or([0, 0, -1, -1], |[x, y, w, h]| [x, y, w.max(0), h.max(0)]),
+            );
         }
         for upload in &frame.uploads {
             let (whole, id, at, size, format, pixels) = match upload {
@@ -445,8 +447,9 @@ impl UiBatches {
 /// The vertex and the fragment shader for OpenGL ES 3, which WebGL 2 is. The attributes 0 to 4 are
 /// the five parts of an instance, and the uniforms are `u_viewport` and `u_tex`.
 pub fn shaders() -> [String; 2] {
-    [UI_VERT, UI_FRAG]
-        .map(|code| format!("#version 300 es\nprecision highp float;\nprecision highp int;\n{code}"))
+    [UI_VERT, UI_FRAG].map(|code| {
+        format!("#version 300 es\nprecision highp float;\nprecision highp int;\n{code}")
+    })
 }
 
 /// Places a quad for each [`GpuInstance`]. It needs no vertices.
@@ -673,7 +676,13 @@ mod tests {
             pixels: vec![9; 3],
         });
         frame.releases.push(8);
-        frame.commands.extend([rect(0.0), image(7), rect(9.0), UiCmd::Clip([1, 2, 3, -4]), image(6)]);
+        frame.commands.extend([
+            rect(0.0),
+            image(7),
+            rect(9.0),
+            UiCmd::Clip([1, 2, 3, -4]),
+            image(6),
+        ]);
         let mut batches = UiBatches::default();
         let words = batches.for_page(&frame).to_vec();
         assert_eq!(words[1..9], [4, 1, 2, 3, 4, 2, 1, 1]);

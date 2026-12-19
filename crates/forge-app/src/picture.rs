@@ -68,7 +68,12 @@ pub fn shaders() -> [String; 2] {
 /// width for its height, or nothing for the window's. With `integer`, its lines are a whole number
 /// of pixels high.
 #[must_use]
-pub fn place_of(window: (u32, u32), size: (u32, u32), shape: Option<f64>, integer: bool) -> [i32; 4] {
+pub fn place_of(
+    window: (u32, u32),
+    size: (u32, u32),
+    shape: Option<f64>,
+    integer: bool,
+) -> [i32; 4] {
     if integer {
         place_integer(window.0, window.1, shape, size)
     } else {

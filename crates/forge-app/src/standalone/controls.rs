@@ -7,9 +7,9 @@
 //! The console's controls are its buttons, and then the two directions of each of its axes: the
 //! one below zero first. Each can be any of a gamepad's buttons or a stick's directions, and keys.
 
-use forge_menu::Control;
 use super::{ANALOG, AXES, Input};
 use crate::names::{KeyCode, PadAxis, PadButton, PadRead, standard_keys};
+use forge_menu::Control;
 
 /// A button of the console's controller. Its bit is its place in the list.
 #[derive(Clone, Copy, Debug)]

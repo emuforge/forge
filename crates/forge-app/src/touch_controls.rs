@@ -848,7 +848,8 @@ fn arcade(pad: &str, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement
         y,
         scale,
     };
-    let button = |id, label, button, color, (x, y, scale)| c_btn(id, label, button, color, x, y, scale);
+    let button =
+        |id, label, button, color, (x, y, scale)| c_btn(id, label, button, color, x, y, scale);
     let wide = |id, label, button, (x, y, scale)| {
         place(id, ControlKind::Shoulder { label, button, color: DARK }, x, y, scale)
     };
@@ -1014,8 +1015,10 @@ fn panel(buttons: u8, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacemen
     };
     let caps = |places: Places, size: f32| {
         let caps = CAPS.iter().zip(places).take(buttons.into());
-        caps.map(|(&(id, label, button, color), &(x, y))| c_btn(id, label, button, color, x, y, size))
-            .collect::<Vec<_>>()
+        caps.map(|(&(id, label, button, color), &(x, y))| {
+            c_btn(id, label, button, color, x, y, size)
+        })
+        .collect::<Vec<_>>()
     };
     let stick = |x: f32, y: f32, scale: f32| ControlPlacement {
         id: STEERS.into(),
@@ -2381,8 +2384,8 @@ impl TouchPadState {
                 ControlKind::Ball { right, .. } => {
                     self.pressed_ids.insert(ctrl.id.clone());
                     let side = usize::from(right);
-                    let held = joysticks[side]
-                        .get_or_insert(Joystick { middle: (cx, cy), way: [0.0; 2] });
+                    let held =
+                        joysticks[side].get_or_insert(Joystick { middle: (cx, cy), way: [0.0; 2] });
                     let r = rx.max(1.0);
                     let (mut dx, mut dy) = (pos.0 - held.middle.0, pos.1 - held.middle.1);
                     let far = dx.hypot(dy);
@@ -2815,7 +2818,8 @@ impl<'a> Painter<'a> {
                 }
             }
             SQUARE => {
-                let (l, t, r, b) = (x - size * 0.86, y - size * 0.86, x + size * 0.86, y + size * 0.86);
+                let (l, t, r, b) =
+                    (x - size * 0.86, y - size * 0.86, x + size * 0.86, y + size * 0.86);
                 for (from, to) in
                     [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))]
                 {
@@ -3620,7 +3624,10 @@ mod tests {
                     let picture = vp.game_rect[1] + vp.game_rect[3];
                     let round = |kind| {
                         let ball = matches!(kind, ControlKind::Ball { .. });
-                        ball || matches!(kind, ControlKind::Circle { .. } | ControlKind::Stick { .. })
+                        ball || matches!(
+                            kind,
+                            ControlKind::Circle { .. } | ControlKind::Stick { .. }
+                        )
                     };
                     let all: Vec<_> = (layout.controls(vp.orientation).iter())
                         .map(|c| (c, TouchLayout::control_bounds(c, &vp)))
@@ -3666,7 +3673,8 @@ mod tests {
         let vp = compute_viewport_for((1080, 2400), [0.0; 4], 0.75, &layout);
         let mut pad = TouchPadState::default();
         let held = |pad: &TouchPadState| {
-            let ways = [PadButton::DPadUp, PadButton::DPadDown, PadButton::DPadLeft, PadButton::DPadRight];
+            let ways =
+                [PadButton::DPadUp, PadButton::DPadDown, PadButton::DPadLeft, PadButton::DPadRight];
             ways.map(|way| u8::from(pad.is_pressed(way)))
         };
         // Anywhere below the picture on the left: it is not pushed yet.
@@ -3717,7 +3725,10 @@ mod tests {
         let mut layout = TouchLayout::default_for("arcade");
         let ids = |layout: &TouchLayout| {
             let all = layout.dressed(TouchOrientation::Landscape);
-            all.into_iter().map(|c| c.id).filter(|id| OPTIONAL.contains(&id.as_str())).collect::<Vec<_>>()
+            all.into_iter()
+                .map(|c| c.id)
+                .filter(|id| OPTIONAL.contains(&id.as_str()))
+                .collect::<Vec<_>>()
         };
         assert!(layout.follow(Some("drive;")) && ids(&layout).is_empty(), "a wheel and the gas");
         assert!(layout.follow(Some("drive;brake;gear_up=hi/lo;x1=oil slick")));
@@ -3765,8 +3776,14 @@ mod tests {
                 assert!(!pad.pointer_down(1, at, &layout, &vp));
                 pad.pointer_up(1, &layout, &vp);
                 let seen: Vec<_> = std::iter::from_fn(|| pad.tapped()).collect();
-                assert_eq!(seen.iter().map(|t| t.1).collect::<Vec<_>>(), [false, false, true, true, true, true]);
-                assert!(seen.iter().all(|((x, y), _)| (x - across).abs() < 0.01 && (y - down).abs() < 0.01));
+                assert_eq!(
+                    seen.iter().map(|t| t.1).collect::<Vec<_>>(),
+                    [false, false, true, true, true, true]
+                );
+                assert!(
+                    seen.iter()
+                        .all(|((x, y), _)| (x - across).abs() < 0.01 && (y - down).abs() < 0.01)
+                );
             }
             pad.pointer_down(1, (x + w * 0.5, y + h * 0.5), &layout, &vp);
             assert_eq!((0..50).filter(|_| pad.tapped().is_some_and(|t| t.1)).count(), 48, "held");

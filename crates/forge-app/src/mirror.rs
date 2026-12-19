@@ -10,9 +10,7 @@ use serde_json::{Value, json};
 
 use crate::control::value_of;
 use crate::session::{Owner, Session};
-use crate::standalone::{Axis, 
-    Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting,
-};
+use crate::standalone::{Axis, Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting};
 
 fn leak(text: &str) -> &'static str {
     Box::leak(text.to_owned().into_boxed_str())
@@ -275,7 +273,10 @@ mod tests {
             let found = all.iter().find(|s| s.id == id).expect("a setting");
             crate::control::shown(found.values, found.value)
         };
-        assert_eq!((value("palette"), value("volume"), value("region")), (json!("cold"), json!(43), json!(true)));
+        assert_eq!(
+            (value("palette"), value("volume"), value("region")),
+            (json!("cold"), json!(43), json!(true))
+        );
         let again = emulator(&hello).expect("an emulator");
         assert!(std::ptr::eq(again, session.emulator()), "it is made once");
     }

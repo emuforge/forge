@@ -241,6 +241,18 @@ pub struct SlotNow {
     pub picture: PathBuf,
 }
 
+/// A slot that the host has, where the session has no folder.
+#[cfg(target_family = "wasm")]
+#[derive(Clone, Debug)]
+pub struct FarSlot {
+    /// Its number, from 0.
+    pub slot: usize,
+    /// When its state was saved.
+    pub saved: SystemTime,
+    /// Its picture: the size, and four bytes for each dot.
+    pub picture: Option<((u32, u32), Vec<u8>)>,
+}
+
 /// Where a session's files are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -332,6 +344,9 @@ pub struct Session {
     battery_hash: Option<u64>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) slots: Slots,
+    /// What the host has in the slots, as there is no folder of them here.
+    #[cfg(target_family = "wasm")]
+    far_slots: Vec<FarSlot>,
     /// What is used now, and what the file has: the command line changes only the first.
     pub(crate) settings: Settings,
     pub(crate) saved: Settings,
@@ -498,6 +513,8 @@ impl Session {
             id,
             data_dir: data_dir.to_owned(),
             console,
+            #[cfg(target_family = "wasm")]
+            far_slots: Vec::new(),
             kept,
             in_memory: false,
             battery_hash,
@@ -666,6 +683,8 @@ impl Session {
             name: title,
             #[cfg(not(target_family = "wasm"))]
             slots: Slots::new(&nowhere, emulator.name, &id),
+            #[cfg(target_family = "wasm")]
+            far_slots: Vec::new(),
             id,
             data_dir: nowhere,
             console,
@@ -1336,10 +1355,22 @@ impl Session {
     }
 
     /// The picture of a slot's state: its size, and four bytes for each dot.
-    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub fn slot_picture(&self, slot: usize) -> Option<((u32, u32), Vec<u8>)> {
-        self.slots.picture(slot)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.slots.picture(slot)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.far_slots.iter().find(|far| far.slot == slot)?.picture.clone()
+        }
+    }
+
+    /// What is in the slots now, as their host keeps them.
+    #[cfg(target_family = "wasm")]
+    pub fn show_slots(&mut self, slots: Vec<FarSlot>) {
+        self.far_slots = slots;
     }
 
     /// The ten slots, with when each was saved.
@@ -1357,7 +1388,15 @@ impl Session {
         }
         #[cfg(target_family = "wasm")]
         {
-            Vec::new()
+            let saved = |slot| self.far_slots.iter().find(|far| far.slot == slot);
+            (0..forge_menu::SLOTS)
+                .map(|slot| SlotNow {
+                    slot,
+                    saved: saved(slot).map(|far| far.saved),
+                    state: PathBuf::new(),
+                    picture: PathBuf::new(),
+                })
+                .collect()
         }
     }
 
@@ -1376,8 +1415,7 @@ impl Session {
         }
         #[cfg(target_family = "wasm")]
         {
-            let _ = slot;
-            false
+            self.far_slots.iter().any(|far| far.slot == slot)
         }
     }
 

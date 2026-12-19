@@ -645,12 +645,12 @@ impl Hotkeys {
     #[must_use]
     pub fn load(data_dir: &Path) -> Self {
         let local = data_dir.join(FILE);
-        if let Ok(text) = std::fs::read_to_string(&local) {
+        if let Some(text) = crate::texts::read(&local) {
             return Self::parse(&text);
         }
         if let Some(shared) = shared_path()
             && shared != local
-            && let Ok(text) = std::fs::read_to_string(&shared)
+            && let Some(text) = crate::texts::read(&shared)
         {
             return Self::parse(&text);
         }
@@ -660,8 +660,7 @@ impl Hotkeys {
     /// Reads `hotkeys.txt` from `dir` only (default if absent).
     #[must_use]
     pub fn read(dir: &Path) -> Self {
-        std::fs::read_to_string(dir.join(FILE))
-            .map_or_else(|_| Self::default(), |t| Self::parse(&t))
+        crate::texts::read(&dir.join(FILE)).map_or_else(Self::default, |t| Self::parse(&t))
     }
 
     /// Writes `hotkeys.txt` atomically into `dir`.
@@ -669,7 +668,7 @@ impl Hotkeys {
     /// # Errors
     /// File system write error.
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
-        crate::files::replace(&dir.join(FILE), self.text().as_bytes())
+        crate::texts::write(&dir.join(FILE), &self.text())
     }
 
     /// Parses `hotkeys.txt`.

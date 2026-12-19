@@ -4,33 +4,10 @@
 use std::time::{Duration, Instant};
 
 use forge_menu::{Press, SLOTS, nav, stick_nav};
-use gilrs::{Axis, Button, Gamepad};
+use gilrs::{Axis, Button};
 use winit::keyboard::{KeyCode, ModifiersState};
 
-/// **What is read of a gamepad**, in gilrs' names, whatever reads it: gilrs, or the app's own
-/// gamepads on Android, which gilrs does not have.
-pub trait PadRead {
-    /// Whether the button is held.
-    fn is_pressed(&self, button: Button) -> bool;
-    /// Where the axis is, from -1 to 1 (up and right are above 0).
-    fn value(&self, axis: Axis) -> f32;
-    /// How far the button is pressed, from 0 to 1.
-    fn pressure(&self, button: Button) -> f32;
-}
-
-impl PadRead for Gamepad<'_> {
-    fn is_pressed(&self, button: Button) -> bool {
-        Gamepad::is_pressed(self, button)
-    }
-
-    fn value(&self, axis: Axis) -> f32 {
-        Gamepad::value(self, axis)
-    }
-
-    fn pressure(&self, button: Button) -> f32 {
-        self.button_data(button).map_or(0.0, gilrs::ev::state::ButtonData::value)
-    }
-}
+pub use crate::names::{PadRead, standard_keys};
 
 /// What one of the app's own keys does. They work while the menu is open too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,47 +63,6 @@ pub fn menu_press(key: KeyCode) -> Option<Press> {
         KeyCode::KeyC => Press::Save,
         _ => return None,
     })
-}
-
-/// The directions of the standard keyboard's two sticks, as names in mappings.
-const STICKS: [(KeyCode, &str); 8] = [
-    (KeyCode::KeyW, "left_up"),
-    (KeyCode::KeyS, "left_down"),
-    (KeyCode::KeyA, "left_left"),
-    (KeyCode::KeyD, "left_right"),
-    (KeyCode::KeyI, "right_up"),
-    (KeyCode::KeyK, "right_down"),
-    (KeyCode::KeyJ, "right_left"),
-    (KeyCode::KeyL, "right_right"),
-];
-
-/// The standard keyboard: which of the standard pad's buttons each key is, by where it is on a
-/// US keyboard. A core's default for a key is its default for that button.
-const BUTTONS: [(KeyCode, &str); 17] = [
-    (KeyCode::ArrowUp, "up"),
-    (KeyCode::ArrowDown, "down"),
-    (KeyCode::ArrowLeft, "left"),
-    (KeyCode::ArrowRight, "right"),
-    (KeyCode::KeyZ, "south"),
-    (KeyCode::KeyX, "east"),
-    (KeyCode::KeyC, "west"),
-    (KeyCode::KeyV, "north"),
-    (KeyCode::Digit1, "l1"),
-    (KeyCode::Digit2, "r1"),
-    (KeyCode::KeyQ, "l2"),
-    (KeyCode::KeyE, "r2"),
-    (KeyCode::KeyF, "l3"),
-    (KeyCode::KeyH, "r3"),
-    (KeyCode::Enter, "start"),
-    (KeyCode::NumpadEnter, "start"),
-    (KeyCode::Backspace, "select"),
-];
-
-/// The keys that are one of the standard pad's buttons, or a direction of one of its sticks
-/// (such as `left_up`).
-pub fn standard_keys(name: &str) -> Vec<KeyCode> {
-    let all = BUTTONS.iter().chain(&STICKS);
-    all.filter(|(_, known)| *known == name).map(|(key, _)| *key).collect()
 }
 
 /// Whether the app reads gamepads: not when `FORGE_NO_GAMEPADS` is set, as it is for a test on a
@@ -304,16 +240,6 @@ mod tests {
         for enter in [KeyCode::Enter, KeyCode::NumpadEnter] {
             assert_eq!(action(enter, none), None);
             assert_eq!(action(enter, ModifiersState::ALT), Some(Action::Fullscreen));
-        }
-    }
-
-    #[test]
-    fn no_key_is_both_the_app_s_and_the_game_s_or_two_of_the_pad_s() {
-        let mut seen = std::collections::HashSet::new();
-        for (key, name) in BUTTONS.iter().chain(&STICKS) {
-            assert!(seen.insert(key), "{key:?}");
-            assert_eq!(action(*key, ModifiersState::empty()), None);
-            assert!(standard_keys(name).contains(key));
         }
     }
 

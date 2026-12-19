@@ -130,7 +130,6 @@ pub use android::{
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
 };
 pub use controls::{Axis, Button, DEAD_ZONE, without_dead_zone, without_dead_zone_and_range};
-#[cfg(not(target_family = "wasm"))]
 pub use controls::{Controls, Source};
 pub use forge_menu::{Files, Values};
 pub use mouse::Pointer;
@@ -209,11 +208,11 @@ pub struct Input {
     pub pressure: [u8; ANALOG],
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Input {
     /// What two give together: the buttons of both, the axes added, up to their ends, and the
     /// more of each pressure.
-    fn with(self, other: Self) -> Self {
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
         let mut axes = self.axes;
         for (axis, other) in axes.iter_mut().zip(other.axes) {
             *axis = axis.saturating_add(other).max(-i16::MAX);

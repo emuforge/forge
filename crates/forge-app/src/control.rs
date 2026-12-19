@@ -220,6 +220,19 @@ fn reset_name(how: ResetHow) -> &'static str {
     }
 }
 
+/// What a host can do itself that a menu else does with files on the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Itself {
+    /// Keeps a picture of the game.
+    Screenshot,
+    /// Keeps the game's save now.
+    KeepSave,
+    /// Gives the player the game's save as a file.
+    ExportSave,
+    /// Opens an address in the browser.
+    Open(String),
+}
+
 /// **What a host does with a session:** every call of the messages, in Rust. The standalone app
 /// and a front end's game implement it with their window, sound and gamepads, and the C API
 /// without them. A front end's own menu over a game uses it too
@@ -335,6 +348,12 @@ pub trait Control {
             self.frame()
         });
         session.paths().screenshots.join(name)
+    }
+
+    /// Whether the host does this itself, as a page does, and did so now.
+    fn does_itself(&mut self, what: Itself) -> bool {
+        let _ = what;
+        false
     }
 
     /// Ends the game.

@@ -7,20 +7,9 @@
 //! The console's controls are its buttons, and then the two directions of each of its axes: the
 //! one below zero first. Each can be any of a gamepad's buttons or a stick's directions, and keys.
 
-#[cfg(not(target_family = "wasm"))]
 use forge_menu::Control;
-#[cfg(not(target_family = "wasm"))]
-use gilrs::{Axis as PadAxis, Button as PadButton};
-
-#[cfg(not(target_family = "wasm"))]
-use crate::basics::PadRead;
-#[cfg(not(target_family = "wasm"))]
-use winit::keyboard::KeyCode;
-
-#[cfg(not(target_family = "wasm"))]
 use super::{ANALOG, AXES, Input};
-#[cfg(not(target_family = "wasm"))]
-use crate::basics::standard_keys;
+use crate::names::{KeyCode, PadAxis, PadButton, PadRead, standard_keys};
 
 /// A button of the console's controller. Its bit is its place in the list.
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +42,6 @@ pub struct Axis {
 }
 
 /// Where a control can come from on a gamepad.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     /// One of its buttons. `Unknown` is none.
@@ -62,10 +50,8 @@ pub enum Source {
     Stick(PadAxis, bool),
 }
 
-#[cfg(not(target_family = "wasm"))]
 use Source::{Button as B, Stick as S};
 
-#[cfg(not(target_family = "wasm"))]
 const PAD: [(&str, Source); 25] = [
     ("south", B(PadButton::South)),
     ("east", B(PadButton::East)),
@@ -95,7 +81,6 @@ const PAD: [(&str, Source); 25] = [
 ];
 
 /// The standard pad's axes, and the names of their directions: the one below zero first.
-#[cfg(not(target_family = "wasm"))]
 const PAD_AXES: [(&str, [&str; 2]); 4] = [
     ("left_x", ["left_left", "left_right"]),
     ("left_y", ["left_down", "left_up"]),
@@ -104,20 +89,16 @@ const PAD_AXES: [(&str, [&str; 2]); 4] = [
 ];
 
 /// The sticks' axes, in the order of [`Sticks`].
-#[cfg(not(target_family = "wasm"))]
 pub const STICK_AXES: [PadAxis; 4] =
     [PadAxis::LeftStickX, PadAxis::LeftStickY, PadAxis::RightStickX, PadAxis::RightStickY];
 
 /// Where the left stick is the D-pad too, the directions that it is.
-#[cfg(not(target_family = "wasm"))]
 const DIRECTIONS: [&str; 4] = ["up", "down", "left", "right"];
 
-#[cfg(not(target_family = "wasm"))]
 macro_rules! keys {
     ($($key:ident)*) => { [$((stringify!($key), KeyCode::$key)),*] };
 }
 /// The keys that can be chosen, by position. The app's own are not here.
-#[cfg(not(target_family = "wasm"))]
 const KEYS: &[(&str, KeyCode)] = &keys!(
     KeyA KeyB KeyC KeyD KeyE KeyF KeyG KeyH KeyI KeyJ KeyK KeyL KeyM KeyN KeyO KeyP KeyQ KeyR KeyS
     KeyT KeyU KeyV KeyW KeyX KeyY KeyZ Digit0 Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7
@@ -129,21 +110,17 @@ const KEYS: &[(&str, KeyCode)] = &keys!(
 );
 
 /// How far a stick has to be moved to be a button.
-#[cfg(not(target_family = "wasm"))]
 const STICK: f32 = 0.5;
 /// How far a stick has to be moved to be chosen in the menu as a control.
-#[cfg(not(target_family = "wasm"))]
 pub const CHOOSE: f32 = 0.75;
 /// The middle of a stick that is nothing, as a part of the whole way. It is round, so a stick
 /// keeps its direction, and what is outside it is stretched to all of the way.
 pub const DEAD_ZONE: f32 = 0.15;
 /// The end of an axis.
-#[cfg(not(target_family = "wasm"))]
 const END: i16 = i16::MAX;
 
 /// Where the two sticks of a gamepad are: left x and y, right x and y, from -1 to 1, with up
 /// above zero.
-#[cfg(not(target_family = "wasm"))]
 pub type Sticks = [f32; 4];
 
 /// A stick without its dead zone: the same direction, with the rest of the way stretched to all
@@ -165,7 +142,6 @@ pub fn without_dead_zone_and_range(x: f32, y: f32, deadzone: f32, range: f32) ->
 }
 
 /// What each of the console's controls is.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug)]
 pub struct Controls {
     buttons: &'static [Button],
@@ -188,7 +164,6 @@ pub struct Controls {
     trigger_pct: u8,
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Controls {
     /// The defaults, which go by position.
     ///
@@ -466,6 +441,11 @@ impl Controls {
         self.trigger_pct = pct.clamp(10, 95);
     }
 
+    /// The key that has this name in `controls.txt`, which is also a browser's name for it.
+    pub fn key_named(name: &str) -> Option<KeyCode> {
+        KEYS.iter().find(|(known, _)| *known == name).map(|(_, key)| *key)
+    }
+
     /// Canonical name of a bindable `KeyCode` (if allowed in `controls.txt`).
     #[must_use]
     pub fn key_code_name(key: KeyCode) -> Option<&'static str> {
@@ -634,7 +614,6 @@ impl Controls {
 ///
 /// # Panics
 /// When there is no such key, or there are more than 128, as they are written in the emulator.
-#[cfg(not(target_family = "wasm"))]
 pub fn held_keys(names: &[&str], held: &[KeyCode]) -> u128 {
     assert!(names.len() <= 128, "the keys that are held are 128 bits");
     names.iter().enumerate().fold(0, |all, (i, name)| {
@@ -665,7 +644,6 @@ fn names<T: PartialEq>(all: &[(&str, T)], values: &[T]) -> String {
     values.iter().filter_map(name).collect::<Vec<_>>().join(" ")
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn find<'a, T: Copy>(
     all: &[(&str, T)],
     mut names: impl Iterator<Item = &'a str>,
@@ -677,7 +655,7 @@ fn find<'a, T: Copy>(
     })
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

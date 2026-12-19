@@ -29,6 +29,8 @@ pub mod library;
 pub mod libretro;
 #[cfg(not(target_family = "wasm"))]
 pub mod logger;
+pub mod mirror;
+pub mod names;
 #[cfg(not(target_family = "wasm"))]
 pub mod overlay;
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
@@ -41,6 +43,7 @@ pub mod shell;
 pub mod slots;
 pub mod standalone;
 pub use standalone::session;
+pub mod texts;
 pub mod touch_controls;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 mod ui_gl;

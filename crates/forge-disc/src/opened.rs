@@ -148,6 +148,21 @@ pub fn open_source(path: &Path) -> io::Result<Box<dyn crate::Source>> {
     }
 }
 
+/// The file with this name in a folder. A sheet that was made on Windows can have other capitals
+/// than its files: when there is none with them, it is the one that differs only by those.
+#[must_use]
+pub fn beside(folder: &Path, name: &str) -> PathBuf {
+    let path = folder.join(name);
+    if has_source(&path) || path.exists() {
+        return path;
+    }
+    let same = |file: &std::ffi::OsString| {
+        file.to_str().is_some_and(|file| file.to_lowercase() == name.to_lowercase())
+    };
+    let mut files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.file_name());
+    files.find(same).map_or(path, |file| folder.join(file))
+}
+
 /// A file that is read by its places.
 struct Placed {
     #[cfg(unix)]

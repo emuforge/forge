@@ -231,7 +231,7 @@ impl Disc {
                 .map_err(|e| says(&e))?;
             let folder = path.parent().unwrap_or(Path::new(""));
             Self::from_cue(&String::from_utf8_lossy(&sheet), |name| {
-                let file = BufReader::new(opened::open_source(&folder.join(name))?);
+                let file = BufReader::new(opened::open_source(&opened::beside(folder, name))?);
                 Ok(Box::new(file) as Box<dyn Source>)
             })
         } else if extension == "zip" {

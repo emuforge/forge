@@ -948,6 +948,11 @@ fn a_playlist_has_the_discs_of_a_game() {
     assert_eq!(Disc::open(&list).unwrap().sectors(), 4, "the first one");
     assert_eq!(Disc::open(&discs[1]).unwrap().sectors(), 5);
 
+    // A sheet with other capitals than its file.
+    let sheet = "FILE \"X:\\RIPS\\1.BIN\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n";
+    let other = put("discs/other.cue", sheet.as_bytes());
+    assert_eq!(Disc::open(&other).unwrap().sectors(), 4);
+
     for wrong in ["", "# nothing", "../a.cue", "/etc/a.cue", "a.M3U"] {
         let list = put("a.M3U", wrong.as_bytes());
         assert!(Disc::open(&list).is_err(), "{wrong:?}");

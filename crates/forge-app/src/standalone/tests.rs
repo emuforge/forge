@@ -427,6 +427,74 @@ impl Console for Bare {
     }
 }
 
+/// A console whose games keep nothing but on the player's memory card.
+struct Carded(Vec<u8>);
+
+impl Console for Carded {
+    fn data(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn about(&self) -> (&'static str, String) {
+        ("", String::new())
+    }
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        self.0[0] = self.0[0].wrapping_add(input[0].buttons as u8);
+        Ok(())
+    }
+    fn draw(&mut self, rgba: &mut Vec<u8>) -> (u32, u32) {
+        rgba.resize(4, 0);
+        (1, 1)
+    }
+    fn square(&self) -> f64 {
+        1.0
+    }
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+    fn sound_rate(&self) -> f64 {
+        1.0
+    }
+    fn frame_rate(&self) -> f64 {
+        1.0
+    }
+    fn set(&mut self, _: usize, _: i32) {}
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn battery(&self) -> Option<&[u8]> {
+        None
+    }
+    fn card(&self, port: usize) -> Option<&[u8]> {
+        (port == 0).then_some(&self.0)
+    }
+}
+
+#[test]
+fn a_host_keeps_the_memory_card_of_a_console_whose_games_keep_nothing() {
+    static CARDED: Emulator = Emulator {
+        load: |_, start| Ok(Box::new(Carded(start.card(0)?.unwrap_or_else(|| vec![0; 4])))),
+        settings: &[],
+        ..EMULATOR
+    };
+    let core = Core { emulator: &CARDED, opens: Opens::Files };
+    let name = format!("game.{}", CARDED.files[0]);
+    let mut library =
+        crate::library::Library::open_bytes(core, b"x", &name, &serde_json::Map::new()).unwrap();
+    // A new card is nothing that a host has to keep.
+    assert!(!library.save_data_dirty());
+    assert!(library.load_save_data(&[5, 6, 7, 8]));
+    assert_eq!(library.save_data(), Some(&[5, 6, 7, 8][..]));
+    assert!(!library.save_data_dirty());
+    let mut input = [Input::default(); PLAYERS];
+    input[0].buttons = 1;
+    library.step(&input).unwrap();
+    assert!(library.save_data_dirty() && !library.save_data_dirty());
+    assert_eq!(library.save_data(), Some(&[6, 6, 7, 8][..]));
+}
+
 #[test]
 fn a_console_without_either_form_of_a_method_says_which_to_implement_at_its_first_call() {
     let message = |call: fn(&mut Bare)| {

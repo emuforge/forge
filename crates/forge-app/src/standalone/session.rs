@@ -471,7 +471,7 @@ impl Session {
         }
         let stem = || path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let name = console.title().unwrap_or_else(stem);
-        let battery_hash = console.battery().map(fnv1a);
+        let battery_hash = console.battery().or_else(|| console.card(0)).map(fnv1a);
         let mut session = Self {
             emulator,
             game,
@@ -586,7 +586,7 @@ impl Session {
                 .file_stem()
                 .map_or_else(|| name.to_owned(), |s| s.to_string_lossy().into_owned())
         });
-        let battery_hash = console.battery().map(fnv1a);
+        let battery_hash = console.battery().or_else(|| console.card(0)).map(fnv1a);
         let mut session = Self {
             emulator,
             game,
@@ -637,10 +637,29 @@ impl Session {
         ok
     }
 
-    /// Whether the battery-backed save RAM changed since the last check or load. Calling this
-    /// clears the dirty state to the current contents.
-    pub fn battery_dirty(&mut self) -> bool {
-        let Some(now) = self.console.battery() else {
+    /// **What the game keeps by itself,** for a host that keeps it: its battery, or on a console
+    /// whose games keep nothing themselves, the memory card in the first port.
+    #[must_use]
+    pub fn own_save(&self) -> Option<&[u8]> {
+        self.console.battery().or_else(|| self.console.card(0))
+    }
+
+    /// Plays on from such a save, as it was kept before. A memory card is read as a console is
+    /// turned on, so that is done again: give it before the game goes on.
+    pub fn load_own_save(&mut self, data: &[u8]) -> bool {
+        if self.console.battery().is_some() || self.console.card(0).is_none() {
+            return self.load_battery(data);
+        }
+        let on = self.turn_on_with(|now| now.cards[0] = Some(data.to_vec())).is_ok();
+        if on {
+            self.battery_hash = self.own_save().map(fnv1a);
+        }
+        on
+    }
+
+    /// Whether [`Session::own_save`] changed since the last check or load, which this is one of.
+    pub fn own_save_dirty(&mut self) -> bool {
+        let Some(now) = self.own_save() else {
             return false;
         };
         let hash = fnv1a(now);
@@ -979,11 +998,17 @@ impl Session {
     /// **Turns the console off and on.** What it keeps stays, and the settings that waited are
     /// used. A console that runs by itself is turned off first, as it can be on only once.
     pub(crate) fn turn_on_again(&mut self) -> Result<(), NotOn> {
+        self.turn_on_with(|_| {})
+    }
+
+    /// The same, with what `change` does to what the console has in it.
+    fn turn_on_with(&mut self, change: impl FnOnce(&mut Now)) -> Result<(), NotOn> {
         self.keep_saves();
-        let now = Now {
+        let mut now = Now {
             battery: self.console.battery().map(<[u8]>::to_vec),
             cards: std::array::from_fn(|port| self.console.card(port).map(<[u8]>::to_vec)),
         };
+        change(&mut now);
         let own = self.settings.own(self.emulator.settings).to_vec();
         let start = Start::new(&own, &self.data_dir, Some(now.clone()), self.waker.clone())
             .with_settings(self.emulator.settings)

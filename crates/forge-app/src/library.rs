@@ -231,21 +231,20 @@ impl Library {
         self.session.emulator().first_shape_for(square, preferred)
     }
 
-    /// The game's battery-backed save RAM right now, if the cartridge has one.
+    /// What the game keeps by itself right now: its battery, or the first memory card.
     #[must_use]
     pub fn save_data(&self) -> Option<&[u8]> {
-        self.session.battery()
+        self.session.own_save()
     }
 
-    /// Loads battery-backed save RAM into the running console and clears the dirty flag.
+    /// Plays on from what [`Library::save_data`] gave before. Give it before the first step.
     pub fn load_save_data(&mut self, data: &[u8]) -> bool {
-        self.session.load_battery(data)
+        self.session.load_own_save(data)
     }
 
-    /// Whether the battery-backed save RAM changed since the last check or load. Calling this
-    /// clears the dirty state to the current contents.
+    /// Whether that changed since the last check or load, which this is one of.
     pub fn save_data_dirty(&mut self) -> bool {
-        self.session.battery_dirty()
+        self.session.own_save_dirty()
     }
 
     /// **The whole state, as bytes,** to go back to with [`Library::load`]: for rewind,

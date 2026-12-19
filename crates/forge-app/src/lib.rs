@@ -35,7 +35,8 @@ pub mod names;
 pub mod overlay;
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 mod picker;
-#[cfg(not(target_family = "wasm"))]
+pub mod picture;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod place;
 pub mod screen;
 pub mod shell;

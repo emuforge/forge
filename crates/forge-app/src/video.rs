@@ -44,6 +44,7 @@ type HostWindow = Arc<Window>;
 #[cfg(target_os = "android")]
 type HostWindow = ndk::native_window::NativeWindow;
 
+use crate::picture::{FROM_TEXTURE, PICTURE, VERTEX};
 use crate::place::{Place, bytes, dot_at, place, place_in_bounds, place_integer, place_overlay};
 #[cfg(unix)]
 use crate::screen::SharedBuffer;
@@ -61,63 +62,12 @@ fn env_no_gl() -> bool {
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
-/// Covers the whole viewport. It needs no vertices.
-const VERTEX: &str = "
-out vec2 at;
-void main() {
-    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-    at = vec2(corner.x, 1.0 - corner.y);
-    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
-}";
-
 /// Draws a texture over the whole viewport.
 const OVERLAY: &str = "
 in vec2 at;
 out vec4 color;
 uniform sampler2D image;
 void main() { color = texture(image, at); }";
-
-/// Draws the picture into `place` (its left and bottom edges in the window, and its size): each
-/// pixel is the average of the dots under it, weighed by how much of the pixel each covers.
-/// `fetch` gives a dot, counted from the top left; what comes before this defines it.
-const PICTURE: &str = "
-out vec4 color;
-uniform ivec2 size;
-uniform vec4 place;
-// At most this many dots across a pixel, in each direction: a picture up to five times as
-// large as its place.
-const int MOST = 6;
-void main() {
-    vec2 dots = vec2(size);
-    vec2 per_pixel = dots / place.zw;
-    vec2 centre = vec2(gl_FragCoord.x - place.x, place.y + place.w - gl_FragCoord.y) * per_pixel;
-    vec2 low = centre - 0.5 * per_pixel;
-    vec2 high = centre + 0.5 * per_pixel;
-    ivec2 first = ivec2(floor(low));
-    ivec2 last = min(ivec2(floor(high)), first + (MOST - 1));
-    if (first == last) {
-        color = vec4(fetch(clamp(first, ivec2(0), size - 1)).rgb, 1.0);
-        return;
-    }
-    vec3 sum = vec3(0.0);
-    float total = 0.0;
-    for (int y = first.y; y <= last.y; y++) {
-        float cover_y = min(high.y, float(y + 1)) - max(low.y, float(y));
-        if (cover_y <= 0.0) continue;
-        for (int x = first.x; x <= last.x; x++) {
-            float weight = (min(high.x, float(x + 1)) - max(low.x, float(x))) * cover_y;
-            if (weight <= 0.0) continue;
-            sum += weight * fetch(clamp(ivec2(x, y), ivec2(0), size - 1)).rgb;
-            total += weight;
-        }
-    }
-    color = vec4(sum / max(total, 1e-6), 1.0);
-}";
-
-/// Dots from a texture.
-const FROM_TEXTURE: &str = "
-uniform sampler2D image;
-vec4 fetch(ivec2 at) { return texelFetch(image, at, 0); }";
 
 /// Dots from a texture buffer: `first` is the top left dot's texel, and `stride` the texels from
 /// one row to the next.

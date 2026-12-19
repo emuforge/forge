@@ -513,6 +513,7 @@ pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value
                 "stopped": session.stopped(),
                 "frame": host.frame(),
                 "frame_rate": session_rate(host),
+                "square": host.session().console_ref().square(),
                 "slot": host.slot(),
                 "changes_discs": host.session().changes_discs(),
                 "discs": host.session().discs().iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>(),

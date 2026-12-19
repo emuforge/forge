@@ -134,6 +134,9 @@ pub enum ControlKind {
         /// RGB accent color.
         color: [u8; 3],
     },
+    /// An arcade cabinet's joystick, with a ball on top: eight directions, or a stick's way in a game
+    /// that reads one. It comes to wherever the thumb goes down, as glass cannot be felt.
+    Ball,
     /// Compact in-game pause/menu button.
     Menu,
 }
@@ -189,8 +192,7 @@ pub struct TouchPad {
 /// How often a game is asked which controller it reads.
 pub const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// The controllers of a system that has several. The first one is shown until a game says which it
-/// reads. A system with one controller has none here.
+/// The controllers of a system that has several. A system with one controller has none here.
 #[must_use]
 pub fn pads(system: &str) -> &'static [TouchPad] {
     match canonical_system(system) {
@@ -198,14 +200,44 @@ pub fn pads(system: &str) -> &'static [TouchPad] {
             TouchPad { id: "digital", label: "Digital Pad" },
             TouchPad { id: "dualshock", label: "DualShock" },
         ],
+        "arcade" => &[
+            TouchPad { id: "0", label: "No Buttons" },
+            TouchPad { id: "1", label: "1 Button" },
+            TouchPad { id: "2", label: "2 Buttons" },
+            TouchPad { id: "3", label: "3 Buttons" },
+            TouchPad { id: "4", label: "4 Buttons" },
+            TouchPad { id: "5", label: "5 Buttons" },
+            TouchPad { id: "6", label: "6 Buttons" },
+        ],
         _ => &[],
     }
 }
+
+/// The controller that is shown until a game says which it reads.
+fn usual_pad(system: &str) -> &'static str {
+    match canonical_system(system) {
+        // Every game can be played with it.
+        "arcade" => "6",
+        other => pads(other).first().map_or("", |pad| pad.id),
+    }
+}
+
+/// Whether a system's games can have a picture that is higher than wide, which leaves the controls
+/// less room below it: they have a map of their own then.
+fn has_tall(system: &str) -> bool {
+    canonical_system(system) == "arcade"
+}
+
+/// How much of a screen that is held upright a tall picture may take, from the top. Its controls are
+/// below.
+const TALL_PICTURE: f32 = 0.69;
 
 /// Where everything is for one controller, in both orientations.
 #[derive(Clone, Debug, PartialEq)]
 struct PadMap {
     pad: &'static str,
+    /// For games with a tall picture.
+    tall: bool,
     portrait: Vec<ControlPlacement>,
     landscape: Vec<ControlPlacement>,
     portrait_screen: Option<ScreenPlacement>,
@@ -226,6 +258,12 @@ pub struct TouchLayout {
     pad: &'static str,
     /// Whether it is the one that the game reads, and not one that the player chose.
     auto: bool,
+    /// Whether the game's picture is higher than wide ([`TouchLayout::fit`]).
+    tall: bool,
+    /// Whether the game reads a stick's way, and not only its eight directions.
+    analog: bool,
+    /// Whether an arcade game has a D-pad in place of the joystick.
+    dpad: bool,
     others: Vec<PadMap>,
     /// Hard per-system toggle for on-screen touch controls (`false` disables them completely,
     /// e.g. for Nintendo DS touch gameplay or physical-gamepad-only setups).
@@ -480,9 +518,9 @@ pub fn compute_viewport_for(
         insets,
         game_aspect,
         layout.mode,
-        &layout.system,
+        if layout.tall { TALL_PICTURE } else { 1.0 },
         layout.screen(orientation),
-        layout.bezel_ratio(orientation),
+        layout.bezel_ratio(orientation).unwrap_or_else(|| layout.usual_bezel(orientation)),
     )
 }
 
@@ -494,7 +532,10 @@ pub fn compute_viewport(
     game_aspect: f32,
     mode: TouchMode,
 ) -> ViewportLayout {
-    compute_viewport_inner(window, insets, game_aspect, mode, "", None, None)
+    let orientation =
+        if window.1 >= window.0 { TouchOrientation::Portrait } else { TouchOrientation::Landscape };
+    let bezel = default_bezel_ratio("", orientation);
+    compute_viewport_inner(window, insets, game_aspect, mode, 1.0, None, bezel)
 }
 
 fn compute_viewport_inner(
@@ -502,9 +543,10 @@ fn compute_viewport_inner(
     insets: [f32; 4],
     game_aspect: f32,
     mode: TouchMode,
-    system: &str,
+    // The share of an upright screen that the picture may take, with translucent controls.
+    picture: f32,
     screen_override: Option<ScreenPlacement>,
-    bezel_override: Option<f32>,
+    bezel: f32,
 ) -> ViewportLayout {
     let w = window.0.max(1) as f32;
     let h = window.1.max(1) as f32;
@@ -553,7 +595,11 @@ fn compute_viewport_inner(
 
     match mode {
         TouchMode::Overlay => {
-            let base = fit_in(sx, sy, sw, sh);
+            let room = match orientation {
+                TouchOrientation::Portrait => sh * picture,
+                TouchOrientation::Landscape => sh,
+            };
+            let base = fit_in(sx, sy, sw, room);
             let (game_rect, game_bounds) = match screen_override {
                 Some(sc) => {
                     let r = apply_screen(base, safe, sc);
@@ -586,8 +632,7 @@ fn compute_viewport_inner(
         TouchMode::Bezel => match orientation {
             TouchOrientation::Portrait => {
                 let pad = (6.0 * unit).round();
-                let def_frac = default_bezel_ratio(system, TouchOrientation::Portrait);
-                let deck_frac = bezel_override.unwrap_or(def_frac).clamp(0.12, 0.64);
+                let deck_frac = bezel.clamp(0.12, 0.64);
                 let deck_y = (sy + sh * (1.0 - deck_frac)).clamp(sy + 72.0, sy + sh - 48.0);
                 let avail_h = (deck_y - sy - pad * 2.0).max(48.0);
                 let avail_w = (sw - pad * 2.0).max(48.0);
@@ -617,8 +662,7 @@ fn compute_viewport_inner(
             }
             TouchOrientation::Landscape => {
                 let pad_y = (4.0 * unit).round();
-                let def_frac = default_bezel_ratio(system, TouchOrientation::Landscape);
-                let rail_frac = bezel_override.unwrap_or(def_frac).clamp(0.08, 0.34);
+                let rail_frac = bezel.clamp(0.08, 0.34);
                 let rail_w = (sw * rail_frac).clamp(24.0, sw * 0.38);
                 let left_edge = sx + rail_w;
                 let right_edge = (sx + sw - rail_w).max(left_edge + 64.0);
@@ -750,6 +794,104 @@ fn c_menu(x: f32, y: f32) -> ControlPlacement {
     ControlPlacement { id: "menu".into(), kind: ControlKind::Menu, x, y, scale: 1.0 }
 }
 
+/// The name of what an arcade game is steered with.
+const STEERS: &str = "stick";
+
+/// An arcade cabinet's panel with this many buttons: the joystick for the left thumb, and the buttons
+/// for the right one, in an arc, two rows of two, or two rows of three as a fighting game has them.
+/// With a tall picture, an upright screen has only a strip below it.
+fn arcade(buttons: u8, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
+    const GREY: [u8; 3] = [92, 90, 102];
+    const CAPS: [(&str, &str, PadButton, [u8; 3]); 6] = [
+        ("b1", "1", PadButton::South, [206, 52, 52]),
+        ("b2", "2", PadButton::East, [226, 170, 40]),
+        ("b3", "3", PadButton::West, [52, 156, 80]),
+        ("b4", "4", PadButton::North, [54, 116, 214]),
+        ("b5", "5", PadButton::LeftTrigger, [222, 222, 228]),
+        ("b6", "6", PadButton::RightTrigger, [140, 84, 204]),
+    ];
+    type Places = &'static [(f32, f32)];
+    // How large the buttons are, and where: on an upright screen, on one with a tall picture, and on
+    // one that lies.
+    let (sizes, upright, low, lying): ([f32; 3], Places, Places, Places) = match buttons {
+        0 => ([1.0; 3], &[], &[], &[]),
+        1 => ([1.4, 1.25, 1.35], &[(0.79, 0.775)], &[(0.79, 0.865)], &[(0.89, 0.64)]),
+        2 => (
+            [1.2, 1.1, 1.15],
+            &[(0.68, 0.80), (0.87, 0.745)],
+            &[(0.69, 0.885), (0.87, 0.835)],
+            &[(0.845, 0.72), (0.942, 0.58)],
+        ),
+        3 => (
+            [1.08, 1.0, 1.02],
+            &[(0.60, 0.83), (0.75, 0.77), (0.90, 0.73)],
+            &[(0.595, 0.905), (0.745, 0.86), (0.895, 0.825)],
+            &[(0.80, 0.76), (0.875, 0.65), (0.95, 0.54)],
+        ),
+        4 => (
+            [1.08, 0.98, 1.05],
+            &[(0.665, 0.865), (0.865, 0.835), (0.645, 0.755), (0.845, 0.725)],
+            &[(0.665, 0.935), (0.865, 0.92), (0.645, 0.825), (0.845, 0.81)],
+            &[(0.845, 0.80), (0.938, 0.72), (0.84, 0.59), (0.935, 0.51)],
+        ),
+        _ => (
+            [0.97, 0.92, 0.95],
+            &[
+                (0.56, 0.765),
+                (0.725, 0.735),
+                (0.89, 0.715),
+                (0.58, 0.875),
+                (0.745, 0.845),
+                (0.91, 0.825),
+            ],
+            &[
+                (0.56, 0.835),
+                (0.725, 0.82),
+                (0.89, 0.81),
+                (0.58, 0.94),
+                (0.745, 0.925),
+                (0.91, 0.915),
+            ],
+            &[
+                (0.772, 0.55),
+                (0.859, 0.48),
+                (0.946, 0.42),
+                (0.782, 0.78),
+                (0.869, 0.71),
+                (0.955, 0.65),
+            ],
+        ),
+    };
+    let panel = |places: Places, size: f32| {
+        let caps = CAPS.iter().zip(places).take(buttons.into());
+        caps.map(|(&(id, label, button, color), &(x, y))| c_btn(id, label, button, color, x, y, size))
+            .collect::<Vec<_>>()
+    };
+    let stick = |x: f32, y: f32, scale: f32| ControlPlacement {
+        id: STEERS.into(),
+        kind: ControlKind::Ball,
+        x,
+        y,
+        scale,
+    };
+    let coin = |x, y| c_pill("coin", "COIN", PadButton::Select, GREY, x, y);
+    let start = |x, y| c_pill("start", "START", PadButton::Start, GREY, x, y);
+    let (mut portrait, pills, steers) = if tall {
+        (panel(low, sizes[1]), 0.722, stick(0.21, 0.865, 1.0))
+    } else {
+        (panel(upright, sizes[0]), 0.60, stick(0.22, 0.79, 1.15))
+    };
+    portrait.extend([steers, coin(0.14, pills), c_menu(0.50, pills), start(0.86, pills)]);
+    let mut landscape = panel(lying, sizes[2]);
+    landscape.extend([
+        stick(0.11, 0.63, 1.1),
+        coin(0.06, 0.08),
+        c_menu(0.165, 0.08),
+        start(0.94, 0.08),
+    ]);
+    (portrait, landscape)
+}
+
 /// The PlayStation's two controllers. On the Digital Pad the thumbs are on the directions and the
 /// four buttons. On the DualShock the left thumb is on the stick, which its games are played with,
 /// and the directions and the right stick are below, where a thumb reaches them.
@@ -824,6 +966,7 @@ impl PadMap {
     fn of(layout: &TouchLayout) -> Self {
         Self {
             pad: layout.pad,
+            tall: layout.tall,
             portrait: layout.portrait.clone(),
             landscape: layout.landscape.clone(),
             portrait_screen: layout.portrait_screen,
@@ -831,6 +974,11 @@ impl PadMap {
             portrait_bezel: layout.portrait_bezel,
             landscape_bezel: layout.landscape_bezel,
         }
+    }
+
+    /// What its lines in a file begin with, where there are several.
+    fn name(&self) -> String {
+        format!("{}{}.", self.pad, if self.tall { "-tall" } else { "" })
     }
 
     /// Its lines in a file, each with `name` before it.
@@ -859,9 +1007,10 @@ impl PadMap {
     }
 
     /// Curated real-controller default layout of a system's controller.
-    fn default_for(system: &'static str, pad: &'static str) -> Self {
+    fn default_for(system: &'static str, pad: &'static str, tall: bool) -> Self {
         let (portrait, landscape) = match system {
             "psx" => playstation(pad == "dualshock"),
+            "arcade" => arcade(pad.parse().unwrap_or(6), tall),
             "nes" => (
                 vec![
                     c_dpad(0.22, 0.74),
@@ -1298,6 +1447,7 @@ impl PadMap {
         };
         Self {
             pad,
+            tall,
             portrait,
             landscape,
             portrait_screen: None,
@@ -1313,13 +1463,20 @@ impl TouchLayout {
     #[must_use]
     pub fn default_for(system: &str) -> Self {
         let system = canonical_system(system);
-        let all = pads(system);
-        let first = PadMap::default_for(system, all.first().map_or("", |pad| pad.id));
+        let shapes: &[bool] = if has_tall(system) { &[false, true] } else { &[false] };
+        let all = pads(system).iter().map(|pad| pad.id);
+        let others = shapes.iter().flat_map(|&tall| all.clone().map(move |pad| (pad, tall)));
+        let usual = usual_pad(system);
+        let others = others.filter(|&(pad, tall)| pad != usual || tall);
+        let first = PadMap::default_for(system, usual, false);
         Self {
             system: system.to_owned(),
             pad: first.pad,
             auto: true,
-            others: all.iter().skip(1).map(|pad| PadMap::default_for(system, pad.id)).collect(),
+            tall: false,
+            analog: false,
+            dpad: false,
+            others: others.map(|(pad, tall)| PadMap::default_for(system, pad, tall)).collect(),
             enabled: true,
             mode: TouchMode::Overlay,
             opacity: 0.64,
@@ -1366,26 +1523,85 @@ impl TouchLayout {
 
     /// Shows this controller from now on, or the one that the game reads.
     pub fn choose(&mut self, pad: Option<&str>) {
-        self.auto = !pad.is_some_and(|pad| self.show(pad));
+        self.auto = !pad.is_some_and(|pad| self.show(pad, self.tall));
     }
 
     /// **Shows the controller that the game reads**, unless the player chose one. `true` when that
     /// is another one than before: what is pressed and drawn is not its.
     pub fn follow(&mut self, game: Option<&str>) -> bool {
+        let Some(game) = game else { return false };
+        let pad = game.strip_suffix("-analog").unwrap_or(game);
+        self.analog = pad.len() != game.len();
         let before = self.pad;
-        self.auto && game.is_some_and(|pad| self.show(pad)) && self.pad != before
+        self.auto && self.show(pad, self.tall) && self.pad != before
+    }
+
+    /// Shows the controls for a game's picture of this shape. `true` when those are others.
+    pub fn fit(&mut self, shape: f32) -> bool {
+        let tall = has_tall(&self.system) && shape < 1.0;
+        tall != self.tall && self.show(self.pad, tall)
+    }
+
+    /// The shape of a game's picture where none runs.
+    #[must_use]
+    pub fn shape(&self) -> f32 {
+        if self.tall { 3.0 / 4.0 } else { console_theme(&self.system).aspect }
+    }
+
+    /// Which shape of picture the controls are for, for a system whose games have both.
+    #[must_use]
+    pub fn shape_label(&self) -> Option<&'static str> {
+        has_tall(&self.system).then_some(if self.tall { "Vertical" } else { "Wide" })
+    }
+
+    /// Goes to the controls for the other shape of picture.
+    pub fn turn_shape(&mut self) {
+        self.fit(if self.tall { 4.0 / 3.0 } else { 3.0 / 4.0 });
+    }
+
+    /// What an arcade game is steered with here.
+    #[must_use]
+    pub fn steers_label(&self) -> Option<&'static str> {
+        has_tall(&self.system).then_some(if self.dpad { "D-Pad" } else { "Joystick" })
+    }
+
+    /// Goes from the joystick to the D-pad, or back.
+    pub fn turn_steering(&mut self) {
+        self.dpad = !self.dpad;
+        let kind = if self.dpad { ControlKind::Dpad } else { ControlKind::Ball };
+        let others = self.others.iter_mut().flat_map(|map| [&mut map.portrait, &mut map.landscape]);
+        for controls in others.chain([&mut self.portrait, &mut self.landscape]) {
+            controls.iter_mut().filter(|c| c.id == STEERS).for_each(|c| c.kind = kind);
+        }
+    }
+
+    /// The share of the screen that the bezel takes when the player did not size it.
+    #[must_use]
+    pub fn usual_bezel(&self, orientation: TouchOrientation) -> f32 {
+        match orientation {
+            TouchOrientation::Portrait if self.tall => 1.0 - TALL_PICTURE,
+            // Three buttons side by side need more room.
+            TouchOrientation::Landscape if has_tall(&self.system) => match self.pad {
+                "5" | "6" => 0.26,
+                "3" => 0.235,
+                _ => 0.215,
+            },
+            _ => default_bezel_ratio(&self.system, orientation),
+        }
     }
 
     /// Puts a controller's map into the fields, and the one that was there aside.
-    fn show(&mut self, pad: &str) -> bool {
-        if self.pad == pad {
+    fn show(&mut self, pad: &str, tall: bool) -> bool {
+        if (self.pad, self.tall) == (pad, tall) {
             return !pad.is_empty();
         }
-        let Some(at) = self.others.iter().position(|map| map.pad == pad) else { return false };
+        let Some(at) = self.others.iter().position(|m| (m.pad, m.tall) == (pad, tall)) else {
+            return false;
+        };
         let map = self.others.remove(at);
         let shown = self.put(map);
         self.others.push(shown);
-        self.others.sort_by_key(|map| pads(&self.system).iter().position(|pad| pad.id == map.pad));
+        self.others.sort_by_key(|map| (map.tall, map.pad));
         true
     }
 
@@ -1393,6 +1609,7 @@ impl TouchLayout {
     fn put(&mut self, map: PadMap) -> PadMap {
         PadMap {
             pad: std::mem::replace(&mut self.pad, map.pad),
+            tall: std::mem::replace(&mut self.tall, map.tall),
             portrait: std::mem::replace(&mut self.portrait, map.portrait),
             landscape: std::mem::replace(&mut self.landscape, map.landscape),
             portrait_screen: std::mem::replace(&mut self.portrait_screen, map.portrait_screen),
@@ -1465,7 +1682,11 @@ impl TouchLayout {
 
     /// Resets placements, screen position, and bezel size for `orientation` back to default.
     pub fn reset_orientation(&mut self, orientation: TouchOrientation) {
-        let def = PadMap::default_for(canonical_system(&self.system), self.pad);
+        let mut def = PadMap::default_for(canonical_system(&self.system), self.pad, self.tall);
+        if self.dpad {
+            let all = def.portrait.iter_mut().chain(&mut def.landscape);
+            all.filter(|c| c.id == STEERS).for_each(|c| c.kind = ControlKind::Dpad);
+        }
         match orientation {
             TouchOrientation::Portrait => {
                 self.portrait = def.portrait;
@@ -1518,6 +1739,11 @@ impl TouchLayout {
                     }
                 }
                 "controller" => layout.choose((v != "auto").then_some(v)),
+                "steering" => {
+                    if has_tall(system) && (v == "dpad") != layout.dpad {
+                        layout.turn_steering();
+                    }
+                }
                 // A controller's own lines have its name first. Those of a system with only one
                 // have none, and neither do old files, whose controls are others.
                 _ => match k.split_once('.') {
@@ -1527,20 +1753,24 @@ impl TouchLayout {
                     Some(("landscape", id)) if layout.pad.is_empty() => {
                         layout.line(TouchOrientation::Landscape, id, v);
                     }
-                    Some((pad, rest)) if pads(system).iter().any(|one| one.id == pad) => {
-                        let (chosen, shown) = (layout.auto, layout.pad);
-                        layout.show(pad);
-                        match rest.split_once('.') {
-                            Some(("portrait", id)) => {
-                                layout.line(TouchOrientation::Portrait, id, v);
+                    Some((name, rest)) if !layout.pad.is_empty() => {
+                        let (pad, tall) = match name.strip_suffix("-tall") {
+                            Some(pad) => (pad, true),
+                            None => (name, false),
+                        };
+                        let (shown, was_tall) = (layout.pad, layout.tall);
+                        if layout.show(pad, tall) {
+                            match rest.split_once('.') {
+                                Some(("portrait", id)) => {
+                                    layout.line(TouchOrientation::Portrait, id, v);
+                                }
+                                Some(("landscape", id)) => {
+                                    layout.line(TouchOrientation::Landscape, id, v);
+                                }
+                                _ => {}
                             }
-                            Some(("landscape", id)) => {
-                                layout.line(TouchOrientation::Landscape, id, v);
-                            }
-                            _ => {}
+                            layout.show(shown, was_tall);
                         }
-                        layout.show(shown);
-                        layout.auto = chosen;
                     }
                     _ => {}
                 },
@@ -1590,9 +1820,21 @@ impl TouchLayout {
             return out;
         }
         let _ = writeln!(out, "controller = {}", if self.auto { "auto" } else { self.pad });
-        for pad in pads(&self.system) {
-            let map = self.others.iter().find(|map| map.pad == pad.id).unwrap_or(&shown);
-            map.write(&mut out, &format!("{}.", pad.id));
+        if has_tall(&self.system) {
+            let _ = writeln!(out, "steering = {}", if self.dpad { "dpad" } else { "joystick" });
+        }
+        // Those that are as they come are not written: there are many, and they can get better.
+        let system = canonical_system(&self.system);
+        for map in std::iter::once(&shown).chain(&self.others) {
+            let mut usual = PadMap::default_for(system, map.pad, map.tall);
+            for (is, map) in (usual.portrait.iter_mut().zip(&map.portrait))
+                .chain(usual.landscape.iter_mut().zip(&map.landscape))
+            {
+                is.kind = map.kind;
+            }
+            if *map != usual {
+                map.write(&mut out, &map.name());
+            }
         }
         out
     }
@@ -1614,7 +1856,7 @@ impl TouchLayout {
         let s = vp.unit * ctrl.scale;
         let (rx, ry) = match ctrl.kind {
             ControlKind::Dpad => (52.0 * s, 52.0 * s),
-            ControlKind::Stick { .. } => (48.0 * s, 48.0 * s),
+            ControlKind::Stick { .. } | ControlKind::Ball => (48.0 * s, 48.0 * s),
             ControlKind::Circle { .. } => (27.0 * s, 27.0 * s),
             ControlKind::Pill { .. } => (30.0 * s, 14.0 * s),
             ControlKind::Shoulder { .. } => (38.0 * s, 17.0 * s),
@@ -1632,7 +1874,7 @@ impl TouchLayout {
             let dx = (pos.0 - cx).abs();
             let dy = (pos.1 - cy).abs();
             let hit = match ctrl.kind {
-                ControlKind::Circle { .. } | ControlKind::Stick { .. } => {
+                ControlKind::Circle { .. } | ControlKind::Stick { .. } | ControlKind::Ball => {
                     let r = rx.max(ry) + slop;
                     dx * dx + dy * dy <= r * r
                 }
@@ -1641,6 +1883,36 @@ impl TouchLayout {
             hit.then_some(idx)
         })
     }
+}
+
+impl TouchLayout {
+    /// The joystick, where a thumb goes down in its part of the screen: the left one, and on an
+    /// upright screen below the picture.
+    fn joystick_at(&self, (x, y): (f32, f32), vp: &ViewportLayout) -> Option<usize> {
+        let [left, top, width, height] = vp.safe;
+        let (right, above) = match vp.orientation {
+            TouchOrientation::Portrait => (0.5, 0.55),
+            TouchOrientation::Landscape => (0.42, 0.16),
+        };
+        let picture = vp.game_rect[1] + vp.game_rect[3];
+        let above = match vp.orientation {
+            TouchOrientation::Portrait => picture.max(top + height * above),
+            TouchOrientation::Landscape => top + height * above,
+        };
+        if x > left + width * right || y < above {
+            return None;
+        }
+        let ball = |c: &ControlPlacement| matches!(c.kind, ControlKind::Ball);
+        self.controls(vp.orientation).iter().position(ball)
+    }
+}
+
+/// Where the joystick came to, and how it is held there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Joystick {
+    middle: (f32, f32),
+    /// Right and up are above 0, at most 1.
+    way: [f32; 2],
 }
 
 /// Live multi-touch virtual gamepad state driven by simultaneous Android fingers.
@@ -1654,6 +1926,8 @@ pub struct TouchPadState {
     own: HashSet<String>,
     /// Currently pressed control IDs (for live press glow rendering).
     pressed_ids: HashSet<String>,
+    /// The joystick, while a thumb holds it.
+    joystick: Option<Joystick>,
     /// Live stick deflections `(x, y)` in `-1.0..=1.0` (up and right positive).
     sticks: [[f32; 2]; 2],
     /// Whether the state visually changed since the last render.
@@ -1667,6 +1941,7 @@ impl TouchPadState {
             self.fingers.clear();
             self.buttons.clear();
             self.own.clear();
+            self.joystick = None;
             self.pressed_ids.clear();
             self.sticks = [[0.0; 2]; 2];
             self.dirty = true;
@@ -1714,12 +1989,19 @@ impl TouchPadState {
         vp: &ViewportLayout,
     ) -> bool {
         let slop = 10.0 * vp.unit;
-        let Some(idx) = layout.hit_test(pos, vp, slop) else {
+        let hit = layout.hit_test(pos, vp, slop).or_else(|| layout.joystick_at(pos, vp));
+        let Some(idx) = hit else {
             return false;
         };
         let ctrl = &layout.controls(vp.orientation)[idx];
         if matches!(ctrl.kind, ControlKind::Menu) {
             return true;
+        }
+        if matches!(ctrl.kind, ControlKind::Ball) {
+            if self.fingers.values().any(|(id, _)| *id == ctrl.id) {
+                return false;
+            }
+            self.joystick = Some(Joystick { middle: pos, way: [0.0; 2] });
         }
         self.fingers.insert(pointer_id, (ctrl.id.clone(), pos));
         self.recompute(layout, vp);
@@ -1739,14 +2021,15 @@ impl TouchPadState {
             return;
         };
         let controls = layout.controls(vp.orientation);
-        let is_locked = controls
-            .iter()
-            .any(|c| c.id == id && matches!(c.kind, ControlKind::Dpad | ControlKind::Stick { .. }));
+        let keeps = |kind| {
+            matches!(kind, ControlKind::Dpad | ControlKind::Stick { .. } | ControlKind::Ball)
+        };
+        let is_locked = controls.iter().any(|c| c.id == id && keeps(c.kind));
         if is_locked {
             self.fingers.insert(pointer_id, (id, pos));
         } else if let Some(idx) = layout.hit_test(pos, vp, 8.0 * vp.unit) {
             let next = &controls[idx];
-            if !matches!(next.kind, ControlKind::Menu) {
+            if !matches!(next.kind, ControlKind::Menu | ControlKind::Ball) {
                 self.fingers.insert(pointer_id, (next.id.clone(), pos));
             }
         } else {
@@ -1766,6 +2049,8 @@ impl TouchPadState {
         let prev_ids = self.pressed_ids.clone();
         let prev_sticks = self.sticks;
         let prev_dpad = self.dpad_bits();
+        let prev_joystick = self.joystick;
+        let mut joystick = self.joystick.take();
         self.buttons.clear();
         self.own.clear();
         self.pressed_ids.clear();
@@ -1795,6 +2080,42 @@ impl TouchPadState {
                         }
                         if (-157.5..=-22.5).contains(&angle) {
                             self.buttons.insert(PadButton::DPadUp);
+                        }
+                    }
+                }
+                ControlKind::Ball => {
+                    self.pressed_ids.insert(ctrl.id.clone());
+                    let held = joystick.get_or_insert(Joystick { middle: (cx, cy), way: [0.0; 2] });
+                    let r = rx.max(1.0);
+                    let (mut dx, mut dy) = (pos.0 - held.middle.0, pos.1 - held.middle.1);
+                    let far = dx.hypot(dy);
+                    // It comes along with a thumb that goes on, so that the way back is short.
+                    if far > r {
+                        let over = 1.0 - r / far;
+                        held.middle.0 += dx * over;
+                        held.middle.1 += dy * over;
+                        (dx, dy) = (dx * (1.0 - over), dy * (1.0 - over));
+                    }
+                    held.way = [dx / r, -dy / r];
+                    self.joystick = Some(*held);
+                    if layout.analog {
+                        self.sticks[0] = held.way;
+                    } else if far >= r * 0.24 {
+                        // The corners are narrower than the four sides: many games read only those.
+                        let angle = dy.atan2(dx).to_degrees();
+                        let near = |side: f32| {
+                            let off = (angle - side).abs();
+                            off.min(360.0 - off) <= 60.0
+                        };
+                        for (side, button) in [
+                            (0.0, PadButton::DPadRight),
+                            (90.0, PadButton::DPadDown),
+                            (180.0, PadButton::DPadLeft),
+                            (-90.0, PadButton::DPadUp),
+                        ] {
+                            if near(side) {
+                                self.buttons.insert(button);
+                            }
                         }
                     }
                 }
@@ -1848,6 +2169,7 @@ impl TouchPadState {
         if self.pressed_ids != prev_ids
             || self.sticks != prev_sticks
             || self.dpad_bits() != prev_dpad
+            || self.joystick != prev_joystick
         {
             self.dirty = true;
         }
@@ -2347,17 +2669,19 @@ fn render_backdrop(
     }
 }
 
-/// Conservative pixel bounding box `(x0, y0, x1, y1)` covering every pixel drawn by `ctrl`.
+/// The pixels that a control is drawn in. `middle` is where the joystick came to, while it is held.
 fn control_pixel_rect(
     ctrl: &ControlPlacement,
     vp: &ViewportLayout,
     selected: bool,
+    middle: Option<(f32, f32)>,
 ) -> (i32, i32, i32, i32) {
     let (cx, cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
+    let (cx, cy) = middle.unwrap_or((cx, cy));
     let s = vp.unit * ctrl.scale;
     let extra = match ctrl.kind {
         ControlKind::Dpad => rx * 0.06 + (2.0 * s).max(2.0),
-        ControlKind::Stick { .. } => (3.0 * s).max(3.0),
+        ControlKind::Stick { .. } | ControlKind::Ball => (3.0 * s).max(3.0),
         _ => (2.5 * s).max(2.0),
     } + if selected { 8.0 * vp.unit + 4.0 } else { 3.0 };
     let (w, h) = (vp.window.0 as i32, vp.window.1 as i32);
@@ -2381,7 +2705,11 @@ fn render_control(
 ) {
     let u = vp.unit;
     let a = |base: u8| -> u8 { (f32::from(base) * alpha_mul).round().clamp(0.0, 255.0) as u8 };
-    let (cx, cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
+    let (mut cx, mut cy, rx, ry) = TouchLayout::control_bounds(ctrl, vp);
+    let joystick = state.and_then(|state| state.joystick);
+    if let (ControlKind::Ball, Some(held)) = (ctrl.kind, joystick) {
+        (cx, cy) = held.middle;
+    }
     let pressed = state.is_some_and(|st| st.pressed_ids.contains(&ctrl.id));
     let is_selected = selected.is_some_and(|sel| sel == ctrl.id);
     let s = u * ctrl.scale;
@@ -2431,6 +2759,19 @@ fn render_control(
             p.circle(kx, ky, r * 0.46, cap_col);
             p.ring(kx, ky, r * 0.46, (1.8 * s).max(1.0), [255, 255, 255, a(110)]);
             p.circle(kx, ky, r * 0.28, [38, 42, 52, a(150)]);
+        }
+        ControlKind::Ball => {
+            let r = rx.max(ry);
+            p.circle(cx, cy, r, [16, 18, 26, a(125)]);
+            p.ring(cx, cy, r, (2.2 * s).max(1.2), [255, 255, 255, a(78)]);
+            let [right, up] = joystick.map_or([0.0; 2], |held| held.way);
+            let ball = r * 0.44;
+            let (bx, by) = (cx + right * (r - ball * 0.7), cy - up * (r - ball * 0.7));
+            p.line((cx, cy), (bx, by), r * 0.2, [120, 126, 140, a(235)]);
+            let red = if pressed { [236, 74, 68, a(250)] } else { [204, 48, 46, a(235)] };
+            p.circle(bx, by, ball, red);
+            p.ring(bx, by, ball, (1.6 * s).max(1.0), [60, 8, 10, a(150)]);
+            p.circle(bx - ball * 0.3, by - ball * 0.34, ball * 0.22, [255, 226, 220, a(150)]);
         }
         ControlKind::Circle { label, color, .. } => {
             let r = rx.max(ry);
@@ -2616,6 +2957,8 @@ pub struct TouchOverlayRenderer {
     last_mode: Option<TouchMode>,
     last_system: String,
     last_pad: &'static str,
+    last_tall: bool,
+    last_joystick: Option<Joystick>,
     last_opacity_q: u16,
     last_pressed: HashSet<String>,
     last_dpad_bits: u8,
@@ -2644,7 +2987,7 @@ impl TouchOverlayRenderer {
         let full_needed = self.last_vp != Some(*vp)
             || self.last_mode != Some(layout.mode)
             || self.last_system != layout.system
-            || self.last_pad != layout.pad
+            || (self.last_pad, self.last_tall) != (layout.pad, layout.tall)
             || self.last_opacity_q != opacity_q;
 
         // Quantize stick deflection to ~1px steps so sub-pixel finger jitter never triggers uploads.
@@ -2684,7 +3027,8 @@ impl TouchOverlayRenderer {
             self.last_vp = Some(*vp);
             self.last_mode = Some(layout.mode);
             self.last_system.clone_from(&layout.system);
-            self.last_pad = layout.pad;
+            (self.last_pad, self.last_tall) = (layout.pad, layout.tall);
+            self.last_joystick = state.joystick;
             self.last_opacity_q = opacity_q;
             self.last_pressed.clone_from(&state.pressed_ids);
             self.last_dpad_bits = dpad_bits;
@@ -2694,6 +3038,10 @@ impl TouchOverlayRenderer {
 
         // Identify only the controls whose visual appearance changed since the last frame.
         let controls = layout.controls(vp.orientation);
+        let at = |ctrl: &ControlPlacement, joystick: Option<Joystick>| {
+            let ball = matches!(ctrl.kind, ControlKind::Ball);
+            joystick.filter(|_| ball).map(|held| held.middle)
+        };
         let mut dirty_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
         for ctrl in controls {
             let was_pressed = self.last_pressed.contains(&ctrl.id);
@@ -2701,6 +3049,7 @@ impl TouchOverlayRenderer {
             let changed = was_pressed != now_pressed
                 || match ctrl.kind {
                     ControlKind::Dpad => dpad_bits != self.last_dpad_bits,
+                    ControlKind::Ball => state.joystick != self.last_joystick,
                     ControlKind::Stick { stick, .. } => {
                         let slot = usize::from(stick == StickId::Right);
                         sticks_q[slot] != self.last_sticks_q[slot]
@@ -2708,9 +3057,13 @@ impl TouchOverlayRenderer {
                     _ => false,
                 };
             if changed {
-                let r = control_pixel_rect(ctrl, vp, false);
-                if r.2 > r.0 && r.3 > r.1 {
-                    dirty_rects.push(r);
+                // The joystick is drawn anew where it is, and where it was is cleared.
+                let now = control_pixel_rect(ctrl, vp, false, at(ctrl, state.joystick));
+                let before = control_pixel_rect(ctrl, vp, false, at(ctrl, self.last_joystick));
+                for r in [now, before].into_iter().take(1 + usize::from(before != now)) {
+                    if r.2 > r.0 && r.3 > r.1 {
+                        dirty_rects.push(r);
+                    }
                 }
             }
         }
@@ -2752,7 +3105,7 @@ impl TouchOverlayRenderer {
             // 2. Re-draw ONLY controls intersecting this dirty rectangle, clipped tightly to it.
             let mut p = Painter::with_clip(&mut self.surface, w as i32, h as i32, (x0, y0, x1, y1));
             for ctrl in controls {
-                let cr = control_pixel_rect(ctrl, vp, false);
+                let cr = control_pixel_rect(ctrl, vp, false, at(ctrl, state.joystick));
                 if cr.0 < x1 && cr.2 > x0 && cr.1 < y1 && cr.3 > y0 {
                     render_control(&mut p, ctrl, vp, theme, alpha_mul, Some(state), None);
                 }
@@ -2771,6 +3124,7 @@ impl TouchOverlayRenderer {
         self.last_pressed.clone_from(&state.pressed_ids);
         self.last_dpad_bits = dpad_bits;
         self.last_sticks_q = sticks_q;
+        self.last_joystick = state.joystick;
         OverlayUpdate::Regions(out)
     }
 }
@@ -2806,6 +3160,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
         '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
         '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
         '^' => [0b00100, 0b01010, 0b10001, 0b00000, 0b00000, 0b00000, 0b00000],
         '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
         '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
@@ -2880,26 +3236,35 @@ mod tests {
     }
 
     #[test]
-    fn the_controls_of_the_playstation_are_apart_and_on_the_screen() {
+    fn the_controls_of_each_controller_are_apart_and_on_the_screen() {
         let mut wrong = Vec::new();
         let screens = [(1080, 2400), (1080, 1920), (1344, 2992), (750, 1334)];
-        for pad in pads("psx") {
-            let mut layout = TouchLayout::default_for("psx");
+        let playstation = pads("psx").iter().map(|pad| ("psx", pad, 4.0 / 3.0));
+        let wide = pads("arcade").iter().map(|pad| ("arcade", pad, 4.0 / 3.0));
+        let tall = pads("arcade").iter().map(|pad| ("arcade", pad, 3.0 / 4.0));
+        for (system, pad, shape) in playstation.chain(wide).chain(tall) {
+            let mut layout = TouchLayout::default_for(system);
+            layout.fit(shape);
             layout.choose(Some(pad.id));
             for (short, long) in screens {
                 for (window, insets) in [
                     ((short, long), [0.0, 80.0, 0.0, 60.0]),
                     ((long, short), [80.0, 0.0, 60.0, 0.0]),
                 ] {
-                    let vp = compute_viewport_for(window, insets, 4.0 / 3.0, &layout);
+                    let vp = compute_viewport_for(window, insets, shape, &layout);
+                    let picture = vp.game_rect[1] + vp.game_rect[3];
                     let round = |kind| {
-                        matches!(kind, ControlKind::Circle { .. } | ControlKind::Stick { .. })
+                        let ball = matches!(kind, ControlKind::Ball);
+                        ball || matches!(kind, ControlKind::Circle { .. } | ControlKind::Stick { .. })
                     };
                     let all: Vec<_> = (layout.controls(vp.orientation).iter())
                         .map(|c| (c, TouchLayout::control_bounds(c, &vp)))
                         .collect();
                     for (i, (a, (ax, ay, aw, ah))) in all.iter().enumerate() {
-                        let what = format!("{} {} in {window:?}", pad.id, a.id);
+                        let what = format!("{system} {} {} in {window:?}, {shape}", pad.id, a.id);
+                        if vp.orientation == TouchOrientation::Portrait && ay - ah < picture - 1.0 {
+                            wrong.push(format!("{what} is on the picture"));
+                        }
                         let [x, y, w, h] = vp.safe;
                         let across = ax - aw >= x - 1.0 && ax + aw <= x + w + 1.0;
                         if !across || ay - ah < y - 1.0 || ay + ah > y + h + 1.0 {
@@ -2921,6 +3286,95 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn an_arcade_game_gets_its_buttons_and_a_joystick_under_the_thumb() {
+        let mut layout = TouchLayout::default_for("cabemu");
+        assert_eq!(layout.choice_label(), "Auto (6 Buttons)", "the game did not say");
+        let caps = |l: &TouchLayout| l.portrait.iter().filter(|c| c.id.starts_with('b')).count();
+        assert!(layout.follow(Some("2")) && caps(&layout) == 2);
+        assert!(layout.fit(0.75) && caps(&layout) == 2, "a tall picture keeps the buttons");
+        assert_eq!(layout.shape_label(), Some("Vertical"));
+        assert!(layout.follow(Some("3")) && layout.shape_label() == Some("Vertical"));
+
+        let vp = compute_viewport_for((1080, 2400), [0.0; 4], 0.75, &layout);
+        let mut pad = TouchPadState::default();
+        let held = |pad: &TouchPadState| {
+            let ways = [PadButton::DPadUp, PadButton::DPadDown, PadButton::DPadLeft, PadButton::DPadRight];
+            ways.map(|way| u8::from(pad.is_pressed(way)))
+        };
+        // Anywhere below the picture on the left: it is not pushed yet.
+        let thumb = (430.0, 2300.0);
+        assert!(!pad.pointer_down(1, thumb, &layout, &vp));
+        assert_eq!(held(&pad), [0; 4]);
+        for (dx, dy, ways) in [
+            (80.0, 0.0, [0, 0, 0, 1]),
+            (80.0, 30.0, [0, 0, 0, 1]),
+            (70.0, 70.0, [0, 1, 0, 1]),
+            (0.0, -90.0, [1, 0, 0, 0]),
+            (-90.0, 10.0, [0, 0, 1, 0]),
+        ] {
+            pad.pointer_move(1, (thumb.0 + dx, thumb.1 + dy), &layout, &vp);
+            assert_eq!(held(&pad), ways, "{dx} {dy}");
+        }
+        // It came along with a thumb that went far: a short way back is the other direction.
+        pad.pointer_move(1, (thumb.0 - 400.0, thumb.1), &layout, &vp);
+        pad.pointer_move(1, (thumb.0 - 200.0, thumb.1), &layout, &vp);
+        assert_eq!(held(&pad), [0, 0, 0, 1]);
+        pad.pointer_up(1, &layout, &vp);
+        assert_eq!(held(&pad), [0; 4]);
+        assert!(!pad.pointer_down(1, (300.0, 900.0), &layout, &vp));
+        assert_eq!(pad.joystick, None, "the picture is no place for it");
+
+        // A game that reads a stick's way gets that.
+        layout.follow(Some("2-analog"));
+        pad.pointer_down(1, thumb, &layout, &vp);
+        pad.pointer_move(1, (thumb.0 + 40.0, thumb.1), &layout, &vp);
+        assert!(pad.value(PadAxis::LeftStickX) > 0.2 && held(&pad) == [0; 4]);
+
+        layout.turn_steering();
+        layout.controls_mut(TouchOrientation::Portrait)[0].x = 0.5;
+        let mut again = TouchLayout::parse("arcade", &layout.to_text());
+        assert_eq!(again.steers_label(), Some("D-Pad"));
+        assert!(again.portrait.iter().all(|c| c.kind != ControlKind::Ball));
+        assert_eq!(again.to_text().matches(".b1 = ").count(), 2, "only what was changed is kept");
+        again.follow(Some("2"));
+        again.fit(0.75);
+        assert!((again.portrait[0].x - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_joystick_that_moves_leaves_nothing_behind() {
+        let mut layout = TouchLayout::default_for("arcade");
+        layout.follow(Some("2"));
+        let vp = compute_viewport_for((540, 1200), [0.0; 4], 4.0 / 3.0, &layout);
+        let mut renderer = TouchOverlayRenderer::default();
+        let mut pad = TouchPadState::default();
+        let mut shown = match renderer.update(&layout, &vp, &pad) {
+            OverlayUpdate::Full(rgba, _) => rgba.to_vec(),
+            _ => panic!("the first one is whole"),
+        };
+        pad.pointer_down(1, (60.0, 1100.0), &layout, &vp);
+        for at in [(90.0, 1080.0), (240.0, 900.0), (70.0, 1150.0), (0.0, 0.0)] {
+            if at == (0.0, 0.0) {
+                pad.pointer_up(1, &layout, &vp);
+            } else {
+                pad.pointer_move(1, at, &layout, &vp);
+            }
+            let OverlayUpdate::Regions(regions) = renderer.update(&layout, &vp, &pad) else {
+                panic!("only what changed");
+            };
+            for region in regions {
+                for (row, line) in region.rgba.chunks(region.width as usize * 4).enumerate() {
+                    let start = ((region.y as usize + row) * 540 + region.x as usize) * 4;
+                    shown[start..start + line.len()].copy_from_slice(line);
+                }
+            }
+            let mut whole = vec![0; 540 * 1200 * 4];
+            render_rgba(&mut whole, &layout, &vp, Some(&pad), None);
+            assert!(shown == whole, "at {at:?}");
+        }
     }
 
     #[test]

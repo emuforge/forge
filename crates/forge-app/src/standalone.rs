@@ -1199,6 +1199,15 @@ impl App {
         }
     }
 
+    /// Shows the touch controls that the game is played with: its controller's, for a picture of its
+    /// shape. `true` when they are others than before.
+    fn suit(&self, layout: &mut crate::touch_controls::TouchLayout) -> bool {
+        let console = &self.session.console;
+        let shape = console.preferred_shape().unwrap_or_else(|| console.square());
+        let fits = layout.fit(shape as f32);
+        layout.follow(console.controller().as_deref()) | fits
+    }
+
     /// The picture's current display aspect ratio for the active console and app settings.
     fn current_shape(&self) -> Option<f64> {
         self.session
@@ -2306,7 +2315,9 @@ impl App {
         // A game that goes over to another controller gets its controls.
         if self.win_touch.asked.is_none_or(|at| at + crate::touch_controls::ASK_AGAIN <= now) {
             self.win_touch.asked = Some(now);
-            if self.win_touch.layout.follow(self.session.console.controller().as_deref()) {
+            let mut layout = self.win_touch.layout.clone();
+            if self.suit(&mut layout) {
+                self.win_touch.layout = layout;
                 self.touch_pad.clear();
                 self.touch_pad.mark_dirty();
                 self.win_touch.vp = None;

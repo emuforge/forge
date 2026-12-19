@@ -441,9 +441,9 @@ impl Console for Carded {
         self.0[0] = self.0[0].wrapping_add(input[0].buttons as u8);
         Ok(())
     }
-    fn draw(&mut self, rgba: &mut Vec<u8>) -> (u32, u32) {
+    fn draw(&mut self, rgba: &mut Vec<u8>) -> Result<(u32, u32), String> {
         rgba.resize(4, 0);
-        (1, 1)
+        Ok((1, 1))
     }
     fn square(&self) -> f64 {
         1.0

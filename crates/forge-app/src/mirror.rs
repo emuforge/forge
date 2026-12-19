@@ -10,12 +10,38 @@ use serde_json::{Value, json};
 
 use crate::control::value_of;
 use crate::session::Session;
-use crate::standalone::{
+use crate::standalone::{Axis, 
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting,
 };
 
 fn leak(text: &str) -> &'static str {
     Box::leak(text.to_owned().into_boxed_str())
+}
+
+/// The sticks that a running game reads, from its `info` ([`crate::control::answer`]), or nothing from
+/// a core that does not say.
+#[must_use]
+pub fn axes(info: &Value) -> Option<&'static [Axis]> {
+    static KNOWN: Mutex<Vec<&'static [Axis]>> = Mutex::new(Vec::new());
+    let axis = |of: &Value| {
+        let name = |at: usize| of["names"][at].as_str().map(leak);
+        let keys = of["keys"].as_i64().and_then(|keys| keys.try_into().ok()).unwrap_or(i16::MAX);
+        Some(Axis { names: [name(0)?, name(1)?], pad: leak(of["pad"].as_str()?), keys })
+    };
+    let told = info["axes"].as_array()?;
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let same = |axes: &&&'static [Axis]| {
+        axes.len() == told.len()
+            && axes.iter().zip(told).all(|(a, b)| {
+                a.names[0] == b["names"][0] && a.names[1] == b["names"][1] && a.pad == b["pad"]
+            })
+    };
+    if let Some(axes) = known.iter().find(same) {
+        return Some(axes);
+    }
+    let axes: &'static [Axis] = Box::leak(told.iter().filter_map(axis).collect());
+    known.push(axes);
+    Some(axes)
 }
 
 fn names(list: &Value) -> &'static [&'static str] {
@@ -200,6 +226,17 @@ impl Console for Far {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_game_says_which_sticks_it_reads() {
+        let stick = json!({"names": ["stick_left", "stick_right"], "pad": "left_x", "keys": 32767});
+        let info = json!({ "axes": [stick] });
+        let is = axes(&info).expect("it says so");
+        assert_eq!((is.len(), is[0].names[1], is[0].pad), (1, "stick_right", "left_x"));
+        assert!(std::ptr::eq(is, axes(&info).expect("it says so")), "the same ones are kept once");
+        assert_eq!(axes(&json!({ "axes": [] })).map(<[Axis]>::len), Some(0), "it reads none");
+        assert!(axes(&json!({})).is_none(), "an older core does not say");
+    }
 
     #[test]
     fn it_says_what_the_game_elsewhere_says() {

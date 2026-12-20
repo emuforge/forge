@@ -163,7 +163,8 @@ impl Y8950Adpcm {
 
         let diff = i64::from(self.acc) - i64::from(self.prev_acc);
         let interp = self.prev_acc + ((diff * i64::from(self.phase)) >> 16) as i32;
-        let scaled = (interp * i32::from(self.level)) >> 9;
+        // Against the FM as MAME 0.289's Y8950 has it, over four levels and rates of a test sample.
+        let scaled = (interp * i32::from(self.level)) >> 11;
         (scaled, eos)
     }
 }

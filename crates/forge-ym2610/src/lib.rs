@@ -93,6 +93,21 @@ pub struct Ym2610 {
     adpcm_a_active: u8,
     /// How loud ADPCM-A is against the rest ([`Ym2610::set_adpcm_a_level`]).
     adpcm_a_level: i32,
+    /// How loud the SSG is against the rest ([`Ym2610::set_ssg_level`]).
+    ssg_level: i32,
+}
+
+/// One sample of each part of the chip, left and right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parts {
+    /// The four or six FM channels.
+    pub fm: [i32; 2],
+    /// The three SSG channels.
+    pub ssg: i32,
+    /// The six ADPCM-A channels.
+    pub adpcm_a: [i32; 2],
+    /// The ADPCM-B channel.
+    pub adpcm_b: [i32; 2],
 }
 
 impl Default for Ym2610 {
@@ -136,6 +151,7 @@ impl Ym2610 {
             adpcm_a_vol: build_adpcm_a_vol_lut(),
             adpcm_a_active: 0,
             adpcm_a_level: 256,
+            ssg_level: 256,
         }
     }
 
@@ -144,6 +160,13 @@ impl Ym2610 {
     /// has them at 1.91 times that, with FM and ADPCM-B at 0.99.
     pub const fn set_adpcm_a_level(&mut self, level: i32) {
         self.adpcm_a_level = level;
+    }
+
+    /// Sets how loud the SSG is against the others, 256 being as it comes. It is the board's, whose
+    /// resistors mix the SSG's own pins in, and is not kept in savestates. With the SSG routed at
+    /// 1.0, Taito F2's sound in MAME 0.289 (ymfm) has it at 3.12 times that.
+    pub const fn set_ssg_level(&mut self, level: i32) {
+        self.ssg_level = level;
     }
 
     /// Reset YM2610 registers and channels.
@@ -505,6 +528,25 @@ impl Ym2610 {
         emit: bool,
         ssg_clocks: u32,
     ) -> (i16, i16) {
+        let p = self.step_sample_parts(v_rom_a, v_rom_b, emit, ssg_clocks);
+        let ssg = (p.ssg * self.ssg_level) >> 8;
+        let side = |i: usize| {
+            let a = (p.adpcm_a[i] * self.adpcm_a_level) >> 8;
+            (p.fm[i] + ssg + a + p.adpcm_b[i]).clamp(-32_768, 32_767) as i16
+        };
+        (side(0), side(1))
+    }
+
+    /// The same step with each part of the chip by itself, for a board that mixes them its own way:
+    /// the SSG leaves the chip at pins of its own. The levels
+    /// that the board sets do not change them.
+    pub fn step_sample_parts(
+        &mut self,
+        v_rom_a: &[u8],
+        v_rom_b: &[u8],
+        emit: bool,
+        ssg_clocks: u32,
+    ) -> Parts {
         // 1. Timers (Timer A ticks every FM sample; Timer B every 16 FM samples).
         if self.timer_ctrl & 0x01 != 0 {
             if self.timer_a_counter <= 1 {
@@ -557,8 +599,7 @@ impl Ym2610 {
             false
         };
 
-        let mut left: i32 = 0;
-        let mut right: i32 = 0;
+        let mut out = Parts::default();
         let ch2_3slot = (self.timer_ctrl & 0xC0) != 0;
         let tables = &self.fm_tables;
 
@@ -570,17 +611,15 @@ impl Ym2610 {
             };
             let (fl, fr) =
                 step_fm_channel(ch, slot_freqs, self.eg_clock, tick_eg, lfo_am, tables, emit);
-            left += fl >> 1;
-            right += fr >> 1;
+            out.fm[0] += fl >> 1;
+            out.fm[1] += fr >> 1;
         }
 
         // 4. SSG (`forge-ym2149` at 2 MHz = 36 SSG clocks per FM sample; doubled internally for
         // `Chip::Ym2149`'s 16-clock half-period divider so f_tone = 8 MHz / (64 * TP)).
         self.clock_ssg(ssg_clocks);
         if emit {
-            let ssg_out = (self.ssg.output() * 3500.0) as i32;
-            left += ssg_out;
-            right += ssg_out;
+            out.ssg = (self.ssg.output() * 3500.0) as i32;
         }
 
         // 5. ADPCM-A (6 channels at 18.518 kHz = every 3 FM samples).
@@ -610,12 +649,12 @@ impl Ym2610 {
                     if ch.playing {
                         let ch_att = usize::from(31 - (ch.level & 31));
                         let gain = self.adpcm_a_vol[(master_att + ch_att).min(127)];
-                        let out = (((ch.sample * gain) >> 8) * self.adpcm_a_level) >> 8;
+                        let sample = (ch.sample * gain) >> 8;
                         if ch.pan_l {
-                            left += out;
+                            out.adpcm_a[0] += sample;
                         }
                         if ch.pan_r {
-                            right += out;
+                            out.adpcm_a[1] += sample;
                         }
                     }
                 }
@@ -641,12 +680,10 @@ impl Ym2610 {
             self.status1 |= 0x80 & !self.flag_mask;
         }
         if !emit {
-            return (0, 0);
+            return Parts::default();
         }
-        left += bl >> 1;
-        right += br >> 1;
-
-        (left.clamp(-32768, 32767) as i16, right.clamp(-32768, 32767) as i16)
+        out.adpcm_b = [bl >> 1, br >> 1];
+        out
     }
 
     /// Advance timers only (no sample synthesis) when running headless/muted frames.

@@ -332,13 +332,11 @@ mod tests {
 
     #[test]
     fn k054539_exact_pitch_hz_formats_gain_pan_and_loop() {
-        // Verify logarithmic gain table: -6.0 dB (0.501x) at step 12, -12.0 dB (0.251x) at step 24.
+        // 36 dB in 64 steps.
         let gains = k054539::gain_table();
         assert_eq!(gains[0], 65536);
-        let ratio_6db = f64::from(gains[12]) / f64::from(gains[0]);
-        let ratio_12db = f64::from(gains[24]) / f64::from(gains[0]);
-        assert!((ratio_6db - 10.0_f64.powf(-12.0 / 40.0)).abs() < 1e-4);
-        assert!((ratio_12db - 10.0_f64.powf(-24.0 / 40.0)).abs() < 1e-4);
+        let quarter = f64::from(gains[16]) / f64::from(gains[0]);
+        assert!((quarter - 10.0_f64.powf(-9.0 / 20.0)).abs() < 1e-4);
 
         // Verify 16-bit LE PCM playback pitch at 48 kHz native rate.
         // 64-sample sine wave + 0x8000 sentinel -> at delta=0x01_0000 (1.0x), f = 48,000 / 64 = 750 Hz.
@@ -357,7 +355,8 @@ mod tests {
             chip.write(0x002, ((delta >> 16) & 0xFF) as u8, Some(&rom16));
             chip.write(0x003, 0x00, Some(&rom16)); // 0 dB volume
             chip.write(0x005, 0x08, Some(&rom16)); // Center pan
-            chip.write(0x200, 0x05, Some(&rom16)); // 16-bit PCM (bit 2) + loop (bit 0)
+            chip.write(0x200, 0x04, Some(&rom16)); // 16-bit PCM
+            chip.write(0x201, 0x01, Some(&rom16)); // Loop
             chip.write(0x22F, 0x01, Some(&rom16)); // Master enable
             chip.write(0x214, 0x01, Some(&rom16)); // Key-on Ch 0
 
@@ -374,8 +373,10 @@ mod tests {
         let mut acc = 0i32;
         assert_eq!(k054539::decode_dpcm_nibble(7, &mut acc), 64 << 8);
         assert_eq!(k054539::decode_dpcm_nibble(10, &mut acc), 32 << 8);
-        assert_eq!(k054539::pan_gains(1), (256, 0));
-        assert_eq!(k054539::pan_gains(15), (0, 256));
+        assert_eq!(k054539::pan_gains(1), (4096, 0));
+        assert_eq!(k054539::pan_gains(15), (0, 4096));
+
+        assert_eq!(k054539::pan_gains(8), (2896, 2896));
 
         // Verify 4-bit DPCM looping playback pitch on Ch 2 (16-nibble triangle wave = 8 bytes + 0x88).
         let dpcm_rom: Vec<u8> = vec![
@@ -392,7 +393,8 @@ mod tests {
         chip_d.write(ch2_base + 2, 0x00, Some(&dpcm_rom));
         chip_d.write(ch2_base + 3, 0x00, Some(&dpcm_rom));
         chip_d.write(ch2_base + 5, 0x08, Some(&dpcm_rom));
-        chip_d.write(0x200 + 4, 0x09, Some(&dpcm_rom)); // DPCM4 (0x08) + Loop (0x01)
+        chip_d.write(0x200 + 4, 0x08, Some(&dpcm_rom)); // DPCM4
+        chip_d.write(0x200 + 5, 0x01, Some(&dpcm_rom)); // Loop
         chip_d.write(0x22F, 0x01, Some(&dpcm_rom));
         chip_d.write(0x214, 0x04, Some(&dpcm_rom)); // Key-on Ch 2
         let dpcm_samples: Vec<i16> = (0..4096).map(|_| chip_d.step_sample(&dpcm_rom)).collect();
@@ -402,31 +404,32 @@ mod tests {
 
     #[test]
     fn k054539_reverb_delay_line_timer_irq_and_savestate() {
-        // Impulse at sample 0 (+30000), followed by 0x8000 end marker (one-shot).
+        // Impulse at sample 1 (+30000), followed by 0x8000 end marker (one-shot).
         let mut rom = Vec::new();
+        rom.extend_from_slice(&0i16.to_le_bytes()); // What lies at the start is not heard.
         rom.extend_from_slice(&30_000i16.to_le_bytes());
         rom.extend_from_slice(&i16::MIN.to_le_bytes());
 
         let mut chip = K054539::new();
-        chip.set_reverb_params(64, 128); // 64-sample delay, 50% feedback
         chip.set_timer_period(50); // Fire IRQ every 50 samples
         chip.write(0x000, 0x00, Some(&rom));
         chip.write(0x001, 0x00, Some(&rom));
         chip.write(0x002, 0x01, Some(&rom)); // delta = 1.0x
-        chip.write(0x003, 0xC0, Some(&rom)); // Mute dry signal to isolate pure reverb echo
-        chip.write(0x004, 0x00, Some(&rom)); // Full reverb send
+        chip.write(0x003, 0x00, Some(&rom));
+        chip.write(0x004, 0x10, Some(&rom)); // 9 dB less into the reverb
+        chip.write(0x005, 0x01, Some(&rom)); // Left, as the reverb is not
+        chip.write(0x007, 0x02, Some(&rom)); // 0x200 >> 3 = 64 samples
         chip.write(0x200, 0x04, Some(&rom)); // 16-bit one-shot
-        chip.write(0x201, 0x01, Some(&rom)); // Enable reverb send on Ch 0
-        chip.write(0x22F, 0x31, Some(&rom)); // Master enable + Timer IRQ (0x10) + Reverb (0x20)
+        chip.write(0x22F, 0x11, Some(&rom)); // Master enable + Timer IRQ (0x10)
         chip.write(0x214, 0x01, Some(&rom)); // Key-on Ch 0
 
         let mut irq_ticks = Vec::new();
         let mut out = Vec::new();
         for tick in 1..=200 {
-            let (l, _) = chip.step_sample_stereo_with_irq(&rom, || {
+            let (_, r) = chip.step_sample_stereo_with_irq(&rom, || {
                 irq_ticks.push(tick);
             });
-            out.push(l);
+            out.push(r);
         }
 
         // Timer fired at exact 50-sample intervals.
@@ -435,16 +438,12 @@ mod tests {
         chip.ack_irq();
         assert!(!chip.irq_pending());
 
-        // Dry signal was muted, so output before delay=64 is 0; first echo appears at index 64,
-        // and decayed second echo appears at index 128 (~half amplitude of first echo).
-        assert!(out[..64].iter().all(|&s| s == 0), "unexpected pre-delay output");
-        assert!(out[64] > 1000, "first reverb echo missing at tap 64: {}", out[64]);
-        assert!(
-            out[128] > 400 && out[128] < out[64],
-            "second decayed reverb echo mismatch at tap 128: {} vs {}",
-            out[128],
-            out[64]
-        );
+        // The voice is heard once more, in the middle: an eighth of it and 9 dB less.
+        let echoes: Vec<_> = out.iter().enumerate().filter(|(_, s)| **s != 0).collect();
+        assert_eq!(echoes.len(), 1, "{echoes:?}");
+        let at = echoes[0].0;
+        assert!((64..=66).contains(&at), "echo at {at}");
+        assert!((i32::from(*echoes[0].1) - 30_000 * 355 / 8_000).abs() < 4, "{echoes:?}");
 
         // Savestate roundtrip preserves reverb RAM & timer phase identically.
         let mut io = StateIo::save();

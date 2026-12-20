@@ -1004,6 +1004,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-msm5232"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-multipcm"
 version = "0.1.0"
 dependencies = [

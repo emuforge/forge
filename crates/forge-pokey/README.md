@@ -14,3 +14,13 @@ Written from public hardware documentation and from no emulator's source:
   dividers, polynomial counters, pot scan, keyboard scan, and IRQ mask/status.
 - Avery Lee, *Altirra Hardware Reference Manual* (POKEY chapter, facts only —
   never appendix F.2).
+
+Where those leave a number open, it is measured from outside on MAME 0.289 running a test program
+(no source read): the resistance of each volume bit (`VOLUME_OHMS`), and which level of the 5-bit
+counter lets a channel's clock through.
+
+## Use
+
+`tick(cycles)` may be called with any number of cycles: the result is the same, and it costs only
+what changes in them. `set_output(clock, divider, load)` gives a board's sample rate and the circuit on
+the audio output (`Load`): a pull-up resistor with a capacitor, an op-amp, or plain linear levels.

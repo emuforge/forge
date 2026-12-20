@@ -1,13 +1,31 @@
 //! The Atari POKEY (C012294): 4-channel polynomial audio, timer IRQs, hardware RNG, 8 analog
 //! pot counters, and keyboard/keypad scanning.
 //!
+//! # What it rests on
+//!
+//! Atari's *400/800 Hardware Manual* (1982) for the registers, the distortions (`AUDC`), the
+//! clocks and the dividers' periods (`AUDF + 1` at 64 and 15 kHz, `AUDF + 4` at 1.79 MHz and
+//! `AUDF + 7` for a joined pair there), and the POKEY chapter of Avery Lee's *Altirra Hardware
+//! Reference Manual* for the polynomial counters, their bits that `RANDOM` shows, what init mode
+//! holds and the one-cycle steps between the channels' noise.
+//!
+//! # How it runs
+//!
+//! [`Pokey::tick`] only counts cycles until something in the chip changes: a divider that is
+//! heard, filters or interrupts runs out, a pot counter moves or an audio sample ends. The
+//! polynomial counters are places in their sequences. So a board may tick it cycle by cycle or a
+//! frame at a time, with the same result.
+//!
 //! # Sample rate
 //!
-//! Produces mono 16-bit samples at one sample per [`AUDIO_DIVIDER`] (`57`) CPU cycles
+//! Produces mono 16-bit samples, each the mean level of [`AUDIO_DIVIDER`] (`57`) CPU cycles
 //! (`1.7897725 MHz / 57 = 31,399.5 Hz` NTSC, `1.773447 MHz / 57 = 31,113.1 Hz` PAL), which
 //! matches `forge-tia`'s exact `114` color-clock sample rate 1-to-1 for zero-resample mixing on
-//! the Atari 7800.
+//! the Atari 7800. [`Pokey::set_output`] gives a board another rate, and the levels that its
+//! output circuit makes of the volumes ([`Load`]).
 #![forbid(unsafe_code)]
+
+use std::sync::LazyLock;
 
 mod state;
 #[cfg(test)]
@@ -16,12 +34,111 @@ mod tests;
 /// CPU cycles per output audio sample (57 CPU cycles = 114 TIA color clocks ≈ 31.4 kHz NTSC).
 pub const AUDIO_DIVIDER: u32 = 57;
 /// Maximum mono audio samples buffered per frame.
-pub const MAX_AUDIO_SAMPLES: usize = 1024;
+pub const MAX_AUDIO_SAMPLES: usize = 4096;
+
+/// What a board hangs on the audio output, which makes levels of the channels' volumes.
+///
+/// Each channel's volume bits switch transistors that pull the output to ground. They are far
+/// from 1:2:4:8 in strength, and their resistance is large enough next to a board's that the
+/// sum of several channels is compressed ([`VOLUME_OHMS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Load {
+    /// This level for each step of each channel's volume.
+    Linear(i32),
+    /// A resistor of `ohms` to the supply: the output falls from it as volumes rise. `full` is
+    /// the level for the whole of the supply's voltage. A capacitor to ground charges through the
+    /// resistor alone and discharges through the channels too, which is faster.
+    PullUp {
+        /// The resistor.
+        ohms: u32,
+        /// The capacitor, in picofarads.
+        picofarads: u32,
+        /// The level for the supply's voltage.
+        full: i32,
+    },
+    /// An op-amp's virtual ground, with `ohms` from its output back to its input: the channels'
+    /// currents add up. `full` is the level for the supply's voltage. A capacitor beside the
+    /// resistor makes it a low pass.
+    OpAmp {
+        /// The feedback resistor.
+        ohms: u32,
+        /// The capacitor, in picofarads.
+        picofarads: u32,
+        /// The level for the supply's voltage.
+        full: i32,
+    },
+}
+
+/// The resistance to ground that each volume bit switches in, from bit 0 up, and last what leaks with
+/// all off. Measured: the output levels of MAME 0.289's POKEY for every volume, with a 10 kOhm
+/// pull-up (Tempest) and a 1 kOhm feedback resistor (Major Havoc), fit these and no others.
+pub const VOLUME_OHMS: [u32; 5] = [91_030, 26_590, 8_059, 3_402, 500_000];
+
+/// The conductance of a volume's transistors, in nanosiemens.
+const fn pull(volume: u8) -> i64 {
+    let mut sum = 0;
+    let mut bit = 0;
+    while bit < 4 {
+        if volume >> bit & 1 != 0 {
+            sum += 1_000_000_000 / VOLUME_OHMS[bit] as i64;
+        }
+        bit += 1;
+    }
+    sum
+}
+
+/// [`pull`] of each volume.
+static PULL: [i64; 16] = {
+    let mut t = [0; 16];
+    let mut v = 0;
+    while v < 16 {
+        t[v] = pull(v as u8);
+        v += 1;
+    }
+    t
+};
+
+/// The conductance that leaks with every volume at 0.
+const LEAK: i64 = 1_000_000_000 / VOLUME_OHMS[4] as i64;
 
 /// 64 kHz base clock divider (`1.7897725 MHz / 28 = 63,920 Hz`).
-const DIV_64K: u8 = 28;
+const DIV_64K: u32 = 28;
 /// 15 kHz base clock divider (`1.7897725 MHz / 114 = 15,699 Hz`).
-const DIV_15K: u8 = 114;
+const DIV_15K: u32 = 114;
+/// Periods of the polynomial counters.
+const POLY4: u32 = 15;
+const POLY5: u32 = 31;
+const POLY9: u32 = 511;
+const POLY17: u32 = 131_071;
+
+/// The sequence of a shift register of `N` bits that starts as all ones, shifts towards bit 0
+/// and takes in bit 0 xor bit `tap`: at each place, the bits it holds.
+const fn sequence<const LEN: usize>(bits: u32, tap: u32) -> [u8; LEN] {
+    let mut out = [0; LEN];
+    let mut s = (1u32 << bits) - 1;
+    let mut i = 0;
+    while i < LEN {
+        out[i] = s as u8;
+        s = (s >> 1) | (((s ^ (s >> tap)) & 1) << (bits - 1));
+        i += 1;
+    }
+    out
+}
+
+static SEQ4: [u8; POLY4 as usize] = sequence(4, 1);
+static SEQ5: [u8; POLY5 as usize] = sequence(5, 2);
+static SEQ9: [u8; POLY9 as usize] = sequence(9, 5);
+/// The 17-bit counter's sequence: its low 8 bits at each place.
+static SEQ17: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut s = 0x1FFFFu32;
+    (0..POLY17)
+        .map(|_| {
+            let low = s as u8;
+            s = (s >> 1) | (((s ^ (s >> 5)) & 1) << 16);
+            low
+        })
+        .collect()
+});
 
 /// One of POKEY's four audio/timer channels.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,8 +147,9 @@ struct Channel {
     audf: u8,
     /// `AUDC`: bits 7..5 distortion, bit 4 volume-only, bits 3..0 volume (`0..15`).
     audc: u8,
-    /// Current countdown counter (`0..=255`; reloads to `audf` on underflow).
-    counter: u8,
+    /// Ticks of its clock until its divider runs out, at least 1. The second channel of a joined pair
+    /// holds the pair's.
+    left: u32,
     /// Current binary output state (high/low).
     out: bool,
     /// High-pass filter latch (for channels 0 and 1).
@@ -57,15 +175,14 @@ pub struct Pokey {
     kbcode: u8,
 
     // --- Clock dividers & polynomial generators ---
-    /// 64 kHz prescaler counter (`0..28`).
-    div64: u8,
-    /// 15 kHz prescaler counter (`0..114`).
-    div15: u8,
-    /// 4-bit polynomial LFSR (period 15).
-    poly4: u8,
-    /// 5-bit polynomial LFSR (period 31).
-    poly5: u8,
-    /// 17-bit polynomial LFSR (also used as 9-bit when `AUDCTL.7` is set; feeds `RANDOM`).
+    /// Cycles until the 64 kHz clock ticks (`1..=28`).
+    div64: u32,
+    /// Cycles until the 15 kHz clock ticks (`1..=114`).
+    div15: u32,
+    /// Places in the 4-, 5-, 9- and 17-bit counters' sequences.
+    poly4: u32,
+    poly5: u32,
+    poly9: u32,
     poly17: u32,
 
     // --- Analog pot ADC (`POT0..POT7`) ---
@@ -75,18 +192,34 @@ pub struct Pokey {
     pot_latch: [u8; 8],
     /// Current pot scan counter (`0..=228`).
     pot_counter: u8,
-    /// Scanline prescaler for normal pot scan (114 CPU cycles per step).
-    pot_sub: u8,
     /// Active bitmask of pots still charging (`ALLPOT`, 1 = still charging, 0 = latched).
     allpot: u8,
     /// Whether a pot scan is currently running (started by `POTGO`).
     pot_scanning: bool,
 
+    // --- Time ---
+    /// Cycles counted since the state above was brought up to date.
+    pending: u32,
+    /// Cycles after which something changes: `pending` stays below it. Derived.
+    until: u32,
+
     // --- Audio downsampling ---
-    /// CPU cycle accumulator toward `AUDIO_DIVIDER`.
+    /// Cycles of the current sample so far.
     sample_accum: u32,
-    /// Sum of instantaneous sample levels over the current `AUDIO_DIVIDER` window.
-    sample_sum: i32,
+    /// Sum of the levels over them.
+    sample_sum: f64,
+    /// The level now.
+    level: f64,
+    /// The level it goes to, and the share of the way it has left after a cycle, as a power of e
+    /// (infinite without a capacitor). Derived.
+    target: f64,
+    speed: f64,
+    /// The chip's clock in Hz, which only the capacitor of a [`Load`] needs.
+    clock: u32,
+    /// Cycles in a sample.
+    divider: u32,
+    /// What makes levels of the volumes.
+    load: Load,
     /// Output mono PCM buffer for the current frame.
     audio_buf: Vec<i16>,
 }
@@ -97,12 +230,33 @@ impl Default for Pokey {
     }
 }
 
+/// `e` to the power `-x`, from sums and products alone so that every host gives the same bits.
+fn decay(x: f64) -> f64 {
+    if x > 32.0 {
+        return 0.0;
+    }
+    let y = x / 64.0;
+    let mut v = 1.0 - y * (1.0 - y / 2.0 * (1.0 - y / 3.0 * (1.0 - y / 4.0)));
+    for _ in 0..6 {
+        v *= v;
+    }
+    v
+}
+
+/// The clocks of the four channels.
+struct Clocks {
+    fast: [bool; 4],
+    /// Whether the pair that a channel belongs to is joined.
+    joined: [bool; 4],
+    base: u32,
+}
+
 impl Pokey {
     /// Creates a POKEY at power on.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            ch: std::array::from_fn(|_| Channel::default()),
+        let mut p = Self {
+            ch: std::array::from_fn(|_| Channel { left: 1, ..Channel::default() }),
             audctl: 0,
             irqen: 0,
             irqst: 0xFF,
@@ -111,24 +265,47 @@ impl Pokey {
             kbcode: 0,
             div64: DIV_64K,
             div15: DIV_15K,
-            poly4: 0x0F,
-            poly5: 0x1F,
-            poly17: 0x1FFFF,
+            poly4: 0,
+            poly5: 0,
+            poly9: 0,
+            poly17: 0,
             pot_target: [114; 8],
             pot_latch: [114; 8],
             pot_counter: 0,
-            pot_sub: DIV_15K,
             allpot: 0,
             pot_scanning: false,
+            pending: 0,
+            until: 1,
             sample_accum: 0,
-            sample_sum: 0,
-            audio_buf: Vec::with_capacity(MAX_AUDIO_SAMPLES),
-        }
+            sample_sum: 0.0,
+            level: 0.0,
+            target: 0.0,
+            speed: f64::INFINITY,
+            clock: 1_789_773,
+            divider: AUDIO_DIVIDER,
+            load: Load::Linear(360),
+            audio_buf: Vec::with_capacity(1024),
+        };
+        p.plan();
+        p
+    }
+
+    /// Gives a sample every `divider` cycles of its `clock` (in Hz), with the levels that `load` makes of the volumes: 0
+    /// with every volume at 0, and above it otherwise.
+    pub fn set_output(&mut self, clock: u32, divider: u32, load: Load) {
+        self.sync();
+        self.clock = clock.max(1);
+        self.divider = divider.max(1);
+        self.load = load;
+        (self.sample_accum, self.sample_sum, self.level) = (0, 0.0, 0.0);
+        self.plan();
     }
 
     /// Resets POKEY registers and clears audio.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        let fresh = Self::new();
+        *self = Self { clock: self.clock, divider: self.divider, load: self.load, ..fresh };
+        self.plan();
     }
 
     /// Whether POKEY is currently asserting `/IRQ` (active low on hardware -> `true` here).
@@ -188,8 +365,11 @@ impl Pokey {
         &self.audio_buf
     }
 
+    fn init_mode(&self) -> bool {
+        self.skctl & 0x03 == 0
+    }
+
     /// Reads a POKEY register (`address & 0x0F`).
-    #[inline]
     #[must_use]
     pub fn read(&self, address: u16) -> u8 {
         match address & 0x0F {
@@ -197,13 +377,13 @@ impl Pokey {
             0x08 => self.allpot,
             0x09 => self.kbcode,
             0x0A => {
-                // RANDOM: upper 8 bits of 17-bit (or 9-bit) poly counter; reads $FF in init mode.
-                if (self.skctl & 0x03) == 0 {
+                // RANDOM: the upper 8 bits of the 17- or 9-bit counter; $FF in init mode.
+                if self.init_mode() {
                     0xFF
-                } else if (self.audctl & 0x80) != 0 {
-                    ((self.poly17 >> 1) & 0xFF) as u8
+                } else if self.audctl & 0x80 != 0 {
+                    SEQ9[((self.poly9 + self.pending + 1) % POLY9) as usize]
                 } else {
-                    ((self.poly17 >> 9) & 0xFF) as u8
+                    SEQ17[((self.poly17 + self.pending + 9) % POLY17) as usize]
                 }
             }
             0x0D => 0x00, // SERIN
@@ -214,23 +394,24 @@ impl Pokey {
     }
 
     /// Writes a POKEY register (`address & 0x0F`).
-    #[inline]
     pub fn write(&mut self, address: u16, value: u8) {
+        self.sync();
         match address & 0x0F {
-            0x00 => self.ch[0].audf = value,
-            0x01 => self.ch[0].audc = value,
-            0x02 => self.ch[1].audf = value,
-            0x03 => self.ch[1].audc = value,
-            0x04 => self.ch[2].audf = value,
-            0x05 => self.ch[2].audc = value,
-            0x06 => self.ch[3].audf = value,
-            0x07 => self.ch[3].audc = value,
+            r @ 0x00..=0x07 => {
+                let c = &mut self.ch[usize::from(r >> 1)];
+                if r & 1 == 0 {
+                    c.audf = value;
+                } else {
+                    c.audc = value;
+                }
+            }
             0x08 => self.audctl = value,
             0x09 => {
                 // STIMER: reload all 4 channel counters and reset outputs.
-                for c in &mut self.ch {
-                    c.counter = c.audf;
-                    c.out = false;
+                let k = self.clocks();
+                for i in 0..4 {
+                    self.ch[i].left = self.period(i, &k);
+                    self.ch[i].out = false;
                 }
             }
             0x0A => {
@@ -240,7 +421,6 @@ impl Pokey {
             0x0B => {
                 // POTGO: start analog pot counter scan.
                 self.pot_counter = 0;
-                self.pot_sub = DIV_15K;
                 self.allpot = 0xFF;
                 self.pot_scanning = true;
                 for i in 0..8 {
@@ -258,232 +438,244 @@ impl Pokey {
             }
             0x0F => {
                 self.skctl = value;
-                if (value & 0x03) == 0 {
-                    // Init mode resets polynomials and stops pot scan.
+                if self.init_mode() {
+                    // Init mode holds the polynomial counters and the two slow clocks at their
+                    // start, and stops a pot scan.
+                    (self.poly4, self.poly5, self.poly9, self.poly17) = (0, 0, 0, 0);
+                    (self.div64, self.div15) = (DIV_64K, DIV_15K);
                     self.pot_scanning = false;
                     self.allpot = 0;
                 }
             }
             _ => {}
         }
+        self.plan();
     }
 
     /// Advances POKEY by `cycles` 1.79 MHz CPU cycles.
+    #[inline]
     pub fn tick(&mut self, cycles: u32) {
-        let init_mode = (self.skctl & 0x03) == 0;
-        let base_15k = (self.audctl & 0x01) != 0;
-        let ch0_fast = (self.audctl & 0x40) != 0;
-        let ch2_fast = (self.audctl & 0x20) != 0;
-        let join01 = (self.audctl & 0x10) != 0;
-        let join23 = (self.audctl & 0x08) != 0;
-        let hp02 = (self.audctl & 0x04) != 0;
-        let hp13 = (self.audctl & 0x02) != 0;
-        let poly9_mode = (self.audctl & 0x80) != 0;
-        let fast_pot = (self.skctl & 0x04) != 0;
-
-        // Fast idle path: if all 4 channels are silent, no timer IRQs are enabled, and no pot
-        // scan is running, advance RNG & audio buffer in bulk.
-        let silent = self.ch.iter().all(|c| (c.audc & 0x0F) == 0);
-        if silent && (self.irqen & 0x07) == 0 && !self.pot_scanning {
-            if !init_mode {
-                // Keep poly17 advancing for RANDOM reads.
-                for _ in 0..cycles.min(256) {
-                    self.step_polys(poly9_mode);
-                }
-            }
-            self.sample_accum += cycles;
-            while self.sample_accum >= AUDIO_DIVIDER {
-                self.sample_accum -= AUDIO_DIVIDER;
-                if self.audio_buf.len() < MAX_AUDIO_SAMPLES {
-                    self.audio_buf.push(0);
-                }
-            }
-            self.sample_sum = 0;
-            return;
+        self.pending += cycles;
+        if self.pending >= self.until {
+            self.catch_up();
         }
+    }
 
-        for _ in 0..cycles {
-            // 1. Advance polynomials unless held in init mode.
-            if !init_mode {
-                self.step_polys(poly9_mode);
+    fn catch_up(&mut self) {
+        while self.pending >= self.until {
+            let n = self.until;
+            self.pending -= n;
+            self.advance(n);
+            self.plan();
+        }
+    }
+
+    /// Brings the state up to the cycles counted.
+    fn sync(&mut self) {
+        let n = std::mem::take(&mut self.pending);
+        if n != 0 {
+            self.advance(n);
+        }
+    }
+
+    fn clocks(&self) -> Clocks {
+        let on = |bit: u8| self.audctl & bit != 0;
+        let (join01, join23) = (on(0x10), on(0x08));
+        Clocks {
+            fast: [on(0x40), on(0x40) && join01, on(0x20), on(0x20) && join23],
+            joined: [join01, join01, join23, join23],
+            base: if on(0x01) { DIV_15K } else { DIV_64K },
+        }
+    }
+
+    /// The ticks between the times channel `i`'s divider runs out.
+    fn period(&self, i: usize, k: &Clocks) -> u32 {
+        let f = |i: usize| u32::from(self.ch[i].audf);
+        match (k.joined[i] && i & 1 != 0, k.fast[i]) {
+            (true, true) => f(i) * 256 + f(i - 1) + 7,
+            (true, false) => f(i) * 256 + f(i - 1) + 1,
+            (false, true) => f(i) + 4,
+            (false, false) => f(i) + 1,
+        }
+    }
+
+    /// Whether it matters when channel `i`'s divider runs out: it is heard, it is a filter's clock
+    /// or it interrupts. The first channel of a joined pair has no divider of its own.
+    fn matters(&self, i: usize, k: &Clocks) -> bool {
+        if k.joined[i] && i & 1 == 0 {
+            return false;
+        }
+        let c = &self.ch[i];
+        (c.audc & 0x0F != 0 && c.audc & 0x10 == 0)
+            || (i == 2 && self.audctl & 0x04 != 0)
+            || (i == 3 && self.audctl & 0x02 != 0)
+            || self.irqen & Self::timer_irq(i) != 0
+    }
+
+    /// The bit of `IRQEN` and `IRQST` for channel `i`'s timer (channel 2 has none).
+    const fn timer_irq(i: usize) -> u8 {
+        [0x01, 0x02, 0x00, 0x04][i]
+    }
+
+    /// Works out the level and when something changes next.
+    fn plan(&mut self) {
+        let k = self.clocks();
+        let mut until = self.divider - self.sample_accum;
+        let stopped = self.init_mode();
+        let to_base = if k.base == DIV_64K { self.div64 } else { self.div15 };
+        for i in 0..4 {
+            if !self.matters(i, &k) {
+                continue;
             }
-
-            // 2. Base 64 kHz and 15 kHz clocks.
-            self.div64 -= 1;
-            let tick64 = if self.div64 == 0 {
-                self.div64 = DIV_64K;
-                true
-            } else {
-                false
+            if k.fast[i] {
+                until = until.min(self.ch[i].left);
+            } else if !stopped {
+                until = until.min(to_base + (self.ch[i].left - 1) * k.base);
+            }
+        }
+        if self.pot_scanning {
+            until = until.min(if self.skctl & 0x04 != 0 { 1 } else { self.div15 });
+        }
+        self.until = until;
+        let (mut sum, mut current) = (0, 0);
+        for (i, c) in self.ch.iter().enumerate() {
+            let filtered = match i {
+                0 => self.audctl & 0x04 != 0,
+                1 => self.audctl & 0x02 != 0,
+                _ => false,
             };
-            self.div15 -= 1;
-            let tick15 = if self.div15 == 0 {
-                self.div15 = DIV_15K;
-                true
-            } else {
-                false
-            };
-            let base_tick = if base_15k { tick15 } else { tick64 };
+            let high = c.audc & 0x10 != 0 || (c.out ^ (filtered && c.hp_latch));
+            if high {
+                sum += i32::from(c.audc & 0x0F);
+                current += PULL[usize::from(c.audc & 0x0F)];
+            }
+        }
+        // A capacitor's speed for a conductance (nS) across it (pF).
+        let speed = |pull: i64, picofarads: u32| {
+            pull as f64 * 1000.0 / (f64::from(picofarads) * f64::from(self.clock))
+        };
+        (self.target, self.speed) = match self.load {
+            Load::Linear(step) => (f64::from(sum * step), f64::INFINITY),
+            Load::PullUp { ohms, picofarads, full } => {
+                let up = 1_000_000_000 / i64::from(ohms.max(1));
+                let share = |pull: i64| up as f64 / (up + LEAK + pull) as f64;
+                let drop = f64::from(full) * (share(0) - share(current));
+                (drop, speed(up + LEAK + current, picofarads))
+            }
+            Load::OpAmp { ohms, picofarads, full } => {
+                let gain = f64::from(full) * f64::from(ohms) / 1e9;
+                (gain * current as f64, speed(1_000_000_000 / i64::from(ohms.max(1)), picofarads))
+            }
+        };
+        if self.speed > 16.0 {
+            self.level = self.target;
+        }
+    }
 
-            // 3. Pot scanner.
-            if self.pot_scanning && (fast_pot || tick15) {
+    /// Moves on by `n` cycles, in which at most the last one changes anything that matters.
+    fn advance(&mut self, n: u32) {
+        self.hear(n);
+        let (mut ticks64, mut ticks15) = (0, 0);
+        if !self.init_mode() {
+            self.poly4 = (self.poly4 + n) % POLY4;
+            self.poly5 = (self.poly5 + n) % POLY5;
+            self.poly9 = (self.poly9 + n) % POLY9;
+            self.poly17 = (self.poly17 + n) % POLY17;
+            let count = |left: &mut u32, every: u32| {
+                if n < *left {
+                    *left -= n;
+                    return 0;
+                }
+                let past = n - *left;
+                *left = every - past % every;
+                1 + past / every
+            };
+            ticks64 = count(&mut self.div64, DIV_64K);
+            ticks15 = count(&mut self.div15, DIV_15K);
+        }
+        if self.pot_scanning {
+            let steps = if self.skctl & 0x04 != 0 { n } else { ticks15 };
+            for _ in 0..steps {
                 self.step_pots();
             }
-
-            // 4. Channel 0 and Channel 1.
-            let c0_clk = ch0_fast || base_tick;
-            let mut c0_underflow = false;
-            if c0_clk {
-                if self.ch[0].counter == 0 {
-                    c0_underflow = true;
-                    if !join01 {
-                        self.ch[0].counter = self.ch[0].audf;
-                        self.update_channel_out(0);
-                        if (self.irqen & 0x01) != 0 {
-                            self.irqst &= !0x01;
-                        }
-                    } else {
-                        self.ch[0].counter = 0xFF;
-                    }
-                } else {
-                    self.ch[0].counter -= 1;
-                }
+        }
+        let k = self.clocks();
+        let base = if k.base == DIV_64K { ticks64 } else { ticks15 };
+        for i in 0..4 {
+            let ticks = if k.fast[i] { n } else { base };
+            if ticks < self.ch[i].left {
+                self.ch[i].left -= ticks;
+                continue;
             }
-
-            let c1_clk = if join01 { c0_underflow } else { base_tick };
-            if c1_clk {
-                if self.ch[1].counter == 0 {
-                    self.ch[1].counter = self.ch[1].audf;
-                    if join01 {
-                        self.ch[0].counter = self.ch[0].audf;
-                    }
-                    self.update_channel_out(1);
-                    if (self.irqen & 0x02) != 0 {
-                        self.irqst &= !0x02;
-                    }
-                } else {
-                    self.ch[1].counter -= 1;
-                }
+            let past = ticks - self.ch[i].left;
+            let period = self.period(i, &k);
+            self.ch[i].left = period - past % period;
+            if self.matters(i, &k) {
+                self.run_out(i);
             }
+        }
+    }
 
-            // 5. Channel 2 and Channel 3.
-            let c2_clk = ch2_fast || base_tick;
-            let mut c2_underflow = false;
-            if c2_clk {
-                if self.ch[2].counter == 0 {
-                    c2_underflow = true;
-                    if !join23 {
-                        self.ch[2].counter = self.ch[2].audf;
-                        self.update_channel_out(2);
-                        if hp02 {
-                            self.ch[0].hp_latch = self.ch[0].out;
-                        }
-                    } else {
-                        self.ch[2].counter = 0xFF;
-                    }
-                } else {
-                    self.ch[2].counter -= 1;
-                }
-            }
+    /// Channel `i`'s divider ran out: its output, the filter it clocks and its interrupt.
+    fn run_out(&mut self, i: usize) {
+        self.clock_output(i);
+        if i == 2 && self.audctl & 0x04 != 0 {
+            self.ch[0].hp_latch = self.ch[0].out;
+        }
+        if i == 3 && self.audctl & 0x02 != 0 {
+            self.ch[1].hp_latch = self.ch[1].out;
+        }
+        self.irqst &= !(self.irqen & Self::timer_irq(i));
+    }
 
-            let c3_clk = if join23 { c2_underflow } else { base_tick };
-            if c3_clk {
-                if self.ch[3].counter == 0 {
-                    self.ch[3].counter = self.ch[3].audf;
-                    if join23 {
-                        self.ch[2].counter = self.ch[2].audf;
-                    }
-                    self.update_channel_out(3);
-                    if hp13 {
-                        self.ch[1].hp_latch = self.ch[1].out;
-                    }
-                    if (self.irqen & 0x04) != 0 {
-                        self.irqst &= !0x04;
-                    }
-                } else {
-                    self.ch[3].counter -= 1;
-                }
+    /// Adds `n` cycles of the present level to the sound.
+    fn hear(&mut self, mut n: u32) {
+        while n != 0 {
+            let part = n.min(self.divider - self.sample_accum);
+            self.sample_sum += self.target * f64::from(part);
+            let away = self.level - self.target;
+            if away != 0.0 {
+                // Over `part` cycles the capacitor goes the rest of the way but for a share.
+                let left = decay(self.speed * f64::from(part));
+                self.sample_sum += away * (1.0 - left) / self.speed;
+                // Near enough: the way that is left could not be heard.
+                self.level =
+                    if away.abs() < 0.01 { self.target } else { self.target + away * left };
             }
-
-            // 6. Mix instantaneous output into the 57-cycle boxcar filter.
-            let mut total = 0i32;
-            for idx in 0..4 {
-                let audc = self.ch[idx].audc;
-                let vol = i32::from(audc & 0x0F);
-                if vol == 0 {
-                    continue;
-                }
-                if (audc & 0x10) != 0 {
-                    total += vol;
-                } else {
-                    let bit = match idx {
-                        0 if hp02 => self.ch[0].out ^ self.ch[0].hp_latch,
-                        1 if hp13 => self.ch[1].out ^ self.ch[1].hp_latch,
-                        _ => self.ch[idx].out,
-                    };
-                    if bit {
-                        total += vol;
-                    }
-                }
-            }
-            self.sample_sum += total;
-            self.sample_accum += 1;
-            if self.sample_accum >= AUDIO_DIVIDER {
-                self.sample_accum = 0;
-                // Max `total` across 4 channels is 60 (`4 * 15`); scale cleanly into i16.
-                let avg = self.sample_sum / AUDIO_DIVIDER as i32;
-                self.sample_sum = 0;
+            self.sample_accum += part;
+            n -= part;
+            if self.sample_accum == self.divider {
                 if self.audio_buf.len() < MAX_AUDIO_SAMPLES {
-                    self.audio_buf.push((avg * 360).clamp(-30000, 30000) as i16);
+                    let mean = self.sample_sum / f64::from(self.divider);
+                    self.audio_buf.push(mean as i16);
                 }
+                (self.sample_accum, self.sample_sum) = (0, 0.0);
             }
         }
     }
 
-    #[inline(always)]
-    fn step_polys(&mut self, poly9_mode: bool) {
-        let fb4 = (self.poly4 & 1) ^ ((self.poly4 >> 1) & 1);
-        self.poly4 = (self.poly4 >> 1) | (fb4 << 3);
-
-        let fb5 = (self.poly5 & 1) ^ ((self.poly5 >> 2) & 1);
-        self.poly5 = (self.poly5 >> 1) | (fb5 << 4);
-
-        if poly9_mode {
-            let fb9 = (self.poly17 & 1) ^ ((self.poly17 >> 5) & 1);
-            self.poly17 = ((self.poly17 >> 1) & 0xFF) | (fb9 << 8);
-            if self.poly17 == 0 {
-                self.poly17 = 0x1FF;
-            }
-        } else {
-            let fb17 = (self.poly17 & 1) ^ ((self.poly17 >> 5) & 1);
-            self.poly17 = ((self.poly17 >> 1) & 0xFFFF) | (fb17 << 16);
-            if self.poly17 == 0 {
-                self.poly17 = 0x1FFFF;
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn update_channel_out(&mut self, idx: usize) {
-        let audc = self.ch[idx].audc;
-        if (audc & 0x10) != 0 {
+    /// Clocks channel `i`'s output as `AUDC` says: bit 7 clear lets the 5-bit counter hold it back
+    /// when its bit is 1 (so 15 of 31 clocks pass, as heard from MAME 0.289's),
+    /// bit 5 set turns it over, and otherwise it takes the 4-bit counter's bit (bit 6 set) or the
+    /// 17-bit (or 9-bit) one's. Each channel sees the counters a cycle later than the one before.
+    fn clock_output(&mut self, i: usize) {
+        let audc = self.ch[i].audc;
+        if audc & 0x10 != 0 {
             return;
         }
-        let dist = audc >> 5;
-        // Bit 2 of distortion (`dist & 4 == 0`) gates the clock with poly5.
-        if (dist & 4) == 0 && (self.poly5 & 1) == 0 {
+        let late = |place: u32, period: u32| ((place + period - i as u32) % period) as usize;
+        if audc & 0x80 == 0 && SEQ5[late(self.poly5, POLY5)] & 1 != 0 {
             return;
         }
-        if (dist & 2) != 0 {
-            // Pure square tone toggle (`dist = 2, 3, 6, 7`).
-            self.ch[idx].out = !self.ch[idx].out;
-        } else if (dist & 1) != 0 {
-            // 4-bit poly (`dist = 1, 5`).
-            self.ch[idx].out = (self.poly4 & 1) != 0;
+        self.ch[i].out = if audc & 0x20 != 0 {
+            !self.ch[i].out
+        } else if audc & 0x40 != 0 {
+            SEQ4[late(self.poly4, POLY4)] & 1 != 0
+        } else if self.audctl & 0x80 != 0 {
+            SEQ9[late(self.poly9, POLY9)] & 1 != 0
         } else {
-            // 17-bit / 9-bit poly (`dist = 0, 4`).
-            self.ch[idx].out = (self.poly17 & 1) != 0;
-        }
+            SEQ17[late(self.poly17, POLY17)] & 1 != 0
+        };
     }
 
     #[inline]

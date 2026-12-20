@@ -1,5 +1,5 @@
 //! Intel 8086 and 8088: the first of the family, with a 16-bit and an 8-bit bus (Tatsumi's and
-//! Gottlieb's games, early PCs).
+//! Gottlieb's games, early PCs), and the CPU of the 80186 (Leland's sound boards).
 //!
 //! Written from Intel's public *iAPX 86, 88 User's Manual* and 8088 data sheet. It is a core
 //! of its own next to the NEC ones: it has none of their instructions, shift counts are not
@@ -15,6 +15,12 @@
 //! and no more than its four or six bytes: an instruction gives the bus unit the clocks in which it
 //! does not use the bus itself, takes those of its own bytes, and waits for what is missing. A taken
 //! jump empties the queue; the manual's clocks for it include the first fetch at the target.
+//!
+//! **The 80186** has the eight groups of instructions of `0x60..=0x6F`, `0xC0`, `0xC1`, `0xC8` and
+//! `0xC9`, masks its shift counts to five bits, takes an interrupt of type 6 for the opcodes that it does
+//! not know, and needs no clocks of their own for addresses. Its clocks are those of Intel's *80186
+//! Hardware Reference Manual*, the middle of each range. Its timers, DMA and interrupt controller are
+//! [`crate::i80186::Peripherals`].
 //!
 //! `WAIT` looks at the `TEST` pin through [`Bus::test_pin`].
 //!
@@ -52,10 +58,12 @@ pub type I8088 = I808x<false>;
 /// An Intel 8086. Its words at even addresses are read and written at once
 /// ([`Bus::read_u16`], [`Bus::write_u16`]).
 pub type I8086 = I808x<true>;
+/// The CPU of an Intel 80186.
+pub type I80186 = I808x<true, true>;
 
-/// An Intel 8086 (`WIDE`) or 8088.
+/// An Intel 8086 (`WIDE`), 8088 or 80186 (`X186`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct I808x<const WIDE: bool> {
+pub struct I808x<const WIDE: bool, const X186: bool = false> {
     /// General-purpose registers (`AX`, `CX`, `DX`, `BX`, `SP`, `BP`, `SI`, `DI`).
     pub gpr: [u16; 8],
     /// Segment registers (`ES`, `CS`, `SS`, `DS`).
@@ -81,19 +89,22 @@ pub struct I808x<const WIDE: bool> {
     len: i32,
     clk: i32,
     xfer: i32,
+    /// Of an 80186's instruction: the clocks that its table does not have, and its ModR/M byte.
+    extra: i32,
+    modrm: u8,
     /// The instruction emptied the queue.
     flushed: bool,
     /// The loop last seen not to wait, and how many more of its rounds to leave it alone.
     no_spin: (u16, u16),
 }
 
-impl<const WIDE: bool> Default for I808x<WIDE> {
+impl<const WIDE: bool, const X186: bool> Default for I808x<WIDE, X186> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const WIDE: bool> I808x<WIDE> {
+impl<const WIDE: bool, const X186: bool> I808x<WIDE, X186> {
     /// Clocks of fetching a byte, and those that a full prefetch queue stands for: four bytes of
     /// one bus cycle each, or six of half of one.
     const BYTE: i32 = if WIDE { 2 } else { 4 };
@@ -117,6 +128,8 @@ impl<const WIDE: bool> I808x<WIDE> {
             len: 0,
             clk: 0,
             xfer: 0,
+            extra: 0,
+            modrm: 0,
             flushed: false,
             no_spin: (0, 0),
         }
@@ -257,6 +270,10 @@ impl<const WIDE: bool> I808x<WIDE> {
         self.len = 0;
         self.clk = 0;
         self.xfer = 0;
+        if X186 {
+            self.extra = 0;
+            self.modrm = 0xC0;
+        }
         self.flushed = false;
     }
 
@@ -274,7 +291,7 @@ impl<const WIDE: bool> I808x<WIDE> {
             && let Some(vec) = bus.poll_irq()
         {
             bus.ack_irq(vec);
-            self.interrupt(bus, vec, 61);
+            self.interrupt(bus, vec, if X186 { 42 } else { 61 });
             self.finish();
             return;
         }
@@ -333,6 +350,14 @@ impl<const WIDE: bool> I808x<WIDE> {
         bus.write_u8((base + u32::from(off)) & 0xF_FFFF, v);
     }
 
+    #[inline(always)]
+    fn odd_word(&mut self) {
+        self.clk += BUS;
+        if X186 {
+            self.extra += BUS;
+        }
+    }
+
     /// A word that takes two bus cycles takes four clocks more than the manual's count.
     #[inline(always)]
     fn rd16<B: Bus>(&mut self, bus: &mut B, base: u32, off: u16) -> u16 {
@@ -340,7 +365,7 @@ impl<const WIDE: bool> I808x<WIDE> {
             self.xfer += 1;
             return bus.read_u16((base + u32::from(off)) & 0xF_FFFF);
         }
-        self.clk += BUS;
+        self.odd_word();
         let lo = self.rd8(bus, base, off);
         let hi = self.rd8(bus, base, off.wrapping_add(1));
         u16::from_le_bytes([lo, hi])
@@ -353,7 +378,7 @@ impl<const WIDE: bool> I808x<WIDE> {
             bus.write_u16((base + u32::from(off)) & 0xF_FFFF, v);
             return;
         }
-        self.clk += BUS;
+        self.odd_word();
         let [lo, hi] = v.to_le_bytes();
         self.wr8(bus, base, off, lo);
         self.wr8(bus, base, off.wrapping_add(1), hi);
@@ -433,6 +458,9 @@ impl<const WIDE: bool> I808x<WIDE> {
     /// Decodes a ModR/M byte's operand, adding the clocks of its address.
     #[inline(always)]
     fn operand<B: Bus>(&mut self, bus: &mut B, modrm: u8, over: Option<usize>) -> Loc {
+        if X186 {
+            self.modrm = modrm;
+        }
         let rm = modrm & 7;
         let md = modrm >> 6;
         if md == 3 {
@@ -604,8 +632,9 @@ impl<const WIDE: bool> I808x<WIDE> {
         r
     }
 
-    /// A shift or rotate (`D0..=D3`) of a `bits`-wide value; the count is not masked.
+    /// A shift or rotate (`D0..=D3`) of a `bits`-wide value; only the 80186 masks the count.
     fn shift(&mut self, op: u8, v: u16, count: u8, bits: u32) -> u16 {
+        let count = if X186 { count & 31 } else { count };
         if count == 0 {
             return v;
         }
@@ -625,7 +654,8 @@ impl<const WIDE: bool> I808x<WIDE> {
                 3 => (r >> 1) | (old * top),
                 4 => r << 1,
                 5 => r >> 1,
-                // Not in the manual: the 8086 sets every bit.
+                // Not in the manual: the 8086 sets every bit, the 80186 shifts left.
+                6 if X186 => r << 1,
                 6 => mask,
                 _ => (r >> 1) | (r & top),
             } & mask;
@@ -635,8 +665,9 @@ impl<const WIDE: bool> I808x<WIDE> {
             let f = if bits == 8 { SZP8_TABLE[r as usize] } else { Self::szp16(r as u16) };
             self.set_arith(f);
         }
-        self.put_flag(flag::CF, cf && op & 7 != 6);
-        self.put_flag(flag::OF, over && op & 7 != 6);
+        let known = X186 || op & 7 != 6;
+        self.put_flag(flag::CF, cf && known);
+        self.put_flag(flag::OF, over && known);
         r as u16
     }
 
@@ -688,6 +719,7 @@ impl<const WIDE: bool> I808x<WIDE> {
     #[inline(always)]
     fn execute<B: Bus>(&mut self, bus: &mut B, until: u64) {
         let start = self.ip;
+        let cx = self.gpr[reg16::CX] as u8;
         let mut over = None;
         let mut rep = Rep::None;
         let op = loop {
@@ -700,7 +732,13 @@ impl<const WIDE: bool> I808x<WIDE> {
                 _ => break op,
             }
             self.clk += 2;
+            if X186 {
+                self.extra += 2;
+            }
         };
+        if X186 && self.execute_186(bus, op, over, rep, start, until) {
+            return;
+        }
         match op {
             0x06 | 0x0E | 0x16 | 0x1E => {
                 self.clk += 10;
@@ -1093,6 +1131,9 @@ impl<const WIDE: bool> I808x<WIDE> {
             // The prefixes, taken above.
             0xF0..=0xF3 => {}
         }
+        if X186 && !matches!(op, 0xA4..=0xA7 | 0xAA..=0xAF) {
+            self.clk = self.extra + self.clocks_186(op, cx & 31);
+        }
     }
 
     /// The eight operations between a register and an operand, and with an immediate.
@@ -1358,12 +1399,18 @@ impl<const WIDE: bool> I808x<WIDE> {
         start: u16,
         until: u64,
     ) {
-        let (once, each) = match op >> 1 {
-            0x52 => (18, 17),
-            0x53 => (22, 22),
-            0x55 => (11, 10),
-            0x56 => (12, 13),
-            _ => (15, 15),
+        let (once, first, each) = match op >> 1 {
+            0x36 | 0x37 => (14, 8, 8),
+            0x52 if X186 => (14, 8, 8),
+            0x53 if X186 => (22, 5, 22),
+            0x55 if X186 => (10, 6, 9),
+            0x56 if X186 => (12, 6, 11),
+            _ if X186 => (15, 5, 15),
+            0x52 => (18, 9, 17),
+            0x53 => (22, 9, 22),
+            0x55 => (11, 9, 10),
+            0x56 => (12, 9, 13),
+            _ => (15, 9, 15),
         };
         if rep == Rep::None {
             self.clk += once;
@@ -1376,7 +1423,7 @@ impl<const WIDE: bool> I808x<WIDE> {
             self.clk = 0;
             self.in_rep = false;
         } else {
-            self.clk += 9;
+            self.clk += first;
         }
         while self.gpr[reg16::CX] != 0 {
             self.gpr[reg16::CX] -= 1;
@@ -1403,6 +1450,9 @@ impl<const WIDE: bool> I808x<WIDE> {
         let (si, di) = (self.gpr[reg16::SI], self.gpr[reg16::DI]);
         // MOVS, CMPS and LODS read at SI; all but LODS use DI.
         let kind = op >> 1;
+        if matches!(kind, 0x36 | 0x37) {
+            return self.port_string(bus, op, src, dst, d);
+        }
         let loads = matches!(kind, 0x52 | 0x53 | 0x56);
         if loads {
             self.gpr[reg16::SI] = si.wrapping_add(d);
@@ -1430,6 +1480,259 @@ impl<const WIDE: bool> I808x<WIDE> {
                     self.alu8(7, a, b);
                 }
             }
+        }
+    }
+}
+
+/// What only the 80186 has.
+impl<const WIDE: bool, const X186: bool> I808x<WIDE, X186> {
+    /// An instruction that the 8086 does not have or does otherwise; false for the others.
+    #[inline]
+    fn execute_186<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        op: u8,
+        over: Option<usize>,
+        rep: Rep,
+        start: u16,
+        until: u64,
+    ) -> bool {
+        match op {
+            0x60 => {
+                let sp = self.gpr[reg16::SP];
+                for r in 0..8 {
+                    let v = if r == reg16::SP { sp } else { self.gpr[r] };
+                    self.push(bus, v);
+                }
+                self.clk = 36;
+            }
+            0x61 => {
+                for r in (0..8).rev() {
+                    let v = self.pop(bus);
+                    if r != reg16::SP {
+                        self.gpr[r] = v;
+                    }
+                }
+                self.clk = 51;
+            }
+            0x62 => {
+                let m = self.fetch(bus);
+                let loc = self.operand(bus, m, over);
+                let (low, high) = self.far_operand(bus, loc);
+                let v = self.r16(m >> 3) as i16;
+                if v < low as i16 || v > high as i16 {
+                    self.ip = start;
+                    self.interrupt(bus, 5, 0);
+                }
+                self.clk = 34;
+            }
+            0x68 | 0x6A => {
+                let v = if op == 0x68 { self.fetch16(bus) } else { self.fetch_i8(bus) };
+                self.push(bus, v);
+                self.clk = 10;
+            }
+            0x69 | 0x6B => {
+                let m = self.fetch(bus);
+                let loc = self.operand(bus, m, over);
+                let a = self.get16(bus, loc, 0, 0);
+                let b = if op == 0x69 { self.fetch16(bus) } else { self.fetch_i8(bus) };
+                let w = i32::from(a as i16) * i32::from(b as i16);
+                self.gpr[usize::from((m >> 3) & 7)] = w as u16;
+                self.put_flag(flag::CF | flag::OF, w != i32::from(w as i16));
+                self.clk = if op == 0x69 { 30 } else { 23 };
+                self.cost(loc, 0, 6);
+            }
+            0x6C..=0x6F => {
+                self.string(bus, op, over, rep, start, until);
+                return true;
+            }
+            0xC0 | 0xC1 => {
+                let m = self.fetch(bus);
+                let loc = self.operand(bus, m, over);
+                if op == 0xC0 {
+                    let e = self.get8(bus, loc, 0, 0);
+                    let n = self.fetch(bus);
+                    let v = self.shift(m >> 3, u16::from(e), n, 8);
+                    self.put8(bus, loc, v as u8);
+                    self.clk = 5 + i32::from(n & 31);
+                } else {
+                    let e = self.get16(bus, loc, 0, 0);
+                    let n = self.fetch(bus);
+                    let v = self.shift(m >> 3, e, n, 16);
+                    self.put16(bus, loc, v);
+                    self.clk = 5 + i32::from(n & 31);
+                }
+                self.cost(loc, 0, 12);
+            }
+            0xC8 => {
+                let size = self.fetch16(bus);
+                let level = self.fetch(bus) & 31;
+                let mut bp = self.gpr[reg16::BP];
+                self.push(bus, bp);
+                let frame = self.gpr[reg16::SP];
+                for _ in 1..level {
+                    bp = bp.wrapping_sub(2);
+                    let base = self.base(seg::SS);
+                    let v = self.rd16(bus, base, bp);
+                    self.push(bus, v);
+                }
+                if level > 0 {
+                    self.push(bus, frame);
+                }
+                self.gpr[reg16::BP] = frame;
+                self.gpr[reg16::SP] = self.gpr[reg16::SP].wrapping_sub(size);
+                self.clk = match level {
+                    0 => 15,
+                    1 => 25,
+                    n => 22 + 16 * i32::from(n - 1),
+                };
+            }
+            0xC9 => {
+                self.gpr[reg16::SP] = self.gpr[reg16::BP];
+                self.gpr[reg16::BP] = self.pop(bus);
+                self.clk = 8;
+            }
+            0x0F | 0x63..=0x67 | 0xD6 | 0xF1 => {
+                self.ip = start;
+                self.interrupt(bus, 6, 0);
+                self.clk = 47;
+            }
+            _ => return false,
+        }
+        self.clk += self.extra;
+        true
+    }
+
+    /// `INS` and `OUTS`.
+    fn port_string<B: Bus>(&mut self, bus: &mut B, op: u8, src: u32, dst: u32, d: u16) {
+        let port = self.gpr[reg16::DX];
+        let (si, di) = (self.gpr[reg16::SI], self.gpr[reg16::DI]);
+        self.xfer += 1;
+        match op {
+            0x6C => {
+                let v = bus.in_u8(port);
+                self.wr8(bus, dst, di, v);
+            }
+            0x6D => {
+                let v = bus.in_u16(port);
+                self.wr16(bus, dst, di, v);
+            }
+            0x6E => {
+                let v = self.rd8(bus, src, si);
+                bus.out_u8(port, v);
+            }
+            _ => {
+                let v = self.rd16(bus, src, si);
+                bus.out_u16(port, v);
+            }
+        }
+        let at = if op < 0x6E { reg16::DI } else { reg16::SI };
+        self.gpr[at] = self.gpr[at].wrapping_add(d);
+    }
+
+    /// The manual's clocks of an instruction that it shares with the 8086, from its ModR/M byte, whether
+    /// it jumped, and `CL`.
+    #[inline(always)]
+    fn clocks_186(&self, op: u8, cl: u8) -> i32 {
+        let m = self.modrm;
+        let memory = m < 0xC0;
+        let kind = m >> 3 & 7;
+        let pick = |reg: i32, mem: i32| if memory { mem } else { reg };
+        match op {
+            0x27 | 0x2F => 4,
+            0x37 => 8,
+            0x3F => 7,
+            0x06 | 0x0E | 0x16 | 0x1E => 9,
+            0x07 | 0x17 | 0x1F => 8,
+            0x00..=0x3F if op & 4 == 0 => pick(3, 10),
+            0x00..=0x3F => 3 + i32::from(op & 1),
+            0x40..=0x4F => 3,
+            0x50..=0x5F => 10,
+            0x70..=0x7F => {
+                if self.flushed {
+                    13
+                } else {
+                    4
+                }
+            }
+            0x80..=0x83 if kind == 7 => pick(3, 10),
+            0x80..=0x83 => pick(4, 16),
+            0x84 | 0x85 => pick(3, 10),
+            0x86 | 0x87 => pick(4, 17),
+            0x88 | 0x89 => pick(2, 12),
+            0x8A | 0x8B | 0x8E => pick(2, 9),
+            0x8C => pick(2, 11),
+            0x8D => 6,
+            0x8F => pick(10, 20),
+            0x90..=0x97 => 3,
+            0x98 | 0x9F => 2,
+            0x99 => 4,
+            0x9A => 23,
+            0x9B => 6,
+            0x9C => 9,
+            0x9D => 8,
+            0x9E => 3,
+            0xA0 | 0xA1 => 8,
+            0xA2 | 0xA3 => 9,
+            0xA8 | 0xA9 | 0xB0..=0xBF => {
+                3 + i32::from(if op < 0xB0 { op & 1 } else { op >> 3 & 1 })
+            }
+            0xC2 => 18,
+            0xC3 => 16,
+            0xC4 | 0xC5 => 18,
+            0xC6 | 0xC7 => pick(3, 12),
+            0xCA => 25,
+            0xCB => 22,
+            0xCC => 45,
+            0xCD => 47,
+            0xCE => {
+                if self.flushed {
+                    48
+                } else {
+                    4
+                }
+            }
+            0xCF => 28,
+            0xD0 | 0xD1 => pick(2, 15),
+            0xD2 | 0xD3 => pick(5, 17) + i32::from(cl),
+            0xD4 => 19,
+            0xD5 => 15,
+            0xD7 => 11,
+            0xD8..=0xDF => 6,
+            0xE0..=0xE3 => {
+                if self.flushed {
+                    16
+                } else {
+                    6
+                }
+            }
+            0xE4 | 0xE5 => 10,
+            0xE6 | 0xE7 => 9,
+            0xEC | 0xED => 8,
+            0xEE | 0xEF => 7,
+            0xE8 => 15,
+            0xE9..=0xEB => 14,
+            0xF6 | 0xF7 => {
+                let word = op & 1 != 0;
+                match kind {
+                    0 | 1 => pick(4, 10),
+                    2 | 3 => pick(3, 10),
+                    _ => {
+                        let (byte, wide) =
+                            [(27, 36), (27, 36), (29, 38), (48, 57)][usize::from(kind & 3)];
+                        (if word { wide } else { byte }) + pick(0, 6)
+                    }
+                }
+            }
+            0xFE | 0xFF => match kind {
+                0 | 1 => pick(3, 15),
+                2 => pick(13, 19),
+                3 => 38,
+                4 => pick(11, 17),
+                5 => 26,
+                _ => pick(10, 16),
+            },
+            _ => 2,
         }
     }
 }
@@ -1482,7 +1785,7 @@ impl<B: Bus> Bus for Watch<'_, B> {
     }
 }
 
-impl<const WIDE: bool> Stateful for I808x<WIDE> {
+impl<const WIDE: bool, const X186: bool> Stateful for I808x<WIDE, X186> {
     fn state(&mut self, io: &mut StateIo) {
         io.section(*b"I088", 1, |io, _| {
             self.gpr.state(io);
@@ -1769,6 +2072,50 @@ mod tests {
         cpu.ip = 0x100;
         cpu.queue = I8086::QUEUE_FULL;
         (cpu, ram)
+    }
+
+    /// Runs `code` on an 80186 for `steps`, with `AX` 1234, `BX` 2000 and `SP` 800. Gives its clocks.
+    fn set(code: &[u8], steps: usize) -> (I80186, Words, u64) {
+        let (_, mut ram) = wide(code);
+        let mut cpu = I80186::new();
+        cpu.sreg = [0; 4];
+        cpu.ip = 0x100;
+        cpu.queue = I80186::QUEUE_FULL;
+        (cpu.gpr[0], cpu.gpr[reg16::BX], cpu.gpr[reg16::SP]) = (0x1234, 0x2000, 0x800);
+        for _ in 0..steps {
+            cpu.step(&mut ram);
+        }
+        let clocks = cpu.cycles();
+        (cpu, ram, clocks)
+    }
+
+    #[test]
+    fn an_80186_has_its_own_instructions_and_clocks() {
+        // SHL AX,4; IMUL CX,AX,10h; PUSH 5678h; ENTER 8,0; LEAVE; POP DX.
+        let code =
+            [0xC1, 0xE0, 4, 0x69, 0xC8, 0x10, 0, 0x68, 0x78, 0x56, 0xC8, 8, 0, 0, 0xC9, 0x5A];
+        let (cpu, _, clocks) = set(&code, 6);
+        assert_eq!((cpu.gpr[0], cpu.gpr[reg16::CX], cpu.gpr[reg16::DX]), (0x2340, 0x3400, 0x5678));
+        assert_eq!(cpu.gpr[reg16::SP], 0x800);
+        assert_eq!(clocks, 9 + 30 + 10 + 15 + 8 + 10);
+        // MOV [BX],AX; ADD AX,[BX]; MOV CL,21h; SHR AX,CL with the count masked to 1.
+        let (cpu, ram, clocks) = set(&[0x89, 0x07, 0x03, 0x07, 0xB1, 0x21, 0xD3, 0xE8], 4);
+        assert_eq!((cpu.gpr[0], ram.mem[0x2000]), (0x1234, 0x34));
+        assert_eq!(clocks, 12 + 10 + 3 + 6);
+    }
+
+    #[test]
+    fn an_80186_takes_interrupt_6_for_an_opcode_it_does_not_know() {
+        let (cpu, ram, _) = set(&[0x0F, 0x05], 1);
+        assert_eq!(cpu.gpr[reg16::SP], 0x7FA);
+        assert_eq!(ram.mem[0x7FA..0x7FC], [0, 1]);
+    }
+
+    #[test]
+    fn pusha_and_popa_leave_every_register_but_sp_as_it_was() {
+        let (cpu, _, clocks) = set(&[0x60, 0xB8, 1, 0, 0x61], 3);
+        assert_eq!((cpu.gpr[0], cpu.gpr[reg16::SP]), (0x1234, 0x800));
+        assert_eq!(clocks, 36 + 4 + 51);
     }
 
     #[test]

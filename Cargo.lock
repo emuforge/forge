@@ -1130,6 +1130,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-rp2a03"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-s14001a"
 version = "0.1.0"
 dependencies = [
@@ -1273,6 +1280,13 @@ dependencies = [
 
 [[package]]
 name = "forge-vlm5030"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-votrax"
 version = "0.1.0"
 dependencies = [
  "forge-state",

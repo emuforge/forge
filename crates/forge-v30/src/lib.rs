@@ -27,11 +27,13 @@
 #![forbid(unsafe_code)]
 
 mod execute;
+mod i8088;
 mod nec_timing;
 mod spin;
 mod state;
 pub mod v25;
 
+pub use i8088::I8088;
 pub use v25::V25Irq;
 
 /// Bit positions in the 16-bit processor status word (`FLAGS`).
@@ -333,6 +335,13 @@ pub trait Bus {
     fn read_is_pure(&self, _addr: u32) -> bool {
         false
     }
+
+    /// Asked by [`I8088::run`] after each instruction: true ends the run there, so that a board
+    /// can bring another chip up to the moment of a write. The NEC models do not ask.
+    #[inline(always)]
+    fn stop_run(&self) -> bool {
+        false
+    }
 }
 
 /// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
@@ -461,6 +470,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn read_is_pure(&self, addr: u32) -> bool {
         (**self).read_is_pure(addr)
+    }
+
+    #[inline(always)]
+    fn stop_run(&self) -> bool {
+        (**self).stop_run()
     }
 }
 

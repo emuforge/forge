@@ -1,6 +1,6 @@
 //! Instruction execution for all 255 Intel MCS-51 opcodes (plus reserved `0xA5`).
 
-use crate::{Bus, Cpu, psw};
+use crate::{Bus, Cpu, Model, psw};
 
 impl Cpu {
     /// Decodes and executes a single opcode, returning its exact machine-cycle count
@@ -737,14 +737,24 @@ impl Cpu {
             // 0xE0..0xEF
             0xE0 => {
                 // MOVX A, @DPTR
-                let val = bus.read_external(self.dptr(), self.cycles + 1);
+                let (addr, at) = (self.dptr(), self.cycles + 1);
+                let val = if self.model == Model::Ds5002 {
+                    self.ds5002_movx_read(bus, addr, at)
+                } else {
+                    bus.read_external(addr, at)
+                };
                 self.set_a(val);
                 2
             }
             0xE2 | 0xE3 => {
                 // MOVX A, @Ri
                 let addr = self.reg(op & 1);
-                let val = bus.read_external_r(addr, self.ports[2], self.cycles + 1);
+                let at = self.cycles + 1;
+                let val = if self.model == Model::Ds5002 {
+                    self.ds5002_movx_read(bus, self.movx_ri_address(addr), at)
+                } else {
+                    bus.read_external_r(addr, self.ports[2], at)
+                };
                 self.set_a(val);
                 2
             }
@@ -777,13 +787,23 @@ impl Cpu {
             // 0xF0..0xFF
             0xF0 => {
                 // MOVX @DPTR, A
-                bus.write_external(self.dptr(), self.a, self.cycles + 1);
+                let (addr, at) = (self.dptr(), self.cycles + 1);
+                if self.model == Model::Ds5002 {
+                    self.ds5002_movx_write(bus, addr, self.a, at);
+                } else {
+                    bus.write_external(addr, self.a, at);
+                }
                 2
             }
             0xF2 | 0xF3 => {
                 // MOVX @Ri, A
                 let addr = self.reg(op & 1);
-                bus.write_external_r(addr, self.ports[2], self.a, self.cycles + 1);
+                let at = self.cycles + 1;
+                if self.model == Model::Ds5002 {
+                    self.ds5002_movx_write(bus, self.movx_ri_address(addr), self.a, at);
+                } else {
+                    bus.write_external_r(addr, self.ports[2], self.a, at);
+                }
                 2
             }
             0xF4 => {

@@ -5,7 +5,8 @@ use forge_state::{StateIo, Stateful};
 use crate::{Cpu, Model, psw};
 
 impl Stateful for Cpu {
-    /// Serializes the CPU in section `8051`, version 1.
+    /// Serializes the CPU in section `8051`, version 1, and a DS5002FP's own registers after
+    /// it in section `5002`.
     fn state(&mut self, io: &mut StateIo) {
         io.section(*b"8051", 1, |io, _| {
             let Self {
@@ -46,6 +47,7 @@ impl Stateful for Cpu {
                 prev_t2,
                 prev_t2ex,
                 cycles,
+                ds5002: _,
             } = self;
 
             let mut model_id = *model as u8;
@@ -98,5 +100,8 @@ impl Stateful for Cpu {
                 io.fail("MCS-51 PSW parity bit does not match accumulator");
             }
         });
+        if self.model == Model::Ds5002 {
+            self.ds5002.state(io);
+        }
     }
 }

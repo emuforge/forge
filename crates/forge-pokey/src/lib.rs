@@ -365,6 +365,14 @@ impl Pokey {
         &self.audio_buf
     }
 
+    /// What `ALLPOT` gives a board that wires switches, not potentiometers, to the eight pot pins:
+    /// the pins as they are (bit 0 for `POT0`), and 0 while init mode holds the chip.
+    #[must_use]
+    pub fn read_pins(&self, pins: u8) -> u8 {
+        if self.init_mode() { 0 } else { pins }
+    }
+
+    /// Whether `SKCTL` holds the chip in init mode.
     fn init_mode(&self) -> bool {
         self.skctl & 0x03 == 0
     }

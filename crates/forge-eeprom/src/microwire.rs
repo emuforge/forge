@@ -1,12 +1,13 @@
 //! A 93C66 serial EEPROM of 512 bytes, organised as 512 words of 8 bits (its ORG pin tied to
-//! ground), on a Microwire bus: CS, CLK, DI and DO.
+//! ground) or 256 of 16 bits (ORG tied high), on a Microwire bus: CS, CLK, DI and DO.
 //!
 //! The protocol is the chip maker's data sheet's: Microchip's "93AA66A/B/C, 93LC66A/B/C,
-//! 93C66A/B/C" (DS21795E), Table 1-4 ("Instruction set for x8 organization") and section 2.
+//! 93C66A/B/C" (DS21795E), Tables 1-3 ("Instruction set for x16 organization") and 1-4 ("... x8
+//! organization") and section 2.
 //! Bits are taken on rising edges of CLK while CS is high. An instruction is a start bit (the
-//! first 1 on DI), two opcode bits and nine address bits; WRITE and WRAL take eight data bits
-//! more. A READ puts a dummy 0 on DO, then the data from bit 7 down, and goes on to the next
-//! address while CS stays high. The chip powers up refusing writes (EWDS) until an EWEN.
+//! first 1 on DI), two opcode bits and nine address bits, or eight for words of 16 bits; WRITE and
+//! WRAL take a word of data more. A READ puts a dummy 0 on DO, then the data from the highest bit
+//! down, and goes on to the next address while CS stays high. The chip powers up refusing writes (EWDS) until an EWEN.
 //!
 //! Programming is self-timed on the chip and takes milliseconds; here it is done at once, and DO
 //! says "ready" (1) at once: a simplification. DO is high-impedance while CS is low or no
@@ -26,11 +27,13 @@ const READ: u8 = 3;
 /// Done: waiting for CS to fall.
 const DONE: u8 = 4;
 
-/// The 93C66, in its x8 organisation.
+/// The 93C66, in its x8 ([`Eeprom93c66::new`]) or x16 ([`Eeprom93c66::new_x16`]) organisation.
 #[derive(Clone, Debug)]
 pub struct Eeprom93c66 {
-    /// The 512 bytes.
+    /// The 512 bytes; a word of 16 bits has its high byte first.
     data: Vec<u8>,
+    /// Bits in a word, 8 or 16: the ORG pin, which a board ties, so it is not in a state.
+    word: u8,
     cs: bool,
     clk: bool,
     /// What the chip is doing: one of the constants above.
@@ -41,12 +44,14 @@ pub struct Eeprom93c66 {
     /// The opcode (with its two address bits for the 00 group) and the address.
     opcode: u8,
     address: u16,
-    /// The next bit of a READ to put out, 0 to 7, from bit 7 down.
+    /// The next bit of a READ to put out, from 0 for the word's highest.
     read_bit: u8,
     /// DO.
     out: bool,
     /// Whether ERASE, WRITE, ERAL and WRAL are allowed (EWEN), or not (EWDS).
     writable: bool,
+    /// A programming instruction ended since [`Eeprom93c66::take_programmed`] asked; not in a state.
+    programmed: bool,
 }
 
 impl Default for Eeprom93c66 {
@@ -65,6 +70,7 @@ impl Eeprom93c66 {
     pub fn new() -> Self {
         Self {
             data: vec![0xFF; Self::SIZE],
+            word: 8,
             cs: false,
             clk: false,
             phase: IDLE,
@@ -75,6 +81,38 @@ impl Eeprom93c66 {
             read_bit: 0,
             out: true,
             writable: false,
+            programmed: false,
+        }
+    }
+
+    /// As [`Eeprom93c66::new`], with ORG tied high: 256 words of 16 bits.
+    #[must_use]
+    pub fn new_x16() -> Self {
+        Self { word: 16, ..Self::new() }
+    }
+
+    /// Address bits of an instruction: 9, or 8 for words of 16 bits.
+    fn address_bits(&self) -> u8 {
+        if self.word == 16 { 8 } else { 9 }
+    }
+
+    /// The word at `address`.
+    fn word_at(&self, address: u16) -> u16 {
+        let i = usize::from(address);
+        if self.word == 16 {
+            u16::from_be_bytes([self.data[i * 2], self.data[i * 2 + 1]])
+        } else {
+            u16::from(self.data[i])
+        }
+    }
+
+    /// Stores a word at `address`.
+    fn set_word(&mut self, address: u16, value: u16) {
+        let i = usize::from(address);
+        if self.word == 16 {
+            self.data[i * 2..i * 2 + 2].copy_from_slice(&value.to_be_bytes());
+        } else {
+            self.data[i] = value as u8;
         }
     }
 
@@ -100,6 +138,12 @@ impl Eeprom93c66 {
     #[must_use]
     pub fn output(&self) -> bool {
         self.out
+    }
+
+    /// Whether a programming instruction ended since the last call. A board whose program waits
+    /// for the chip holds DO low from then on for the time the programming takes.
+    pub fn take_programmed(&mut self) -> bool {
+        std::mem::take(&mut self.programmed)
     }
 
     /// The 512 bytes, which the battery-less chip keeps.
@@ -132,42 +176,45 @@ impl Eeprom93c66 {
             COMMAND => {
                 self.bits = self.bits << 1 | u16::from(di);
                 self.count += 1;
-                if self.count == 11 {
+                if self.count == self.address_bits() + 2 {
                     self.command();
                 }
             }
             DATA => {
                 self.bits = self.bits << 1 | u16::from(di);
                 self.count += 1;
-                if self.count == 8 {
-                    let value = self.bits as u8;
+                if self.count == self.word {
+                    let value = self.bits;
                     if self.writable {
                         if self.opcode == 1 {
-                            self.data[usize::from(self.address)] = value;
+                            self.set_word(self.address, value);
                         } else {
-                            self.data.fill(value);
+                            for address in 0..1 << self.address_bits() {
+                                self.set_word(address, value);
+                            }
                         }
                     }
                     self.finish();
                 }
             }
             READ => {
-                let byte = self.data[usize::from(self.address)];
-                self.out = byte >> (7 - self.read_bit) & 1 != 0;
+                let word = self.word_at(self.address);
+                self.out = word >> (self.word - 1 - self.read_bit) & 1 != 0;
                 self.read_bit += 1;
-                if self.read_bit == 8 {
+                if self.read_bit == self.word {
                     self.read_bit = 0;
-                    self.address = (self.address + 1) % Self::SIZE as u16;
+                    self.address = (self.address + 1) & ((1 << self.address_bits()) - 1);
                 }
             }
             _ => {}
         }
     }
 
-    /// The opcode and address are in: Table 1-4.
+    /// The opcode and address are in: Table 1-3 or 1-4.
     fn command(&mut self) {
-        let opcode = (self.bits >> 9 & 3) as u8;
-        self.address = self.bits & 0x1FF;
+        let address_bits = self.address_bits();
+        let opcode = (self.bits >> address_bits & 3) as u8;
+        self.address = self.bits & ((1 << address_bits) - 1);
         match opcode {
             // READ: "A dummy zero bit precedes the 8-bit ... output string."
             2 => {
@@ -180,12 +227,12 @@ impl Eeprom93c66 {
             // ERASE.
             3 => {
                 if self.writable {
-                    self.data[usize::from(self.address)] = 0xFF;
+                    self.set_word(self.address, 0xFFFF);
                 }
                 self.finish();
             }
-            // The 00 group, by A8 and A7: 11 EWEN, 00 EWDS, 10 ERAL, 01 WRAL.
-            _ => match self.address >> 7 {
+            // The 00 group, by the two highest address bits: 11 EWEN, 00 EWDS, 10 ERAL, 01 WRAL.
+            _ => match self.address >> (address_bits - 2) {
                 3 => {
                     self.writable = true;
                     self.phase = DONE;
@@ -205,7 +252,7 @@ impl Eeprom93c66 {
         }
     }
 
-    /// WRITE (`opcode` 1) or WRAL (0): eight data bits follow.
+    /// WRITE (`opcode` 1) or WRAL (0): a word of data follows.
     fn take_data(&mut self, opcode: u8) {
         self.opcode = opcode;
         self.phase = DATA;
@@ -217,6 +264,7 @@ impl Eeprom93c66 {
     fn finish(&mut self) {
         self.phase = DONE;
         self.out = true;
+        self.programmed = self.writable;
     }
 }
 
@@ -233,5 +281,52 @@ impl Stateful for Eeprom93c66 {
         self.read_bit.state(io);
         self.out.state(io);
         self.writable.state(io);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clocks `count` bits of `bits` in, the highest first.
+    fn send(chip: &mut Eeprom93c66, bits: u32, count: u32) {
+        for n in (0..count).rev() {
+            let di = bits >> n & 1 != 0;
+            chip.wire(true, false, di);
+            chip.wire(true, true, di);
+        }
+    }
+
+    fn deselect(chip: &mut Eeprom93c66) {
+        chip.wire(false, false, false);
+    }
+
+    #[test]
+    fn words_of_16_bits_are_written_and_read_in_order() {
+        let mut chip = Eeprom93c66::new_x16();
+        send(&mut chip, 0b100_1100_0000, 11);
+        deselect(&mut chip);
+        send(&mut chip, 0b101_0000_0011, 11);
+        send(&mut chip, 0xA51C, 16);
+        assert!(chip.output());
+        deselect(&mut chip);
+        assert_eq!(chip.data()[6..8], [0xA5, 0x1C]);
+
+        send(&mut chip, 0b110_0000_0010, 11);
+        assert!(!chip.output());
+        let mut read = 0u32;
+        for _ in 0..32 {
+            send(&mut chip, 0, 1);
+            read = read << 1 | u32::from(chip.output());
+        }
+        assert_eq!(read, 0xFFFF_A51C);
+    }
+
+    #[test]
+    fn a_write_before_ewen_changes_nothing() {
+        let mut chip = Eeprom93c66::new_x16();
+        send(&mut chip, 0b101_0000_0011, 11);
+        send(&mut chip, 0x1234, 16);
+        assert_eq!(chip.data()[6..8], [0xFF, 0xFF]);
     }
 }

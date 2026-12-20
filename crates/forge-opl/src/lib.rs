@@ -987,7 +987,8 @@ impl Opl {
             let out1 = tables.eval_waveform(p1_base as u32, wf1, att1);
             out0 + out1
         } else {
-            let p1 = p1_base.wrapping_add(out0 >> 1) as u32;
+            // A modulator at full level (4,084) turns the carrier's phase by four cycles, 8 pi.
+            let p1 = p1_base.wrapping_add(out0) as u32;
             tables.eval_waveform(p1, wf1, att1)
         }
     }
@@ -1050,28 +1051,28 @@ impl Opl {
         match (cnt_a, cnt_b) {
             (false, false) => {
                 // FM-FM: Op1 -> Op2 -> Op3 -> Op4
-                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0 >> 1) as u32, wf1, att1);
-                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1 >> 1) as u32, wf2, att2);
-                tables.eval_waveform(p3_base.wrapping_add(out2 >> 1) as u32, wf3, att3)
+                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0) as u32, wf1, att1);
+                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1) as u32, wf2, att2);
+                tables.eval_waveform(p3_base.wrapping_add(out2) as u32, wf3, att3)
             }
             (false, true) => {
                 // FM-AM: (Op1 -> Op2) + (Op3 -> Op4)
-                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0 >> 1) as u32, wf1, att1);
+                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0) as u32, wf1, att1);
                 let out2 = tables.eval_waveform(p2_base as u32, wf2, att2);
-                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2 >> 1) as u32, wf3, att3);
+                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2) as u32, wf3, att3);
                 out1 + out3
             }
             (true, false) => {
                 // AM-FM: Op1 + (Op2 -> Op3 -> Op4)
                 let out1 = tables.eval_waveform(p1_base as u32, wf1, att1);
-                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1 >> 1) as u32, wf2, att2);
-                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2 >> 1) as u32, wf3, att3);
+                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1) as u32, wf2, att2);
+                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2) as u32, wf3, att3);
                 out0 + out3
             }
             (true, true) => {
                 // AM-AM: Op1 + (Op2 -> Op3) + Op4
                 let out1 = tables.eval_waveform(p1_base as u32, wf1, att1);
-                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1 >> 1) as u32, wf2, att2);
+                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1) as u32, wf2, att2);
                 let out3 = tables.eval_waveform(p3_base as u32, wf3, att3);
                 out0 + out2 + out3
             }
@@ -1124,7 +1125,7 @@ impl Opl {
             let p1 = if cnt {
                 self.channels[6].ops[1].phase >> 10
             } else {
-                ((self.channels[6].ops[1].phase >> 10) as i32).wrapping_add(out0 >> 1) as u32
+                ((self.channels[6].ops[1].phase >> 10) as i32).wrapping_add(out0) as u32
             };
             tables.eval_waveform(p1, wf1, att1) << 1
         };
@@ -1283,6 +1284,34 @@ mod tests {
                 peak = peak.max(i32::from(l).abs()).max(i32::from(r).abs());
             }
             assert!(peak > 1000 && peak <= 32767, "{variant:?} peak out of range: {peak}");
+        }
+    }
+
+    /// How much of harmonic `n` of a voice of `period` samples there is in `samples`.
+    fn harmonic(samples: &[f64], n: f64, period: f64) -> f64 {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, v) in samples.iter().enumerate() {
+            let angle = std::f64::consts::TAU * n * i as f64 / period;
+            (re, im) = (re + v * angle.cos(), im + v * angle.sin());
+        }
+        (re * re + im * im).sqrt() * 2.0 / samples.len() as f64
+    }
+
+    #[test]
+    fn a_modulator_at_full_level_turns_the_carrier_by_four_cycles() {
+        // A modulator 18 dB down turns it by half a cycle either way. The sine of a sine has Bessel functions
+        // of that angle as its harmonics: the n-th is J(n-1) with J(n+1) added or taken away.
+        let mut opl = Opl::ym3812();
+        setup_2op_tone(&mut opl, 0, 0, 0);
+        opl.write_reg(0, 0x40, 0x18);
+        opl.write_reg(0, 0xA0, 0x00);
+        opl.write_reg(0, 0xB0, 0x32); // F-number 0x200, block 4: 128 samples a cycle
+        let samples: Vec<f64> = (0..12_800).map(|_| f64::from(opl.step_sample())).collect();
+        let level = |n| harmonic(&samples[1_280..], n, 128.0);
+        let full = 4_084.0;
+        for (n, want) in [(1.0, 0.795), (2.0, 0.613), (3.0, 0.330), (4.0, 0.391)] {
+            let got = level(n) / full;
+            assert!((got - want).abs() < 0.02, "harmonic {n}: {got:.3}, not {want}");
         }
     }
 

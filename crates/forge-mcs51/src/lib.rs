@@ -48,6 +48,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod ds5002;
 mod execute;
 mod state;
 
@@ -276,6 +277,24 @@ pub trait Bus {
         self.write_external((u16::from(p2_latch) << 8) | u16::from(address), value, at);
     }
 
+    /// Read the DS5002FP's byte-wide RAM with `MOVX`, above its partition. Defaults to `0xFF`.
+    fn read_byte_wide(&mut self, address: u16, at: u64) -> u8 {
+        let _ = (address, at);
+        0xFF
+    }
+
+    /// Write the DS5002FP's byte-wide RAM with `MOVX`, above its partition. Defaults to a no-op.
+    fn write_byte_wide(&mut self, address: u16, value: u8, at: u64) {
+        let _ = (address, value, at);
+    }
+
+    /// True when `/INT0`, `/INT1` and the counter inputs are never driven: they stay high, and
+    /// the CPU need not look at them in each machine cycle.
+    #[inline(always)]
+    fn pins_unused(&self) -> bool {
+        false
+    }
+
     /// Read the pin levels of I/O port `port` (`0..=3`), given its current output `latch`.
     /// On quasi-bidirectional ports, latch bits set to 0 pull their pin low; latch bits set to 1
     /// read external circuitry. Defaults to returning `latch`.
@@ -365,6 +384,21 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     }
 
     #[inline(always)]
+    fn read_byte_wide(&mut self, address: u16, at: u64) -> u8 {
+        (**self).read_byte_wide(address, at)
+    }
+
+    #[inline(always)]
+    fn write_byte_wide(&mut self, address: u16, value: u8, at: u64) {
+        (**self).write_byte_wide(address, value, at)
+    }
+
+    #[inline(always)]
+    fn pins_unused(&self) -> bool {
+        (**self).pins_unused()
+    }
+
+    #[inline(always)]
     fn read_port(&mut self, port: u8, latch: u8, at: u64) -> u8 {
         (**self).read_port(port, latch, at)
     }
@@ -423,6 +457,8 @@ pub enum Model {
     I8751 = 2,
     /// Intel 8052 (256 bytes internal RAM, Timers 0, 1, and 2).
     I8052 = 3,
+    /// Dallas DS5002FP: an 8051 with battery-backed RAM on a byte-wide bus ([`ds5002`]).
+    Ds5002 = 4,
 }
 
 impl Model {
@@ -451,6 +487,7 @@ impl Model {
             1 => Some(Self::I8051),
             2 => Some(Self::I8751),
             3 => Some(Self::I8052),
+            4 => Some(Self::Ds5002),
             _ => None,
         }
     }
@@ -557,6 +594,8 @@ pub struct Cpu {
     prev_t2ex: bool,
     /// Total machine cycles elapsed since power on / reset.
     cycles: u64,
+    /// The DS5002FP's own registers (unused by the other models).
+    pub ds5002: ds5002::Ds5002,
 }
 
 impl Default for Cpu {
@@ -607,6 +646,7 @@ impl Cpu {
             prev_t2: true,
             prev_t2ex: true,
             cycles: 0,
+            ds5002: ds5002::Ds5002::NONE,
         }
     }
 
@@ -832,6 +872,7 @@ impl Cpu {
             sfr::PSW => self.psw,
             sfr::ACC => self.a,
             sfr::B => self.b,
+            _ if self.model == Model::Ds5002 => self.ds5002_read(addr),
             _ => 0xFF,
         }
     }
@@ -847,6 +888,7 @@ impl Cpu {
             sfr::SP => self.sp = value,
             sfr::DPL => self.dpl = value,
             sfr::DPH => self.dph = value,
+            sfr::PCON if self.model == Model::Ds5002 => self.ds5002_write_pcon(value),
             sfr::PCON => self.pcon = value,
             sfr::TCON => self.tcon = value,
             sfr::TMOD => self.tmod = value,
@@ -867,7 +909,11 @@ impl Cpu {
             }
             sfr::P3 => self.write_port_sfr(bus, 3, value),
             sfr::IP => {
-                self.ip = value;
+                if self.model == Model::Ds5002 {
+                    self.ds5002_write_ip(value);
+                } else {
+                    self.ip = value;
+                }
                 self.int_inhibit = true;
             }
             sfr::T2CON if self.model.has_timer2() => self.t2con = value,
@@ -880,6 +926,7 @@ impl Cpu {
             }
             sfr::ACC => self.set_a(value),
             sfr::B => self.b = value,
+            _ if self.model == Model::Ds5002 => self.ds5002_write(addr, value),
             _ => {}
         }
     }
@@ -1045,7 +1092,40 @@ impl Cpu {
 
     /// Advances the machine cycle counter, external interrupt latches, and all timers by `count`
     /// machine cycles.
+    #[inline(always)]
     fn advance_cycles(&mut self, bus: &mut impl Bus, count: u32) {
+        if bus.pins_unused() && !self.model.has_timer2() {
+            self.advance_unused_pins(count);
+        } else {
+            self.advance_pins(bus, count);
+        }
+        if self.model == Model::Ds5002 {
+            self.ds5002_watchdog();
+        }
+    }
+
+    /// [`Cpu::advance_cycles`] when every pin it looks at stays high.
+    #[inline(always)]
+    fn advance_unused_pins(&mut self, count: u32) {
+        self.cycles += u64::from(count);
+        (self.prev_int0, self.prev_int1) = (false, false);
+        (self.prev_t0, self.prev_t1) = (true, true);
+        // A level-triggered interrupt input that is high takes its request back.
+        if self.tcon & tcon::IT0 == 0 {
+            self.tcon &= !tcon::IE0;
+        }
+        if self.tcon & tcon::IT1 == 0 {
+            self.tcon &= !tcon::IE1;
+        }
+        if self.tcon & (tcon::TR0 | tcon::TR1) != 0 || self.tmod & tmod::M0_MASK == 3 {
+            for _ in 0..count {
+                self.tick_timers_0_1(false, false, false, false);
+            }
+        }
+    }
+
+    /// [`Cpu::advance_cycles`], looking at every pin in each machine cycle.
+    fn advance_pins(&mut self, bus: &mut impl Bus, count: u32) {
         for _ in 0..count {
             let at = self.cycles;
             self.cycles += 1;

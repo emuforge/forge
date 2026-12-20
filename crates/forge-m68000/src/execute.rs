@@ -340,7 +340,13 @@ impl Cpu {
         if dst_mode == 4 {
             dst_cyc = dst_cyc.saturating_sub(2);
         }
-        self.write_ea(bus, dst_ea, size, val)?;
+        // MOVE.L writes the high word first, but to -(An) the low one.
+        match dst_ea {
+            ResolvedEa::Memory(addr) if size == Size::Long && dst_mode != 4 => {
+                self.write_long(bus, addr, val)?;
+            }
+            _ => self.write_ea(bus, dst_ea, size, val)?,
+        }
         self.set_nz_clear_vc(val, size);
         self.add_cycles(4 + src_cyc + dst_cyc);
         Ok(false)
@@ -608,6 +614,7 @@ impl Cpu {
                         // TRAP #vector
                         let v = (op & 0xF) as u8;
                         self.take_exception(bus, vector::TRAP_BASE + v, 34);
+                        self.irq_sample = Some(self.cycles - 6);
                         Ok(true)
                     }
                     1 => {
@@ -774,7 +781,7 @@ impl Cpu {
                     };
                     match size {
                         Size::Word => self.write_word(bus, addr, val as u16)?,
-                        Size::Long => self.write_long(bus, addr, val)?,
+                        Size::Long => self.write_long_low_first(bus, addr, val)?,
                         Size::Byte => unreachable!(),
                     }
                     count += 1;
@@ -1005,7 +1012,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
-                self.irq_sample = Some(self.cycles + ea_cyc + 4);
+                self.irq_sample = Some(self.cycles + div_latch(mode, reg, ea_cyc));
                 match self.alu_divu(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         let cyc = if self.is_68010() { 108 } else { cyc };
@@ -1027,7 +1034,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
-                self.irq_sample = Some(self.cycles + ea_cyc + 4);
+                self.irq_sample = Some(self.cycles + div_latch(mode, reg, ea_cyc));
                 match self.alu_divs(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         let cyc = if self.is_68010() { 122 } else { cyc };
@@ -1322,8 +1329,9 @@ impl Cpu {
                 let res = (i32::from(dst) * i32::from(src as i16)) as u32;
                 self.d[rx] = res;
                 self.set_nz_clear_vc(res, Size::Long);
-                // MC68000 MULS: 38 + 2 * transitions(src << 1) cycles.
-                let transitions = (u32::from(src) ^ (u32::from(src) << 1)).count_ones();
+                // MC68000 MULS: 38 + 2n cycles, n the 01 and 10 patterns in the 17 bits of the
+                // source with a zero after its lowest bit.
+                let transitions = (src ^ (src << 1)).count_ones();
                 let cyc = if self.is_68010() { 42 } else { 38 + 2 * u64::from(transitions) };
                 self.add_cycles(cyc + ea_cyc);
                 Ok(false)
@@ -1502,4 +1510,11 @@ const fn jump_cycles(mode: u8, reg: u8) -> u64 {
         (7, 1) => 12,
         _ => 10,
     }
+}
+
+/// Cycles from the start of DIVU or DIVS to where it latches the interrupt level: the end of its
+/// last bus cycle, or of the one before when the divisor is an immediate.
+#[inline(always)]
+const fn div_latch(mode: u8, reg: u8, ea_cycles: u64) -> u64 {
+    if mode == 7 && reg == 4 { ea_cycles } else { ea_cycles + 4 }
 }

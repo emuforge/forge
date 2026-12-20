@@ -153,7 +153,7 @@ impl Cpu {
         }
 
         // Sample IRQ line once on entry; refreshed only when MMIO/COP0/BIOS changes it.
-        self.cop0.set_irq_pending(bus.irq_pending());
+        self.cop0.set_irq_lines(bus.irq_lines());
         let irq_ready = self.cop0.interrupt_ready();
         let init_delay = u32::from(self.in_delay_slot) | (u32::from(self.branch_taken) << 1);
         let mut flags = self.rebuild_flags(init_delay, irq_ready, false);
@@ -194,7 +194,7 @@ impl Cpu {
                             if bus.is_mmio(phys_pc) {
                                 b_cycles = b_cycles.wrapping_add(u64::from(cost));
                                 b_limit = target_cycle.min(bus.next_event());
-                                self.cop0.set_irq_pending(bus.irq_pending());
+                                self.cop0.set_irq_lines(bus.irq_lines());
                                 b_flags =
                                     self.rebuild_flags(b_flags, self.cop0.interrupt_ready(), false);
                                 self.exec_one_cold::<B, CPU_HOOK>(
@@ -234,7 +234,7 @@ impl Cpu {
                         b_cycles = b_cycles.wrapping_add(3);
                         if bus.is_mmio(phys_pc) {
                             b_limit = target_cycle.min(bus.next_event());
-                            self.cop0.set_irq_pending(bus.irq_pending());
+                            self.cop0.set_irq_lines(bus.irq_lines());
                             b_flags =
                                 self.rebuild_flags(b_flags, self.cop0.interrupt_ready(), false);
                         }
@@ -323,7 +323,7 @@ impl Cpu {
     #[inline]
     pub fn step<B: Bus>(&mut self, bus: &mut B) {
         // Sample external IRQ line into Cause.IP2 before instruction execution.
-        self.cop0.set_irq_pending(bus.irq_pending());
+        self.cop0.set_irq_lines(bus.irq_lines());
         if self.cop0.interrupt_ready() {
             self.take_interrupt(bus);
             return;
@@ -449,7 +449,7 @@ impl Cpu {
         let delay_bits = *flags & FLAG_DELAY_MASK;
         let mut irq_ready = (*flags & FLAG_IRQ_READY) != 0;
         if (*flags & FLAG_IRQ_DIRTY) != 0 {
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             irq_ready = self.cop0.interrupt_ready();
             *flags = self.rebuild_flags(delay_bits, irq_ready, false);
         }
@@ -1094,7 +1094,7 @@ impl Cpu {
                     limit,
                     flags,
                 );
-                let merged = match addr & 3 {
+                let merged = match (addr & 3) ^ if bus.big_endian() { 3 } else { 0 } {
                     0 => (cur_val & 0x00FF_FFFF) | (mem << 24),
                     1 => (cur_val & 0x0000_FFFF) | (mem << 16),
                     2 => (cur_val & 0x0000_00FF) | (mem << 8),
@@ -1189,7 +1189,7 @@ impl Cpu {
                     limit,
                     flags,
                 );
-                let merged = match addr & 3 {
+                let merged = match (addr & 3) ^ if bus.big_endian() { 3 } else { 0 } {
                     0 => mem,
                     1 => (cur_val & 0xFF00_0000) | (mem >> 8),
                     2 => (cur_val & 0xFFFF_0000) | (mem >> 16),
@@ -1267,7 +1267,7 @@ impl Cpu {
                     flags,
                 );
                 let reg_val = self.regs[instr.rt()];
-                let merged = match addr & 3 {
+                let merged = match (addr & 3) ^ if bus.big_endian() { 3 } else { 0 } {
                     0 => (cur_mem & 0xFFFF_FF00) | (reg_val >> 24),
                     1 => (cur_mem & 0xFFFF_0000) | (reg_val >> 16),
                     2 => (cur_mem & 0xFF00_0000) | (reg_val >> 8),
@@ -1354,7 +1354,7 @@ impl Cpu {
                     flags,
                 );
                 let reg_val = self.regs[instr.rt()];
-                let merged = match addr & 3 {
+                let merged = match (addr & 3) ^ if bus.big_endian() { 3 } else { 0 } {
                     0 => reg_val,
                     1 => (cur_mem & 0x0000_00FF) | (reg_val << 8),
                     2 => (cur_mem & 0x0000_FFFF) | (reg_val << 16),
@@ -2570,7 +2570,7 @@ impl Cpu {
         if bus.on_bios_trap(self, code) {
             let delay_bits = u32::from(self.in_delay_slot) | (u32::from(self.branch_taken) << 1);
             *limit = target_cycle.min(bus.next_event());
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             *flags = self.rebuild_flags(delay_bits, self.cop0.interrupt_ready(), false);
             return true;
         }
@@ -2849,7 +2849,7 @@ impl Cpu {
             self.cycles = self.cycles.wrapping_add(2);
             let val = bus.read8(phys);
             *limit = target_cycle.min(bus.next_event());
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return val;
         }
@@ -2893,7 +2893,7 @@ impl Cpu {
             self.cycles = self.cycles.wrapping_add(2);
             let val = bus.read16(phys);
             *limit = target_cycle.min(bus.next_event());
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return val;
         }
@@ -2937,7 +2937,7 @@ impl Cpu {
             self.cycles = self.cycles.wrapping_add(2);
             let val = bus.read32(phys);
             *limit = target_cycle.min(bus.next_event());
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return val;
         }
@@ -2977,7 +2977,7 @@ impl Cpu {
             bus.set_cycle(self.cycles);
             bus.write8(phys, val);
             *limit = target_cycle.min(bus.next_event());
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return;
         }
@@ -3012,7 +3012,7 @@ impl Cpu {
             bus.set_cycle(self.cycles);
             bus.write16(phys, val);
             *limit = target_cycle.min(bus.next_event());
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return;
         }
@@ -3047,7 +3047,7 @@ impl Cpu {
             bus.set_cycle(self.cycles);
             bus.write32(phys, val);
             *limit = target_cycle.min(bus.next_event());
-            self.cop0.set_irq_pending(bus.irq_pending());
+            self.cop0.set_irq_lines(bus.irq_lines());
             *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return;
         }

@@ -105,6 +105,7 @@ cargo test --workspace --locked
 | [`forge-m6805`](crates/forge-m6805) | Motorola HMOS MC6805 / MC68705 (`P2`/`P3`/`R3`/`U3`) 8-bit MCU with full bit-manipulation ISA, internal RAM, Ports A-D + DDRs, prescaled timer/IRQ, and `INT`/`SWI` |
 | [`forge-upd7810`](crates/forge-upd7810) | NEC uPD7810 / uPD78C10 8-bit MCU with both register sets, the 16-bit `EA`, skips, two 8-bit timers, the timer/event counter, A/D converter, serial interface and eleven interrupt sources; waits are passed at once |
 | [`forge-s2650`](crates/forge-s2650) | Signetics 2650 / 2650A 8-bit CPU with 13-bit page-wrapped addressing, 15-bit memory space, banked registers, 8-level return stack, `PSU`/`PSL`, `DAR`, Sense/Flag I/O, and vectored interrupts |
+| [`forge-tms9900`](crates/forge-tms9900) | TI TMS9980A and TMS9995: the TMS9900 family on 8-bit buses, with its registers in RAM, the CRU and the interrupts |
 | [`forge-t11`](crates/forge-t11) | DEC T-11 (DCT11), the PDP-11 on one chip: the whole instruction set, four coded interrupt lines, trace trap, and times by addressing mode |
 | [`forge-tms32010`](crates/forge-tms32010) | Texas Instruments TMS32010 and TMS320C15, 16-bit signal processors: the whole instruction set, the interrupt, the BIO pin and the ports |
 | [`forge-tms320c3x`](crates/forge-tms320c3x) | Texas Instruments TMS320C31, the 32-bit floating-point signal processor: integer, float and parallel instructions, repeated blocks, delayed branches, circular addresses, interrupts, its RAM and a boot loader |

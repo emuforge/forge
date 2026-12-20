@@ -26,6 +26,7 @@ impl Stateful for Cpu {
                 i8085: _,
                 masks: _,
                 rst75: _,
+                before_trap: _,
             } = self;
             a.state(io);
             f.state(io);
@@ -49,6 +50,9 @@ impl Stateful for Cpu {
                 self.masks.state(io);
                 self.rst75.state(io);
                 self.masks &= 7;
+                let mut before = self.before_trap.map_or(2, u8::from);
+                before.state(io);
+                self.before_trap = (before < 2).then_some(before == 1);
             });
         }
     }

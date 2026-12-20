@@ -130,3 +130,21 @@ fn savestate_roundtrip_and_validation() {
     assert!(load.failed().is_none(), "{:?}", load.failed());
     assert_eq!(riot, loaded);
 }
+
+#[test]
+fn the_timer_flag_rises_after_exactly_the_clocks_to_the_underflow() {
+    for (address, value) in [(0x14, 5), (0x15, 0), (0x1D, 37), (0x16, 200), (0x17, 1)] {
+        let mut riot = Riot::new();
+        riot.write_reg(address, value);
+        for _ in 0..3 {
+            let clocks = riot.clocks_to_underflow();
+            riot.tick(clocks - 1);
+            assert_eq!(riot.interrupt_flags() & 0x80, 0);
+            riot.tick(1);
+            assert_eq!(riot.interrupt_flags() & 0x80, 0x80);
+            // Reading the timer after that clock clears the flag.
+            riot.tick(1);
+            riot.read_reg(0x04);
+        }
+    }
+}

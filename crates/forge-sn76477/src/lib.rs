@@ -33,9 +33,12 @@ const LOW: f64 = 0.33;
 const HIGH: f64 = 2.37;
 /// The highest voltage of the envelope's capacitor.
 const FULL: f64 = 4.44;
-/// The output's swing for feedback and amplitude resistors of the same value (the data sheet's
-/// 3.4 V peak to peak).
+/// The output's swing to either side for feedback and amplitude resistors of the same value (the
+/// data sheet's 3.4 V).
 const SWING: f64 = 3.4;
+/// The lowest turning point of the VCO's ramp, as a share of the highest. The data sheet gives a
+/// range of ten to one at best; with a grounded control pin recordings show about five to one.
+const NARROW: f64 = 0.2;
 
 /// The resistors (in ohms) and capacitors (in farads) around the chip; 0 for an open pin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -232,9 +235,9 @@ impl Sn76477 {
         };
         (self.slf, self.slf_up, _) = Self::triangle(self.slf, self.slf_up, slope(q.slf), HIGH, dt);
 
-        // The VCO's ramp turns at the control voltage, over a range of ten to one.
+        // The VCO's ramp turns at the control voltage.
         let control = if pins.vco_by_slf { self.slf } else { pins.vco_voltage };
-        let top = control.clamp(LOW + (HIGH - LOW) / 10.0, HIGH);
+        let top = control.clamp(LOW + (HIGH - LOW) * NARROW, HIGH);
         let begins;
         (self.vco, self.vco_up, begins) =
             Self::triangle(self.vco, self.vco_up, slope(q.vco), top, dt);
@@ -248,9 +251,9 @@ impl Sn76477 {
             (if self.vco_up { place } else { 1.0 - place }) < duty
         };
 
-        // About 10 kHz at 43k; a register of 31 stages whose taps the data sheet does not give.
+        // 10 kHz at 43k is the data sheet's nominal clock; recordings are brighter. A register of 31 stages whose taps the data sheet does not give.
         if q.noise_clock > 0.0 {
-            self.noise_phase += 10_000.0 * 43_000.0 / q.noise_clock * dt;
+            self.noise_phase += 14_000.0 * 43_000.0 / q.noise_clock * dt;
             while self.noise_phase >= 1.0 {
                 self.noise_phase -= 1.0;
                 let bit = !(self.noise >> 28 ^ self.noise) & 1;
@@ -309,12 +312,12 @@ impl Sn76477 {
             Mixer::SlfVco => slf_high && vco_high,
             Mixer::Inhibit => false,
         };
-        if q.amplitude == 0.0 || self.level == 0.0 {
+        if pins.inhibit || q.amplitude == 0.0 || self.level == 0.0 {
             return REST;
         }
         let swing = SWING * q.feedback / q.amplitude * self.level / FULL;
-        let v = if sound { swing / 2.0 } else { -swing / 2.0 };
-        (REST + v).clamp(0.19, 3.9)
+        let v = if sound { swing } else { -swing };
+        (REST + v).clamp(0.7, 3.9)
     }
 }
 
@@ -370,13 +373,13 @@ mod tests {
     }
 
     #[test]
-    fn the_vco_is_lowest_at_0_64_over_rc_and_ten_times_as_high_at_most() {
+    fn the_vco_is_lowest_at_0_64_over_rc_and_five_times_as_high_at_most() {
         let (mut chip, mut pins) = vco();
         let low = edges(&mut chip, &pins, 48_000) / 2;
         assert!((638..=642).contains(&low), "{low}");
         pins.vco_voltage = 0.0;
         let high = edges(&mut chip, &pins, 48_000) / 2;
-        assert!((6_300..=6_500).contains(&high), "{high}");
+        assert!((3_150..=3_250).contains(&high), "{high}");
     }
 
     #[test]
@@ -401,9 +404,12 @@ mod tests {
             chip.step(&pins);
         }
         assert_eq!(chip.level, FULL);
-        pins.inhibit = true;
+        // The one-shot without a capacitor is over, and the envelope falls.
+        pins.envelope = Envelope::OneShot;
         let n = (0..48_000).take_while(|_| chip.step(&pins) != REST).count();
         assert!((4_790..=4_810).contains(&n), "{n}");
+        pins.inhibit = true;
+        assert_eq!(chip.step(&pins), REST);
     }
 
     #[test]

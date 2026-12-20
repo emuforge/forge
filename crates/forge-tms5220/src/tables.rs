@@ -1,5 +1,24 @@
 //! The parameter ROM: what each index of a frame stands for (TI's data manuals and patents).
 
+/// What differs from one chip to another: the parameter ROM without the widths of its indices.
+#[derive(Debug)]
+pub struct Tables {
+    /// Energy, by 4 bits. Index 0 is a silent frame and 15 the stop code.
+    pub energy: [i16; 16],
+    /// Pitch periods in samples. Index 0 is an unvoiced frame.
+    pub pitch: &'static [i16],
+    /// The reflection coefficients in 1/512ths, `K1` first.
+    pub k: [&'static [i16]; 10],
+    /// The voiced excitation.
+    pub chirp: &'static [i8],
+}
+
+/// The TMS5110A's tables.
+pub static TMS5110A: Tables = Tables { energy: ENERGY, pitch: &PITCH_5110A, k: K, chirp: &CHIRP };
+
+/// The TMS5220's and the TMS5220C's tables.
+pub static TMS5220: Tables = Tables { energy: ENERGY, pitch: &PITCH_5220, k: K, chirp: &CHIRP };
+
 /// Energy (4 bits). Index 0 is a silent frame and 15 the stop code.
 pub const ENERGY: [i16; 16] = [0, 1, 2, 3, 4, 6, 8, 11, 16, 23, 33, 47, 63, 85, 114, 0];
 

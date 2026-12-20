@@ -3,7 +3,7 @@
 
 use forge_state::{StateIo, Stateful};
 
-use crate::tables::{CHIRP, ENERGY, K, K_BITS, STEP_SHIFT, STOP};
+use crate::tables::{K_BITS, STEP_SHIFT, STOP, Tables};
 
 /// Samples in one interpolation step.
 const STEP_SAMPLES: u8 = 25;
@@ -68,7 +68,7 @@ pub enum Edge {
 /// The synthesizer behind both chips' control logic.
 #[derive(Clone, Debug)]
 pub struct Synth {
-    pitch_table: &'static [i16],
+    tables: &'static Tables,
     /// The values the filter uses now and those they move towards.
     now: [i16; PARAMS],
     target: [i16; PARAMS],
@@ -86,10 +86,10 @@ pub struct Synth {
 }
 
 impl Synth {
-    /// A synthesizer at rest, for a chip with this pitch table.
-    pub const fn new(pitch_table: &'static [i16]) -> Self {
+    /// A synthesizer at rest, for a chip with these tables.
+    pub const fn new(tables: &'static Tables) -> Self {
         Self {
-            pitch_table,
+            tables,
             now: [0; PARAMS],
             target: [0; PARAMS],
             silent: true,
@@ -101,6 +101,11 @@ impl Synth {
             noise: 0x1FFF,
             x: [0; 10],
         }
+    }
+
+    /// The chip's tables.
+    pub const fn tables(&self) -> &'static Tables {
+        self.tables
     }
 
     /// Clears the parameters and the filter, as a speak command does.
@@ -123,15 +128,15 @@ impl Synth {
     /// Takes `frame` as the one to move towards.
     pub fn load(&mut self, frame: &Frame) {
         let (was_silent, was_unvoiced) = (self.silent, self.unvoiced);
-        self.target[0] = ENERGY[usize::from(frame.energy & 15)];
+        self.target[0] = self.tables.energy[usize::from(frame.energy & 15)];
         self.silent = frame.energy == 0;
         if let Some(v) = frame.rest {
-            self.target[1] = self.pitch_table[usize::from(v.pitch)];
+            self.target[1] = self.tables.pitch[usize::from(v.pitch)];
             self.unvoiced = v.pitch == 0;
             if let Some(k) = v.k {
                 let n = if self.unvoiced { 4 } else { 10 };
                 for (i, t) in self.target[2..].iter_mut().enumerate() {
-                    *t = if i < n { K[i][usize::from(k[i])] } else { 0 };
+                    *t = if i < n { self.tables.k[i][usize::from(k[i])] } else { 0 };
                 }
             } else if self.unvoiced {
                 self.target[6..].fill(0);
@@ -184,7 +189,7 @@ impl Synth {
         let excite = if pitch == 0 {
             if self.noise & 1 != 0 { -64 } else { 64 }
         } else {
-            CHIRP.get(self.pitch_count as usize).copied().map_or(0, i16::from)
+            self.tables.chirp.get(self.pitch_count as usize).copied().map_or(0, i16::from)
         };
         self.pitch_count += 1;
         if self.pitch_count >= pitch {

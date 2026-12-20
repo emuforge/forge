@@ -1,0 +1,27 @@
+[package]
+name = "forge-chipbox"
+description = "Plays register writes through one of forge's sound chips, for comparing it with the same chip elsewhere (tools/chipbox.py)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+forge-hc55516 = { path = "../forge-hc55516" }
+forge-konami-snd = { path = "../forge-konami-snd" }
+forge-oki6295 = { path = "../forge-oki6295" }
+forge-opl = { path = "../forge-opl" }
+forge-ym2149 = { path = "../forge-ym2149" }
+forge-ym2151 = { path = "../forge-ym2151" }
+forge-ym2203 = { path = "../forge-ym2203" }
+forge-ym2610 = { path = "../forge-ym2610" }
+forge-ym2612 = { path = "../forge-ym2612" }

@@ -766,6 +766,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-chipbox"
+version = "0.1.0"
+dependencies = [
+ "forge-hc55516",
+ "forge-konami-snd",
+ "forge-oki6295",
+ "forge-opl",
+ "forge-ym2149",
+ "forge-ym2151",
+ "forge-ym2203",
+ "forge-ym2610",
+ "forge-ym2612",
+]
+
+[[package]]
 name = "forge-deco16"
 version = "0.1.0"
 dependencies = [

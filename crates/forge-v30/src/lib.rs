@@ -1364,6 +1364,7 @@ mod tests {
         dma_stall: u32,
         hold: bool,
         fpo_log: Vec<(u8, u8, Option<u32>)>,
+        test: bool,
     }
 
     impl FlatBus {
@@ -1378,6 +1379,7 @@ mod tests {
                 dma_stall: 0,
                 hold: false,
                 fpo_log: Vec::new(),
+                test: true,
             }
         }
 
@@ -1417,6 +1419,10 @@ mod tests {
             self.pending_nmi
         }
 
+        fn test_pin(&mut self) -> bool {
+            self.test
+        }
+
         fn ack_nmi(&mut self) {
             self.pending_nmi = false;
             self.acked_nmis += 1;
@@ -1444,6 +1450,22 @@ mod tests {
         assert_eq!(cpu.flags, 0xF002);
         assert!(cpu.has_flag(flag::MD));
         assert!(!cpu.is_8080_mode());
+    }
+
+    #[test]
+    fn poll_waits_until_the_test_pin_is_active() {
+        let mut bus = FlatBus::new();
+        let mut cpu = V30::new();
+        cpu.sreg[seg::CS] = 0;
+        bus.load(0, &[0x9B, 0x40]); // POLL; INC AX
+        bus.test = false;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!((cpu.ip, cpu.gpr[reg16::AX]), (0, 0));
+        bus.test = true;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!((cpu.ip, cpu.gpr[reg16::AX]), (2, 1));
     }
 
     #[test]

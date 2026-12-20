@@ -120,6 +120,11 @@ impl Synth {
         self.at = 0;
     }
 
+    /// Goes to a frame's last sample.
+    pub fn end_frame_next(&mut self) {
+        (self.step, self.at) = (STEPS - 1, STEP_SAMPLES - 1);
+    }
+
     /// Takes `frame` as the one to move towards.
     pub fn load(&mut self, frame: &Frame) {
         let (was_silent, was_unvoiced) = (self.silent, self.unvoiced);

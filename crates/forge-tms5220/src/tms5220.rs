@@ -218,6 +218,9 @@ impl Tms5220 {
             0x70 => {
                 let (access, irq) = (self.access, self.irq);
                 *self = Self { access, irq, clocks: self.clocks, ..Self::new(self.variant) };
+                // TI's documents do not say where the frame stands after this. Measured on MAME 0.289,
+                // with Star Wars: the first frame starts at the second sample after it, not the next.
+                self.synth.end_frame_next();
             }
             _ => {}
         }

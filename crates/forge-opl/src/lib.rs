@@ -14,6 +14,18 @@
 //!   serialization (`YOPL` v1).
 //!
 //! Sources (facts only): Yamaha *YM3526/YM3812/Y8950/YMF262 Application Manuals*.
+//!
+//! What the manuals leave open was measured on MAME 0.289's chips as they run, from the same register
+//! writes and at the chip's own rate, without reading their source: the modulation depth, the
+//! operators' 14 bits, the sample by which a first operator is late before the YMF262, the noise and
+//! the drums' phases. Levels, waveforms, feedback, key scaling and drums come out the same to the
+//! DAC's last bit. Where the two differ, this crate follows the manuals:
+//! - The envelope and the tremolo move in steps of 0.1875 dB, MAME's in steps of half that. The manual's
+//!   attack times are 34.5 (0 to 100%) and 18.1 (10 to 90%) units; this crate takes 35.0 and 18.6, MAME
+//!   36.5 and 19.8.
+//! - Effective rate 7 is 7/4 of rate 4, where MAME has 6/4, and attack rates 60 and 61 need no time.
+//! - The silent half of waveforms 1, 3, 4 and 5 is 0, where MAME holds 12 of 4,084.
+//! - Vibrato does not carry F-Numbers near `3FF` over to 0.
 
 #![forbid(unsafe_code)]
 

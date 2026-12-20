@@ -366,10 +366,11 @@ impl Pokey {
     }
 
     /// What `ALLPOT` gives a board that wires switches, not potentiometers, to the eight pot pins:
-    /// the pins as they are (bit 0 for `POT0`), and 0 while init mode holds the chip.
+    /// the pins as they are (bit 0 for `POT0`), or the last scan's state while init mode holds the
+    /// chip: none runs then.
     #[must_use]
     pub fn read_pins(&self, pins: u8) -> u8 {
-        if self.init_mode() { 0 } else { pins }
+        if self.init_mode() { self.allpot } else { pins }
     }
 
     /// Whether `SKCTL` holds the chip in init mode.
@@ -601,7 +602,7 @@ impl Pokey {
             ticks64 = count(&mut self.div64, DIV_64K);
             ticks15 = count(&mut self.div15, DIV_15K);
         }
-        if self.pot_scanning {
+        if self.pot_scanning && !self.init_mode() {
             let steps = if self.skctl & 0x04 != 0 { n } else { ticks15 };
             for _ in 0..steps {
                 self.step_pots();

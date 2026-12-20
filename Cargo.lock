@@ -848,6 +848,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-hd38880"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-hd6309"
 version = "0.1.0"
 dependencies = [

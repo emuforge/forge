@@ -110,6 +110,7 @@ cargo test --workspace --locked
 | [`forge-tms320c3x`](crates/forge-tms320c3x) | Texas Instruments TMS320C31, the 32-bit floating-point signal processor: integer, float and parallel instructions, repeated blocks, delayed branches, circular addresses, interrupts, its RAM and a boot loader |
 | [`forge-tms5220`](crates/forge-tms5220) | Texas Instruments TMS5220, TMS5220C and TMS5110A speech synthesizers, fed through their FIFO or from a serial speech ROM |
 | [`forge-via6522`](crates/forge-via6522) | MOS 6522 VIA: two 8-bit ports with handshake lines, two 16-bit timers, the shift register and the interrupt register; it takes many cycles at once |
+| [`forge-hd38880`](crates/forge-hd38880) | Hitachi HD38880 PARCOR speech synthesizer, from the format found in two machines' speech ROMs; its coefficient tables are estimates |
 | [`forge-ng-video`](crates/forge-ng-video) | SNK Neo Geo LSPC / LSPC2 video processor, palette RAM, and generated L0 shrink table, lifted from ngemu |
 | [`forge-ng-bios`](crates/forge-ng-bios) | open-source built-in Neo Geo MVS/AES and CD BIOS, SFIX font, and SM1 Z80 sound driver replacements, lifted from ngemu |
 | [`forge-v30`](crates/forge-v30) | NEC V20 / V30 / V33 / V25 / V30MZ 16-bit CPU family (Intel 80186 + NEC `0x0F` bit/BCD/bitfield/`BRKEM`, `REPC`/`REPNC`, `FPO1`/`FPO2`, 8080 mode hook), lifted from wsemu; the V20, V30 and V33 count clocks as MAME does, with its prefetch queue and `REP` that stops at the end of a run; an Intel 8088 and 8086 of its own, with prefetch queues of 4 and 6 bytes |

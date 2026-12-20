@@ -226,6 +226,7 @@ pub fn pads(system: &str) -> &'static [TouchPad] {
             TouchPad { id: "drive", label: "Driving" },
             TouchPad { id: "drive-gun", label: "Driving and Gun" },
             TouchPad { id: "twin", label: "Two Joysticks" },
+            TouchPad { id: "aim", label: "Joystick and Aim" },
         ],
         _ => &[],
     }
@@ -248,7 +249,26 @@ fn has_tall(system: &str) -> bool {
 
 /// The controls that only some of a controller's games have: one that says which is asked for them
 /// ([`TouchLayout::follow`]).
-const OPTIONAL: [&str; 8] = ["second", "brake", "gear_up", "gear_down", "x1", "x2", "x3", "x4"];
+const OPTIONAL: [&str; 14] = [
+    "second",
+    "brake",
+    "gear_up",
+    "gear_down",
+    "x1",
+    "x2",
+    "x3",
+    "x4",
+    "b1",
+    "b2",
+    "b3",
+    "b4",
+    "r1",
+    AIM_FIRES,
+];
+
+/// What a game with an aiming stick says when pushing it all the way is its first button too: one thumb
+/// cannot aim and press. It is no control of its own.
+const AIM_FIRES: &str = "fires";
 
 /// A text that stays, for a label that a core gives. There are few of them.
 fn kept(text: &str) -> &'static str {
@@ -936,6 +956,33 @@ fn arcade(pad: &str, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement
             let right = ControlKind::Ball { right: true, stick: false };
             put(steers, &|(x, y, scale)| place(STEERS, BALL, x, y, scale));
             put(steers, &|(x, y, scale)| place("stick_r", right, 1.0 - x, y, scale));
+        }
+        "aim" => {
+            let aim = ControlKind::Stick { stick: StickId::Right, octagonal: false };
+            const CAPS: [(&str, &str, PadButton, [u8; 3]); 4] = [
+                ("b1", "1", PadButton::South, RED),
+                ("b2", "2", PadButton::East, [226, 170, 40]),
+                ("b3", "3", PadButton::West, [52, 156, 80]),
+                ("b4", "4", PadButton::North, [54, 116, 214]),
+            ];
+            for (n, (id, label, pad, color)) in CAPS.into_iter().enumerate() {
+                let x = [0.60, 0.735, 0.87, 0.465][n];
+                let lying = [(0.80, 0.40), (0.865, 0.31), (0.935, 0.27), (0.775, 0.60)][n];
+                put(on((x, 0.71, 0.82), (x, 0.79, 0.72), (lying.0, lying.1, 0.8)), &|at| {
+                    button(id, label, pad, color, at)
+                });
+            }
+            put(on((0.50, 0.94, 0.9), (0.50, 0.965, 0.8), (0.79, 0.90, 0.85)), &|at| {
+                wide("r1", "R1", PadButton::RightTrigger, at)
+            });
+            put(on((0.77, 0.86, 1.05), (0.78, 0.90, 0.75), (0.905, 0.68, 1.05)), &|(
+                x,
+                y,
+                scale,
+            )| {
+                place("aim", aim, x, y, scale)
+            });
+            put(steers, &|(x, y, scale)| place(STEERS, BALL, x, y, scale));
         }
         buttons => return panel(buttons.parse().unwrap_or(6), tall),
     }
@@ -1785,7 +1832,7 @@ impl TouchLayout {
             // Three buttons side by side need more room.
             TouchOrientation::Landscape if has_tall(&self.system) => match self.pad {
                 "5" | "6" => 0.26,
-                "3" | "drive" | "gun" | "drive-gun" => 0.235,
+                "3" | "drive" | "gun" | "drive-gun" | "aim" => 0.235,
                 _ => 0.215,
             },
             _ => default_bezel_ratio(&self.system, orientation),
@@ -2433,6 +2480,9 @@ impl TouchPadState {
                     }
                     let slot = usize::from(stick == StickId::Right);
                     self.sticks[slot] = [nx, ny];
+                    if layout.pad == "aim" && mag >= 0.85 && layout.called(AIM_FIRES).is_some() {
+                        self.buttons.insert(PadButton::South);
+                    }
                 }
                 ControlKind::Circle { button, stick_dir, .. } => {
                     let r = rx.max(ry) + 14.0 * vp.unit;
@@ -3812,6 +3862,37 @@ mod tests {
         assert!(pad.is_pressed(PadButton::DPadUp) && pad.is_pressed(PadButton::West));
         pad.pointer_up(1, &layout, &vp);
         assert!(!pad.is_pressed(PadButton::DPadUp) && pad.is_pressed(PadButton::West));
+    }
+
+    #[test]
+    fn an_aiming_stick_is_the_right_one_and_fires_where_the_game_says_so() {
+        for (game, fires, buttons) in
+            [("aim;fires;b1;b2=bomb", true, 2), ("aim;b3=flash", false, 1)]
+        {
+            for window in [(2400, 1080), (1080, 2400)] {
+                let mut layout = TouchLayout::default_for("arcade");
+                layout.follow(Some(game));
+                let vp = compute_viewport_for(window, [0.0; 4], 4.0 / 3.0, &layout);
+                let way = if window.0 > window.1 {
+                    TouchOrientation::Landscape
+                } else {
+                    TouchOrientation::Portrait
+                };
+                let shown = layout.dressed(way);
+                let caps = shown.iter().filter(|c| matches!(c.kind, ControlKind::Circle { .. }));
+                assert_eq!(caps.count(), buttons, "{game}");
+                let aim = shown.iter().find(|c| c.id == "aim").expect("it has one");
+                let at = (window.0 as f32 * aim.x, window.1 as f32 * aim.y);
+                let mut pad = TouchPadState::default();
+                pad.pointer_down(1, at, &layout, &vp);
+                assert!(!pad.is_pressed(PadButton::South), "only aimed");
+                pad.pointer_move(1, (at.0 - 400.0, at.1), &layout, &vp);
+                assert!(pad.sticks[1][0] < -0.9 && pad.sticks[0] == [0.0; 2]);
+                assert_eq!(pad.is_pressed(PadButton::South), fires, "{game}");
+                pad.pointer_up(1, &layout, &vp);
+                assert!(!pad.is_pressed(PadButton::South) && pad.sticks[1] == [0.0; 2]);
+            }
+        }
     }
 
     #[test]

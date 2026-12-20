@@ -108,6 +108,9 @@ impl EnvState {
     }
 }
 
+/// The vibrato starts at its highest, as MAME's does.
+const VIBRATO_START: u32 = 2 << 10;
+
 /// Key-on source bitmask constants for an OPL operator.
 const KEY_MELODY: u8 = 0x01;
 const KEY_RHYTHM: u8 = 0x02;
@@ -147,6 +150,11 @@ pub struct OplOperator {
     pub env_state: EnvState,
     /// Active key-on source bitmask (`KEY_MELODY` | `KEY_RHYTHM`).
     pub key_mask: u8,
+    /// Whether the key was down at the last sample and has not been let go since. The chip looks at
+    /// its keys once a sample. A key let go and pressed between two samples starts its note again
+    /// here, though not on MAME's: no game was seen to do it, and a board that hands its writes over
+    /// in slices loses no note.
+    pub keyed: bool,
     /// Last two outputs (used for modulator self-feedback).
     pub out_prev: [i32; 2],
 }
@@ -178,34 +186,60 @@ impl OplOperator {
             env_level: 511,
             env_state: EnvState::Off,
             key_mask: 0,
+            keyed: false,
             out_prev: [0; 2],
         }
     }
 
     fn set_key_bit(&mut self, bit: u8, on: bool) {
-        let was_on = self.key_mask != 0;
         if on {
             self.key_mask |= bit;
         } else {
             self.key_mask &= !bit;
-        }
-        let is_on = self.key_mask != 0;
-        if is_on && !was_on {
-            self.trigger_attack();
-        } else if !is_on && was_on && self.env_state != EnvState::Off {
-            self.env_state = EnvState::Release;
+            if self.key_mask == 0 {
+                self.release();
+            }
         }
     }
 
-    fn trigger_attack(&mut self) {
-        self.phase = 0;
-        if self.ar >= 15 {
-            self.env_level = 0;
-            self.env_state = EnvState::Decay;
-        } else {
+    fn release(&mut self) {
+        if self.keyed && self.env_state != EnvState::Off {
+            self.env_state = EnvState::Release;
+        }
+        self.keyed = false;
+    }
+
+    /// The rate of the envelope, 0 to 63, for a register's `rate` above 0.
+    #[inline(always)]
+    const fn effective_rate(&self, rate: u8, key_code: u8) -> u8 {
+        let rate = rate * 4 + if self.ksr { key_code } else { key_code >> 2 };
+        if rate > 63 { 63 } else { rate }
+    }
+
+    /// Takes the key as it is at a sample.
+    fn take_key(&mut self, on: bool, key_code: u8) {
+        if on && !self.keyed {
+            self.phase = 0;
             self.env_state = EnvState::Attack;
+            if self.ar != 0 && self.effective_rate(self.ar, key_code) >= INSTANT_ATTACK {
+                self.env_level = 0;
+                self.env_state = EnvState::Decay;
+            }
+            self.keyed = true;
+        } else if !on {
+            self.release();
         }
     }
+}
+
+/// The first attack rate that needs no time. It works at key-on only: an attack under way that is
+/// given such a rate stands still.
+const INSTANT_ATTACK: u8 = 60;
+
+/// Block and the top bits of the F-Number as a number from 0 to 15, for the rates' key scaling.
+#[inline(always)]
+const fn key_code(fnum: u16, block: u8, nts: bool) -> u8 {
+    (block & 7) << 1 | (fnum >> if nts { 8 } else { 9 }) as u8 & 1
 }
 
 /// Single 2-operator OPL channel.
@@ -273,6 +307,8 @@ pub struct Opl {
     pub nts: bool,
     /// True if CSM triggered a key-on pulse on the previous sample.
     pub csm_active: bool,
+    /// A key register was written since the last sample.
+    keys_written: bool,
     /// Timer 1 8-bit reload (`$02`).
     pub timer1_reload: u8,
     /// Timer 1 countdown in 4-sample (80 us) ticks (`1..=256`).
@@ -346,6 +382,7 @@ impl Opl {
             csm_enable: false,
             nts: false,
             csm_active: false,
+            keys_written: true,
             timer1_reload: 0,
             timer1_counter: 0,
             timer1_sub: 0,
@@ -361,7 +398,7 @@ impl Opl {
             eg_clock: 0,
             am_sub: 0,
             am_place: 0,
-            vib_clock: 0,
+            vib_clock: VIBRATO_START,
             noise_lfsr: 1,
             channels: std::array::from_fn(|_| OplChannel::new()),
             adpcm: Y8950Adpcm::new(),
@@ -547,6 +584,7 @@ impl Opl {
                 self.adpcm.level = val;
             }
             0xBD => {
+                self.keys_written = true;
                 self.am_depth = (val & 0x80) != 0;
                 self.vib_depth = (val & 0x40) != 0;
                 let was_rhythm = self.rhythm_mode;
@@ -627,6 +665,7 @@ impl Opl {
             0xB0..=0xB8 => {
                 let ch_idx = ch_base + usize::from(reg - 0xB0);
                 let key_on = (val & 0x20) != 0;
+                self.keys_written = true;
                 let block = (val >> 2) & 0x07;
                 let fnum_hi = u16::from(val & 0x03) << 8;
 
@@ -699,13 +738,24 @@ impl Opl {
                 }
             }
             OplVariant::Ymf262 => {
-                if self.opl3_mode {
-                    op_waveform & 0x07
-                } else if self.wse {
-                    op_waveform & 0x03
-                } else {
-                    0
-                }
+                // It has no enable bit for waveforms.
+                op_waveform & if self.opl3_mode { 0x07 } else { 0x03 }
+            }
+        }
+    }
+
+    #[cold]
+    fn take_keys(&mut self) {
+        self.keys_written = false;
+        for ch_idx in 0..self.channels.len() {
+            let pitch = match FOUR_OP_PAIRS.iter().position(|&(_, sec)| sec == ch_idx) {
+                Some(pair) if self.is_four_op_secondary(ch_idx) => FOUR_OP_PAIRS[pair].0,
+                _ => ch_idx,
+            };
+            let code = key_code(self.channels[pitch].fnum, self.channels[pitch].block, self.nts);
+            let csm = self.csm_active && ch_idx < 9;
+            for op in &mut self.channels[ch_idx].ops {
+                op.take_key(op.key_mask != 0 || csm, code);
             }
         }
     }
@@ -746,14 +796,13 @@ impl Opl {
 
     #[inline(always)]
     fn step_noise(&mut self) -> u32 {
-        let out = self.noise_lfsr & 1;
         let bit = (self.noise_lfsr
             ^ (self.noise_lfsr >> 14)
             ^ (self.noise_lfsr >> 15)
             ^ (self.noise_lfsr >> 22))
             & 1;
         self.noise_lfsr = (self.noise_lfsr >> 1) | (bit << 22);
-        out
+        !self.noise_lfsr & 1
     }
 
     fn step_operator_eg(op: &mut OplOperator, fnum: u16, block: u8, nts: bool, eg_clock: u32) {
@@ -766,8 +815,6 @@ impl Opl {
                 op.env_state = EnvState::Sustain;
             }
         }
-        let ksn = ((block & 7) << 1) | ((fnum >> if nts { 8 } else { 9 }) as u8 & 1);
-        let ksr_val = if op.ksr { ksn } else { ksn >> 2 };
         let base_rate = match op.env_state {
             EnvState::Attack => op.ar,
             EnvState::Decay => op.dr,
@@ -784,7 +831,7 @@ impl Opl {
         if base_rate == 0 {
             return;
         }
-        let eff_rate = (base_rate * 4 + ksr_val).min(63);
+        let eff_rate = op.effective_rate(base_rate, key_code(fnum, block, nts));
         let hi = eff_rate >> 2;
         let lo = eff_rate & 3;
         let shift = u32::from(12u8.saturating_sub(hi));
@@ -801,9 +848,7 @@ impl Opl {
         let delta = u16::from(EG_INC[row][step_idx]);
         match op.env_state {
             EnvState::Attack => {
-                if eff_rate >= 60 {
-                    op.env_level = 0;
-                } else if delta > 0 {
+                if eff_rate < INSTANT_ATTACK && delta > 0 {
                     let step = ((u32::from(op.env_level) * u32::from(delta)) >> 3) + 1;
                     op.env_level = op.env_level.saturating_sub(step as u16);
                 }
@@ -840,29 +885,11 @@ impl Opl {
     /// Advances the OPL synthesizer by one native sample using `adpcm_rom` for the Y8950
     /// Delta-T ADPCM channel (ignored on other variants) and returns stereo `(left, right)`.
     pub fn step_sample_stereo_with_rom(&mut self, adpcm_rom: &[u8]) -> (i16, i16) {
-        // Release previous-sample CSM pulse on Bank 0 channels.
-        if self.csm_active {
-            self.csm_active = false;
-            for ch in &mut self.channels[0..9] {
-                for op in &mut ch.ops {
-                    if op.key_mask == 0 && op.env_state != EnvState::Off {
-                        op.env_state = EnvState::Release;
-                    }
-                }
-            }
-        }
-
-        // 1. Timers + CSM trigger on Timer 1 overflow.
-        let t1_overflow = self.advance_timers();
-        if t1_overflow && self.csm_enable {
-            self.csm_active = true;
-            for ch in &mut self.channels[0..9] {
-                for op in &mut ch.ops {
-                    if op.key_mask == 0 {
-                        op.trigger_attack();
-                    }
-                }
-            }
+        // 1. Timers, and the keys. Timer 1 presses all keys for one sample in CSM mode.
+        let csm = self.advance_timers() && self.csm_enable;
+        if self.keys_written || csm != self.csm_active {
+            self.csm_active = csm;
+            self.take_keys();
         }
 
         // 2. Global EG, AM, Vibrato, and LFSR noise clocks.
@@ -975,21 +1002,24 @@ impl Opl {
         let fb_mod = if feedback == 0 {
             0
         } else {
-            (ch.ops[0].out_prev[0] + ch.ops[0].out_prev[1]) >> (9 - feedback)
+            (ch.ops[0].out_prev[0] + ch.ops[0].out_prev[1]) >> (10 - feedback)
         };
         let p0 = ((ch.ops[0].phase >> 10) as i32).wrapping_add(fb_mod) as u32;
         let out0 = tables.eval_waveform(p0, wf0, att0);
-        ch.ops[0].out_prev[1] = ch.ops[0].out_prev[0];
-        ch.ops[0].out_prev[0] = out0;
+        let before = ch.ops[0].out_prev[0];
+        ch.ops[0].out_prev = [out0, before];
+        // On the chips before the YMF262 the first operator is heard, and turns the second, a sample
+        // late.
+        let modulator = if self.variant == OplVariant::Ymf262 { out0 } else { before };
 
         let p1_base = (ch.ops[1].phase >> 10) as i32;
         if cnt {
             let out1 = tables.eval_waveform(p1_base as u32, wf1, att1);
-            out0 + out1
+            (modulator >> 1) + (out1 >> 1)
         } else {
             // A modulator at full level (4,084) turns the carrier's phase by four cycles, 8 pi.
-            let p1 = p1_base.wrapping_add(out0) as u32;
-            tables.eval_waveform(p1, wf1, att1)
+            let p1 = p1_base.wrapping_add(modulator >> 1) as u32;
+            tables.eval_waveform(p1, wf1, att1) >> 1
         }
     }
 
@@ -1037,7 +1067,7 @@ impl Opl {
             0
         } else {
             let prev = self.channels[prim_idx].ops[0].out_prev;
-            (prev[0] + prev[1]) >> (9 - feedback)
+            (prev[0] + prev[1]) >> (10 - feedback)
         };
         let p0 = ((self.channels[prim_idx].ops[0].phase >> 10) as i32).wrapping_add(fb_mod) as u32;
         let out0 = tables.eval_waveform(p0, wf0, att0);
@@ -1051,30 +1081,30 @@ impl Opl {
         match (cnt_a, cnt_b) {
             (false, false) => {
                 // FM-FM: Op1 -> Op2 -> Op3 -> Op4
-                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0) as u32, wf1, att1);
-                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1) as u32, wf2, att2);
-                tables.eval_waveform(p3_base.wrapping_add(out2) as u32, wf3, att3)
+                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0 >> 1) as u32, wf1, att1);
+                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1 >> 1) as u32, wf2, att2);
+                tables.eval_waveform(p3_base.wrapping_add(out2 >> 1) as u32, wf3, att3) >> 1
             }
             (false, true) => {
                 // FM-AM: (Op1 -> Op2) + (Op3 -> Op4)
-                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0) as u32, wf1, att1);
+                let out1 = tables.eval_waveform(p1_base.wrapping_add(out0 >> 1) as u32, wf1, att1);
                 let out2 = tables.eval_waveform(p2_base as u32, wf2, att2);
-                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2) as u32, wf3, att3);
-                out1 + out3
+                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2 >> 1) as u32, wf3, att3);
+                (out1 >> 1) + (out3 >> 1)
             }
             (true, false) => {
                 // AM-FM: Op1 + (Op2 -> Op3 -> Op4)
                 let out1 = tables.eval_waveform(p1_base as u32, wf1, att1);
-                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1) as u32, wf2, att2);
-                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2) as u32, wf3, att3);
-                out0 + out3
+                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1 >> 1) as u32, wf2, att2);
+                let out3 = tables.eval_waveform(p3_base.wrapping_add(out2 >> 1) as u32, wf3, att3);
+                (out0 >> 1) + (out3 >> 1)
             }
             (true, true) => {
                 // AM-AM: Op1 + (Op2 -> Op3) + Op4
                 let out1 = tables.eval_waveform(p1_base as u32, wf1, att1);
-                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1) as u32, wf2, att2);
+                let out2 = tables.eval_waveform(p2_base.wrapping_add(out1 >> 1) as u32, wf2, att2);
                 let out3 = tables.eval_waveform(p3_base as u32, wf3, att3);
-                out0 + out2 + out3
+                (out0 >> 1) + (out2 >> 1) + (out3 >> 1)
             }
         }
     }
@@ -1116,18 +1146,17 @@ impl Opl {
                 0
             } else {
                 let prev = self.channels[6].ops[0].out_prev;
-                (prev[0] + prev[1]) >> (9 - fb)
+                (prev[0] + prev[1]) >> (10 - fb)
             };
             let p0 = ((self.channels[6].ops[0].phase >> 10) as i32).wrapping_add(fb_mod) as u32;
             let out0 = tables.eval_waveform(p0, wf0, att0);
-            self.channels[6].ops[0].out_prev[1] = self.channels[6].ops[0].out_prev[0];
-            self.channels[6].ops[0].out_prev[0] = out0;
+            self.channels[6].ops[0].out_prev = [out0, self.channels[6].ops[0].out_prev[0]];
             let p1 = if cnt {
                 self.channels[6].ops[1].phase >> 10
             } else {
-                ((self.channels[6].ops[1].phase >> 10) as i32).wrapping_add(out0) as u32
+                ((self.channels[6].ops[1].phase >> 10) as i32).wrapping_add(out0 >> 1) as u32
             };
-            tables.eval_waveform(p1, wf1, att1) << 1
+            tables.eval_waveform(p1, wf1, att1)
         };
 
         // Shared phase bit for High-Hat and Top Cymbal from Ch 7 op 0 and Ch 8 op 1.
@@ -1139,12 +1168,8 @@ impl Opl {
             != 0;
 
         // High-Hat (Ch 7 op 0).
-        let hh_phase = match (rm_bit, noise_bit != 0) {
-            (true, true) => 0x200 | 0xD0,
-            (true, false) => 0x200 | 0x34,
-            (false, true) => 0xD0,
-            (false, false) => 0x34,
-        };
+        let hh_phase =
+            u32::from(rm_bit) << 9 | if rm_bit == (noise_bit != 0) { 0x34 } else { 0xD0 };
         let wf_hh = self.effective_waveform(self.channels[7].ops[0].waveform);
         let att_hh = op_total_att(
             &self.channels[7].ops[0],
@@ -1153,7 +1178,7 @@ impl Opl {
             am_att,
             &self.tables,
         );
-        let hh_out = self.tables.eval_waveform(hh_phase, wf_hh, att_hh) << 1;
+        let hh_out = self.tables.eval_waveform(hh_phase, wf_hh, att_hh);
 
         // Snare Drum (Ch 7 op 1, gated by Ch 7 op 0 bit 8 and noise).
         let sd_bit8 = (hh_p >> 8) & 1;
@@ -1166,7 +1191,7 @@ impl Opl {
             am_att,
             &self.tables,
         );
-        let sd_out = self.tables.eval_waveform(sd_phase, wf_sd, att_sd) << 1;
+        let sd_out = self.tables.eval_waveform(sd_phase, wf_sd, att_sd);
 
         // Tom-Tom (Ch 8 op 0).
         let wf_tom = self.effective_waveform(self.channels[8].ops[0].waveform);
@@ -1178,7 +1203,7 @@ impl Opl {
             &self.tables,
         );
         let tom_out =
-            self.tables.eval_waveform(self.channels[8].ops[0].phase >> 10, wf_tom, att_tom) << 1;
+            self.tables.eval_waveform(self.channels[8].ops[0].phase >> 10, wf_tom, att_tom);
 
         // Top Cymbal (Ch 8 op 1).
         let tc_phase = if rm_bit { 0x300 } else { 0x100 };
@@ -1190,11 +1215,13 @@ impl Opl {
             am_att,
             &self.tables,
         );
-        let tc_out = self.tables.eval_waveform(tc_phase, wf_tc, att_tc) << 1;
+        let tc_out = self.tables.eval_waveform(tc_phase, wf_tc, att_tc);
 
         let mut mix_l = 0i32;
         let mut mix_r = 0i32;
-        for (ch_idx, sample) in [(6, bd_out), (7, hh_out + sd_out), (8, tom_out + tc_out)] {
+        for (ch_idx, sample) in
+            [(6, drum(bd_out)), (7, drum(hh_out) + drum(sd_out)), (8, drum(tom_out) + drum(tc_out))]
+        {
             let (pan_l, pan_r) = self.channel_pan(ch_idx);
             if pan_l {
                 mix_l += sample;
@@ -1229,6 +1256,12 @@ impl Opl {
             self.advance_timers();
         }
     }
+}
+
+/// A drum as it is heard, twice as loud as a melody voice.
+#[inline(always)]
+const fn drum(out: i32) -> i32 {
+    (out >> 1) << 1
 }
 
 #[inline(always)]
@@ -1538,10 +1571,130 @@ mod tests {
     }
 
     #[test]
-    fn state_layout_matches_v1() {
+    fn state_layout_matches_v2() {
         let mut io = StateIo::probe();
         Opl::ym3812().state(&mut io);
-        assert_eq!(io.shape_hash(), 1_124_464_394_425_819_021, "{}", io.shape());
+        assert_eq!(io.shape_hash(), 3_732_171_662_184_714_400, "{}", io.shape());
+    }
+
+    #[test]
+    fn a_version_1_state_holds_its_notes() {
+        let mut opl = Opl::ym3812();
+        setup_2op_tone(&mut opl, 0, 0, 0);
+        opl.channels[0].ops[0].out_prev = [100, -100];
+        for _ in 0..100 {
+            opl.step_sample();
+        }
+        let mut io = StateIo::save();
+        io.section(*b"YOPL", 1, |io, version| opl.state_as(io, version));
+        let mut loaded = Opl::ym3812();
+        let mut io = StateIo::load(io.into_bytes());
+        loaded.state(&mut io);
+        assert!(io.failed().is_none(), "{:?}", io.failed());
+        let before = opl.channels[0].ops[1].phase;
+        loaded.step_sample();
+        opl.step_sample();
+        assert!(before != 0 && loaded.channels[0].ops[1].phase == opl.channels[0].ops[1].phase);
+    }
+
+    /// Both operators' registers 20, 40, 60, 80 and E0, then channel 0's C0 and its key.
+    fn play(opl: &mut Opl, modulator: [u8; 5], carrier: [u8; 5], c0: u8, fnum: u16, block: u8) {
+        opl.write_reg(0, 0x01, 0x20);
+        for (slot, regs) in [(0, modulator), (3, carrier)] {
+            for (base, val) in [0x20, 0x40, 0x60, 0x80, 0xE0].into_iter().zip(regs) {
+                opl.write_reg(0, base + slot, val);
+            }
+        }
+        opl.write_reg(0, 0xC0, c0);
+        opl.write_reg(0, 0xA0, fnum as u8);
+        opl.write_reg(0, 0xB0, 0x20 | block << 2 | (fnum >> 8) as u8);
+    }
+
+    /// The next 24 samples from the first that is not 0.
+    fn heard(opl: &mut Opl) -> Vec<i16> {
+        let mut samples = (0..1_000).map(|_| opl.step_sample()).skip_while(|&v| v == 0);
+        samples.by_ref().take(24).collect()
+    }
+
+    /// The samples are those of MAME 0.289's YM3812, recorded at the chip's own rate from the same
+    /// register writes and at a level where its DAC keeps every bit.
+    #[test]
+    fn voices_are_mames_to_the_bit() {
+        let mut opl = Opl::ym3812();
+        let quiet = [0x21, 0x20, 0xF0, 0x0F, 0];
+        play(&mut opl, [0x21, 0, 0xF0, 0x0F, 0], quiet, 0x0A, 0x2F3, 4);
+        let feedback = [
+            18, 240, 64, -233, 3, -198, 115, -253, -87, -249, -187, 89, 194, 21, -103, 71, 176,
+            -121, 219, 246, 239, 254, 255, 243,
+        ];
+        assert_eq!(heard(&mut opl), feedback);
+
+        let mut opl = Opl::ym3812();
+        let quiet = |mult: u8| [0x20 | mult, 0x28, 0xF0, 0x0F, 0];
+        play(&mut opl, quiet(2), quiet(1), 0x01, 0x2F3, 5);
+        let added = [
+            18, 72, 123, 167, 200, 223, 233, 230, 216, 191, 158, 119, 79, 39, 4, -26, -47, -60,
+            -64, -59, -48, -32, -13, 5,
+        ];
+        assert_eq!(heard(&mut opl), added);
+
+        let mut opl = Opl::ym3812();
+        for slot in [0x10, 0x13] {
+            for (base, val) in [(0x20, 0x21), (0x40, 0x28), (0x60, 0xF0), (0x80, 0x0F)] {
+                opl.write_reg(0, base + slot, val);
+            }
+        }
+        opl.write_reg(0, 0xB6, 0x12);
+        opl.write_reg(0, 0xBD, 0x30);
+        let drum = [
+            22, 44, 66, 88, 108, 128, 146, 162, 180, 192, 206, 218, 228, 236, 242, 248, 250, 254,
+            254, 254, 252, 250, 246, 240,
+        ];
+        assert_eq!(heard(&mut opl), drum);
+    }
+
+    #[test]
+    fn the_hi_hat_is_at_its_outer_phase_when_phase_bit_and_noise_differ() {
+        let mut opl = Opl::ym3812();
+        for (reg, val) in [(0x31, 0x21), (0x51, 0), (0x71, 0xF0), (0x91, 0x0F), (0xBD, 0x21)] {
+            opl.write_reg(0, reg, val);
+        }
+        // The pitches are 0, so the phase bit stays 0 and only the noise is heard.
+        for _ in 0..200 {
+            let out = opl.step_sample();
+            let noise = opl.noise_lfsr & 1 == 0;
+            assert_eq!(out, if noise { 7_824 } else { 2_584 });
+        }
+    }
+
+    #[test]
+    fn a_key_let_go_and_pressed_between_two_samples_starts_the_note_again() {
+        let mut opl = Opl::ym3812();
+        play(&mut opl, [0x21, 0x3F, 0xF0, 0x0F, 0], [0x21, 0, 0xF8, 0x4F, 0], 0, 0x200, 4);
+        for _ in 0..1_000 {
+            opl.step_sample();
+        }
+        assert!(opl.channels[0].ops[1].env_level > 0);
+        opl.write_reg(0, 0xB0, 0x12);
+        opl.write_reg(0, 0xB0, 0x32);
+        opl.step_sample();
+        assert_eq!(opl.channels[0].ops[1].env_level, 0);
+    }
+
+    #[test]
+    fn an_attack_under_way_stands_still_at_the_rates_that_need_no_time() {
+        let mut opl = Opl::ym3812();
+        play(&mut opl, [0x21, 0x3F, 0xF0, 0x0F, 0], [0x21, 0, 0x40, 0x0F, 0], 0, 0x200, 4);
+        for _ in 0..2_000 {
+            opl.step_sample();
+        }
+        let level = opl.channels[0].ops[1].env_level;
+        assert!((1..511).contains(&level));
+        opl.write_reg(0, 0x63, 0xF0);
+        for _ in 0..2_000 {
+            opl.step_sample();
+        }
+        assert_eq!(opl.channels[0].ops[1].env_level, level);
     }
 
     fn measure_zero_crossing_hz(samples: &[i16], sample_rate: f64) -> f64 {
@@ -1614,7 +1767,8 @@ mod tests {
             opl.write_reg(0, 0xA0, 0x00);
             opl.write_reg(0, 0xB0, 0x20); // Key-on, block=0, fnum=0 (ksr_val=0)
 
-            let mut samples = 0u32;
+            opl.step_sample();
+            let mut samples = 1u32;
             while opl.channels[0].ops[1].env_level < 480 && samples < 100_000 {
                 opl.step_sample();
                 samples += 1;

@@ -219,6 +219,8 @@ pub(crate) struct Costs {
     pub(crate) multiply: u32,
     /// What `status` takes beyond 1S.
     pub(crate) status: u64,
+    /// Added to an address that `LDR` puts into `R15` ([`Arm26::set_round_up_jumps`]).
+    pub(crate) jump_round: u32,
 }
 
 impl Costs {
@@ -234,6 +236,7 @@ impl Costs {
             interrupt: t.interrupt as u64,
             multiply: t.multiply as u32,
             status: (t.status as u64).saturating_sub(s),
+            jump_round: 0,
         }
     }
 }
@@ -320,6 +323,13 @@ impl Arm26 {
     /// Turns the idle-loop skip off or on (a developer's setting: both give the same result).
     pub fn set_idle_skip(&mut self, on: bool) {
         self.spin.off = !on;
+    }
+
+    /// Has `LDR R15` go to the next word boundary for an address off one, where the data sheets have it
+    /// drop the two lowest bits. Data East's 156 needs it: the program of World Cup Volleyball '95
+    /// has jump tables that were made with addresses two and three bytes before their routines.
+    pub fn set_round_up_jumps(&mut self, on: bool) {
+        self.costs.jump_round = if on { 3 } else { 0 };
     }
 
     /// Changes the mode, swapping the banked registers.

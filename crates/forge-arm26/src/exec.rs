@@ -327,7 +327,7 @@ impl Arm26 {
                 self.r[rn] = moved;
             }
             if rd == 15 {
-                self.jump(d);
+                self.jump(d.wrapping_add(self.costs.jump_round));
             } else {
                 self.r[rd] = d;
             }

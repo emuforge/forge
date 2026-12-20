@@ -334,3 +334,16 @@ fn a_savestate_holds_the_whole_processor_in_this_layout() {
     // 15 registers, the PC and the status, the banked ones and the 64-bit cycle count.
     assert_eq!(io.shape(), format!("AR26v1{{{}8,}}", "4,".repeat(15 + 2 + 8 + 5)));
 }
+
+#[test]
+fn a_jump_through_a_table_drops_the_low_bits_or_rounds_up_where_it_is_told_to() {
+    // LDR R15,[R0]; the table's word is 10E.
+    let program = [0xE590_F000, 0x10E];
+    for (up, to) in [(false, 0x10C), (true, 0x110)] {
+        let mut cpu = Arm26::default();
+        cpu.r[0] = 4;
+        cpu.set_round_up_jumps(up);
+        cpu.step(&mut Ram::new(&program));
+        assert_eq!(cpu.pc, to);
+    }
+}

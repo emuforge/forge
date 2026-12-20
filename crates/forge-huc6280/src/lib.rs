@@ -121,6 +121,11 @@ pub trait Bus {
     /// catch-up such as PSG writes during [`Huc6280::run_budget`]).
     #[inline(always)]
     fn advance_master(&mut self, _delta: u32) {}
+
+    /// The CPU takes the interrupt whose vector is `vector`, as it reads that vector: a line held
+    /// until the interrupt is taken drops here.
+    #[inline(always)]
+    fn acknowledge(&mut self, _vector: u16) {}
 }
 
 /// The bus a reference points to: with `dyn-bus`, the CPU runs on `&mut dyn Bus`, so
@@ -170,6 +175,10 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     fn advance_master(&mut self, delta: u32) {
         (**self).advance_master(delta)
     }
+    #[inline(always)]
+    fn acknowledge(&mut self, vector: u16) {
+        (**self).acknowledge(vector)
+    }
 }
 
 /// Internal bus adapter enabling zero-overhead instruction-stream prefetch and wait-loop tracking
@@ -179,6 +188,7 @@ pub(crate) trait ExecBus: Sized {
     fn write(&mut self, phys: u32, val: u8);
     fn write_vdc(&mut self, port: u8, val: u8);
     fn irq_lines(&self) -> u8;
+    fn acknowledge(&mut self, vector: u16);
 
     #[inline(always)]
     fn fetch_byte(&mut self, cpu: &mut Huc6280) -> u8 {
@@ -210,6 +220,10 @@ impl<B: Bus> ExecBus for Direct<'_, B> {
     fn irq_lines(&self) -> u8 {
         self.0.irq_lines()
     }
+    #[inline(always)]
+    fn acknowledge(&mut self, vector: u16) {
+        self.0.acknowledge(vector);
+    }
 }
 
 struct Ahead<'a, B> {
@@ -240,6 +254,11 @@ impl<B: Bus> ExecBus for Ahead<'_, B> {
     #[inline(always)]
     fn irq_lines(&self) -> u8 {
         self.bus.irq_lines()
+    }
+    #[inline(always)]
+    fn acknowledge(&mut self, vector: u16) {
+        *self.stirred = true;
+        self.bus.acknowledge(vector);
     }
     #[inline(always)]
     fn fetch_byte(&mut self, cpu: &mut Huc6280) -> u8 {
@@ -285,6 +304,11 @@ impl<B: Bus> ExecBus for Tracked<'_, B> {
     #[inline(always)]
     fn irq_lines(&self) -> u8 {
         self.bus.irq_lines()
+    }
+    #[inline(always)]
+    fn acknowledge(&mut self, vector: u16) {
+        *self.stirred = true;
+        self.bus.acknowledge(vector);
     }
     #[inline(always)]
     fn mark_stirred(&mut self) {
@@ -825,11 +849,12 @@ mod tests {
         mem: Vec<u8>,
         vdc_writes: Vec<(u8, u8)>,
         irqs: u8,
+        taken: Vec<u16>,
     }
 
     impl TestBus {
         fn new() -> Self {
-            Self { mem: vec![0; 0x20_0000], vdc_writes: Vec::new(), irqs: 0 }
+            Self { mem: vec![0; 0x20_0000], vdc_writes: Vec::new(), irqs: 0, taken: Vec::new() }
         }
     }
 
@@ -848,6 +873,10 @@ mod tests {
 
         fn irq_lines(&self) -> u8 {
             self.irqs
+        }
+
+        fn acknowledge(&mut self, vector: u16) {
+            self.taken.push(vector);
         }
     }
 
@@ -921,6 +950,7 @@ mod tests {
         cpu.irq_disable = irq::TIQ | irq::IRQ1;
         cpu.step(&mut bus);
         assert_eq!(cpu.pc, 0xE200);
+        assert_eq!(bus.taken, [vector::TIQ, vector::IRQ1, vector::IRQ2]);
     }
 
     #[test]

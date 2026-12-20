@@ -88,6 +88,7 @@ impl Huc6280 {
         // Hardware interrupts push P with B = 0 and T = 0.
         self.push(bus, self.p & !(flag::B | flag::T));
         self.p = (self.p & !(flag::D | flag::T)) | flag::I;
+        bus.acknowledge(vec);
         let vlo = self.read_logical_exec(bus, vec);
         let vhi = self.read_logical_exec(bus, vec.wrapping_add(1));
         self.pc = u16::from_le_bytes([vlo, vhi]);

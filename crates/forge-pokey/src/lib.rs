@@ -470,11 +470,9 @@ impl Pokey {
                 self.skctl = value;
                 if self.init_mode() {
                     // Init mode holds the polynomial counters and the two slow clocks at their
-                    // start, and stops a pot scan.
+                    // start. A pot scan waits for the slow clock, so it stops where it is.
                     (self.poly4, self.poly5, self.poly9, self.poly17) = (0, 0, 0, 0);
                     (self.div64, self.div15) = (DIV_64K, DIV_15K);
-                    self.pot_scanning = false;
-                    self.allpot = 0;
                 }
             }
             _ => {}

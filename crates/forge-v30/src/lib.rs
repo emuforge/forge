@@ -337,7 +337,7 @@ pub trait Bus {
         false
     }
 
-    /// The `TEST` pin of an 8086 or 8088: true when it is active (low), which ends a `WAIT`. It must
+    /// The `TEST` pin (NEC: `POLL`): true when it is active (low), which ends a `WAIT`. It must
     /// not change by itself during a run.
     fn test_pin(&mut self) -> bool {
         true
@@ -587,6 +587,8 @@ pub struct V30 {
     t_op2: u8,
     /// Clocks of interrupts this instruction raised.
     t_int: u32,
+    /// This instruction was a `POLL` whose pin was not active.
+    t_polled: bool,
     /// On-chip NEC V25 / V35 microcontroller peripheral state (internal RAM, SFRs, timers, INTC).
     pub(crate) v25: v25::V25State,
     /// Cached physical base of the 512-byte V25/V35 Internal Data Area (`IDB:E00`), or
@@ -682,6 +684,7 @@ impl V30 {
             t_addr: 0,
             t_op2: 0,
             t_int: 0,
+            t_polled: false,
             v25,
             ida_window,
             emul_8080_mask,
@@ -1340,8 +1343,9 @@ impl V30 {
             self.exec_instruction(bus, 0, icount)
         };
         let extra = self.nec_prefetch(col, cycles);
-        if self.halted && left != u32::MAX {
-            // `HLT` ends the run (`m_icount = 0`); the queue is still charged after it.
+        if (self.halted || std::mem::take(&mut self.t_polled)) && left != u32::MAX {
+            // `HLT` ends the run (`m_icount = 0`); the queue is still charged after it. So does a
+            // `POLL` that waits, as its pin does not change during a run.
             return left.max(irq + cycles) + extra;
         }
         irq + cycles + extra
@@ -1364,6 +1368,7 @@ mod tests {
         dma_stall: u32,
         hold: bool,
         fpo_log: Vec<(u8, u8, Option<u32>)>,
+        test: bool,
     }
 
     impl FlatBus {
@@ -1378,6 +1383,7 @@ mod tests {
                 dma_stall: 0,
                 hold: false,
                 fpo_log: Vec::new(),
+                test: true,
             }
         }
 
@@ -1417,6 +1423,10 @@ mod tests {
             self.pending_nmi
         }
 
+        fn test_pin(&mut self) -> bool {
+            self.test
+        }
+
         fn ack_nmi(&mut self) {
             self.pending_nmi = false;
             self.acked_nmis += 1;
@@ -1444,6 +1454,22 @@ mod tests {
         assert_eq!(cpu.flags, 0xF002);
         assert!(cpu.has_flag(flag::MD));
         assert!(!cpu.is_8080_mode());
+    }
+
+    #[test]
+    fn poll_waits_until_the_test_pin_is_active() {
+        let mut bus = FlatBus::new();
+        let mut cpu = V30::new();
+        cpu.sreg[seg::CS] = 0;
+        bus.load(0, &[0x9B, 0x40]); // POLL; INC AX
+        bus.test = false;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!((cpu.ip, cpu.gpr[reg16::AX]), (0, 0));
+        bus.test = true;
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!((cpu.ip, cpu.gpr[reg16::AX]), (2, 1));
     }
 
     #[test]

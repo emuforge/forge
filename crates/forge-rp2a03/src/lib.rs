@@ -289,7 +289,8 @@ impl Apu {
         let pulse = |first| Pulse { first, left: 2, ..Pulse::default() };
         let mut apu = Self {
             pulses: [pulse(true), pulse(false)],
-            triangle: Triangle { left: 1, ..Triangle::default() },
+            // Its sequence starts where it is 0, so that a chip that never uses it is silent.
+            triangle: Triangle { left: 1, step: 15, ..Triangle::default() },
             noise: Noise { shift: 1, left: 4, ..Noise::default() },
             dmc: Dmc { bits: 8, silent: true, left: 428, ..Dmc::default() },
             enabled: 0,
@@ -633,7 +634,7 @@ mod tests {
     fn a_pulse_sounds_at_a_sixteenth_of_the_clock_over_its_timer() {
         let s = play(&[(0x4015, 1), (0x4000, 0xBF), (0x4002, 0xFD), (0x4003, 0x08)], 60_000);
         assert_eq!(period(&s), 16 * 254);
-        let high = s[10_000..10_000 + 16 * 254].iter().filter(|&&v| v > s[0].max(0.2)).count();
+        let high = s[10_000..10_000 + 16 * 254].iter().filter(|&&v| v > 0.05).count();
         assert_eq!(high, 8 * 254);
     }
 
@@ -659,7 +660,7 @@ mod tests {
     fn the_length_counter_silences_a_channel() {
         // Length 10 half frames, decay off.
         let s = play(&[(0x4015, 1), (0x4000, 0x9F), (0x4002, 0xFD), (0x4003, 0x00)], 200_000);
-        assert!(s[100_000..120_000].iter().any(|&v| v > 0.2));
+        assert!(s[100_000..120_000].iter().any(|&v| v > 0.05));
         let end = s[170_000];
         assert!(s[170_000..].iter().all(|&v| v == end));
     }

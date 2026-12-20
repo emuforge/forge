@@ -1414,6 +1414,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-z8000"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-zip"
 version = "0.1.0"
 dependencies = [

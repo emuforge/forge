@@ -365,7 +365,18 @@ impl Pokey {
         &self.audio_buf
     }
 
-    fn init_mode(&self) -> bool {
+    /// What `ALLPOT` gives a board that wires switches, not potentiometers, to the eight pot pins:
+    /// the pins as they are (bit 0 for `POT0`), but 0 in init mode until `POTGO` is written. Asteroids
+    /// Deluxe's self test expects that 0, and Major Havoc reads its switches after a `POTGO` in init
+    /// mode.
+    #[must_use]
+    pub fn read_pins(&self, pins: u8) -> u8 {
+        if self.init_mode() && !self.pot_scanning { 0 } else { pins }
+    }
+
+    /// Whether `SKCTL` holds the chip in init mode.
+    #[must_use]
+    pub fn init_mode(&self) -> bool {
         self.skctl & 0x03 == 0
     }
 
@@ -601,7 +612,7 @@ impl Pokey {
             ticks64 = count(&mut self.div64, DIV_64K);
             ticks15 = count(&mut self.div15, DIV_15K);
         }
-        if self.pot_scanning {
+        if self.pot_scanning && !self.init_mode() {
             let steps = if self.skctl & 0x04 != 0 { n } else { ticks15 };
             for _ in 0..steps {
                 self.step_pots();

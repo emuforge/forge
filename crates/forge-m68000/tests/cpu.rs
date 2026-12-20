@@ -918,9 +918,9 @@ fn a_short_branch_not_taken_latches_the_interrupt_level_as_it_begins() {
 }
 
 #[test]
-fn trap_and_immediate_division_latch_before_their_last_prefetch_ends() {
+fn trap_and_immediate_division_latch_early_but_immediate_multiplication_does_not() {
     // The level is raised at `late` cycles after the instruction's start: too late to be seen.
-    for (code, late) in [([0x4E42, 0x4E71], 34 - 6), ([0x82FC, 0x0008], 4)] {
+    for (code, late) in [([0x4E42, 0x4E71], 34 - 6), ([0x82FC, 0x0008], 4), ([0xC2FC, 0x051A], 8)] {
         for (raised, seen) in [(late - 1, true), (late, false)] {
             let mut bus = TestBus::new(0x1000);
             bus.write_long_at(26 * 4, 0x300);

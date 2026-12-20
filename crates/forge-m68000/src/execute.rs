@@ -996,7 +996,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
-                self.irq_sample = Some(self.cycles + mul_div_latch(mode, reg, ea_cyc));
+                self.irq_sample = Some(self.cycles + div_latch(mode, reg, ea_cyc));
                 match self.alu_divu(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         self.d[dn] = res;
@@ -1017,7 +1017,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let divisor = self.read_ea(bus, ea, Size::Word)? as u16;
-                self.irq_sample = Some(self.cycles + mul_div_latch(mode, reg, ea_cyc));
+                self.irq_sample = Some(self.cycles + div_latch(mode, reg, ea_cyc));
                 match self.alu_divs(self.d[dn], divisor) {
                     Some((res, cyc)) => {
                         self.d[dn] = res;
@@ -1289,7 +1289,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let src = self.read_ea(bus, ea, Size::Word)? as u16;
-                self.irq_sample = Some(self.cycles + mul_div_latch(mode, reg, ea_cyc));
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 let dst = self.d[rx] as u16;
                 let res = u32::from(dst) * u32::from(src);
                 self.d[rx] = res;
@@ -1305,7 +1305,7 @@ impl Cpu {
                 }
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                 let src = self.read_ea(bus, ea, Size::Word)? as u16;
-                self.irq_sample = Some(self.cycles + mul_div_latch(mode, reg, ea_cyc));
+                self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 let dst = self.d[rx] as i16;
                 let res = (i32::from(dst) * i32::from(src as i16)) as u32;
                 self.d[rx] = res;
@@ -1492,9 +1492,9 @@ const fn jump_cycles(mode: u8, reg: u8) -> u64 {
     }
 }
 
-/// Cycles from the start of MULU, MULS, DIVU or DIVS to where it latches the interrupt level: the
-/// end of its last bus cycle but for an immediate source, which it latches one bus cycle before.
+/// Cycles from the start of DIVU or DIVS to where it latches the interrupt level: the end of its
+/// last bus cycle, or of the one before when the divisor is an immediate.
 #[inline(always)]
-const fn mul_div_latch(mode: u8, reg: u8, ea_cycles: u64) -> u64 {
+const fn div_latch(mode: u8, reg: u8, ea_cycles: u64) -> u64 {
     if mode == 7 && reg == 4 { ea_cycles } else { ea_cycles + 4 }
 }

@@ -1264,6 +1264,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-tms320c3x"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-tms34010"
 version = "0.1.0"
 dependencies = [

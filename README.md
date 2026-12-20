@@ -106,6 +106,7 @@ cargo test --workspace --locked
 | [`forge-s2650`](crates/forge-s2650) | Signetics 2650 / 2650A 8-bit CPU with 13-bit page-wrapped addressing, 15-bit memory space, banked registers, 8-level return stack, `PSU`/`PSL`, `DAR`, Sense/Flag I/O, and vectored interrupts |
 | [`forge-t11`](crates/forge-t11) | DEC T-11 (DCT11), the PDP-11 on one chip: the whole instruction set, four coded interrupt lines, trace trap, and times by addressing mode |
 | [`forge-tms32010`](crates/forge-tms32010) | Texas Instruments TMS32010 and TMS320C15, 16-bit signal processors: the whole instruction set, the interrupt, the BIO pin and the ports |
+| [`forge-tms320c3x`](crates/forge-tms320c3x) | Texas Instruments TMS320C31, the 32-bit floating-point signal processor: integer, float and parallel instructions, repeated blocks, delayed branches, circular addresses, interrupts, its RAM and a boot loader |
 | [`forge-tms5220`](crates/forge-tms5220) | Texas Instruments TMS5220, TMS5220C and TMS5110A speech synthesizers, fed through their FIFO or from a serial speech ROM |
 | [`forge-ng-video`](crates/forge-ng-video) | SNK Neo Geo LSPC / LSPC2 video processor, palette RAM, and generated L0 shrink table, lifted from ngemu |
 | [`forge-ng-bios`](crates/forge-ng-bios) | open-source built-in Neo Geo MVS/AES and CD BIOS, SFIX font, and SM1 Z80 sound driver replacements, lifted from ngemu |

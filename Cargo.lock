@@ -1328,6 +1328,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-via6522"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-vlm5030"
 version = "0.1.0"
 dependencies = [

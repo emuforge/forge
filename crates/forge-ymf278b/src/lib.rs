@@ -13,9 +13,12 @@
 //!   LFO vibrato/tremolo, 7-bit total level with optional level-direct smoothing, 4-bit stereo
 //!   panpot, external memory read/write ports (`0x02..=0x06`), and FM/PCM mix attenuation
 //!   (`0xF8`/`0xF9`).
+//! - **Clocks:** the PCM section makes a sample in 768 master clocks and the FM section in 684
+//!   ([`CLOCKS_PER_FM_SAMPLE`]), as the manual's timer steps of 80.8 us and 323.1 us (4 and 16 FM
+//!   samples) give; the FM sound is brought to the PCM section's rate.
 //! - **Output**: native `44,100 Hz` stereo (`33.8688 MHz / 768`), safe Rust
 //!   (`#![forbid(unsafe_code)]`), zero per-sample heap allocations, and versioned `forge-state`
-//!   serialization (`OPL4` v1).
+//!   serialization (`OPL4` v2).
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +35,9 @@ pub const YMF278B_CLOCK_HZ: u32 = 33_868_800;
 /// Master clocks per native stereo output sample (`768`).
 pub const CLOCKS_PER_SAMPLE: u32 = 768;
 
+/// Master clocks per sample of the FM section and tick of its timers (`684`).
+pub const CLOCKS_PER_FM_SAMPLE: u32 = 684;
+
 /// Native stereo output sample rate in Hz (`33,868,800 / 768 = 44,100 Hz`).
 pub const NATIVE_SAMPLE_RATE: f64 = 44_100.0;
 
@@ -40,6 +46,18 @@ pub const NUM_VOICES: usize = 24;
 
 /// YMF278B chip identification nibble returned in bits `7..=5` of wavetable register `0x02`.
 pub const DEVICE_ID: u8 = 0x20;
+
+/// Samples in which a voice gets 0.375 dB louder on its way to a new total level (the whole
+/// range in 78.2 ms); it gets quieter at half that speed.
+const TL_UP_SAMPLES: u32 = 27;
+/// The attenuation (18 dB) from which a voice with pseudo reverb only decays slowly.
+const REVERB_FROM: u16 = 192;
+/// The rate it decays at from there, without rate correction.
+const REVERB_RATE: u8 = 4;
+/// The rate of a damped voice.
+const DAMP_RATE: u8 = 52;
+/// The attenuation (48 dB) at which a decaying voice ends.
+const SILENT_FROM: u16 = 512;
 
 /// External 22-bit (up to 4 MiB) wave ROM/SRAM interface for [`Ymf278b`].
 ///
@@ -319,11 +337,11 @@ impl WaveVoice {
         self.header_dirty = false;
     }
 
-    /// Triggers key-on (starts playback from sample 0 and enters Attack/Decay1).
+    /// Triggers key-on (starts playback from sample 0 and enters Attack/Decay1). The total level
+    /// goes on towards its register as before.
     pub(crate) fn trigger_key_on(&mut self) {
         self.pos = 0;
         self.frac = 0;
-        self.tl_current = u16::from(self.tl) << 2;
         if self.ar >= 15 {
             self.env_level = 0;
             self.env_state = WaveEnvState::Decay1;
@@ -347,10 +365,10 @@ impl WaveVoice {
                 let b1 = mem.read_u8((base + 1) & 0x3F_FFFF);
                 let raw12 = if (sample_idx & 1) == 0 {
                     let b0 = mem.read_u8(base & 0x3F_FFFF);
-                    (u16::from(b0) << 4) | u16::from(b1 >> 4)
+                    (u16::from(b0) << 4) | u16::from(b1 & 0x0F)
                 } else {
                     let b2 = mem.read_u8((base + 2) & 0x3F_FFFF);
-                    (u16::from(b2) << 4) | u16::from(b1 & 0x0F)
+                    (u16::from(b2) << 4) | u16::from(b1 >> 4)
                 };
                 i32::from((raw12 << 4) as i16)
             }
@@ -372,7 +390,7 @@ impl WaveVoice {
         let corr = if self.rc >= 15 {
             0i32
         } else {
-            let oct_adj = (i32::from(self.oct) + i32::from(self.rc)).clamp(0, 15);
+            let oct_adj = (i32::from(self.oct) + i32::from(self.rc)).min(15);
             oct_adj * 2 + i32::from((self.fnum >> 9) & 1)
         };
         (i32::from(base_rate) * 4 + corr).clamp(0, 63) as u8
@@ -384,12 +402,14 @@ impl WaveVoice {
         let target_tl = u16::from(self.tl) << 2;
         if self.ld {
             self.tl_current = target_tl;
-        } else if self.tl_current != target_tl && (eg_clock & 3) == 0 {
-            if self.tl_current < target_tl {
-                self.tl_current = (self.tl_current + 1).min(target_tl);
-            } else {
-                self.tl_current = self.tl_current.saturating_sub(1).max(target_tl);
+        } else if self.tl_current > target_tl {
+            // Louder: the whole range in 78.2 ms.
+            if eg_clock.is_multiple_of(TL_UP_SAMPLES) {
+                self.tl_current = self.tl_current.saturating_sub(4).max(target_tl);
             }
+        } else if self.tl_current < target_tl && eg_clock.is_multiple_of(TL_UP_SAMPLES * 2) {
+            // Quieter: in 156.4 ms.
+            self.tl_current = (self.tl_current + 4).min(target_tl);
         }
 
         if self.env_state == WaveEnvState::Off {
@@ -403,19 +423,16 @@ impl WaveVoice {
             }
         }
 
+        let reverb = self.pseudo_reverb && self.env_level >= REVERB_FROM;
         let eff_rate = match self.env_state {
             WaveEnvState::Attack => self.effective_rate(self.ar),
+            WaveEnvState::Release if self.damp => DAMP_RATE,
+            WaveEnvState::Decay1 | WaveEnvState::Decay2 | WaveEnvState::Release if reverb => {
+                REVERB_RATE
+            }
             WaveEnvState::Decay1 => self.effective_rate(self.d1r),
             WaveEnvState::Decay2 => self.effective_rate(self.d2r),
-            WaveEnvState::Release => {
-                if self.damp {
-                    56 // Fast damp release (~4 ms)
-                } else if self.pseudo_reverb && self.env_level >= 192 {
-                    20 // Slow pseudo-reverb tail below -18 dB
-                } else {
-                    self.effective_rate(self.rr)
-                }
-            }
+            WaveEnvState::Release => self.effective_rate(self.rr),
             WaveEnvState::Off => 0,
         };
 
@@ -425,16 +442,15 @@ impl WaveVoice {
 
         let hi = eff_rate >> 2;
         let lo = eff_rate & 3;
-        let shift = u32::from(12u8.saturating_sub(hi));
+        let shift = u32::from(11u8.saturating_sub(hi));
         if (eg_clock & ((1u32 << shift) - 1)) != 0 {
             return;
         }
         let step_idx = ((eg_clock >> shift) & 7) as usize;
         let row = match hi {
-            0..=12 => usize::from(lo),
-            13 => usize::from(4 + lo),
-            14 => usize::from(8 + lo),
-            _ => 12,
+            0..=11 => usize::from(lo),
+            12..=14 => usize::from((hi - 11) * 4 + lo),
+            _ => 16,
         };
         let delta = u16::from(EG_INC[row][step_idx]);
         if delta == 0 {
@@ -462,11 +478,12 @@ impl WaveVoice {
             }
             WaveEnvState::Decay2 | WaveEnvState::Release => {
                 self.env_level = self.env_level.saturating_add(delta).min(1023);
-                if self.env_level >= 1023 {
-                    self.env_state = WaveEnvState::Off;
-                }
             }
             WaveEnvState::Off => {}
+        }
+        if self.env_state != WaveEnvState::Attack && self.env_level >= SILENT_FROM {
+            self.env_level = 1023;
+            self.env_state = WaveEnvState::Off;
         }
     }
 
@@ -594,6 +611,10 @@ pub struct Ymf278b {
     pub eg_clock: u32,
     /// 24 independent wavetable PCM voices.
     pub voices: [WaveVoice; NUM_VOICES],
+    /// Master clocks from the FM section's last sample to the output's last one (`0..684`).
+    fm_clock: u32,
+    /// The FM section's last two samples, left and right, the older one first.
+    fm_out: [[i16; 2]; 2],
 }
 
 impl Default for Ymf278b {
@@ -620,6 +641,8 @@ impl Ymf278b {
             pcm_mix_r: 0,
             eg_clock: 0,
             voices: core::array::from_fn(|_| WaveVoice::new()),
+            fm_clock: 0,
+            fm_out: [[0; 2]; 2],
         }
     }
 
@@ -640,6 +663,29 @@ impl Ymf278b {
         for voice in &mut self.voices {
             *voice = WaveVoice::new();
         }
+        self.fm_clock = 0;
+        self.fm_out = [[0; 2]; 2];
+    }
+
+    /// Output samples until a running, unmasked timer next raises the interrupt, or `None` when
+    /// no timer will or it is raised already.
+    #[must_use]
+    pub fn samples_to_irq(&self) -> Option<u64> {
+        let c = &self.opl;
+        if c.irq() {
+            return None;
+        }
+        let left = |on: bool, count: u16, sub: u8, per: u64| {
+            on.then(|| u64::from(count.max(1)) * per - u64::from(sub))
+        };
+        let t1 = left(c.timer_ctrl & 0x41 == 0x01, c.timer1_counter, c.timer1_sub, 4);
+        let t2 = left(c.timer_ctrl & 0x22 == 0x02, c.timer2_counter, c.timer2_sub, 16);
+        let fm = match (t1, t2) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
+        let clocks = fm * u64::from(CLOCKS_PER_FM_SAMPLE) - u64::from(self.fm_clock);
+        Some(clocks.div_ceil(u64::from(CLOCKS_PER_SAMPLE)))
     }
 
     /// Returns `true` if the OPL3 FM timers have an active unmasked IRQ.
@@ -922,8 +968,18 @@ impl Ymf278b {
         let eg_clock = self.eg_clock;
         let wth = self.wave_table_header;
 
-        // 1. Step OPL3 FM core and apply FM mix attenuation (register 0xF8).
-        let (fm_l_raw, fm_r_raw) = self.opl.step_sample_stereo();
+        // 1. Step OPL3 FM core at its own rate and apply FM mix attenuation (register 0xF8).
+        self.fm_clock += CLOCKS_PER_SAMPLE;
+        while self.fm_clock >= CLOCKS_PER_FM_SAMPLE {
+            self.fm_clock -= CLOCKS_PER_FM_SAMPLE;
+            self.fm_out[0] = self.fm_out[1];
+            self.fm_out[1] = self.opl.step_sample_stereo().into();
+        }
+        let between = |ch: usize| {
+            let (old, new) = (i32::from(self.fm_out[0][ch]), i32::from(self.fm_out[1][ch]));
+            old + (new - old) * self.fm_clock as i32 / CLOCKS_PER_FM_SAMPLE as i32
+        };
+        let (fm_l_raw, fm_r_raw) = (between(0), between(1));
         let fm_gain_l = i64::from(att_to_linear(MIX_3DB_ATT[(self.fm_mix_l & 7) as usize]));
         let fm_gain_r = i64::from(att_to_linear(MIX_3DB_ATT[(self.fm_mix_r & 7) as usize]));
         let fm_l = ((i64::from(fm_l_raw) * fm_gain_l) >> 16) as i32;
@@ -1247,7 +1303,7 @@ mod tests {
         // Smooth TL slewing (LD = 0): writing TL=64 should not jump immediately.
         chip.write_wave_reg(0x50, 64 << 1); // TL = 64, LD = 0
         assert_eq!(chip.voices[0].tl_current, 0);
-        for _ in 0..40 {
+        for _ in 0..400 {
             chip.step_sample(&rom);
         }
         assert!(chip.voices[0].tl_current > 0 && chip.voices[0].tl_current < (64 << 2));
@@ -1317,5 +1373,103 @@ mod tests {
         let mut bad_load = StateIo::load(bad_bytes);
         check.state(&mut bad_load);
         assert!(bad_load.failed().is_some());
+    }
+
+    #[test]
+    fn the_fm_sections_timer_1_steps_every_80_8_microseconds() {
+        let mut ymf = Ymf278b::new();
+        ymf.write_fm_reg(0, 0x02, 256u16.wrapping_sub(250) as u8);
+        ymf.write_fm_reg(0, 0x04, 0x01);
+        let expected = ymf.samples_to_irq();
+        let mut n = 0;
+        while !ymf.irq() {
+            ymf.step_sample(&[] as &[u8]);
+            n += 1;
+        }
+        assert_eq!(expected, Some(n));
+        // 250 steps are 20.2 ms: 891 samples of 44.1 kHz.
+        assert_eq!(n, 891);
+        assert_eq!(ymf.samples_to_irq(), None);
+    }
+
+    /// Samples until voice 0 ends, with its header's envelope.
+    fn samples_to_end(d1r: u8, rc: u8, oct: u8, pseudo_reverb: bool) -> u32 {
+        let mut rom = vec![0u8; 0x200];
+        rom[0x100..0x102].copy_from_slice(&16000i16.to_be_bytes());
+        write_wave_header(
+            &mut rom,
+            0,
+            SampleBits::Bits16,
+            0x100,
+            0,
+            1,
+            15,
+            d1r,
+            15,
+            d1r,
+            rc,
+            15,
+            0,
+            0,
+            0,
+        );
+        let mut chip = Ymf278b::new();
+        chip.write_wave_reg_mem(0x08, 0, &mut rom);
+        chip.write_wave_reg(0x38, oct << 4 | u8::from(pseudo_reverb) << 3);
+        chip.write_wave_reg(0x50, 1);
+        chip.write_wave_reg(0x68, 0x80);
+        let mut n = 0;
+        while chip.voices[0].env_state != WaveEnvState::Off {
+            chip.step_sample(&rom);
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn a_voice_decays_48_db_at_its_rate_and_ends() {
+        // Rate 32: a step of 0.09375 dB every 8 samples of 8, half the time.
+        let rate_32 = samples_to_end(8, 15, 0, false);
+        assert!(rate_32.abs_diff(8_192) < 16, "{rate_32}");
+        // Four rates up is twice as fast, and so are two octaves with rate correction.
+        assert!(samples_to_end(9, 15, 0, false).abs_diff(rate_32 / 2) < 16);
+        assert!(samples_to_end(8, 0, 2, false).abs_diff(rate_32 / 2) < 16);
+        // Octaves below zero slow it.
+        assert!(samples_to_end(8, 0, 0xE, false).abs_diff(rate_32 * 2) < 16);
+    }
+
+    #[test]
+    fn pseudo_reverb_holds_a_voice_from_18_db_down() {
+        let plain = samples_to_end(8, 15, 0, false);
+        // 18 dB as before, then 30 dB at 2 dB a second.
+        let held = samples_to_end(8, 15, 0, true);
+        assert!(held > plain * 60 && held.abs_diff(plain * 3 / 8 + 655_360) < 5_000, "{held}");
+    }
+
+    #[test]
+    fn two_12_bit_samples_share_the_middle_byte_low_half_first() {
+        let mut rom = vec![0u8; 0x200];
+        rom[0x100..0x103].copy_from_slice(&[0x12, 0x63, 0x45]);
+        write_wave_header(
+            &mut rom,
+            0,
+            SampleBits::Bits12,
+            0x100,
+            0,
+            2,
+            15,
+            0,
+            0,
+            0,
+            15,
+            15,
+            0,
+            0,
+            0,
+        );
+        let mut voice = WaveVoice::new();
+        voice.load_header(&rom, 0);
+        assert_eq!(voice.fetch_sample(&rom, 0), 0x1230);
+        assert_eq!(voice.fetch_sample(&rom, 1), 0x4560);
     }
 }

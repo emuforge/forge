@@ -2,6 +2,18 @@
 
 use crate::{Bus, Tms34010, breg, io_reg, st};
 
+/// The conversion factor of a pitch: its leftmost one, and when a second power of two is in it, that
+/// one's in bits 12..8.
+const fn conversion(pitch: u32) -> u16 {
+    if pitch == 0 {
+        return 0;
+    }
+    let first = pitch.leading_zeros();
+    let rest = pitch & !(0x8000_0000 >> first);
+    let second = if rest == 0 { 0 } else { rest.leading_zeros() };
+    (first | second << 8) as u16
+}
+
 impl Tms34010 {
     /// Update `N`, `C`, `Z`, `V` flags in `ST`.
     #[inline(always)]
@@ -109,7 +121,7 @@ impl Tms34010 {
             0x2 => self.exec_group_2(op),
             0x3 => self.exec_group_3(op),
             0x4 | 0x5 => self.exec_group_4_5(op),
-            0x6 | 0x7 => self.exec_group_6_7(op),
+            0x6 | 0x7 => self.exec_group_6_7(bus, op),
             0x8..=0xB => self.exec_group_8_b(bus, op),
             0xC => self.exec_jump_cond(bus, op),
             0xD => self.exec_group_d(bus, op),
@@ -129,13 +141,13 @@ impl Tms34010 {
                 self.set_reg(b_file, rd, self.model.revision_id());
                 1
             }
-            0x0040 if self.model.is_34020() => 1, // MWAIT
-            0x0080 | 0x00A0 | 0x00C0 | 0x00E0 if self.model.is_34020() => {
-                // BLMOVE M, B (SPVU019): M=1 (bit 6) inhibits PPOP/transparency/plane-mask
-                // for raw memory block copy; M=0 applies pixel processing.
-                let use_ppop = (op & 0x0040) == 0;
-                self.exec_blmove(bus, use_ppop)
+            0x0040 if self.model.is_34020() => {
+                // IDLE: waits here for an interrupt.
+                self.pc = self.pc.wrapping_sub(16);
+                1
             }
+            0x0080 if self.model.is_34020() => 0, // MWAIT: the memory is never behind here
+            0x00E0 if self.model.is_34020() => self.exec_blmove(bus),
             0x0100 => 1, // EMU
             0x0120 => {
                 // EXGPC Rd
@@ -174,6 +186,33 @@ impl Tms34010 {
                 self.push_u32(bus, self.st);
                 3
             }
+            0x0240 if self.model.is_34020() => {
+                // SETCSP: CONVSP from SPTCH
+                self.io[io_reg::CONVSP] = conversion(self.b[breg::SPTCH]);
+                4
+            }
+            0x0260 if self.model.is_34020() => {
+                // SETCDP: CONVDP from DPTCH
+                self.io[io_reg::CONVDP] = conversion(self.b[breg::DPTCH]);
+                4
+            }
+            0x02E0 if self.model.is_34020() => {
+                // SETCMP: CONVMP from MPTCH, the same register as INC1
+                self.io[io_reg::CONVMP] = conversion(self.b[breg::INC1]);
+                4
+            }
+            0x02A0 if self.model.is_34020() => {
+                // EXGPS Rd: PSIZE and Rd change places
+                let size = self.reg(b_file, rd) as u16;
+                self.set_reg(b_file, rd, u32::from(self.io[io_reg::PSIZE]));
+                self.io[io_reg::PSIZE] = size;
+                2
+            }
+            0x02C0 if self.model.is_34020() => {
+                // GETPS Rd
+                self.set_reg(b_file, rd, u32::from(self.io[io_reg::PSIZE]));
+                2
+            }
             0x0280 if self.model.is_34020() => {
                 // TMS34020 RPIX Rd: replicate low PSIZE-bit pixel across all 32 bits of Rd.
                 let v = self.reg(b_file, rd);
@@ -206,7 +245,7 @@ impl Tms34010 {
                 let daddr = self.fetch_u32(bus);
                 let v = self.read_field(bus, saddr, 8, false);
                 self.write_field(bus, daddr, 8, v);
-                7
+                6
             }
             0x0360 => {
                 // DINT
@@ -223,7 +262,8 @@ impl Tms34010 {
                 };
                 self.set_reg(b_file, rd, res);
                 let mut s = self.st & !(st::N | st::Z | st::V);
-                if (res & 0x8000_0000) != 0 {
+                if v > 0 || v == i32::MIN {
+                    // N is the sign of 0 - Rd.
                     s |= st::N;
                 }
                 if res == 0 {
@@ -296,10 +336,11 @@ impl Tms34010 {
                 let desc = u32::from(op & 0x003F);
                 if field == 0 {
                     self.st = (self.st & !0x3F) | desc;
+                    1
                 } else {
                     self.st = (self.st & !(0x3F << 6)) | (desc << 6);
+                    2
                 }
-                1
             }
             0x0580 | 0x0780 => {
                 // MOVE Rs, @DAddr, F
@@ -308,7 +349,7 @@ impl Tms34010 {
                 let val = self.reg(b_file, rd);
                 let width = self.field_size(field);
                 self.write_field(bus, daddr, width, val);
-                5
+                3
             }
             0x05A0 | 0x07A0 => {
                 // MOVE @SAddr, Rd, F
@@ -336,7 +377,7 @@ impl Tms34010 {
                 let daddr = self.fetch_u32(bus);
                 let val = self.reg(b_file, rd);
                 self.write_field(bus, daddr, 8, val);
-                5
+                1
             }
             0x07E0 => {
                 // MOVB @SAddr, Rd
@@ -346,18 +387,23 @@ impl Tms34010 {
                 self.set_nz_clear_v(val);
                 5
             }
-            0x0600..=0x06E0 if self.model.is_34020() => {
-                // TMS34020 coprocessor escape CEXEC S / CMOV* (consume 16-bit cmd word).
-                let _cmd = self.fetch_u16(bus);
+            0x0600..=0x06E0 | 0x0820 if self.model.is_34020() => {
+                // CEXEC and CMOV*: a coprocessor's command, for which no board here has one.
+                let _command = self.fetch_u32(bus);
                 4
             }
-            0x0820 if self.model.is_34020() => 1, // MWAIT alias
-            0x0840..=0x08E0 if self.model.is_34020() => match op {
-                0x0870 => self.exec_clip(),
-                0x0850 | 0x0857 | 0x0880 => self.exec_pixblt_b_l(bus),
-                0x08E0 | 0x08F7 => self.exec_fill_xy(bus, self.b[breg::COLOR1]),
-                _ => 1,
-            },
+            0x0800 if self.model.is_34020() => {
+                // TRAPL: the trap's number is the next word
+                let n = i32::from(self.fetch_u16(bus) as i16);
+                self.push_u32(bus, self.pc);
+                self.push_u32(bus, self.st);
+                self.st = st::RESET;
+                let vector = 0xFFFF_FFE0u32.wrapping_sub((n as u32) << 5);
+                self.pc = self.read_u32_aligned(bus, vector) & !0xF;
+                16
+            }
+            0x0840 if self.model.is_34020() => self.exec_pixblt_b_l(bus), // VBLT B, L
+            0x08E0 if self.model.is_34020() => self.exec_clip(),
             0x0900 => {
                 // TRAP N
                 let n = u32::from(op & 0x1F);
@@ -388,6 +434,8 @@ impl Tms34010 {
                 // MMTM Rd, reglist (bit 15 = R0, bit 0 = R15; pre-decrement by 32)
                 let mask = self.fetch_u16(bus);
                 let mut addr = self.reg(b_file, rd);
+                // N is the sign of 0 - Rd.
+                self.st = self.st & !st::N | addr.wrapping_neg() & st::N;
                 let mut count = 0u32;
                 for i in 0..16usize {
                     if (mask & (0x8000u16 >> i)) != 0 {
@@ -417,7 +465,7 @@ impl Tms34010 {
                 if (mask & (1u16 << rd)) == 0 {
                     self.set_reg(b_file, rd, addr);
                 }
-                2 + count * 4
+                3 + count * 4
             }
             0x09C0 => {
                 // MOVI IW, Rd
@@ -440,7 +488,15 @@ impl Tms34010 {
             }
             0x0A20 if self.model.is_34020() => self.exec_pfill_xy(bus),
             0x0A40 if self.model.is_34020() => self.exec_fill_l(bus, self.vram_color_latch),
-            0x0A60 if self.model.is_34020() => self.exec_fill_xy(bus, self.vram_color_latch),
+            0x0A60 | 0x0A80 if self.model.is_34020() => {
+                // CVMXYL Rd (OFFSET is not added to a mask's address) and CVDXYL Rd
+                let mask = op & 0x0080 == 0;
+                let conv = self.io[if mask { io_reg::CONVMP } else { io_reg::CONVDP }];
+                let lin = self.xy_to_linear(self.b[breg::DADDR], conv);
+                self.set_reg(b_file, rd, if mask { lin - self.b[breg::OFFSET] } else { lin });
+                2
+            }
+            0x0EE0 if self.model.is_34020() => self.exec_fill_xy(bus, self.b[breg::COLOR1]), // TFILL XY
             0x0B00 => {
                 // ADDI IW, Rd
                 let imm = i32::from(self.fetch_u16(bus) as i16) as u32;
@@ -513,7 +569,7 @@ impl Tms34010 {
                 let ry = ((dst >> 16) as u16).wrapping_add((imm >> 16) as u16);
                 self.set_reg(b_file, rd, u32::from(rx) | (u32::from(ry) << 16));
                 self.set_nczv(rx == 0, (ry & 0x8000) != 0, ry == 0, (rx & 0x8000) != 0);
-                3
+                1
             }
             0x0D00 => {
                 // SUBI IL, Rd (stream holds ~IL)
@@ -696,7 +752,7 @@ impl Tms34010 {
                     self.pc = self.pc.wrapping_add(raw_k << 4) & !0xF;
                     2
                 } else {
-                    1
+                    3
                 }
             }
             _ => {
@@ -707,7 +763,7 @@ impl Tms34010 {
                     self.pc = self.pc.wrapping_sub(raw_k << 4) & !0xF;
                     2
                 } else {
-                    1
+                    3
                 }
             }
         }
@@ -837,7 +893,7 @@ impl Tms34010 {
             s |= st::Z;
         }
         self.st = s;
-        40
+        if even { 40 } else { 39 }
     }
 
     /// Unsigned divide `DIVU Rs, Rd`.
@@ -920,8 +976,8 @@ impl Tms34010 {
         21
     }
 
-    /// Groups `0x6000..=0x7FFF`: Register shifts, `LMO`, `MODS`, `MODU`, and 34020 `RMO`/`CVSXYL`/`CVDXYL`.
-    fn exec_group_6_7(&mut self, op: u16) -> u32 {
+    /// Groups `0x6000..=0x7FFF`: Register shifts, `LMO`, `MODS`, `MODU`, and 34020 `RMO`/`SWAPF`.
+    fn exec_group_6_7<B: Bus>(&mut self, bus: &mut B, op: u16) -> u32 {
         let b_file = (op & 0x0010) != 0;
         let rs = ((op >> 5) & 0xF) as usize;
         let rd = (op & 0xF) as usize;
@@ -937,24 +993,24 @@ impl Tms34010 {
             0x1 => {
                 let res = self.do_sll(dst, src & 31);
                 self.set_reg(b_file, rd, res);
-                3
+                1
             }
             0x2 => {
                 let shift = (32u32.wrapping_sub(src & 31)) & 31;
                 let res = self.do_sra(dst, shift);
                 self.set_reg(b_file, rd, res);
-                3
+                1
             }
             0x3 => {
                 let shift = (32u32.wrapping_sub(src & 31)) & 31;
                 let res = self.do_srl(dst, shift);
                 self.set_reg(b_file, rd, res);
-                3
+                1
             }
             0x4 => {
                 let res = self.do_rl(dst, src & 31);
                 self.set_reg(b_file, rd, res);
-                3
+                1
             }
             0x5 => {
                 // LMO Rs, Rd (bit 31 -> 0, bit 0 -> 31; if 0 -> 0 with Z=1)
@@ -1000,18 +1056,6 @@ impl Tms34010 {
                 }
                 35
             }
-            0xB if self.model.is_34020() => {
-                // CVSXYL Rs, Rd
-                let lin = self.xy_to_linear(src, self.io[io_reg::CONVSP]);
-                self.set_reg(b_file, rd, lin);
-                3
-            }
-            0xC if self.model.is_34020() => {
-                // CVDXYL Rs, Rd
-                let lin = self.xy_to_linear(src, self.io[io_reg::CONVDP]);
-                self.set_reg(b_file, rd, lin);
-                3
-            }
             0xD if self.model.is_34020() => {
                 // RMO Rs, Rd (Rightmost One: bit 0 -> 0, bit 31 -> 31; 0 -> 0 with Z=1)
                 if src == 0 {
@@ -1022,6 +1066,15 @@ impl Tms34010 {
                     self.set_z(false);
                 }
                 1
+            }
+            0xF if self.model.is_34020() => {
+                // SWAPF *Rs, Rd, 0: field and register change places
+                let width = self.field_size(0);
+                let old = self.read_field(bus, src, width, self.field_signed(0));
+                self.write_field(bus, src, width, dst);
+                self.set_reg(b_file, rd, old);
+                self.set_nz_clear_v(old);
+                7
             }
             _ => 1,
         }
@@ -1043,7 +1096,7 @@ impl Tms34010 {
                 let val = self.reg(b_file, rs);
                 let addr = self.reg(b_file, rd);
                 self.write_field(bus, addr, width, val);
-                3
+                1
             }
             0x02 | 0x03 => {
                 // MOVE *Rs, Rd, F
@@ -1066,7 +1119,7 @@ impl Tms34010 {
                 let val = self.reg(b_file, rs);
                 let addr = self.reg(b_file, rd);
                 self.write_field(bus, addr, 8, val);
-                3
+                1
             }
             0x07 => {
                 // MOVB *Rs, Rd (sign-extended)
@@ -1084,7 +1137,7 @@ impl Tms34010 {
                 let addr = self.reg(b_file, rd);
                 self.write_field(bus, addr, width, val);
                 self.set_reg(b_file, rd, addr.wrapping_add(width));
-                3
+                1
             }
             0x0A | 0x0B => {
                 // MOVE *Rs+, Rd, F
@@ -1121,7 +1174,7 @@ impl Tms34010 {
                 let addr = self.reg(b_file, rd).wrapping_sub(width);
                 self.set_reg(b_file, rd, addr);
                 self.write_field(bus, addr, width, val);
-                3
+                2
             }
             0x12 | 0x13 => {
                 // MOVE *-Rs, Rd, F
@@ -1130,7 +1183,7 @@ impl Tms34010 {
                 let val = self.read_field(bus, addr, width, signed);
                 self.set_reg(b_file, rd, val);
                 self.set_nz_clear_v(val);
-                3
+                4
             }
             0x14 | 0x15 => {
                 // MOVE *-Rs, *-Rd, F
@@ -1148,7 +1201,7 @@ impl Tms34010 {
                 let val = self.reg(b_file, rs);
                 let addr = self.reg(b_file, rd).wrapping_add(off);
                 self.write_field(bus, addr, 8, val);
-                4
+                3
             }
             0x17 => {
                 // MOVB *Rs(offset), Rd (sign-extended)
@@ -1157,7 +1210,7 @@ impl Tms34010 {
                 let val = self.read_field(bus, addr, 8, true);
                 self.set_reg(b_file, rd, val);
                 self.set_nz_clear_v(val);
-                4
+                5
             }
 
             // 0xBxxx: indexed (*reg(offset)) & MOVB *Rs(off1), *Rd(off2)
@@ -1167,7 +1220,7 @@ impl Tms34010 {
                 let val = self.reg(b_file, rs);
                 let addr = self.reg(b_file, rd).wrapping_add(off);
                 self.write_field(bus, addr, width, val);
-                4
+                3
             }
             0x1A | 0x1B => {
                 // MOVE *Rs(offset), Rd, F
@@ -1176,7 +1229,7 @@ impl Tms34010 {
                 let val = self.read_field(bus, addr, width, signed);
                 self.set_reg(b_file, rd, val);
                 self.set_nz_clear_v(val);
-                4
+                5
             }
             0x1C | 0x1D => {
                 // MOVE *Rs(off1), *Rd(off2), F
@@ -1186,7 +1239,7 @@ impl Tms34010 {
                 let da = self.reg(b_file, rd).wrapping_add(off2);
                 let val = self.read_field(bus, sa, width, false);
                 self.write_field(bus, da, width, val);
-                6
+                5
             }
             0x1E => {
                 // MOVB *Rs(off1), *Rd(off2)
@@ -1196,7 +1249,7 @@ impl Tms34010 {
                 let da = self.reg(b_file, rd).wrapping_add(off2);
                 let val = self.read_field(bus, sa, 8, false);
                 self.write_field(bus, da, 8, val);
-                6
+                5
             }
             _ => 1,
         }
@@ -1226,7 +1279,7 @@ impl Tms34010 {
                     self.pc = addr;
                     3
                 } else {
-                    2
+                    4
                 }
             }
             _ => {
@@ -1250,8 +1303,9 @@ impl Tms34010 {
         if op == 0xDF9A {
             return self.exec_line(bus, true);
         }
-        if self.model.is_34020() && (op == 0xDD1A || op == 0xDD9A) {
-            return self.exec_line(bus, op == 0xDD9A);
+        if self.model.is_34020() && op & 0xFF60 == 0xDE00 {
+            // FLINE 0 and 1
+            return self.exec_line(bus, op & 0x80 != 0);
         }
 
         let b_file = (op & 0x0010) != 0;
@@ -1368,6 +1422,12 @@ impl Tms34010 {
             0x4 => {
                 // CVXYL Rs, Rd
                 let lin = self.xy_to_linear(src, self.io[io_reg::CONVDP]);
+                self.set_reg(b_file, rd, lin);
+                3
+            }
+            0x5 if self.model.is_34020() => {
+                // CVSXYL Rs, Rd
+                let lin = self.xy_to_linear(src, self.io[io_reg::CONVSP]);
                 self.set_reg(b_file, rd, lin);
                 3
             }

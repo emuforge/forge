@@ -651,8 +651,14 @@ impl Cpu {
         let start = self.cycles;
         // The NOP that starts at `start + 4k` is preceded by a sample at `start + 4k - 1`.
         let first_sample = start.saturating_sub(1);
+        // The pins first: what fell between two runs is no "next" one.
+        self.nmi_pending |= bus.nmi(first_sample);
+        let takes = self.iff1 && !self.ei;
+        if self.nmi_pending || takes && bus.int(first_sample) {
+            return;
+        }
         let mut count = (until - start).div_ceil(4);
-        if self.iff1 && !self.ei {
+        if takes {
             let next = bus.next_interrupt(first_sample);
             count = count.min(next.saturating_sub(first_sample).div_ceil(4));
         }

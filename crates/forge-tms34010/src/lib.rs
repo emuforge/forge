@@ -27,6 +27,7 @@
 mod execute;
 mod graphics;
 mod memory;
+mod spin;
 mod state;
 
 #[cfg(test)]
@@ -314,8 +315,24 @@ impl Model {
 /// Memory, I/O, and VRAM shift-register bus interface driven by a [`Tms34010`] processor.
 ///
 /// All memory addresses passed to `read_u16`, `write_u16`, `shiftreg_read`, and `shiftreg_write`
-/// are 16-bit-aligned **bit addresses** (bits `3..=0` are always `0`).
+/// are 16-bit-aligned **bit addresses** (bits `3..=0` are always `0`), but that the shift-register
+/// hooks get a 32-bit pixel's own address, once for the pixel.
 pub trait Bus {
+    /// Whether [`Bus::read_is_pure`] is ever true: a board that answers it says so here, so that the
+    /// others pay nothing for the search for wait loops.
+    #[inline(always)]
+    fn has_pure_reads(&self) -> bool {
+        false
+    }
+
+    /// Whether `addr` is plain memory, whose reads change nothing and give the same until the processor
+    /// writes or its run ends. [`Tms34010::run`] passes loops that only read such memory and come back
+    /// with the same registers.
+    #[inline(always)]
+    fn read_is_pure(&self, _addr: u32) -> bool {
+        false
+    }
+
     /// Read a 16-bit little-endian word at 16-bit-aligned bit address `addr`.
     fn read_u16(&mut self, addr: u32) -> u16;
 
@@ -332,7 +349,7 @@ pub trait Bus {
     /// Optional observer callback invoked whenever on-chip I/O register `reg` is written.
     fn write_io(&mut self, _reg: u16, _val: u16) {}
 
-    /// VRAM memory-to-shift-register transfer callback invoked on data reads when
+    /// VRAM memory-to-shift-register transfer callback invoked on pixel reads when
     /// `DPYCTL.SRT` (bit 11) is set.
     ///
     /// Return `true` if `addr` lies in VRAM and was handled as a shift-register read;
@@ -341,7 +358,7 @@ pub trait Bus {
         false
     }
 
-    /// VRAM shift-register-to-memory transfer callback invoked on data writes when
+    /// VRAM shift-register-to-memory transfer callback invoked on pixel writes when
     /// `DPYCTL.SRT` (bit 11) is set (used by Midway auto-erase and fast row clears).
     ///
     /// Return `true` if `addr` lies in VRAM and was handled as a shift-register write;
@@ -353,6 +370,16 @@ pub trait Bus {
 
 /// Blanket implementation allowing `&mut dyn Bus` when the `dyn-bus` feature is enabled.
 impl<T: Bus + ?Sized> Bus for &mut T {
+    #[inline(always)]
+    fn has_pure_reads(&self) -> bool {
+        (**self).has_pure_reads()
+    }
+
+    #[inline(always)]
+    fn read_is_pure(&self, addr: u32) -> bool {
+        (**self).read_is_pure(addr)
+    }
+
     #[inline(always)]
     fn read_u16(&mut self, addr: u32) -> u16 {
         (**self).read_u16(addr)
@@ -411,6 +438,8 @@ pub struct Tms34010 {
     vram_color_latch: u32,
     /// Total CPU cycles executed since creation or reset.
     cycles: u64,
+    /// The loop that may be a wait (`spin.rs`), which no savestate has.
+    spin: spin::Spin,
 }
 
 impl Default for Tms34010 {
@@ -450,6 +479,7 @@ impl Tms34010 {
             nmi_pending: false,
             vram_color_latch: 0,
             cycles: 0,
+            spin: spin::Spin::NONE,
         }
     }
 
@@ -747,12 +777,15 @@ impl Tms34010 {
             return target_cycles;
         }
         let mut elapsed = 0u32;
+        let pure = bus.has_pure_reads();
+        self.forget_wait();
         while elapsed < target_cycles {
             if self.is_halted() {
                 let rem = target_cycles - elapsed;
                 self.cycles = self.cycles.wrapping_add(u64::from(rem));
                 return target_cycles;
             }
+            let from = self.pc;
             let cyc = if self.has_pending_interrupt() {
                 self.take_pending_interrupt(bus)
             } else {
@@ -760,6 +793,11 @@ impl Tms34010 {
             };
             self.cycles = self.cycles.wrapping_add(u64::from(cyc));
             elapsed = elapsed.saturating_add(cyc);
+            if pure && self.pc < from && elapsed < target_cycles {
+                let passed = self.pass_wait(from, target_cycles - elapsed);
+                self.cycles = self.cycles.wrapping_add(u64::from(passed));
+                elapsed += passed;
+            }
         }
         elapsed
     }

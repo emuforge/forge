@@ -531,6 +531,58 @@ fn a_running_cpu_that_samples_int_only_when_it_can_be_low_ends_as_one_that_sampl
     );
 }
 
+/// A board whose lines a device pulled before the run, and which knows of no later change.
+struct Pulled {
+    ram: Vec<u8>,
+    int: bool,
+    nmi: bool,
+}
+
+impl Bus for Pulled {
+    fn read(&mut self, address: u16, _at: u64) -> u8 {
+        self.ram[usize::from(address)]
+    }
+    fn write(&mut self, address: u16, value: u8, _at: u64) {
+        self.ram[usize::from(address)] = value;
+    }
+    fn input(&mut self, _port: u16, _at: u64) -> u8 {
+        0xFF
+    }
+    fn output(&mut self, _port: u16, _value: u8, _at: u64) -> u32 {
+        0
+    }
+    fn int(&mut self, _at: u64) -> bool {
+        self.int
+    }
+    fn next_interrupt(&mut self, _at: u64) -> u64 {
+        u64::MAX
+    }
+    fn nmi(&mut self, _at: u64) -> bool {
+        std::mem::take(&mut self.nmi)
+    }
+    fn next_nmi(&mut self, _at: u64) -> u64 {
+        u64::MAX
+    }
+}
+
+#[test]
+fn a_halted_cpu_takes_an_interrupt_that_came_before_its_run() {
+    for (int, nmi, handler) in [(true, false, 0x38), (false, true, 0x66)] {
+        let mut bus = Pulled { ram: vec![0; 0x10000], int: false, nmi: false };
+        // LD SP,8000h; IM 1; EI; HALT, and JR to itself in each handler.
+        bus.ram[..7].copy_from_slice(&[0x31, 0x00, 0x80, 0xED, 0x56, 0xFB, 0x76]);
+        for at in [0x38, 0x66] {
+            bus.ram[at..at + 2].copy_from_slice(&[0x18, 0xFE]);
+        }
+        let mut cpu = Cpu::new();
+        cpu.run(&mut bus, 200);
+        assert!(cpu.halted);
+        (bus.int, bus.nmi) = (int, nmi);
+        cpu.run(&mut bus, 400);
+        assert_eq!((cpu.halted, cpu.pc), (false, handler));
+    }
+}
+
 #[test]
 fn a_halted_cpu_passes_a_long_wait_in_one_step() {
     // The interrupt starts at 4,000,000,004 and INC A ends at 4,000,000,021.

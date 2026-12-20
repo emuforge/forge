@@ -837,3 +837,82 @@ fn run_takes_a_pending_interrupt_right_after_the_mask_drops() {
     cpu.run(&mut bus, start + 21);
     assert_eq!(cpu.pc, 0x2800);
 }
+
+#[test]
+fn muls_takes_two_cycles_for_each_change_of_bit_in_its_source() {
+    // The 16 bits of the source and a zero below them: n changes, 38 + 2n cycles.
+    for (source, changes) in [(0x0000, 0), (0xFFFF, 1), (0xFFFA, 3), (0x5555, 16), (0x8000, 1)] {
+        let mut bus = TestBus::new(0x1000);
+        let mut cpu = Cpu::new();
+        bus.write_words(0x100, &[0xC3C0]); // MULS.W D0, D1
+        cpu.pc = 0x100;
+        cpu.d[0] = source;
+        assert_eq!(cpu.step(&mut bus), 38 + 2 * changes, "source {source:04X}");
+    }
+}
+
+/// A bus that notes the address of each word of a long as it is written.
+struct OrderBus(TestBus, Vec<u32>);
+
+impl Bus for OrderBus {
+    fn read_byte(&mut self, addr: u32, at: u64) -> u8 {
+        self.0.read_byte(addr, at)
+    }
+    fn read_word(&mut self, addr: u32, at: u64) -> u16 {
+        self.0.read_word(addr, at)
+    }
+    fn write_byte(&mut self, addr: u32, val: u8, at: u64) {
+        self.0.write_byte(addr, val, at);
+    }
+    fn write_word(&mut self, addr: u32, val: u16, at: u64) {
+        self.1.push(addr);
+        self.0.write_word(addr, val, at);
+    }
+    fn write_long_low_first(&mut self, addr: u32, val: u32, at: u64) {
+        self.write_word(addr + 2, val as u16, at);
+        self.write_word(addr, (val >> 16) as u16, at);
+    }
+}
+
+#[test]
+fn a_long_read_before_it_is_written_goes_back_low_word_first() {
+    let cases: [(&[u16], [u32; 2]); 6] = [
+        (&[0x2080], [0x200, 0x202]),         // MOVE.L D0, (A0)
+        (&[0x2100], [0x1FE, 0x1FC]),         // MOVE.L D0, -(A0)
+        (&[0x5290], [0x202, 0x200]),         // ADDQ.L #1, (A0)
+        (&[0xD190], [0x202, 0x200]),         // ADD.L D0, (A0)
+        (&[0x48E0, 0x8000], [0x1FE, 0x1FC]), // MOVEM.L D0, -(A0)
+        (&[0x48D0, 0x0001], [0x200, 0x202]), // MOVEM.L D0, (A0)
+    ];
+    for (code, order) in cases {
+        let mut bus = OrderBus(TestBus::new(0x1000), Vec::new());
+        let mut cpu = Cpu::new();
+        bus.0.write_words(0x100, code);
+        cpu.pc = 0x100;
+        cpu.d[0] = 0x1234_5678;
+        cpu.set_a(0, 0x200);
+        cpu.step(&mut bus);
+        assert_eq!(bus.1, order, "opcode {:04X}", code[0]);
+        if code[0] & 0xF000 == 0x2000 {
+            assert_eq!(bus.0.read_long_at(order[0].min(order[1]) as usize), 0x1234_5678);
+        }
+    }
+}
+
+#[test]
+fn a_short_branch_not_taken_latches_the_interrupt_level_as_it_begins() {
+    let mut bus = TestBus::new(0x1000);
+    bus.write_long_at(26 * 4, 0x300);
+    bus.write_words(0x100, &[0x6702, 0x4E71, 0x4E71]); // BEQ.S (not taken), NOP
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x100;
+    cpu.ssp = 0x800;
+    cpu.set_sr(0x2000);
+    let begin = cpu.cycles();
+    (bus.ipl, bus.raised_at) = (2, begin);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.cycles() - begin), (0x102, 8));
+    cpu.invalidate_irq_cache();
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x104, "the NOP runs before the interrupt");
+}

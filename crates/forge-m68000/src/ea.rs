@@ -178,7 +178,8 @@ impl Cpu {
         }
     }
 
-    /// Write a value of size `size` to a resolved EA.
+    /// Write a value of size `size` to a resolved EA: a long's low word first, as after a read
+    /// of the same address.
     #[inline(always)]
     pub(crate) fn write_ea<B: Bus>(
         &mut self,
@@ -207,7 +208,7 @@ impl Cpu {
                     Ok(())
                 }
                 Size::Word => self.write_word(bus, addr, val as u16),
-                Size::Long => self.write_long(bus, addr, val),
+                Size::Long => self.write_long_low_first(bus, addr, val),
             },
             ResolvedEa::ProgramMemory(_) => {
                 unreachable!("cannot write to PC-relative program EA")

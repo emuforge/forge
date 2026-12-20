@@ -1206,9 +1206,9 @@ pub const fn vpa_wait(at: u64) -> u64 {
 /// (after their opcode and extension words), `Scc Dn` when it sets, and 2 cycles before the end
 /// for long operations with a memory operand into a register, `CMP.L`, `CMPA`, `CMPI.L #,Dn`,
 /// `CLR`, `NEG`, `NEGX`, `NOT` `.L Dn`, `EXG`, `MOVE SR,Dn`, `NBCD Dn` and `ABCD`/`SBCD Dn`.
-/// `MOVE`s to (xxx).W, to (xxx).L from a register or #imm, and to (d16,An) or (d8,An,Xn) from
+/// `MOVE`s to (xxx).W, to (xxx).L from a register, and to (d16,An) or (d8,An,Xn) from
 /// memory, and `PEA` (xxx), latch before a write, 8 cycles before the end. A short branch that is
-/// not taken latches as it begins. `MULx` and `DIVx` set
+/// not taken latches as it begins, and `TRAP` 6 cycles before its end. `MULx` and `DIVx` set
 /// their own. Measured from MAME 0.289's m68000 microcode (BSD-3-Clause, Olivier Galibert).
 #[inline]
 #[must_use]
@@ -1244,7 +1244,7 @@ pub(crate) fn latch_point(op: u16, begin: u64, end: u64) -> Option<u64> {
             let dreg = (op >> 9) & 7;
             let abs_w = dmode == 7 && dreg == 0;
             let abs_l = dmode == 7 && dreg == 1;
-            if abs_w || (abs_l && !memory) || (matches!(dmode, 5 | 6) && memory) {
+            if abs_w || (abs_l && mode < 2) || (matches!(dmode, 5 | 6) && memory) {
                 from_end(8)
             } else {
                 None

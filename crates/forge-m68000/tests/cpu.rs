@@ -916,3 +916,29 @@ fn a_short_branch_not_taken_latches_the_interrupt_level_as_it_begins() {
     cpu.step(&mut bus);
     assert_eq!(cpu.pc, 0x104, "the NOP runs before the interrupt");
 }
+
+#[test]
+fn trap_and_immediate_division_latch_before_their_last_prefetch_ends() {
+    // The level is raised at `late` cycles after the instruction's start: too late to be seen.
+    for (code, late) in [([0x4E42, 0x4E71], 34 - 6), ([0x82FC, 0x0008], 4)] {
+        for (raised, seen) in [(late - 1, true), (late, false)] {
+            let mut bus = TestBus::new(0x1000);
+            bus.write_long_at(26 * 4, 0x300);
+            bus.write_long_at(34 * 4, 0x200);
+            bus.write_words(0x100, &code);
+            bus.write_words(0x104, &[0x4E71]);
+            bus.write_words(0x200, &[0x4E71]);
+            bus.write_words(0x300, &[0x4E71]);
+            let mut cpu = Cpu::new();
+            cpu.pc = 0x100;
+            cpu.ssp = 0x800;
+            cpu.set_sr(0x2000);
+            (bus.ipl, bus.raised_at) = (2, cpu.cycles() + raised);
+            cpu.step(&mut bus);
+            let next = cpu.pc;
+            cpu.invalidate_irq_cache();
+            cpu.step(&mut bus);
+            assert_eq!(cpu.pc, if seen { 0x300 } else { next + 2 }, "{:04X} at {raised}", code[0]);
+        }
+    }
+}

@@ -567,6 +567,14 @@ impl Ym2203 {
         (i32::from(fm) + i32::from(ssg)).clamp(-32768, 32767) as i16
     }
 
+    /// Advances the YM2203 by one native FM sample and returns its FM and SSG halves at the gains a board
+    /// mixes them with (`256` = unity). The two leave the chip at separate pins, so there is no
+    /// balance that all boards share.
+    pub fn step_sample_mixed(&mut self, fm_q8: i32, ssg_q8: i32) -> i32 {
+        let (fm, ssg) = self.step_sample_parts();
+        (i32::from(fm) * fm_q8 + i32::from(ssg) * ssg_q8) >> 8
+    }
+
     /// Advances the YM2203 by one native FM sample and returns dual-mono `(sample, sample)`.
     pub fn step_sample_stereo(&mut self) -> (i16, i16) {
         let s = self.step_sample();

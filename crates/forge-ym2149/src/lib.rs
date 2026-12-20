@@ -563,17 +563,22 @@ impl Ym2149 {
     }
 
     /// The three outputs tied together with no resistors between them, where each channel loads the
-    /// others: in the unit of [`Ym2149::output`], one channel at full volume is 0.44, two are 0.71 and
-    /// three 0.89. Fitted to one, two and three channels at levels 8, 12 and 15 in MAME 0.289's
-    /// Jungle King.
+    /// others: in the unit of [`Ym2149::output`], an AY-3-8910's one channel at full volume is 0.44, two
+    /// are 0.71 and three 0.89, and a YM2149F's 0.32, 0.50 and 0.61. Fitted to one, two and three
+    /// channels at levels 8, 12 and 15 in MAME 0.289's Jungle King and Arkanoid.
     #[must_use]
     pub fn output_tied(&self) -> f32 {
-        const LOAD: f32 = 0.307;
+        // What the channels are to the load, how far levels under the full one fall below their
+        // voltage, and the whole.
+        let (load, bend, scale) = match self.chip {
+            Chip::Ym2149 => (0.416, 0.93, 0.455),
+            Chip::Ay38910 | Chip::Ay38914 => (0.307, 0.307, 0.569),
+        };
         let sum: f32 = (0..3)
             .map(|ch| self.channel_output(ch))
-            .map(|level| level / (1.0 + LOAD * (1.0 - level)))
+            .map(|level| level / (1.0 + bend * (1.0 - level)))
             .sum();
-        0.569 * sum / (1.0 + LOAD * sum)
+        scale * sum / (1.0 + load * sum)
     }
 
     /// The three channels mixed linearly. One channel at full volume is `1.0`.

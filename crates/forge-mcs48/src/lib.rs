@@ -114,6 +114,11 @@ pub enum Model {
     I8049,
     /// 8050 or 8040: 256 bytes of RAM.
     I8050,
+    /// 8741A, a UPI-41: a slave of another processor, with two bytes between them ([`Upi`]) in
+    /// place of the bus, and 64 bytes of RAM.
+    I8741,
+    /// 8742: the same with 128 bytes of RAM.
+    I8742,
 }
 
 impl Model {
@@ -121,11 +126,50 @@ impl Model {
     #[must_use]
     pub const fn ram(self) -> usize {
         match self {
-            Self::I8048 => 64,
-            Self::I8049 => 128,
+            Self::I8048 | Self::I8741 => 64,
+            Self::I8049 | Self::I8742 => 128,
             Self::I8050 => 256,
         }
     }
+
+    /// Whether it is a UPI-41.
+    #[must_use]
+    pub const fn is_upi(self) -> bool {
+        matches!(self, Self::I8741 | Self::I8742)
+    }
+}
+
+/// The bits of a UPI-41's status as its master reads it ([`Cpu::master_read`]). Bits 4 to 7 are the
+/// program's (`MOV STS,A`).
+pub mod sts {
+    /// The output buffer is full: the master has not read it yet.
+    pub const OBF: u8 = 0x01;
+    /// The input buffer is full: the program has not read it yet.
+    pub const IBF: u8 = 0x02;
+    /// Flag 0.
+    pub const F0: u8 = 0x04;
+    /// Flag 1: the address line of the master's last write (1 for a command).
+    pub const F1: u8 = 0x08;
+}
+
+/// What a UPI-41 has between itself and its master.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Upi {
+    /// What the master wrote last.
+    pub input: u8,
+    /// What the program wrote last for the master.
+    pub output: u8,
+    /// The master wrote, and the program has not read it.
+    pub ibf: bool,
+    /// The program wrote, and the master has not read it.
+    pub obf: bool,
+    /// Bits 4 to 7 of the status, the program's own.
+    pub user: u8,
+    /// A write of the master's is waiting for the interrupt that it makes.
+    pub pending: bool,
+    /// `EN FLAGS`: pin 4 of port 2 gives OBF, and pin 5 the inverse of IBF, where their latches
+    /// are 1.
+    pub flags_on_port: bool,
 }
 
 /// The bits of the program status word ([`Cpu::psw`]).
@@ -196,6 +240,8 @@ pub struct Cpu {
     pub p2: u8,
     /// What the data bus holds as a port (`OUTL BUS,A`).
     pub bus: u8,
+    /// A UPI-41's buffers.
+    pub upi: Upi,
     model: Model,
     cycles: u64,
 }
@@ -223,6 +269,7 @@ impl Cpu {
             p1: 0xFF,
             p2: 0xFF,
             bus: 0xFF,
+            upi: Upi::default(),
             model,
             cycles: 0,
         }
@@ -270,6 +317,38 @@ impl Cpu {
         self.psw & psw::SP
     }
 
+    /// A UPI-41's master reads: the output buffer, or with `status` (its address line high) the
+    /// status ([`sts`]). Reading the buffer empties it.
+    pub fn master_read(&mut self, status: bool) -> u8 {
+        let u = &mut self.upi;
+        if !status {
+            u.obf = false;
+            return u.output;
+        }
+        u.user
+            | if u.obf { sts::OBF } else { 0 }
+            | if u.ibf { sts::IBF } else { 0 }
+            | if self.psw & psw::F0 != 0 { sts::F0 } else { 0 }
+            | if self.f1 { sts::F1 } else { 0 }
+    }
+
+    /// A UPI-41's master writes data, or with `command` (its address line high) a command. The
+    /// address line becomes flag 1.
+    pub fn master_write(&mut self, command: bool, value: u8) {
+        self.upi.input = value;
+        self.upi.ibf = true;
+        self.upi.pending = true;
+        self.f1 = command;
+    }
+
+    /// What the pins of port 2 of a UPI-41 drive: its latch, with the flags after `EN FLAGS`.
+    #[must_use]
+    pub fn port_2(&self) -> u8 {
+        let u = &self.upi;
+        let low = u8::from(!u.obf) << 4 | u8::from(u.ibf) << 5;
+        if u.flags_on_port { self.p2 & !low } else { self.p2 }
+    }
+
     /// Runs until the cycle `until` is reached or passed.
     pub fn run<B: Bus>(&mut self, bus: &mut B, until: u64) {
         while self.cycles < until {
@@ -282,7 +361,12 @@ impl Cpu {
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> bool {
         if !self.in_interrupt {
             // The external interrupt comes first (the manual, "Interrupts").
-            if self.ie && bus.int(self.cycles) {
+            let external = if self.model.is_upi() {
+                self.ie && std::mem::take(&mut self.upi.pending)
+            } else {
+                self.ie && bus.int(self.cycles)
+            };
+            if external {
                 self.interrupt(bus, 3);
                 return true;
             }
@@ -403,12 +487,55 @@ impl Cpu {
         if self.mb && !self.in_interrupt { 0x800 } else { 0 }
     }
 
+    /// The codes that a UPI-41 has in place of the bus's and the memory banks' (the UPI-41A user's
+    /// manual, "Instruction Set"). Returns the cycles.
+    fn execute_upi<B: Bus>(&mut self, bus: &mut B, op: u8, t: u64) -> u64 {
+        match op {
+            0x02 => {
+                // OUT DBB,A
+                self.upi.output = self.a;
+                self.upi.obf = true;
+            }
+            0x22 => {
+                // IN A,DBB
+                self.a = self.upi.input;
+                self.upi.ibf = false;
+            }
+            0x86 => {
+                // JOBF
+                let full = self.upi.obf;
+                self.jump_if(bus, t + 1, full);
+                return 2;
+            }
+            0xD6 => {
+                // JNIBF
+                let empty = !self.upi.ibf;
+                self.jump_if(bus, t + 1, empty);
+                return 2;
+            }
+            // MOV STS,A
+            0x90 => self.upi.user = self.a & 0xF0,
+            // EN FLAGS
+            0xF5 => self.upi.flags_on_port = true,
+            // EN DMA, whose request and acknowledge pins are not given out, and codes that the manual
+            // does not list.
+            _ => {}
+        }
+        1
+    }
+
     fn execute<B: Bus>(&mut self, bus: &mut B) {
         let t = self.cycles;
         let op = self.fetch(bus, t);
         let r = op & 7;
         let cycles = match op {
             0x00 => 1, // NOP
+            0x02 | 0x08 | 0x22 | 0x75 | 0x80 | 0x81 | 0x86 | 0x88 | 0x90 | 0x91 | 0x98 | 0xD6
+            | 0xE5 | 0xF5
+                if self.model.is_upi() =>
+            {
+                self.execute_upi(bus, op, t)
+            }
             0x02 => {
                 // OUTL BUS,A
                 self.bus = self.a;

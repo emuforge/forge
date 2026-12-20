@@ -27,6 +27,7 @@ impl Stateful for Cpu {
                 p1,
                 p2,
                 bus,
+                upi,
                 model,
                 cycles,
             } = self;
@@ -58,9 +59,21 @@ impl Stateful for Cpu {
             *model = match size {
                 1 => Model::I8049,
                 2 => Model::I8050,
+                3 => Model::I8741,
+                4 => Model::I8742,
                 _ => Model::I8048,
             };
             cycles.state(io);
+            // Only a UPI-41 has these, so the other chips' states stay as they were.
+            if model.is_upi() {
+                upi.input.state(io);
+                upi.output.state(io);
+                upi.ibf.state(io);
+                upi.obf.state(io);
+                upi.user.state(io);
+                upi.pending.state(io);
+                upi.flags_on_port.state(io);
+            }
         });
     }
 }

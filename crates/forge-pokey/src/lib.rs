@@ -101,6 +101,11 @@ static PULL: [i64; 16] = {
 /// The conductance that leaks with every volume at 0.
 const LEAK: i64 = 1_000_000_000 / VOLUME_OHMS[4] as i64;
 
+/// Cycles to an event when there is none.
+const NO_EVENT: u32 = u32::MAX / 2;
+/// Cycles after which the state is brought up to date when nothing has changed.
+const LONG: u32 = 1 << 16;
+
 /// 64 kHz base clock divider (`1.7897725 MHz / 28 = 63,920 Hz`).
 const DIV_64K: u32 = 28;
 /// 15 kHz base clock divider (`1.7897725 MHz / 114 = 15,699 Hz`).
@@ -200,7 +205,11 @@ pub struct Pokey {
     // --- Time ---
     /// Cycles counted since the state above was brought up to date.
     pending: u32,
-    /// Cycles after which something changes: `pending` stays below it. Derived.
+    /// How many of them are in the sound already.
+    heard: u32,
+    /// Cycles after which something changes. Derived.
+    event: u32,
+    /// Cycles after which something changes or a sample ends: `pending` stays below it. Derived.
     until: u32,
 
     // --- Audio downsampling ---
@@ -275,6 +284,8 @@ impl Pokey {
             allpot: 0,
             pot_scanning: false,
             pending: 0,
+            heard: 0,
+            event: 1,
             until: 1,
             sample_accum: 0,
             sample_sum: 0.0,
@@ -483,17 +494,40 @@ impl Pokey {
     fn catch_up(&mut self) {
         while self.pending >= self.until {
             let n = self.until;
-            self.pending -= n;
-            self.advance(n);
-            self.plan();
+            self.hear(n - self.heard);
+            if n == self.event {
+                self.pending -= n;
+                self.heard = 0;
+                self.advance(n);
+                self.plan();
+            } else {
+                self.heard = n;
+                if n >= LONG {
+                    self.settle();
+                }
+                self.until = self.event.min(self.heard + self.divider - self.sample_accum);
+            }
         }
     }
 
     /// Brings the state up to the cycles counted.
     fn sync(&mut self) {
         let n = std::mem::take(&mut self.pending);
+        self.hear(n - self.heard);
+        self.heard = 0;
         if n != 0 {
             self.advance(n);
+        }
+    }
+
+    /// Brings all but the sound up to the cycles that are in the sound: nothing changes in them.
+    fn settle(&mut self) {
+        let n = std::mem::take(&mut self.heard);
+        if n != 0 {
+            self.advance(n);
+            self.pending -= n;
+            self.event -= n;
+            self.until -= n;
         }
     }
 
@@ -539,7 +573,7 @@ impl Pokey {
     /// Works out the level and when something changes next.
     fn plan(&mut self) {
         let k = self.clocks();
-        let mut until = self.divider - self.sample_accum;
+        let mut event = NO_EVENT;
         let stopped = self.init_mode();
         let to_base = if k.base == DIV_64K { self.div64 } else { self.div15 };
         for i in 0..4 {
@@ -547,15 +581,16 @@ impl Pokey {
                 continue;
             }
             if k.fast[i] {
-                until = until.min(self.ch[i].left);
+                event = event.min(self.ch[i].left);
             } else if !stopped {
-                until = until.min(to_base + (self.ch[i].left - 1) * k.base);
+                event = event.min(to_base + (self.ch[i].left - 1) * k.base);
             }
         }
         if self.pot_scanning {
-            until = until.min(if self.skctl & 0x04 != 0 { 1 } else { self.div15 });
+            event = event.min(if self.skctl & 0x04 != 0 { 1 } else { self.div15 });
         }
-        self.until = until;
+        self.event = event;
+        self.until = event.min(self.divider - self.sample_accum);
         let (mut sum, mut current) = (0, 0);
         for (i, c) in self.ch.iter().enumerate() {
             let filtered = match i {
@@ -591,9 +626,9 @@ impl Pokey {
         }
     }
 
-    /// Moves on by `n` cycles, in which at most the last one changes anything that matters.
+    /// Moves all but the sound on by `n` cycles, in which at most the last one changes anything
+    /// that matters.
     fn advance(&mut self, n: u32) {
-        self.hear(n);
         let (mut ticks64, mut ticks15) = (0, 0);
         if !self.init_mode() {
             self.poly4 = (self.poly4 + n) % POLY4;
@@ -631,6 +666,9 @@ impl Pokey {
             self.ch[i].left = period - past % period;
             if self.matters(i, &k) {
                 self.run_out(i);
+            } else if !(k.joined[i] && i & 1 == 0) && self.ch[i].audc & 0xA0 == 0xA0 {
+                // Unheard, a tone's output still turns over: the next note starts from it.
+                self.ch[i].out ^= (past / period) & 1 == 0;
             }
         }
     }
@@ -679,9 +717,6 @@ impl Pokey {
     /// 17-bit (or 9-bit) one's. Each channel sees the counters a cycle later than the one before.
     fn clock_output(&mut self, i: usize) {
         let audc = self.ch[i].audc;
-        if audc & 0x10 != 0 {
-            return;
-        }
         let late = |place: u32, period: u32| ((place + period - i as u32) % period) as usize;
         if audc & 0x80 == 0 && SEQ5[late(self.poly5, POLY5)] & 1 != 0 {
             return;

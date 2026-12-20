@@ -194,8 +194,13 @@ impl Tms5110 {
 
 impl Stateful for Tms5110 {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"5110", 1, |io, _| {
+        io.section(*b"5110", 2, |io, version| {
             self.synth.state(io);
+            if version >= 2 {
+                self.synth.noisy.state(io);
+            } else {
+                self.synth.noisy_from_pitch();
+            }
             self.ctl.state(io);
             self.pdc.state(io);
             self.next.state(io);

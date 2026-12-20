@@ -34,7 +34,7 @@ Nobody here has measured a real chip. Where the two sources may differ from one,
 |---|---|
 | rounds every LFO frequency to a multiple of 0.673 Hz | has each of the 256 settings |
 | stops a whole FM voice when slot 1's envelope ends | lets each slot go on to its own end |
-| `AMS` 1 with the square LFO overflows at the top | attenuates |
+| `AMS` 1 makes a slot 1.49 times as loud while the LFO is at its top, where the other depths attenuate: the factor is 1 plus what is missing to a full attenuation, as a 32-bit product that overflows gives it. With a slow LFO it stays so | attenuates by 5.9 dB there |
 
 Not played, and not in MAME either: detune, `AccOn`, and the alternating loop.
 

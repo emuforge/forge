@@ -7,7 +7,7 @@
 
 use crate::{
     Bus, Sh3,
-    cache::{NONE, Timing, ccr},
+    cache::{NONE, Timing, ccr, halfwords},
 };
 
 /// One 32-bit down counter of the timer unit.
@@ -527,7 +527,8 @@ impl Sh3 {
         match bus.ram_mut().get_mut(off..off.wrapping_add(size as usize)) {
             Some(b) => {
                 b.copy_from_slice(&val.to_be_bytes()[4 - size as usize..]);
-                if self.cache.code_lines.get(off >> 4).is_some_and(|&c| c != 0) {
+                let code = self.cache.code_lines.get(off >> 4).copied().unwrap_or(0);
+                if code & halfwords(off as u32, size) != 0 {
                     self.drop_code();
                 }
             }

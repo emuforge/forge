@@ -62,7 +62,8 @@ pub struct Cache {
     pub(crate) mru: [u32; 256],
     /// The same when a write to it needs nothing but the write (derived).
     pub(crate) mru_w: [u32; 256],
-    /// Lines of main RAM that decoded blocks were made from (derived).
+    /// For each line of main RAM, a bit for each halfword that decoded blocks were made from
+    /// (derived).
     pub(crate) code_lines: Vec<u8>,
     /// The cycle the external bus is free: write-backs and buffered writes go on after the
     /// instruction that caused them.
@@ -251,6 +252,13 @@ static TOUCH: [[u8; 4]; 256] = {
     t
 };
 
+/// The halfwords of a line that `size` bytes at `addr` touch, a bit each.
+pub(crate) fn halfwords(addr: u32, size: u32) -> u8 {
+    let first = addr >> 1 & 7;
+    let last = ((addr & 15) + size - 1).min(15) >> 1;
+    (0xFFu32 >> (7 - last) & 0xFF << first) as u8
+}
+
 impl Sh3 {
     /// Charges fetching code from `line` (address over 16), `cyc` cycles into the block.
     #[inline(never)]
@@ -273,10 +281,14 @@ impl Sh3 {
     pub(crate) fn store_line<B: Bus>(&mut self, bus: &B, addr: u32, size: u32, cyc: u8) {
         let at = self.cycles + u64::from(cyc);
         self.cycles += self.cache.access(addr, size, true, at);
-        let off = (addr & 0x1FFF_FFFF).wrapping_sub(bus.ram_base()) >> 4;
-        if self.cache.code_lines.get(off as usize).is_some_and(|&c| c != 0) {
-            self.drop_code();
+        let off = (addr & 0x1FFF_FFFF).wrapping_sub(bus.ram_base());
+        let code = self.cache.code_lines.get(off as usize >> 4).copied().unwrap_or(0);
+        if code != 0 {
+            // Every write to this line comes here.
             self.cache.mru_w[(addr >> 4 & 0xFF) as usize] = NONE;
+            if code & halfwords(off, size) != 0 {
+                self.drop_code();
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 use forge_state::{StateIo, Stateful};
 
-use crate::{Bus, Sh3, sr};
+use crate::{Bus, Sh3, cache::halfwords, sr};
 
 const BASE: u32 = 0x0C00_0000;
 
@@ -199,6 +199,20 @@ fn code_that_is_written_over_runs_as_written() {
         (c.r[1], c.r[2], c.r[3]) = (0xE010, BASE, 2);
     });
     assert_eq!(c.r[4], 0x11);
+}
+
+#[test]
+fn data_beside_code_is_written_without_decoding_again() {
+    // MOV.W R1,@R2 to the halfword after the program, over and over: DT R3; BF loop.
+    let code = [0x2211, 0x4310, 0x8BFC, 0xAFFE, 0x0009];
+    let (mut c, mut b) = board(&code);
+    (c.r[1], c.r[2], c.r[3]) = (0x1234, BASE + 10, 50);
+    c.run(&mut b, 50);
+    let decoded = c.code.ops.len();
+    c.run(&mut b, 1_000);
+    assert_eq!(b.ram[10..12], [0x12, 0x34]);
+    assert!(c.code.ops.len() >= decoded && c.code.ops.len() < 20);
+    assert_eq!((halfwords(0x0E, 2), halfwords(0x04, 4), halfwords(0x01, 1)), (0x80, 0x0C, 1));
 }
 
 /// Loops, each with the registers it needs; run with and without the skip, they have to agree.

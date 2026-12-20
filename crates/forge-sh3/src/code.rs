@@ -241,6 +241,7 @@ impl Sh3 {
             apart: code.apart,
         };
         let mut pc = start_pc;
+        let mut end;
         let mut lines = 0u32;
         let mut left = false;
         let mut count = 0;
@@ -257,6 +258,7 @@ impl Sh3 {
                 b.cyc += per_fetch;
             }
             let op = self.fetch(bus, pc);
+            end = pc.wrapping_add(2);
             count += 1;
             match decode(op, pc) {
                 Dec::Op(k, n, m, imm, cycles) => {
@@ -291,6 +293,7 @@ impl Sh3 {
                         }
                     }
                     let slot = decode(self.fetch(bus, slot_pc), slot_pc);
+                    end = slot_pc.wrapping_add(2);
                     let Dec::Op(sk, sn, sm, simm, scyc) = slot else {
                         b.push(K::SlotIllegal, 0, 0, 0, 0);
                         break;
@@ -350,19 +353,18 @@ impl Sh3 {
                 break;
             }
         }
-        // Writes to any of these lines throw the code away.
+        // A write to any of these halfwords throws the code away.
         let first = (start_pc & 0x1FFF_FFFF).wrapping_sub(bus.ram_base());
         let len = bus.ram().len();
         if (first as usize) < len {
             if self.cache.code_lines.is_empty() {
                 self.cache.code_lines = vec![0; len / 16];
             }
-            let last = first + pc.wrapping_add(3).wrapping_sub(start_pc);
-            for l in first >> 4..=last >> 4 {
-                if let Some(c) = self.cache.code_lines.get_mut(l as usize) {
-                    *c = 1;
+            for i in (0..end.wrapping_sub(start_pc)).step_by(2) {
+                if let Some(c) = self.cache.code_lines.get_mut((first + i) as usize >> 4) {
+                    *c |= 1 << ((first + i) >> 1 & 7);
                 }
-                self.cache.mru_w[((start_pc >> 4) + (l - (first >> 4))) as usize & 0xFF] = NONE;
+                self.cache.mru_w[(start_pc.wrapping_add(i) >> 4 & 0xFF) as usize] = NONE;
             }
         }
         let block = Block {

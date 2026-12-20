@@ -71,10 +71,12 @@ pub fn decode_nibble(nibble: u8, signal: &mut i32, step_idx: &mut i32) -> i32 {
 /// `start > stop`.
 #[must_use]
 pub fn lookup_phrase(rom: &[u8], phrase: u8) -> Option<(u32, u32)> {
+    if phrase & 0x7F == 0 { None } else { phrase_at(rom, phrase) }
+}
+
+/// The addresses in header `phrase`, 0 included ([`Oki6295::set_phrase_zero`]).
+fn phrase_at(rom: &[u8], phrase: u8) -> Option<(u32, u32)> {
     let phrase = phrase & 0x7F;
-    if phrase == 0 {
-        return None;
-    }
     let off = usize::from(phrase) * 8;
     let hdr = rom.get(off..off + 6)?;
     let start =
@@ -187,6 +189,8 @@ pub struct Oki6295 {
     pub pin7_high: bool,
     /// Last mixed mono PCM output sample.
     pub last_sample: i16,
+    /// [`Self::set_phrase_zero`]: wiring, not state.
+    phrase_zero: bool,
 }
 
 impl Default for Oki6295 {
@@ -205,7 +209,14 @@ impl Oki6295 {
             pending_phrase: None,
             pin7_high,
             last_sample: 0,
+            phrase_zero: false,
         }
+    }
+
+    /// Whether phrase 0 plays the header at the ROM's start. The data sheet numbers phrases from 1,
+    /// but some boards bank their music as phrase 0 of each bank. Off by default.
+    pub fn set_phrase_zero(&mut self, on: bool) {
+        self.phrase_zero = on;
     }
 
     /// Resets all channels and clears any pending 2-byte command while keeping Pin 7 state.
@@ -260,7 +271,8 @@ impl Oki6295 {
         if let Some(phrase) = self.pending_phrase.take() {
             // Second byte of play command: bits 7..4 = channel mask (ch3..ch0), bits 3..0 = vol.
             let vol = data & 0x0F;
-            if let Some((start, stop)) = lookup_phrase(rom, phrase) {
+            let known = if self.phrase_zero { phrase_at } else { lookup_phrase };
+            if let Some((start, stop)) = known(rom, phrase) {
                 for (i, ch) in self.channels.iter_mut().enumerate() {
                     if (data & (0x10 << i)) != 0 && !ch.playing {
                         ch.start(start, stop, vol);
@@ -342,6 +354,18 @@ mod tests {
             rom[start as usize..start as usize + data.len()].copy_from_slice(data);
         }
         rom
+    }
+
+    #[test]
+    fn phrase_0_plays_only_where_a_board_asks_for_it() {
+        let rom = build_test_rom(&[(0, 0x400, &[0x77; 16])]);
+        for on in [false, true] {
+            let mut oki = Oki6295::new(true);
+            oki.set_phrase_zero(on);
+            oki.write(0x80, &rom);
+            oki.write(0x10, &rom);
+            assert_eq!(oki.read_status() & 1 != 0, on);
+        }
     }
 
     #[test]

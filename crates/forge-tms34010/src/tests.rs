@@ -849,3 +849,132 @@ fn a_wait_loop_is_passed_to_the_same_state_as_one_that_is_run() {
     assert_eq!((slow.0, slow.1, slow.2, slow.3, slow.4), (fast.0, fast.1, fast.2, fast.3, fast.4));
     assert!(fast.5 < slow.5 * 2 / 3, "{} reads instead of {}", fast.5, slow.5);
 }
+
+/// A bus of 16 KiW that counts the writes of each word.
+struct CountingBus {
+    mem: Vec<u16>,
+    writes: Vec<u32>,
+}
+
+impl Bus for CountingBus {
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        self.mem[(addr >> 4) as usize & 0x3FFF]
+    }
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        self.mem[(addr >> 4) as usize & 0x3FFF] = val;
+        self.writes[(addr >> 4) as usize & 0x3FFF] += 1;
+    }
+}
+
+/// A processor with `code` at 0x3_F000, pitches of 512 bits and noise up to there.
+fn blitter(code: u16, psize: u16) -> (Tms34010, CountingBus) {
+    let mut noise = 0x1234_5678u32;
+    let mem = (0..0x4000)
+        .map(|_| {
+            noise = noise.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+            // A third of the nibbles are 0, for the transparent pixels.
+            let word = (noise >> 16) as u16;
+            (0..4).fold(0, |w, n| {
+                let nibble = word >> (n * 4) & 15;
+                w | if nibble < 5 { 0 } else { nibble } << (n * 4)
+            })
+        })
+        .collect();
+    let mut bus = CountingBus { mem, writes: vec![0; 0x4000] };
+    bus.mem[0x3F00] = code;
+    let mut cpu = Tms34010::new();
+    cpu.pc = 0x3_F000;
+    cpu.io[io_reg::PSIZE] = psize;
+    cpu.io[io_reg::CONVSP] = 22;
+    cpu.io[io_reg::CONVDP] = 22;
+    cpu.b[breg::SPTCH] = 512;
+    cpu.b[breg::DPTCH] = 512;
+    (cpu, bus)
+}
+
+#[test]
+fn a_pixblt_writes_each_word_once() {
+    let (mut cpu, mut bus) = blitter(0x0F00, 8);
+    cpu.b[breg::SADDR] = 0x1000;
+    cpu.b[breg::DADDR] = 0x4008;
+    cpu.b[breg::DYDX] = 2 << 16 | 6;
+    let from: Vec<u32> =
+        (0..6).map(|n| cpu.read_field(&mut bus, 0x1000 + n * 8, 8, false)).collect();
+    cpu.step(&mut bus);
+    let to: Vec<u32> = (0..6).map(|n| cpu.read_field(&mut bus, 0x4008 + n * 8, 8, false)).collect();
+    assert_eq!(from, to);
+    assert_eq!(bus.writes[0x400..0x405], [1, 1, 1, 1, 0]);
+    assert_eq!(bus.writes.iter().sum::<u32>(), 8);
+}
+
+/// The pixel at bit address `addr` of `mem`.
+fn pixel(mem: &[u16], addr: u32, psize: u32) -> u16 {
+    let word = mem[(addr >> 4) as usize & 0x3FFF] >> (addr & 15);
+    if psize == 16 { word } else { word & ((1 << psize) - 1) }
+}
+
+#[test]
+fn blits_and_fills_in_words_do_what_they_do_pixel_by_pixel() {
+    for psize in [1, 2, 4, 8, 16] {
+        for control in 0..64u16 {
+            let (t, pbh, pbv) = (control & 1 != 0, control & 2 != 0, control & 4 != 0);
+            let window = control & 8 != 0;
+            // Apart, or over each other: to the right, and by less than a word.
+            let over = [0, 0x300, 2, 1][usize::from(control >> 4)];
+            for code in [0x0F00, 0x0F20, 0x0F40, 0x0F60, 0x0FC0, 0x0FE0] {
+                let (mut cpu, mut bus) = blitter(code, psize as u16);
+                let (dx, dy) = (21i32, 3i32);
+                let fill = code >= 0x0FC0;
+                // Fills know no direction, and a window cuts only what is drawn to X and Y.
+                let (back, up) = (pbh && !fill, pbv && !fill);
+                let to_xy = matches!(code, 0x0F20 | 0x0F60 | 0x0FE0);
+                let cut = window && to_xy;
+                cpu.io[io_reg::CONTROL] = if t { control::T } else { 0 }
+                    | if pbh { control::PBH } else { 0 }
+                    | if pbv { control::PBV } else { 0 }
+                    | if window { 3 << 6 } else { 0 };
+                let (sx, sy, tx, ty) = if over == 0 {
+                    (31, 20, 37, 60)
+                } else {
+                    (31, 20, 31 + over % 64, 20 + over / 64)
+                };
+                let at = |x: i32, y: i32| (y * 512 + x * psize as i32) as u32;
+                let xy = |x: i32, y: i32| (y as u32) << 16 | x as u32;
+                // Going left or up, a linear address is the one behind the first pixel.
+                let end = i32::from(back);
+                cpu.b[breg::SADDR] =
+                    if matches!(code, 0x0F40 | 0x0F60) { xy(sx, sy) } else { at(sx + end, sy) };
+                cpu.b[breg::DADDR] = if to_xy { xy(tx, ty) } else { at(tx + end, ty) };
+                cpu.b[breg::DYDX] = xy(dx, dy);
+                cpu.b[breg::WSTART] = xy(tx - 9, ty - 1);
+                cpu.b[breg::WEND] = xy(tx + 12, ty + 1);
+                cpu.b[breg::COLOR1] = 0xA5A5_A5A5;
+
+                let mut want = bus.mem.clone();
+                for row in 0..dy {
+                    let row = if up { -row } else { row };
+                    for col in 0..dx {
+                        let col = if back { -col } else { col };
+                        let (x, y) = (tx + col, ty + row);
+                        let inside =
+                            (tx - 9..=tx + 12).contains(&x) && (ty - 1..=ty + 1).contains(&y);
+                        let colour = if fill {
+                            0xA5A5 & if psize == 16 { 0xFFFF } else { (1 << psize) - 1 }
+                        } else {
+                            pixel(&want, at(sx + col, sy + row), psize)
+                        };
+                        if cut && !inside || t && colour == 0 {
+                            continue;
+                        }
+                        let place = at(x, y);
+                        let word = &mut want[(place >> 4) as usize];
+                        let mask = if psize == 16 { 0xFFFF } else { (1u16 << psize) - 1 };
+                        *word = *word & !(mask << (place & 15)) | colour << (place & 15);
+                    }
+                }
+                cpu.step(&mut bus);
+                assert!(bus.mem == want, "{code:04X}, {psize} bits, case {control:02X}");
+            }
+        }
+    }
+}

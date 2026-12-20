@@ -514,6 +514,7 @@ pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value
                 "frame": host.frame(),
                 "frame_rate": session_rate(host),
                 "square": host.session().console_ref().square(),
+                "controller": host.session().console_ref().controller(),
                 "slot": host.slot(),
                 "axes": host.session().console_ref().axes().iter()
                     .map(|axis| json!({"names": axis.names, "pad": axis.pad, "keys": axis.keys}))

@@ -140,6 +140,10 @@ pub struct Ymf271 {
     /// Samples left until each timer runs out.
     left_a: u32,
     left_b: u32,
+    /// Whether the next timer started counts the sample it starts in. A start falls somewhere in a
+    /// sample, so counting every other one keeps the periods right on average, which the tempo
+    /// of music that starts its timer again for each beat depends on.
+    whole: bool,
     /// External memory access: the address, whether it reads, and the byte read ahead.
     address: u32,
     reading: bool,
@@ -182,6 +186,7 @@ impl Ymf271 {
             timer_control: 0,
             left_a: 1024,
             left_b: 4096,
+            whole: true,
             address: 0,
             reading: false,
             latch: 0,
@@ -457,12 +462,14 @@ impl Ymf271 {
             0x13 => {
                 // A timer starts from its value when its start bit goes up.
                 let started = val & !self.timer_control;
+                let part = u32::from(!self.whole);
                 if started & 1 != 0 {
-                    self.left_a = 1024 - u32::from(self.timer_a);
+                    self.left_a = 1024 - u32::from(self.timer_a) + part;
                 }
                 if started & 2 != 0 {
-                    self.left_b = (256 - u32::from(self.timer_b)) * 16;
+                    self.left_b = (256 - u32::from(self.timer_b)) * 16 + part;
                 }
+                self.whole ^= started & 3 != 0;
                 self.flags &= !(val >> 4);
                 self.timer_control = val;
             }

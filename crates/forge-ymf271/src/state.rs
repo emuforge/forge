@@ -99,6 +99,7 @@ impl Ymf271 {
         self.timer_control.state(io);
         self.left_a.state(io);
         self.left_b.state(io);
+        self.whole.state(io);
         self.address.state(io);
         self.reading.state(io);
         self.latch.state(io);

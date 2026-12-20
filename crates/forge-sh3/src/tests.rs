@@ -184,6 +184,15 @@ fn code_that_is_written_over_runs_as_written() {
     // MOV.W R1,@R2 writes over the MOV #1,R0 after it.
     let (c, _) = run(&[0xE000, 0x2211, 0xE001], |c| (c.r[1], c.r[2]) = (0xE07B, BASE + 4));
     assert_eq!(c.r[0], 0x7B);
+    // And when the branch after it has an instruction, or nothing, in its delay slot.
+    for slot in [0x7301, 0x0009] {
+        let code = [0xE000, 0x2211, 0xE001, 0xA000, slot];
+        let (c, _) = run(&code, |c| (c.r[1], c.r[2], c.r[3]) = (0xE07B, BASE + 4, 0));
+        assert_eq!((c.r[0], c.r[3]), (0x7B, u32::from(slot != 9)));
+    }
+    // From a delay slot: BRA +0; MOV.W R1,@R2; MOV #1,R0
+    let (c, _) = run(&[0xA000, 0x2211, 0xE001], |c| (c.r[1], c.r[2]) = (0xE07B, BASE + 4));
+    assert_eq!(c.r[0], 0x7B);
     // The same from an earlier block, once the target ran: a loop of two turns.
     // 0: MOV #1,R0; ADD R0,R4; MOV.W R1,@R2; DT R3; BF 0
     let (c, _) = run(&[0xE001, 0x340C, 0x2211, 0x4310, 0x8BFA], |c| {
@@ -250,6 +259,80 @@ fn skipping_a_waiting_loop_changes_nothing() {
     }
 }
 
+/// A small generator of numbers for the random tests.
+fn numbers(mut seed: u32) -> impl FnMut(u32) -> u32 {
+    move |below| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 12) % below
+    }
+}
+
+#[test]
+fn joined_instructions_do_what_they_do_one_by_one() {
+    // Kinds of instruction: the bits that are fixed, and whether it may be in a delay slot.
+    const KINDS: [u16; 40] = [
+        0x300C, 0x3008, 0x300E, 0x300A, 0x600B, 0x600A, 0x2009, 0x200B, 0x200A, 0x6003, 0x2008,
+        0x3000, 0x3002, 0x3003, 0x3006, 0x3007, 0x3004, 0x4010, 0x0029, 0x4000, 0x4001, 0x4005,
+        0x4024, 0x400C, 0x400D, 0x200E, 0x001A, 0x300D, 0x000A, 0x0009, 0x0009, 0x0008, 0x0018,
+        0xE000, 0x7000, 0x8800, 0xC800, 0x2002, 0x6002, 0x6006,
+    ];
+    let mut random = numbers(7);
+    for round in 0..400 {
+        let len = 60;
+        let mut code: Vec<u16> = Vec::new();
+        for i in 0..len {
+            let k = KINDS[random(KINDS.len() as u32) as usize];
+            // R8 and R9 point to RAM and are only changed by the loads that step them.
+            let (n, m) = (random(8) as u16, random(8) as u16);
+            let word = match k {
+                0x0008 | 0x0018 | 0x0009 => k,
+                0xE000 | 0x7000 => k | n << 8 | random(256) as u16,
+                0x8800 | 0xC800 => k | random(16) as u16,
+                0x4010 | 0x0029 | 0x4000 | 0x4001 | 0x4005 | 0x4024 | 0x001A | 0x000A => k | n << 8,
+                0x2002 => k | 8 << 8 | m << 4,
+                0x6002 => k | n << 8 | 8 << 4,
+                0x6006 => k | n << 8 | 9 << 4,
+                _ => k | n << 8 | m << 4,
+            };
+            // Now and then a branch on ahead: BT, BF, BT/S, BF/S, BRA; never in a delay slot.
+            let slot = i > 0 && is_delayed_word(code[i - 1]);
+            if !slot && i < len - 12 && random(4) == 0 {
+                let to = random(8) as u16;
+                code.push([0x8900, 0x8B00, 0x8D00, 0x8F00, 0xA000][random(5) as usize] | to);
+            } else {
+                code.push(word);
+            }
+        }
+        code.extend(STOP);
+        let make = || {
+            let (mut c, b) = board(&code);
+            let mut random = numbers(round);
+            for r in &mut c.r[..8] {
+                *r = [random(5), random(1 << 20) << 12, random(64)][random(3) as usize];
+            }
+            (c.r[8], c.r[9]) = (BASE + 0x1000, BASE + 0x1000);
+            set_bus(&mut c);
+            (c, b)
+        };
+        let ((mut c, mut b), (mut d, mut e)) = (make(), make());
+        for until in (0..4_000).step_by(170) {
+            c.run(&mut b, until);
+            let mut lines = 0;
+            d.run_traced(&mut e, until, &mut |_| lines += 1);
+            assert_eq!(
+                (c.r, c.pc, c.sr(), c.macl, c.mach, c.cycles()),
+                (d.r, d.pc, d.sr(), d.macl, d.mach, d.cycles()),
+                "round {round} to {until}"
+            );
+            assert!(b.ram == e.ram);
+        }
+    }
+}
+
+fn is_delayed_word(w: u16) -> bool {
+    matches!(w >> 8, 0x8D | 0x8F | 0xA0..=0xAF)
+}
+
 #[test]
 fn a_timer_counts_down_reloads_and_flags() {
     let (mut c, mut b) = board(&STOP);
@@ -277,27 +360,83 @@ fn a_dma_channel_moves_bytes_from_a_port_and_flags_its_end() {
     assert_eq!(c.on_read(&mut b, 0xA400_0028, 4, 1_000), 0);
 }
 
-#[test]
-fn the_cache_misses_once_a_line_and_writes_back_what_it_replaces() {
-    let (mut c, _) = board(&STOP);
-    // SDRAM as the CV1000 sets it.
-    for (at, v) in [(0x100, 0x0112u16), (0xE6, 0xFDD7), (0xE8, 0x543C), (0xE2, 0x39F0)] {
+/// Sets the bus as the CV1000's games do: 51.2 MHz, SDRAM with a CAS latency of 2 in area 3.
+fn set_bus(c: &mut Sh3) {
+    for (at, v) in
+        [(0x100, 0x0112u16), (0xE6, 0xFDD7), (0xE8, 0x543C), (0xE2, 0x39F0), (0xE4, 0x9551)]
+    {
         c.on.high[at..at + 2].copy_from_slice(&v.to_be_bytes());
     }
     c.cache.ccr = 1;
     c.refresh();
+}
+
+#[test]
+fn bus_accesses_take_what_the_bus_state_controller_is_set_to() {
+    let (mut c, _) = board(&STOP);
+    set_bus(&mut c);
+    c.set_boot_width(2);
+    // Area 0: 16 bits wide, 2 + 10 bus cycles an access, 2 CPU cycles each.
+    assert_eq!(c.cache.uncached(0xA000_0000, 4), 48);
+    // Area 4: 8 bits, 3 waits. Area 6: 32 bits, 10 waits.
+    assert_eq!(c.cache.uncached(0xB000_0000, 1), 10);
+    assert_eq!(c.cache.uncached(0xB800_0010, 4), 24);
+    // SDRAM: a row-to-column delay of 2, a CAS latency of 2, four longwords.
+    assert_eq!(c.cache.timing.fill[3], 16);
+    // DMA from area 4 to SDRAM: 5 for the read, 1 idle, 3 for the write.
+    assert_eq!(c.cache.dma_unit(0xB000_0000, 0x0C00_0000, 1), 18);
+}
+
+#[test]
+fn the_cache_misses_once_a_line_and_writes_back_what_it_replaces() {
+    let (mut c, _) = board(&STOP);
+    set_bus(&mut c);
     let t = c.cache.timing;
-    assert!(t.fill[3] > t.single[3] && t.back[3] > 0);
-    assert_eq!(c.cache.access(0x0C00_0000, 4, true), t.fill[3]);
-    assert_eq!(c.cache.access(0x0C00_000C, 4, false), 0);
-    // Four more lines of the same set push the first out.
-    for way in 1..4 {
-        assert_eq!(c.cache.access(0x0C00_0000 + way * 0x1000, 4, false), t.fill[3]);
+    let [fill, rest, back, rest_write] =
+        [t.fill[3], t.rest[3], t.back[3], t.rest_write[3]].map(u64::from);
+    assert_eq!(c.cache.access(0x0C00_0000, 4, true, 1_000), fill);
+    assert_eq!(c.cache.access(0x0C00_000C, 4, false, 2_000), 0);
+    // Four more lines of the same set push the first out, written back after its fill.
+    for way in 1..5 {
+        let at = 2_000 + u64::from(way) * 1_000;
+        assert_eq!(c.cache.access(0x0C00_0000 + way * 0x1000, 4, false, at), fill);
     }
-    assert_eq!(c.cache.access(0x0C00_4000, 4, false), t.fill[3] + t.back[3]);
-    assert_eq!(c.cache.access(0x0C00_1000, 4, false), 0);
-    // Uncached addresses cost the bus each time.
-    assert_eq!(c.cache.access(0xAC00_0000, 4, false), t.single[3]);
+    assert_eq!(c.cache.bus_free, 6_000 + fill + rest + back + rest_write);
+    // The next miss waits for that.
+    let at = 6_000 + fill;
+    assert_eq!(c.cache.access(0x0C00_5000, 4, false, at), rest + back + rest_write + fill);
+    assert_eq!(c.cache.access(0x0C00_2000, 4, false, 9_000), 0);
+    // Uncached reads take the bus each time, and writes only keep it busy.
+    assert_eq!(c.cache.access(0xAC00_0000, 4, false, 10_000), u64::from(t.single[3]));
+    assert_eq!(c.cache.access(0xAC00_0000, 4, true, 11_000), 0);
+    assert!(c.cache.bus_free > 11_000);
+}
+
+#[test]
+fn a_loaded_register_and_a_product_are_waited_for() {
+    // The cycles of a program in which everything is in the cache: its second run.
+    let cycles = |code: &[u16]| {
+        // MOV #2,R9 is done by the test; loop: code; DT R9; BF loop
+        let mut all = code.to_vec();
+        all.extend([0x4910, 0x8B00 | (0x100 - code.len() as u16 - 3)]);
+        let (mut c, mut b) = board(&all);
+        set_bus(&mut c);
+        (c.r[1], c.r[9]) = (BASE + 0x1000, 1 << 30);
+        c.set_idle_skip(false);
+        for _ in 0..4 {
+            c.run(&mut b, c.cycles() + 1);
+        }
+        let start = c.cycles();
+        c.run(&mut b, start + 1);
+        c.cycles() - start - 4 // DT and the taken BF
+    };
+    // MOV.L @R1,R0; ADD R0,R2 waits a cycle; with a NOP between it does not.
+    assert_eq!(cycles(&[0x6012, 0x320C]), 3);
+    assert_eq!(cycles(&[0x6012, 0x0009, 0x320C]), 3);
+    assert_eq!(cycles(&[0x6012, 0x332C]), 2);
+    // MULU.W R0,R2; STS MACL,R3: the product takes 3 cycles.
+    assert_eq!(cycles(&[0x220E, 0x031A]), 4);
+    assert_eq!(cycles(&[0x220E, 0x0009, 0x0009, 0x031A]), 4);
 }
 
 #[test]
@@ -327,5 +466,5 @@ fn a_loaded_state_goes_on_as_the_saved_one() {
 fn the_savestate_layout_is_the_one_recorded() {
     let mut io = StateIo::probe();
     Sh3::new().state(&mut io);
-    assert_eq!(io.shape_hash(), 8_694_255_179_613_828_317, "{}", io.shape());
+    assert_eq!(io.shape_hash(), 7_832_653_751_567_542_577);
 }

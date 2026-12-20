@@ -57,6 +57,7 @@ impl Stateful for Sh3 {
             self.cache.order.state(io);
             self.cache.dirty.state(io);
             self.cache.ccr.state(io);
+            self.cache.bus_free.state(io);
             if io.loading() {
                 let sane = self.t <= 1
                     && self.srx & !(sr::VALID & !sr::T) == 0

@@ -74,12 +74,15 @@ impl Sh3 {
     fn spin_turn<B: Bus>(&mut self, bus: &mut B, code: &mut Code, until: u64) -> bool {
         let head = self.pc;
         let before = self.regs();
-        let (start, misses) = (self.cycles, self.cache.events);
+        let (start, misses) = (self.cycles, self.cache.misses);
         self.spin.changed = false;
         self.spin.limit = u64::MAX;
         for _ in 0..BLOCKS {
             // What the run loop would do between blocks.
-            if self.cycles >= until.min(self.on.next_event) || self.irq_check || self.sleeping {
+            if self.cycles >= until.min(self.on.next_event)
+                || self.attention
+                || self.cache.bus_free > self.cycles
+            {
                 return true;
             }
             self.run_block::<B, Trial>(bus, code, &mut |_| {});
@@ -93,7 +96,7 @@ impl Sh3 {
         if self.pc != head || self.regs() != before {
             return false;
         }
-        if self.irq_check || self.cache.events != misses {
+        if self.attention || self.cache.misses != misses || self.cache.bus_free > self.cycles {
             return true;
         }
         let turn = self.cycles - start;

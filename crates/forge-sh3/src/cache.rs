@@ -29,14 +29,22 @@ pub mod ccr {
 /// CPU cycles of bus accesses to each 64 MiB area, from the bus state controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timing {
-    /// One access of up to the bus width.
+    /// One read of up to the bus width.
     pub single: [u32; 8],
+    /// One write of up to the bus width.
+    pub write: [u32; 8],
+    /// Idle time after a read before another area is accessed.
+    pub turn: [u32; 8],
     /// The bus width in bytes.
     pub width: [u32; 8],
     /// Filling a cache line.
     pub fill: [u32; 8],
     /// Writing a line back.
     pub back: [u32; 8],
+    /// What has to pass after a read before the next access to the area (SDRAM's precharge).
+    pub rest: [u32; 8],
+    /// The same after a write (with SDRAM's write recovery).
+    pub rest_write: [u32; 8],
 }
 
 /// Cache tags and replacement state.
@@ -56,8 +64,11 @@ pub struct Cache {
     pub(crate) mru_w: [u32; 256],
     /// Lines of main RAM that decoded blocks were made from (derived).
     pub(crate) code_lines: Vec<u8>,
-    /// Misses and uncached accesses so far, for the idle skip (derived).
-    pub(crate) events: u64,
+    /// The cycle the external bus is free: write-backs and buffered writes go on after the
+    /// instruction that caused them.
+    pub(crate) bus_free: u64,
+    /// Lines filled so far, for the idle skip (derived).
+    pub(crate) misses: u64,
     /// Costs (derived from the bus state controller).
     pub(crate) timing: Timing,
 }
@@ -83,7 +94,8 @@ impl Cache {
             mru: [NONE; 256],
             mru_w: [NONE; 256],
             code_lines: Vec::new(),
-            events: 0,
+            bus_free: 0,
+            misses: 0,
             timing: Timing::default(),
         }
     }
@@ -109,108 +121,161 @@ impl Cache {
     }
 
     /// Whether writes to `addr` stay in the cache.
+    #[inline]
     fn writes_back(&self, addr: u32) -> bool {
         if addr >> 29 == 4 { self.ccr & ccr::CB != 0 } else { self.ccr & ccr::WT == 0 }
     }
 
-    /// Makes `way` the most recently used of `set`.
-    #[inline]
-    fn touch(&mut self, set: usize, way: u8) {
-        let order = self.order[set];
-        let mut out = 0u8;
-        let mut shift = 0;
-        for i in 0..4 {
-            let w = (order >> (i * 2)) & 3;
-            if w != way {
-                out |= w << shift;
-                shift += 2;
-            }
-        }
-        self.order[set] = out | way << 6;
-    }
-
-    /// The cost of reading or writing `size` bytes at `addr` past the cache.
+    /// The time of reading `size` bytes at `addr` past the cache.
     #[inline]
     pub(crate) fn uncached(&self, addr: u32, size: u32) -> u32 {
         let area = ((addr >> 26) & 7) as usize;
         self.timing.single[area] * size.div_ceil(self.timing.width[area].max(1))
     }
 
-    /// One access that the tables did not answer: its cost, and the tables brought up to date.
-    pub(crate) fn access(&mut self, addr: u32, size: u32, write: bool) -> u32 {
-        self.events += 1;
-        if !self.cached(addr) {
-            // Writes to a line that the cache holds are not seen by it; programs flush first.
-            return self.uncached(addr, size);
+    /// The time of writing them.
+    #[inline]
+    pub(crate) fn uncached_write(&self, addr: u32, size: u32) -> u32 {
+        let area = ((addr >> 26) & 7) as usize;
+        self.timing.write[area] * size.div_ceil(self.timing.width[area].max(1))
+    }
+
+    /// The time of one unit of a DMA transfer: a read and a write. What the destination has to
+    /// recover from passes while the source is read.
+    pub(crate) fn dma_unit(&self, from: u32, to: u32, size: u32) -> u64 {
+        let (a, b) = ((from >> 26 & 7) as usize, (to >> 26 & 7) as usize);
+        let read = self.uncached(from, size);
+        let t = &self.timing;
+        let wait = if a == b {
+            t.rest[a] + t.rest_write[b]
+        } else {
+            t.turn[a] + t.rest_write[b].saturating_sub(read + t.turn[a])
+        };
+        u64::from(read + wait + self.uncached_write(to, size))
+    }
+
+    /// Reads past the cache at cycle `at`: how long the CPU waits.
+    pub(crate) fn bus_read(&mut self, addr: u32, size: u32, at: u64) -> u64 {
+        let area = ((addr >> 26) & 7) as usize;
+        let done = at.max(self.bus_free) + u64::from(self.uncached(addr, size));
+        self.bus_free = done + u64::from(self.timing.rest[area]);
+        done - at
+    }
+
+    /// Writes past the cache at cycle `at`. The write waits in a buffer, so the CPU waits only for
+    /// the bus to be free.
+    pub(crate) fn bus_write(&mut self, addr: u32, size: u32, at: u64) -> u64 {
+        let area = ((addr >> 26) & 7) as usize;
+        let start = at.max(self.bus_free);
+        let time = self.uncached_write(addr, size) + self.timing.rest_write[area];
+        self.bus_free = start + u64::from(time);
+        start - at
+    }
+
+    /// One access at cycle `at` that the tables did not answer: how long the CPU waits. The tables
+    /// are brought up to date.
+    #[inline]
+    pub(crate) fn access(&mut self, addr: u32, size: u32, write: bool, at: u64) -> u64 {
+        let line = (addr & 0x1FFF_FFFF) >> 4;
+        let set = (line & 0xFF) as usize;
+        let back = self.writes_back(addr);
+        if self.cached(addr)
+            && (!write || back)
+            && let Some(way) = self.tags[set].iter().position(|&t| t == line)
+        {
+            self.order[set] = TOUCH[usize::from(self.order[set])][way];
+            if write {
+                self.dirty[set] |= 1 << way;
+            }
+            self.mru[set] = addr >> 4;
+            let dirty = back && self.dirty[set] & 1 << way != 0;
+            self.mru_w[set] = if dirty { addr >> 4 } else { NONE };
+            return 0;
         }
+        self.miss(addr, size, write, at)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn miss(&mut self, addr: u32, size: u32, write: bool, at: u64) -> u64 {
+        if !self.cached(addr) || write && !self.writes_back(addr) {
+            // Written through: a line that the cache holds is up to date either way.
+            return if write {
+                self.bus_write(addr, size, at)
+            } else {
+                self.bus_read(addr, size, at)
+            };
+        }
+        self.misses += 1;
         let line = (addr & 0x1FFF_FFFF) >> 4;
         let area = ((addr >> 26) & 7) as usize;
         let set = (line & 0xFF) as usize;
-        let back = self.writes_back(addr);
-        let mut cost = 0;
-        let way = match self.tags[set].iter().position(|&t| t == line) {
-            Some(w) => {
-                self.events -= 1;
-                w as u8
-            }
-            None if write && !back => {
-                return self.uncached(addr, size);
-            }
-            None => {
-                let w = self.order[set] & 3;
-                cost += self.timing.fill[area];
-                if self.dirty[set] & 1 << w != 0 {
-                    let old = ((self.tags[set][usize::from(w)] >> 22) & 7) as usize;
-                    cost += self.timing.back[old];
-                    self.dirty[set] &= !(1 << w);
-                }
-                self.tags[set][usize::from(w)] = line;
-                w
-            }
-        };
-        self.touch(set, way);
-        if write {
-            if back {
-                self.dirty[set] |= 1 << way;
-            } else {
-                cost += self.uncached(addr, size);
-            }
+        let way = usize::from(self.order[set] & 3);
+        let done = at.max(self.bus_free) + u64::from(self.timing.fill[area]);
+        self.bus_free = done + u64::from(self.timing.rest[area]);
+        if self.dirty[set] & 1 << way != 0 {
+            // The old line waits in the write-back buffer until the new one is in.
+            let old = ((self.tags[set][way] >> 22) & 7) as usize;
+            self.bus_free += u64::from(self.timing.back[old] + self.timing.rest_write[old]);
         }
-        let virt = addr >> 4;
-        self.mru[set] = virt;
-        self.mru_w[set] = if self.dirty[set] & 1 << way != 0 && back { virt } else { NONE };
-        cost
+        self.dirty[set] = self.dirty[set] & !(1 << way) | u8::from(write) << way;
+        self.tags[set][way] = line;
+        self.order[set] = TOUCH[usize::from(self.order[set])][way];
+        self.mru[set] = addr >> 4;
+        self.mru_w[set] = if write { addr >> 4 } else { NONE };
+        done - at
     }
 }
 
+/// `TOUCH[order][way]`: the order once `way` is the most recently used.
+static TOUCH: [[u8; 4]; 256] = {
+    let mut t = [[0; 4]; 256];
+    let mut order = 0;
+    while order < 256 {
+        let mut way = 0;
+        while way < 4 {
+            let (mut out, mut shift, mut i) = (0, 0, 0);
+            while i < 4 {
+                let w = (order >> (i * 2)) & 3;
+                if w != way && shift < 6 {
+                    out |= w << shift;
+                    shift += 2;
+                }
+                i += 1;
+            }
+            t[order][way] = (out | way << 6) as u8;
+            way += 1;
+        }
+        order += 1;
+    }
+    t
+};
+
 impl Sh3 {
-    /// Charges fetching code from `line` (address over 16).
-    #[cold]
+    /// Charges fetching code from `line` (address over 16), `cyc` cycles into the block.
     #[inline(never)]
-    pub(crate) fn fetch_line(&mut self, line: u32) {
+    pub(crate) fn fetch_line(&mut self, line: u32, cyc: u8) {
         if self.cache.cached(line << 4) {
-            let cost = self.cache.access(line << 4, 4, false);
-            self.cycles += u64::from(cost);
+            let at = self.cycles + u64::from(cyc);
+            self.cycles += self.cache.access(line << 4, 4, false, at);
         }
     }
 
     /// Charges a read of main RAM or ROM that the tables did not answer.
-    #[cold]
     #[inline(never)]
-    pub(crate) fn load_line(&mut self, addr: u32, size: u32) {
-        let cost = self.cache.access(addr, size, false);
-        self.cycles += u64::from(cost);
+    pub(crate) fn load_line(&mut self, addr: u32, size: u32, cyc: u8) {
+        let at = self.cycles + u64::from(cyc);
+        self.cycles += self.cache.access(addr, size, false, at);
     }
 
     /// Charges a write to main RAM that the tables did not answer, and finds writes to code.
-    #[cold]
     #[inline(never)]
-    pub(crate) fn store_line<B: Bus>(&mut self, bus: &B, addr: u32, size: u32) {
-        let cost = self.cache.access(addr, size, true);
-        self.cycles += u64::from(cost);
+    pub(crate) fn store_line<B: Bus>(&mut self, bus: &B, addr: u32, size: u32, cyc: u8) {
+        let at = self.cycles + u64::from(cyc);
+        self.cycles += self.cache.access(addr, size, true, at);
         let off = (addr & 0x1FFF_FFFF).wrapping_sub(bus.ram_base()) >> 4;
         if self.cache.code_lines.get(off as usize).is_some_and(|&c| c != 0) {
-            self.code_stale = true;
+            self.drop_code();
             self.cache.mru_w[(addr >> 4 & 0xFF) as usize] = NONE;
         }
     }

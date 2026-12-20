@@ -180,6 +180,8 @@ pub struct Sh3 {
     pub(crate) irq_check: bool,
     /// The decoded code was written over, or its timing changed (derived).
     pub(crate) code_stale: bool,
+    /// One of the two above is set: the run loop tests only this (derived).
+    pub(crate) attention: bool,
     /// Decoded blocks (derived).
     pub(crate) code: Code,
     /// Waiting loops (derived).
@@ -216,6 +218,7 @@ impl Sh3 {
             cache: Cache::new(),
             irq_check: true,
             code_stale: false,
+            attention: true,
             code: Code::new(),
             spin: Spin::new(),
         };
@@ -247,7 +250,7 @@ impl Sh3 {
         }
         self.srx = val & sr::VALID & !sr::T;
         self.t = val & sr::T;
-        self.irq_check = true;
+        self.check_interrupts();
     }
 
     /// Skips loops that only wait (on by default); the results are the same either way.
@@ -255,17 +258,17 @@ impl Sh3 {
         self.spin.enabled = on;
     }
 
-    /// Makes each access to area 0 (the boot memory) take `cycles`, whatever the bus state
-    /// controller is set to: for a board whose boot memory has its own timing.
-    pub fn set_area0(&mut self, cycles: u32) {
-        self.on.area0 = Some(cycles);
+    /// The width of area 0, the boot memory, in bytes (1, 2 or 4; 4 at first): pins `MD3` and `MD4`
+    /// of the chip. A property of the board, not kept in savestates.
+    pub fn set_boot_width(&mut self, bytes: u32) {
+        self.on.boot_width = bytes;
         self.refresh();
     }
 
     /// A falling edge on external interrupt pin `IRQn` (0 to 5).
     pub fn raise_irq(&mut self, n: usize) {
         self.on.irr0 |= 1 << n;
-        self.irq_check = true;
+        self.check_interrupts();
     }
 
     /// Runs until `self.cycles() >= until`. Interrupts are taken between blocks of straight-line
@@ -285,23 +288,57 @@ impl Sh3 {
         let mut code = std::mem::take(&mut self.code);
         self.irq_check = true;
         while self.cycles < until {
-            if self.cycles >= self.on.next_event {
-                self.events(bus);
-            }
-            if self.irq_check && self.take_interrupt() {
+            if !self.prepare(&mut code, until) {
                 continue;
             }
-            if self.sleeping {
-                self.cycles = until.min(self.on.next_event).max(self.cycles + 1);
-                continue;
-            }
-            let pc = self.pc;
-            let exit = self.run_block::<B, exec::Plain>(bus, &mut code, &mut |_| {});
-            if exit == exec::Exit::Loop && self.pc <= pc && self.spin.enabled {
-                self.try_spin(bus, &mut code, until);
+            let limit = until.min(self.on.next_event);
+            while self.cycles < limit && !self.attention {
+                let pc = self.pc;
+                let exit = self.run_block::<B, exec::Plain>(bus, &mut code, &mut |_| {});
+                if exit == exec::Exit::Loop && self.pc <= pc && self.spin.enabled {
+                    self.try_spin(bus, &mut code, until);
+                }
             }
         }
         self.code = code;
+    }
+
+    /// What has to be looked at before the next block: timers and DMA, interrupts, sleep, and code
+    /// that was written over. `false` when that took time or changed `PC`.
+    #[inline(never)]
+    pub(crate) fn prepare(&mut self, code: &mut Code, until: u64) -> bool {
+        if self.cycles >= self.on.next_event {
+            self.on.sync(self.cycles);
+            self.irq_check = true;
+        }
+        if self.irq_check && self.take_interrupt() {
+            return false;
+        }
+        if self.sleeping {
+            self.cycles = until.min(self.on.next_event).max(self.cycles + 1);
+            return false;
+        }
+        if self.code_stale {
+            self.code_stale = false;
+            code.clear();
+            self.cache.code_lines.fill(0);
+        }
+        self.attention = false;
+        true
+    }
+
+    /// Has interrupts looked at before the next block.
+    #[inline]
+    pub(crate) fn check_interrupts(&mut self) {
+        self.irq_check = true;
+        self.attention = true;
+    }
+
+    /// Has the decoded code thrown away before the next block.
+    #[inline]
+    pub(crate) fn drop_code(&mut self) {
+        self.code_stale = true;
+        self.attention = true;
     }
 
     /// Looks up (or decodes) the block at `PC`, charges its instruction fetches and runs it.
@@ -312,44 +349,36 @@ impl Sh3 {
         code: &mut Code,
         line: &mut dyn FnMut(TraceLine),
     ) -> exec::Exit {
-        if self.code_stale {
-            self.code_stale = false;
-            code.clear();
-            self.cache.code_lines.fill(0);
-        }
         let block = match code.find(self.pc) {
             Some(b) => b,
             None => self.translate(bus, code),
         };
-        for l in 0..u32::from(block.lines) {
-            let line = (self.pc >> 4).wrapping_add(l);
+        let first = self.pc >> 4;
+        for line in first..first + u32::from(block.lines) {
             if self.cache.mru[(line & 0xFF) as usize] != line {
-                self.fetch_line(line);
+                self.fetch_line(line, 0);
             }
         }
-        let (a, b) = (block.start as usize, block.start as usize + usize::from(block.len));
-        self.exec::<B, M>(bus, &code.ops[a..b], &code.pcs[a..b], line)
+        if M::TRACE || M::TRIAL {
+            self.exec_apart::<B, M>(bus, code, block, line)
+        } else {
+            self.exec::<B, M>(bus, code, block, line)
+        }
     }
 
     /// As [`Sh3::run`] without the idle skip, calling `line` before each instruction.
     pub fn run_traced<B: Bus>(&mut self, bus: &mut B, until: u64, line: &mut dyn FnMut(TraceLine)) {
         let mut bus: &mut dyn Bus = bus;
-        let mut code = std::mem::take(&mut self.code);
+        // Decoded apart from the code that runs: every instruction is kept by itself.
+        let mut code = Code::new();
+        code.apart = true;
         self.irq_check = true;
         while self.cycles < until {
-            if self.cycles >= self.on.next_event {
-                self.events(&mut bus);
+            if self.prepare(&mut code, until) {
+                self.run_block::<_, exec::Trace>(&mut bus, &mut code, line);
             }
-            if self.irq_check && self.take_interrupt() {
-                continue;
-            }
-            if self.sleeping {
-                self.cycles = until.min(self.on.next_event).max(self.cycles + 1);
-                continue;
-            }
-            self.run_block::<_, exec::Trace>(&mut bus, &mut code, line);
         }
-        self.code = code;
+        self.drop_code();
     }
 
     /// Takes the highest pending interrupt above the mask; `false` (and nothing to look at until

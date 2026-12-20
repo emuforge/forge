@@ -9,8 +9,9 @@ use crate::{Bus, Sh3, cache::NONE, exec::K};
 
 /// Most instructions in a block.
 pub const MAX_OPS: usize = 48;
-/// A block ends once its instructions took this many cycles, so that each fits eight bits.
-const MAX_CYCLES: u32 = 200;
+/// A block ends once its instructions took this many cycles, so that each fits eight bits (an
+/// instruction with its uncached fetches takes less than 120).
+const MAX_CYCLES: u32 = 130;
 
 /// One decoded instruction: what to do, its registers, the cycles of the block before it, and
 /// an immediate, displacement or address.
@@ -40,7 +41,7 @@ pub struct Block {
     pub lines: u8,
 }
 
-const SLOTS: usize = 8192;
+const SLOTS: usize = 1 << 15;
 /// The arena is emptied when it grows past this.
 const ARENA: usize = 1 << 20;
 
@@ -52,6 +53,9 @@ pub struct Code {
     pub ops: Vec<Op>,
     /// For each of `ops`: the address of the instruction it came from.
     pub pcs: Vec<u32>,
+    /// Every instruction stays an operation of its own, for the trace: otherwise `NOP`s are only
+    /// counted, and a comparison joins the branch on it.
+    pub apart: bool,
 }
 
 impl Code {
@@ -98,6 +102,11 @@ struct Builder {
     pcs: Vec<u32>,
     cyc: u32,
     pc: u32,
+    /// The register that the instruction before loaded from memory.
+    loaded: Option<u8>,
+    /// The cycle the multiplier is done.
+    product: u32,
+    apart: bool,
 }
 
 impl Builder {
@@ -105,6 +114,109 @@ impl Builder {
         self.ops.push(Op { k, n, m, cyc: self.cyc.min(255) as u8, imm });
         self.pcs.push(self.pc);
         self.cyc += cycles;
+    }
+
+    /// Adds a conditional branch, joined with the comparison before it where there is a kind for
+    /// both.
+    fn branch(&mut self, k: K, taken: u8, target: u32) {
+        use K::*;
+        if !self.apart
+            && let Some(last) = self.ops.last_mut()
+        {
+            let on_true = matches!(k, Bt | Bts);
+            let joined = match (last.k, on_true) {
+                (Tst, true) => TstBt,
+                (Tst, false) => TstBf,
+                (TstI, true) => TstIBt,
+                (TstI, false) => TstIBf,
+                (Dt, false) => DtBf,
+                (CmpEq, true) => CmpEqBt,
+                (CmpEq, false) => CmpEqBf,
+                (CmpGt, true) => CmpGtBt,
+                (CmpGt, false) => CmpGtBf,
+                (CmpHi, true) => CmpHiBt,
+                (CmpHi, false) => CmpHiBf,
+                _ => End,
+            };
+            if joined != End && matches!(k, Bt | Bf | Bts | Bfs) {
+                last.k = joined;
+                if matches!(joined, TstIBt | TstIBf) {
+                    last.n = last.imm as u8;
+                }
+                last.cyc = self.cyc as u8;
+                last.imm = target | u32::from(taken == 3);
+                self.cyc += 1;
+                return;
+            }
+        }
+        self.push(k, taken, 0, target, 1);
+    }
+
+    /// Adds an instruction of the program with what it waits for: a register that the
+    /// instruction before it loads comes a cycle later, and the multiplier works on after its
+    /// instruction has issued.
+    fn instruction(&mut self, k: K, n: u8, m: u8, imm: u32, cycles: u32) {
+        self.wait_for(|r| reads_reg(k, n, m, r));
+        let mac = matches!(k, K::Stc | K::StcM | K::Ldc | K::LdcM)
+            && matches!(m, sys::MACH | sys::MACL)
+            || k == K::ClrMac;
+        let takes = multiplier(k);
+        if mac || takes > 0 {
+            self.cyc += self.product.saturating_sub(self.cyc);
+        }
+        if takes > 0 {
+            self.product = self.cyc + takes;
+        }
+        if k == K::Nop && !self.apart {
+            self.cyc += cycles;
+        } else {
+            self.push(k, n, m, imm, cycles);
+        }
+        self.loaded = loads_reg(k, n);
+    }
+
+    /// Waits a cycle when the instruction before loaded a register that `reads` names.
+    fn wait_for(&mut self, reads: impl Fn(u8) -> bool) {
+        if self.loaded.take().is_some_and(reads) {
+            self.cyc += 1;
+        }
+    }
+}
+
+/// Cycles from a multiplication's issue until its product can be read.
+fn multiplier(k: K) -> u32 {
+    use K::*;
+    match k {
+        MulU | MulS => 3,
+        MulL | DMulU | DMulS | MacL | MacW => 5,
+        _ => 0,
+    }
+}
+
+/// The general register that `k` loads from memory.
+fn loads_reg(k: K, n: u8) -> Option<u8> {
+    use K::*;
+    match k {
+        LdB | LdW | LdL | LdBP | LdWP | LdLP | LdBX | LdWX | LdLX | LdWC | LdLC => Some(n),
+        LdBG | LdWG | LdLG => Some(0),
+        _ => None,
+    }
+}
+
+/// Whether instruction `k` with fields `n` and `m` reads general register `r`.
+fn reads_reg(k: K, n: u8, m: u8, r: u8) -> bool {
+    use K::*;
+    match k {
+        Mov | Neg | NegC | Not | SwapB | SwapW | ExtSB | ExtSW | ExtUB | ExtUW | LdB | LdW
+        | LdL | LdBP | LdWP | LdLP => m == r,
+        LdBX | LdWX | LdLX => m == r || r == 0,
+        MovI | MovT | ClrT | SetT | ClrS | SetS | ClrMac | Nop | Div0U | LdWC | LdLC | LdBG
+        | LdWG | LdLG | Stc => false,
+        AndI | OrI | XorI | TstI | CmpEqI | StBG | StWG | StLG | TstB | AndB | OrB | XorB => r == 0,
+        StBX | StWX | StLX => n == r || m == r || r == 0,
+        AddI | CmpPl | CmpPz | Dt | RotL | RotR | RotCL | RotCR | ShAL | ShAR | ShLL | ShLR
+        | ShLLn | ShLRn | Pref | Tas | StcM | Ldc | LdcM | LdcSr | LdcMSr | JmpReg => n == r,
+        _ => n == r || m == r,
     }
 }
 
@@ -119,7 +231,15 @@ impl Sh3 {
         let start_pc = self.pc;
         let cached = self.cache.cached(start_pc);
         let per_fetch = if cached { 0 } else { self.cache.uncached(start_pc, 4) };
-        let mut b = Builder { ops: Vec::new(), pcs: Vec::new(), cyc: 0, pc: start_pc };
+        let mut b = Builder {
+            ops: Vec::new(),
+            pcs: Vec::new(),
+            cyc: 0,
+            pc: start_pc,
+            loaded: None,
+            product: 0,
+            apart: code.apart,
+        };
         let mut pc = start_pc;
         let mut lines = 0u32;
         let mut left = false;
@@ -141,7 +261,7 @@ impl Sh3 {
             match decode(op, pc) {
                 Dec::Op(k, n, m, imm, cycles) => {
                     let ends = ends_block(k);
-                    b.push(k, n, m, imm, cycles);
+                    b.instruction(k, n, m, imm, cycles);
                     pc = pc.wrapping_add(2);
                     if ends {
                         b.push(K::End, 0, 0, pc, 0);
@@ -153,7 +273,8 @@ impl Sh3 {
                     break;
                 }
                 Dec::Cond(k, target) => {
-                    b.push(k, 3, 0, target, 1);
+                    b.loaded = None;
+                    b.branch(k, 3, target);
                     pc = pc.wrapping_add(2);
                     left = true;
                 }
@@ -185,6 +306,7 @@ impl Sh3 {
                         Needs::Pr => matches!(sk, K::Ldc | K::LdcM) && sm == sys::PR,
                     };
                     let mut k = k;
+                    b.wait_for(|r| reads_reg(k, n, 0, r) && k == K::JmpReg);
                     if clash {
                         match needs {
                             Needs::T => {
@@ -209,10 +331,10 @@ impl Sh3 {
                         b.push(K::RteSr, 0, 0, 0, 0);
                     }
                     b.pc = slot_pc;
-                    b.push(sk, sn, sm, simm, scyc);
+                    b.instruction(sk, sn, sm, simm, scyc);
                     b.pc = pc;
                     if matches!(k, K::Bts | K::Bfs | K::BtLatched | K::BfLatched) {
-                        b.push(k, 2, 0, imm, 1);
+                        b.branch(k, 2, imm);
                         pc = pc.wrapping_add(4);
                         left = true;
                         count += 1;

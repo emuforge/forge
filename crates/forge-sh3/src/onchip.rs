@@ -89,10 +89,6 @@ pub struct Dma {
 }
 
 const TE: u32 = 1 << 1;
-/// CPU cycles that a transfer unit takes. The bus cycles of both accesses take longer on the chip;
-/// the reference emulator's transfers take this long.
-const DMA_UNIT: u64 = 2;
-
 /// Registers of the on-chip modules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnChip {
@@ -124,8 +120,8 @@ pub struct OnChip {
     pub(crate) next_event: u64,
     /// CPU cycles in a peripheral clock (derived from `FRQCR`).
     pub(crate) pclk: u64,
-    /// CPU cycles of an access to area 0, when the board sets them ([`Sh3::set_area0`]).
-    pub(crate) area0: Option<u32>,
+    /// The width of area 0 in bytes ([`Sh3::set_boot_width`]).
+    pub(crate) boot_width: u32,
 }
 
 impl Default for OnChip {
@@ -136,6 +132,7 @@ impl Default for OnChip {
 
 /// Offsets into [`OnChip::high`].
 const FRQCR: usize = 0x100;
+const WCR1: usize = 0xE4;
 const WCR2: usize = 0xE6;
 const BCR2: usize = 0xE2;
 const MCR: usize = 0xE8;
@@ -159,7 +156,7 @@ impl OnChip {
             low: [0; 0x180],
             next_event: u64::MAX,
             pclk: 4,
-            area0: None,
+            boot_width: 4,
         };
         s.high[FRQCR..FRQCR + 2].copy_from_slice(&0x0102u16.to_be_bytes());
         s.high[BCR2..BCR2 + 2].copy_from_slice(&0x3FF0u16.to_be_bytes());
@@ -171,11 +168,13 @@ impl OnChip {
         u32::from(u16::from_be_bytes([self.high[at], self.high[at + 1]]))
     }
 
-    /// What the bus state and clock controllers' registers make accesses cost, in CPU cycles.
+    /// What the bus state and clock controllers' registers make accesses take, in CPU cycles.
     ///
-    /// Ordinary memory takes two bus cycles and the area's waits an access; SDRAM (areas 2 and 3) takes
-    /// its row-to-column delay, CAS latency, a cycle a longword and its precharge. Area 0 is taken
-    /// as 32 bits wide. Two CPU cycles go to meeting the bus clock.
+    /// Ordinary memory takes two bus cycles and its area's waits (`WCR2`) an access, as often as the bus
+    /// width (`BCR2`, pins for area 0) asks for. SDRAM (areas 2 and 3, `MCR`): a read takes the
+    /// row-to-column delay, the CAS latency and a cycle a longword; a write the delay and a cycle a
+    /// longword; the write recovery and the precharge come before the next access. `WCR1` gives
+    /// the idle cycles after a read before another area.
     pub(crate) fn timing(&self) -> Timing {
         let frqcr = self.high16(FRQCR);
         let mul = [1, 2, 4, 4, 3, 6, 1, 1][((frqcr >> 13 & 4) | (frqcr >> 4 & 3)) as usize];
@@ -189,24 +188,29 @@ impl OnChip {
         let (tpc, rcd, trwl) = ((mcr >> 14 & 3) + 1, (mcr >> 12 & 3) + 1, (mcr >> 10 & 3) + 1);
         let cas = (wcr2 >> 5 & 3).max(1);
         let mut t = Timing { width: [4; 8], ..Timing::default() };
+        t.width[0] = self.boot_width;
         for (area, w) in [(0, 0), (1, 0), (4, 7), (5, 10), (6, 13)] {
-            let bus = 2 + waits(wcr2 >> w);
-            t.single[area] = bus * ratio + 2;
+            t.single[area] = (2 + waits(wcr2 >> w)) * ratio;
         }
         for (area, w) in [(4, 8), (5, 10), (6, 12)] {
             t.width[area] = width(bcr2 >> w);
         }
-        if let Some(c) = self.area0 {
-            t.single[0] = c;
-        }
         for a in [0, 1, 4, 5, 6] {
-            t.fill[a] = t.single[a].saturating_sub(2) * (16 / t.width[a]) + 2;
+            t.fill[a] = t.single[a] * (16 / t.width[a]);
             t.back[a] = t.fill[a];
+            t.write[a] = t.single[a];
+        }
+        let wcr1 = self.high16(WCR1);
+        for (a, w) in [(0, 0), (2, 4), (3, 6), (4, 8), (5, 10), (6, 12)] {
+            t.turn[a] = (wcr1 >> w & 3) * ratio;
         }
         for a in [2, 3] {
-            t.single[a] = (rcd + 1 + trwl + tpc) * ratio + 2;
-            t.fill[a] = (rcd + cas + 4 + tpc) * ratio + 2;
-            t.back[a] = (rcd + 4 + trwl + tpc) * ratio;
+            t.single[a] = (rcd + cas + 1) * ratio;
+            t.fill[a] = (rcd + cas + 4) * ratio;
+            t.write[a] = (rcd + 1) * ratio;
+            t.back[a] = (rcd + 4) * ratio;
+            t.rest[a] = tpc * ratio;
+            t.rest_write[a] = (trwl + tpc) * ratio;
         }
         t
     }
@@ -289,14 +293,6 @@ fn put(regs: &mut [u8], at: usize, size: u32, val: u32) {
 }
 
 impl Sh3 {
-    /// Looks after timers and DMA once a run passes their next event.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn events<B: Bus>(&mut self, _bus: &mut B) {
-        self.on.sync(self.cycles);
-        self.irq_check = true;
-    }
-
     /// Recomputes everything derived from the registers.
     pub(crate) fn refresh(&mut self) {
         self.on.update_clock();
@@ -304,8 +300,16 @@ impl Sh3 {
         self.cache.forget();
         self.cache.code_lines.clear();
         self.on.sync(self.cycles);
-        self.irq_check = true;
-        self.code_stale = true;
+        self.check_interrupts();
+        self.drop_code();
+    }
+
+    /// Brings timers and DMA to cycle `at`, which may raise an interrupt.
+    fn sync_at(&mut self, at: u64) {
+        if at >= self.on.next_event {
+            self.check_interrupts();
+        }
+        self.on.sync(at);
     }
 
     /// Reads an on-chip register.
@@ -314,7 +318,7 @@ impl Sh3 {
             return match addr {
                 0xFFFF_FE92 => self.on.tmu.iter().rev().fold(0, |v, t| v << 1 | u32::from(t.on)),
                 0xFFFF_FE94..=0xFFFF_FEB7 => {
-                    self.on.sync(at);
+                    self.sync_at(at);
                     let t = &self.on.tmu[((addr - 0xFFFF_FE94) / 12) as usize];
                     match (addr - 0xFFFF_FE94) % 12 {
                         0 => t.tcor,
@@ -339,7 +343,7 @@ impl Sh3 {
             0x04 | 0x05 => u32::from(self.on.irr0),
             0x16 | 0x18 | 0x1A => u32::from(self.on.ipr[(a - 0x16) / 2 + 2]),
             0x20..=0x5F => {
-                self.on.sync(at);
+                self.sync_at(at);
                 let d = &self.on.dma[(a - 0x20) / 16];
                 let v = [d.sar, d.dar, d.count, d.chcr][(a & 15) / 4];
                 v >> ((4 - size) * 8 - (a as u32 & 3) * 8)
@@ -359,7 +363,7 @@ impl Sh3 {
         val: u32,
         at: u64,
     ) {
-        self.irq_check = true;
+        self.check_interrupts();
         if addr >= 0xE000_0000 {
             match addr {
                 0xFFFF_FE92 => {
@@ -392,9 +396,13 @@ impl Sh3 {
                     if val & ccr::CF != 0 {
                         self.cache.flush();
                     }
-                    self.cache.ccr = val & !ccr::CF;
+                    let new = val & !ccr::CF;
+                    // Whether code comes through the cache is part of its decoded cycles.
+                    if (new ^ self.cache.ccr) & ccr::CE != 0 {
+                        self.drop_code();
+                    }
+                    self.cache.ccr = new;
                     self.cache.forget();
-                    self.code_stale = true;
                 }
                 0xFFFF_FE80.. => {
                     put(&mut self.on.high, (addr - 0xFFFF_FE80) as usize, size, val);
@@ -404,7 +412,7 @@ impl Sh3 {
                         let t = self.on.timing();
                         if t != self.cache.timing {
                             self.cache.timing = t;
-                            self.code_stale = true;
+                            self.drop_code();
                         }
                         self.on.sync(at);
                     }
@@ -493,9 +501,13 @@ impl Sh3 {
                 sar = sar.wrapping_add(ds);
                 dar = dar.wrapping_add(dd);
             }
-            let cycles = u64::from(units) * u64::from(unit.div_ceil(4)) * DMA_UNIT;
+            let cycles = u64::from(units) * self.cache.dma_unit(d.sar, d.dar, unit);
             let d = &mut self.on.dma[ch];
-            (d.sar, d.dar, d.count, d.done) = (sar, dar, 0, at + cycles);
+            (d.sar, d.dar, d.count, d.done) = (sar, dar, 0, at.max(self.cache.bus_free) + cycles);
+            if d.chcr & 1 << 5 != 0 {
+                // Burst mode keeps the bus.
+                self.cache.bus_free = d.done;
+            }
         }
         self.on.sync(at);
     }
@@ -516,7 +528,7 @@ impl Sh3 {
             Some(b) => {
                 b.copy_from_slice(&val.to_be_bytes()[4 - size as usize..]);
                 if self.cache.code_lines.get(off >> 4).is_some_and(|&c| c != 0) {
-                    self.code_stale = true;
+                    self.drop_code();
                 }
             }
             None => bus.write(phys, size, val, at),

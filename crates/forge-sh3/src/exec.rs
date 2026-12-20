@@ -5,7 +5,7 @@
 
 use crate::{
     Bus, Sh3, TraceLine,
-    code::{Op, sys},
+    code::{Block, Code, sys},
     sr,
 };
 
@@ -130,6 +130,18 @@ pub enum K {
     Bfs,
     BtLatched,
     BfLatched,
+    // A comparison and the branch on it: bit 0 of `i` set when the branch has no delay slot
+    TstBt,
+    TstBf,
+    TstIBt,
+    TstIBf,
+    DtBf,
+    CmpEqBt,
+    CmpEqBf,
+    CmpGtBt,
+    CmpGtBf,
+    CmpHiBt,
+    CmpHiBf,
     Jmp,
     JmpReg,
     JmpLatched,
@@ -192,7 +204,7 @@ impl Sh3 {
         let off = (addr & 0x1FFF_FFFF).wrapping_sub(bus.ram_base());
         if let Some(&w) = bus.ram().as_chunks::<4>().0.get(off.rotate_right(2) as usize) {
             if self.cache.mru[(addr >> 4 & 0xFF) as usize] != addr >> 4 {
-                self.load_line(addr, 4);
+                self.load_line(addr, 4, cyc);
             }
             return u32::from_be_bytes(w);
         }
@@ -204,7 +216,7 @@ impl Sh3 {
         let off = (addr & 0x1FFF_FFFF).wrapping_sub(bus.ram_base());
         if let Some(&w) = bus.ram().as_chunks::<2>().0.get(off.rotate_right(1) as usize) {
             if self.cache.mru[(addr >> 4 & 0xFF) as usize] != addr >> 4 {
-                self.load_line(addr, 2);
+                self.load_line(addr, 2, cyc);
             }
             return i32::from(i16::from_be_bytes(w)) as u32;
         }
@@ -216,7 +228,7 @@ impl Sh3 {
         let off = (addr & 0x1FFF_FFFF).wrapping_sub(bus.ram_base());
         if let Some(&b) = bus.ram().get(off as usize) {
             if self.cache.mru[(addr >> 4 & 0xFF) as usize] != addr >> 4 {
-                self.load_line(addr, 1);
+                self.load_line(addr, 1, cyc);
             }
             return i32::from(b as i8) as u32;
         }
@@ -225,9 +237,9 @@ impl Sh3 {
 
     /// After a write to RAM: whether the block has to end because code was written over.
     #[inline(always)]
-    fn stored<B: Bus>(&mut self, bus: &B, addr: u32, size: u32) -> bool {
+    fn stored<B: Bus>(&mut self, bus: &B, addr: u32, size: u32, cyc: u8) -> bool {
         if self.cache.mru_w[(addr >> 4 & 0xFF) as usize] != addr >> 4 {
-            self.store_line(bus, addr, size);
+            self.store_line(bus, addr, size, cyc);
             return self.code_stale;
         }
         false
@@ -242,7 +254,7 @@ impl Sh3 {
                 self.spin.changed = true;
             }
             *w = val.to_be_bytes();
-            return self.stored(bus, addr, 4);
+            return self.stored(bus, addr, 4, cyc);
         }
         self.write_slow(bus, addr, 4, val, cyc)
     }
@@ -257,7 +269,7 @@ impl Sh3 {
                 self.spin.changed = true;
             }
             *w = v;
-            return self.stored(bus, addr, 2);
+            return self.stored(bus, addr, 2, cyc);
         }
         self.write_slow(bus, addr, 2, val, cyc)
     }
@@ -270,7 +282,7 @@ impl Sh3 {
                 self.spin.changed = true;
             }
             *b = val as u8;
-            return self.stored(bus, addr, 1);
+            return self.stored(bus, addr, 1, cyc);
         }
         self.write_slow(bus, addr, 1, val, cyc)
     }
@@ -298,11 +310,11 @@ impl Sh3 {
         }
         if bus.is_rom(phys) {
             if self.cache.mru[(addr >> 4 & 0xFF) as usize] != addr >> 4 {
-                self.load_line(addr, size);
+                self.load_line(addr, size, cyc);
             }
         } else {
             self.spin.limit = self.spin.limit.min(bus.stable_until(phys, at));
-            self.cycles += u64::from(self.cache.uncached(phys, size));
+            self.cycles += self.cache.bus_read(phys, size, at);
         }
         bus.read(phys, size, at)
     }
@@ -328,7 +340,7 @@ impl Sh3 {
                 _ => self.st2::<B, Trial>(bus, addr, val, cyc),
             };
         }
-        self.cycles += u64::from(self.cache.uncached(phys, size));
+        self.cycles += self.cache.bus_write(phys, size, at);
         bus.write(phys, size, val, at);
         false
     }
@@ -425,24 +437,21 @@ impl Sh3 {
     /// delay slot is left, goes on (`None`).
     #[cold]
     #[inline(never)]
-    fn leave_stale(&mut self, ops: &[Op], pcs: &[u32], i: usize) -> Option<Exit> {
-        let next = ops.get(i + 1)?;
-        if is_delayed(next.k) {
+    fn leave_stale(&mut self, code: &Code, i: usize) -> Option<Exit> {
+        let pc = code.pcs[i];
+        // A delay slot comes before its branch here, and after it in memory.
+        if code.ops.get(i + 1).is_some_and(|o| is_delayed(o.k)) && code.pcs[i + 1] < pc {
             return None;
         }
-        let pc = match ops.get(i + 2) {
-            _ if next.k == K::End => next.imm,
-            // The next one is the delay slot of the branch after it.
-            Some(branch) if is_delayed(branch.k) => pcs[i + 2],
-            _ => pcs[i + 1],
-        };
-        Some(self.leave(pc, u32::from(next.cyc), Exit::Other))
+        let cyc = u32::from(code.ops[i].cyc) + 1;
+        Some(self.leave(pc.wrapping_add(2), cyc, Exit::Other))
     }
 
     #[cold]
     #[inline(never)]
-    fn trace(&self, ops: &[Op], pcs: &[u32], i: usize, line: &mut dyn FnMut(TraceLine)) {
+    fn trace(&self, code: &Code, i: usize, line: &mut dyn FnMut(TraceLine)) {
         use K::*;
+        let (ops, pcs) = (&code.ops, &code.pcs);
         let o = &ops[i];
         if is_delayed(o.k) || matches!(o.k, Line | End | LatchT | LatchR | LatchPr | SetPr | RteSr)
         {
@@ -463,26 +472,50 @@ impl Sh3 {
         line(t);
     }
 
+    /// [`Sh3::exec`] for the rare modes, once in the program and not in each loop that uses it.
+    #[inline(never)]
+    pub(crate) fn exec_apart<B: Bus, M: Mode>(
+        &mut self,
+        bus: &mut B,
+        code: &Code,
+        block: Block,
+        line: &mut dyn FnMut(TraceLine),
+    ) -> Exit {
+        self.exec::<B, M>(bus, code, block, line)
+    }
+
     /// Runs `ops` from the first to where the block is left.
     #[allow(clippy::too_many_lines)]
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn exec<B: Bus, M: Mode>(
         &mut self,
         bus: &mut B,
-        ops: &[Op],
-        pcs: &[u32],
+        code: &Code,
+        block: Block,
         line: &mut dyn FnMut(TraceLine),
     ) -> Exit {
+        let first = block.start as usize;
         macro_rules! stale {
             ($i:expr) => {
-                if let Some(e) = self.leave_stale(ops, pcs, $i) {
+                if let Some(e) = self.leave_stale(code, first + $i) {
                     return e;
                 }
             };
         }
-        for (idx, o) in ops.iter().enumerate() {
+        macro_rules! fused {
+            ($o:expr, $t:expr, $taken:expr) => {{
+                let t = $t;
+                self.t = u32::from(t);
+                if t == $taken {
+                    let target = $o.imm;
+                    let cyc = u32::from($o.cyc) + 2 + (target & 1);
+                    return self.leave(target & !1, cyc, Exit::Loop);
+                }
+            }};
+        }
+        for (idx, o) in code.ops[first..first + usize::from(block.len)].iter().enumerate() {
             if M::TRACE {
-                self.trace(ops, pcs, idx, line);
+                self.trace(code, first + idx, line);
             }
             let n = usize::from(o.n & 15);
             let m = usize::from(o.m & 15);
@@ -661,7 +694,7 @@ impl Sh3 {
                     if self.cache.mru[(a >> 4 & 0xFF) as usize] != a >> 4 && a < 0xE000_0000 {
                         // Filled while the program goes on: the line is in, nothing is charged.
                         let c = self.cycles;
-                        self.load_line(a, 4);
+                        self.load_line(a, 4, o.cyc);
                         self.cycles = c;
                     }
                 }
@@ -818,6 +851,20 @@ impl Sh3 {
                         return self.leave(i, u32::from(o.cyc) + u32::from(o.n), Exit::Loop);
                     }
                 }
+                K::TstBt => fused!(o, self.r[n] & self.r[m] == 0, true),
+                K::TstBf => fused!(o, self.r[n] & self.r[m] == 0, false),
+                K::TstIBt => fused!(o, self.r[0] & u32::from(o.n) == 0, true),
+                K::TstIBf => fused!(o, self.r[0] & u32::from(o.n) == 0, false),
+                K::DtBf => {
+                    self.r[n] = self.r[n].wrapping_sub(1);
+                    fused!(o, self.r[n] == 0, false);
+                }
+                K::CmpEqBt => fused!(o, self.r[n] == self.r[m], true),
+                K::CmpEqBf => fused!(o, self.r[n] == self.r[m], false),
+                K::CmpGtBt => fused!(o, self.r[n] as i32 > self.r[m] as i32, true),
+                K::CmpGtBf => fused!(o, self.r[n] as i32 > self.r[m] as i32, false),
+                K::CmpHiBt => fused!(o, self.r[n] > self.r[m], true),
+                K::CmpHiBf => fused!(o, self.r[n] > self.r[m], false),
                 K::BtLatched => {
                     if self.latch != 0 {
                         return self.leave(i, u32::from(o.cyc) + u32::from(o.n), Exit::Loop);
@@ -853,27 +900,27 @@ impl Sh3 {
                 K::Trapa => {
                     self.on.tra = i;
                     self.cycles += u64::from(o.cyc) + 1;
-                    self.exception(0x160, pcs[idx].wrapping_add(2));
+                    self.exception(0x160, code.pcs[first + idx].wrapping_add(2));
                     return Exit::Other;
                 }
                 K::Sleep => {
                     self.sleeping = true;
-                    self.irq_check = true;
+                    self.check_interrupts();
                     return self.leave(i, u32::from(o.cyc) + 4, Exit::Other);
                 }
                 K::Illegal => {
                     self.cycles += u64::from(o.cyc);
-                    self.exception(0x180, pcs[idx]);
+                    self.exception(0x180, code.pcs[first + idx]);
                     return Exit::Other;
                 }
                 K::SlotIllegal => {
                     self.cycles += u64::from(o.cyc);
-                    self.exception(0x1A0, pcs[idx]);
+                    self.exception(0x1A0, code.pcs[first + idx]);
                     return Exit::Other;
                 }
                 K::Line => {
                     if self.cache.mru[(i & 0xFF) as usize] != i {
-                        self.fetch_line(i);
+                        self.fetch_line(i, o.cyc);
                     }
                 }
                 K::End => return self.leave(i, u32::from(o.cyc), Exit::Other),

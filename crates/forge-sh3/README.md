@@ -23,12 +23,14 @@ traced from outside, to compare instructions.
 - Code is decoded once into blocks: straight-line code up to an unconditional branch. A delay slot
   is placed before its branch, so nothing has to be remembered between the two. A write to
   memory that a block came from throws the blocks away, and a block that writes over its own
-  code ends there.
+  code ends there. `NOP`s are only counted, and a comparison joins the branch on it.
 - Cycles are counted by the block. Interrupts are taken between blocks, so `Sh3::run` may pass
   its end by one block's length (at most 48 instructions).
 - The cache keeps tags only, and memory is always up to date. One compare answers an access to the
-  line last used in its set; everything else goes through `Cache::access`, which charges a line
-  fill, a write-back or an uncached access as the bus state controller's registers make them cost.
+  line last used in its set; everything else goes through `Cache::access`. What the bus takes follows
+  the registers as the program sets them (`WCR1`, `WCR2`, `BCR2`, `MCR`, `FRQCR`). A read waits for the
+  bus; a write-back and a write past the cache go on after their instruction and keep the bus busy.
+- A register is waited for one cycle after a load, and a product as long as the multiplier takes.
 - The board gives main RAM as a slice (`Bus::ram`), and everything else goes through `Bus::read` and
   `Bus::write`.
 

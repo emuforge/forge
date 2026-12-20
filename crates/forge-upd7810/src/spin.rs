@@ -22,10 +22,12 @@ const WAYS: usize = 8;
 pub(crate) struct SpinCache {
     head: [u16; WAYS],
     wait: [u16; WAYS],
+    /// An instruction read or wrote a special register: the loop is not a plain wait.
+    pub(crate) touched: bool,
 }
 
 impl SpinCache {
-    pub(crate) const NONE: Self = Self { head: [0; WAYS], wait: [0; WAYS] };
+    pub(crate) const NONE: Self = Self { head: [0; WAYS], wait: [0; WAYS], touched: false };
 
     const fn slot(head: u16) -> usize {
         (head ^ head >> 3) as usize % WAYS
@@ -113,15 +115,14 @@ impl Cpu {
             return;
         }
         let mut before = self.clone();
-        before.touched = false;
-        self.touched = false;
+        self.spin.touched = false;
         let mut watch = Watch { bus, impure: false };
         for _ in 0..MAX_STEPS {
             self.step(&mut watch);
             if self.cycles >= limit || self.pending {
                 return;
             }
-            if watch.impure || self.touched || self.halted {
+            if watch.impure || self.spin.touched || self.halted {
                 break;
             }
             if self.pc == head {

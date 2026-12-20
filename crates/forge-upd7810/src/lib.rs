@@ -240,8 +240,6 @@ pub struct Cpu {
     next_event: u64,
     /// An interrupt can be taken once `ei_shadow` allows it: derived.
     pending: bool,
-    /// An instruction read or wrote a special register: the loop is not a plain wait.
-    touched: bool,
     spin: SpinCache,
 }
 
@@ -271,7 +269,6 @@ impl Cpu {
             cycles: 0,
             next_event: u64::MAX,
             pending: false,
-            touched: false,
             spin: SpinCache::NONE,
         };
         cpu.refresh();

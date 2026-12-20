@@ -497,7 +497,7 @@ impl Cpu {
 
     /// `SKIT` and `SKNIT`: whether `flag` is set, clearing it.
     pub(crate) fn test_flag(&mut self, bus: &mut impl Bus, flag: u8) -> bool {
-        self.touched = true;
+        self.spin.touched = true;
         self.sync(bus);
         let set = self.io.irr & 1 << flag != 0;
         if set {
@@ -508,13 +508,13 @@ impl Cpu {
     }
 
     pub(crate) fn read_ecnt(&mut self, bus: &mut impl Bus, capture: bool) -> u16 {
-        self.touched = true;
+        self.spin.touched = true;
         self.sync(bus);
         if capture { self.io.ecpt } else { self.io.ecnt }
     }
 
     pub(crate) fn write_etm(&mut self, bus: &mut impl Bus, i: usize, val: u16) {
-        self.touched = true;
+        self.spin.touched = true;
         self.sync(bus);
         self.io.etm[i] = val;
         self.refresh();
@@ -533,7 +533,7 @@ impl Cpu {
 
     /// Reads a special register.
     pub(crate) fn read_sr(&mut self, bus: &mut impl Bus, sr: u8) -> u8 {
-        self.touched = true;
+        self.spin.touched = true;
         if let Some(port) = Self::port(sr) {
             let p = port as usize;
             // An output reads its latch, an input its pin.
@@ -557,7 +557,7 @@ impl Cpu {
 
     /// Writes a special register.
     pub(crate) fn write_sr(&mut self, bus: &mut impl Bus, sr: u8, val: u8) {
-        self.touched = true;
+        self.spin.touched = true;
         if let Some(port) = Self::port(sr) {
             self.io.latch[port as usize] = val;
             bus.write_port(port, self.io.pins(port as usize), self.cycles);

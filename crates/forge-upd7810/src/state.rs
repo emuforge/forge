@@ -87,7 +87,6 @@ impl Stateful for Cpu {
                 cycles,
                 next_event: _,
                 pending: _,
-                touched: _,
                 spin: _,
             } = self;
             io.bytes(r);

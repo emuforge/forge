@@ -94,6 +94,7 @@ cargo test --workspace --locked
 | [`forge-ym2612`](crates/forge-ym2612) | Yamaha YM2612 / YM3438 (OPN2) 6-channel, 4-operator stereo FM synthesizer with Ch 3 special mode, Ch 6 8-bit DAC override, SSG-EG, LFO AM/PM, timers A/B, and selectable ladder DAC |
 | [`forge-ymz280b`](crates/forge-ymz280b) | Yamaha YMZ280B (PCMD8) 8-channel 4-bit Yamaha ADPCM and 8/16-bit linear PCM stereo synthesizer with pitch interpolation, looping, and IRQ status |
 | [`forge-msm5205`](crates/forge-msm5205) | OKI MSM5205 / MSM6585 3-bit and 4-bit ADPCM speech synthesizer with 49-step quantizer, prescaler divider selection, and `VCK` strobe edge indicator |
+| [`forge-msm5232`](crates/forge-msm5232) | OKI MSM5232 eight-voice tone generator: four octave outputs a group, 17-bit noise, capacitor envelopes |
 | [`forge-upd7759`](crates/forge-upd7759) | NEC uPD7759 ADPCM speech and sample synthesizer supporting standalone ROM phrase scripts and slave CPU FIFO/`DRQ` streaming |
 | [`forge-segapcm`](crates/forge-segapcm) | SegaPCM (`315-5218`) 16-channel 8-bit stereo PCM synthesizer with configurable ROM bank mapping, delta phase accumulators, and loop control |
 | [`forge-rf5c68`](crates/forge-rf5c68) | Ricoh RF5C68 / RF5C164 8-channel stereo PCM synthesizer with 64 KiB internal wave RAM, sign-magnitude decoding, `0xFF` loop markers, and per-channel envelope/pan |

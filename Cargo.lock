@@ -898,6 +898,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-i960"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-ics2115"
 version = "0.1.0"
 dependencies = [

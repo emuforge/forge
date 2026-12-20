@@ -3,7 +3,7 @@
 use forge_state::{StateIo, Stateful, state_enum};
 
 use crate::synth::{Edge, Frame, Synth, dac};
-use crate::tables::PITCH_5220;
+use crate::tables::TMS5220;
 use crate::{CLOCKS_PER_SAMPLE, Vsm};
 
 /// Bytes the FIFO holds.
@@ -63,7 +63,7 @@ impl Tms5220 {
     pub const fn new(variant: Variant) -> Self {
         Self {
             variant,
-            synth: Synth::new(&PITCH_5220),
+            synth: Synth::new(&TMS5220),
             fifo: [0; FIFO],
             taken: 0,
             head: 0,

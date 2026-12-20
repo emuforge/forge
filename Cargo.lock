@@ -972,6 +972,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-mb88xx"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-mcs48"
 version = "0.1.0"
 dependencies = [

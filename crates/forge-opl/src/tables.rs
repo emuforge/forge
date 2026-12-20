@@ -99,7 +99,7 @@ impl OplTables {
     }
 
     /// Evaluates one OPL operator waveform (`0..=7`) for a 10-bit phase and 9-bit attenuation
-    /// (`0..=511`, 0.1875 dB/step). Returns a signed 13-bit sample (`-4095..=4095`).
+    /// (`0..=511`, 0.1875 dB/step). Returns a signed 14-bit sample (`-8168..=8168`).
     #[inline(always)]
     pub(crate) fn eval_waveform(&self, phase10: u32, waveform: u8, att9: u16) -> i32 {
         if att9 >= 511 {
@@ -167,11 +167,8 @@ impl OplTables {
 
         let total = log + (u32::from(att9) << 3);
         let shift = total >> 8;
-        if shift >= 13 {
-            return 0;
-        }
-        let mantissa = (i32::from(self.exp[((total & 0xFF) as usize) ^ 0xFF]) << 1) | 0x800;
-        let mag = mantissa >> shift;
+        let mantissa = (i32::from(self.exp[((total & 0xFF) as usize) ^ 0xFF]) << 2) | 0x1000;
+        let mag = mantissa >> shift.min(31);
         if neg { -mag } else { mag }
     }
 

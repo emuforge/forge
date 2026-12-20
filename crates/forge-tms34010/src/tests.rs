@@ -807,3 +807,45 @@ fn the_34020_s_own_instructions_are_at_their_opcodes() {
     cpu.step(&mut bus);
     assert_eq!(cpu.pc, waits);
 }
+
+#[test]
+fn a_wait_loop_is_passed_to_the_same_state_as_one_that_is_run() {
+    struct Waiting {
+        memory: TestBus,
+        pure: bool,
+        reads: u32,
+    }
+    impl Bus for Waiting {
+        fn has_pure_reads(&self) -> bool {
+            self.pure
+        }
+        fn read_is_pure(&self, _addr: u32) -> bool {
+            true
+        }
+        fn read_u16(&mut self, addr: u32) -> u16 {
+            self.reads += 1;
+            self.memory.read_u16(addr)
+        }
+        fn write_u16(&mut self, addr: u32, val: u16) {
+            self.memory.write_u16(addr, val);
+        }
+    }
+    let run = |pure: bool| {
+        let mut bus = Waiting { memory: TestBus::new(), pure, reads: 0 };
+        // MOVE *A0, A1, 0; JREQ back to it; ADDK 1, A2; JR back to the start.
+        bus.memory.load_words(0x0003_0000, &[0x8401, 0xCAFE, 0x1022, 0xC0FC]);
+        let mut cpu = Tms34010::new();
+        cpu.pc = 0x0003_0000;
+        cpu.a[0] = 0x0005_0000;
+        cpu.st = cpu.st & !0x3F | 16;
+        let mut took = 0;
+        for turn in 0..40 {
+            took += cpu.run(&mut bus, 997);
+            bus.write_u16(0x0005_0000, u16::from(turn % 3 == 1));
+        }
+        (cpu.a, cpu.pc, cpu.st, cpu.cycles(), took, bus.reads)
+    };
+    let (slow, fast) = (run(false), run(true));
+    assert_eq!((slow.0, slow.1, slow.2, slow.3, slow.4), (fast.0, fast.1, fast.2, fast.3, fast.4));
+    assert!(fast.5 < slow.5 * 2 / 3, "{} reads instead of {}", fast.5, slow.5);
+}

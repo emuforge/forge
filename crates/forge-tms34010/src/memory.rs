@@ -114,6 +114,9 @@ impl Tms34010 {
     #[inline(always)]
     pub(crate) fn read_word_data<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
         let aligned = addr & !0xF;
+        if bus.has_pure_reads() && !bus.read_is_pure(aligned) {
+            self.spin.worked = true;
+        }
         if let Some(reg) = self.io_index(aligned) {
             return self.read_io_reg(bus, reg);
         }
@@ -125,6 +128,9 @@ impl Tms34010 {
     #[inline(always)]
     pub(crate) fn write_word_data<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u16) {
         let aligned = addr & !0xF;
+        if bus.has_pure_reads() {
+            self.spin.worked = true;
+        }
         if let Some(reg) = self.io_index(aligned) {
             self.write_io_reg(bus, reg, val);
             return;

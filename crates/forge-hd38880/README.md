@@ -32,8 +32,9 @@ bits, and in what their programs send to the chip:
   the fit is far worse. Their exact values are not.
 - **The pitch's scale** (the value and 20 samples at 8 kHz), the steps between two frames (eight),
   and the filter behind the lattice that takes back the pre-emphasis.
-- **What a start does while the chip talks**: nothing, as in MAME. One of the programs sends a start
-  in each picture for a while, and the phrase has to come once.
+- **What a start does while the chip talks**: nothing, as in MAME. Vanguard sends a start in each
+  picture for a while, and the phrase has to come once. It also sends one for another phrase a
+  moment before the end of the first, which is lost this way, so the chip may do something else.
 
 A person who knows the machines listened to the phrases made this way and judged the speech good. No
 recording of the chip was compared.

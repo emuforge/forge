@@ -16,8 +16,9 @@
 //!   (`AR26`, version 1).
 //!
 //! Not emulated: the address exception of addresses beyond 26 bits (a data access carries all 32
-//! bits to the bus, which decodes what it decodes), and coprocessors (their instructions take
-//! the undefined-instruction trap, as with none fitted).
+//! bits to the bus, which decodes what it decodes). A coprocessor is the board's
+//! ([`Bus::coprocessor`]); with none fitted its instructions take the undefined-instruction trap.
+//! Its data transfers (`LDC`, `STC`) always do.
 #![forbid(unsafe_code)]
 
 mod exec;
@@ -84,11 +85,14 @@ pub struct Timing {
     /// The most internal cycles of a multiplication. The ARM2's Booth multiplier takes one for
     /// each two bits of its multiplier, up to 16; a chip with a faster one takes fewer.
     pub multiply: u8,
+    /// `TEQP` and its like, which write the status bits but not the program counter: 1S in the data
+    /// sheets.
+    pub status: u8,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { s: 1, n: 1, i: 1, interrupt: 3, multiply: 16 }
+        Self { s: 1, n: 1, i: 1, interrupt: 3, multiply: 16, status: 1 }
     }
 }
 
@@ -126,6 +130,14 @@ pub trait Bus {
     /// The processor took an IRQ (for a line that the board drops then).
     #[inline(always)]
     fn irq_taken(&mut self) {}
+
+    /// Runs the coprocessor instruction `op` (`CDP`, `MCR` or `MRC`): `val` is the register that an
+    /// `MCR` sends. It returns what an `MRC` receives and the clocks that the instruction takes,
+    /// or `None` when no coprocessor answers, as by default.
+    #[inline]
+    fn coprocessor(&mut self, _op: u32, _val: u32) -> Option<(u32, u8)> {
+        None
+    }
 
     /// Whether the board wants the processor back: [`Arm26::run`] then returns before its end. It
     /// is asked where [`Bus::irq`] is (a write may have moved the board's next event).
@@ -178,6 +190,10 @@ impl<T: Bus + ?Sized> Bus for &mut T {
         (**self).irq_taken();
     }
     #[inline(always)]
+    fn coprocessor(&mut self, op: u32, val: u32) -> Option<(u32, u8)> {
+        (**self).coprocessor(op, val)
+    }
+    #[inline(always)]
     fn wants_stop(&self) -> bool {
         (**self).wants_stop()
     }
@@ -201,6 +217,8 @@ pub(crate) struct Costs {
     pub(crate) str: u64,
     pub(crate) interrupt: u64,
     pub(crate) multiply: u32,
+    /// What `status` takes beyond 1S.
+    pub(crate) status: u64,
 }
 
 impl Costs {
@@ -215,6 +233,7 @@ impl Costs {
             str: 2 * n,
             interrupt: t.interrupt as u64,
             multiply: t.multiply as u32,
+            status: (t.status as u64).saturating_sub(s),
         }
     }
 }

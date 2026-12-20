@@ -56,7 +56,8 @@ fn ran(program: &[u32], setup: impl Fn(&mut Arm26)) -> (Arm26, Ram) {
 
 /// The clocks that the one instruction `op` takes with S, N and I cycles of 1, 100 and 250.
 fn clocks(op: u32, setup: impl Fn(&mut Arm26)) -> u64 {
-    let mut cpu = Arm26::new(Timing { s: 1, n: 100, i: 250, interrupt: 3, multiply: 16 });
+    let mut cpu =
+        Arm26::new(Timing { s: 1, n: 100, i: 250, interrupt: 3, multiply: 16, status: 1 });
     setup(&mut cpu);
     cpu.step(&mut Ram::new(&[op]));
     cpu.cycles()
@@ -232,6 +233,49 @@ fn each_instruction_takes_the_cycles_of_the_data_sheet() {
     for (rs, m) in [(0, 1), (1, 1), (2, 2), (7, 2), (8, 3), (0x1FFF_FFFF, 15), (u32::MAX, 16)] {
         assert_eq!(clocks(0xE000_0291, |c| c.r[2] = rs), s + m * i, "MUL by {rs:#x}");
     }
+}
+
+/// A coprocessor 0 whose register 3 is what was last sent to its register 0, plus one.
+struct Adder(Ram, u32);
+
+impl Bus for Adder {
+    fn read32(&mut self, addr: u32, now: u64) -> u32 {
+        self.0.read32(addr, now)
+    }
+    fn read8(&mut self, addr: u32, now: u64) -> u8 {
+        self.0.read8(addr, now)
+    }
+    fn write32(&mut self, addr: u32, val: u32, now: u64) {
+        self.0.write32(addr, val, now);
+    }
+    fn write8(&mut self, addr: u32, val: u8, now: u64) {
+        self.0.write8(addr, val, now);
+    }
+    fn coprocessor(&mut self, op: u32, val: u32) -> Option<(u32, u8)> {
+        if op >> 8 & 15 != 0 {
+            return None;
+        }
+        match (op >> 4 & 1, op >> 20 & 1) {
+            (0, _) => self.1 += 1,
+            (_, 0) => self.1 = val,
+            _ => {}
+        }
+        Some((self.1, 2))
+    }
+}
+
+#[test]
+fn a_coprocessor_takes_and_gives_registers_and_others_trap() {
+    // MCR p0,0,R6,c0,c0; CDP p0,0,c0,c0,c0; MRC p0,0,R7,c3,c3; CDP p1
+    let mut bus = Adder(Ram::new(&[0xEE00_6010, 0xEE00_0000, 0xEE13_7013, 0xEE00_0100]), 0);
+    let mut cpu = Arm26::default();
+    cpu.r[6] = 41;
+    for _ in 0..3 {
+        cpu.step(&mut bus);
+    }
+    assert_eq!((cpu.r[7], cpu.pc, cpu.cycles()), (42, 12, 6));
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 4);
 }
 
 /// `LDR R0,[R1]; CMP R0,#0; BEQ` back: a wait for memory to change.

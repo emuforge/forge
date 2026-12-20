@@ -182,8 +182,31 @@ impl Arm26 {
                     let clocks = self.costs.s + self.costs.refill;
                     self.enter(self.pc, mode::SVC, FLAG_I, vector::SWI, clocks);
                 } else {
-                    self.undefined();
+                    self.coprocessor(bus, op);
                 }
+            }
+        }
+    }
+
+    /// `CDP`, `MCR` and `MRC`, if the board has a coprocessor that answers.
+    #[inline(never)]
+    fn coprocessor<B: Bus>(&mut self, bus: &mut B, op: u32) {
+        let (load, transfer) = (op & 1 << 20 != 0, op & 0x10 != 0);
+        let rd = ((op >> 12) & 15) as usize;
+        let val = if transfer && !load { self.rm(rd as u32, 8) } else { 0 };
+        let answer = if op >> 24 & 15 == 14 { bus.coprocessor(op, val) } else { None };
+        let Some((val, clocks)) = answer else {
+            self.undefined();
+            return;
+        };
+        self.cycles += u64::from(clocks);
+        self.look = true;
+        if transfer && load {
+            if rd == 15 {
+                // An MRC to R15 sets the flags alone.
+                self.psr = (self.psr & !FLAGS) | (val & FLAGS);
+            } else {
+                self.r[rd] = val;
             }
         }
     }
@@ -221,6 +244,9 @@ impl Arm26 {
         if op & 1 << 20 != 0 {
             if rd == 15 {
                 self.set_psr(d);
+                if test {
+                    self.cycles += self.costs.status;
+                }
             } else {
                 self.psr = (old & !FLAGS) | nz(d) | (cv & (FLAG_C | FLAG_V));
             }

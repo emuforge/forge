@@ -213,6 +213,20 @@ pub trait Bus {
         false
     }
 
+    /// The hardware interrupt lines that are asserted: bit `n` is `Cause.IP(2 + n)`. A machine with one
+    /// line leaves this to [`Bus::irq_pending`], which is `IP2`.
+    #[inline]
+    fn irq_lines(&self) -> u8 {
+        u8::from(self.irq_pending())
+    }
+
+    /// Whether the machine wires the CPU big-endian. The bus gives bytes and halves at their own addresses
+    /// either way; this turns the byte lanes of `LWL`, `LWR`, `SWL` and `SWR`.
+    #[inline(always)]
+    fn big_endian(&self) -> bool {
+        false
+    }
+
     /// Earliest CPU cycle at which any scheduled peripheral event must be serviced.
     #[inline]
     fn next_event(&self) -> u64 {
@@ -712,6 +726,80 @@ mod tests {
         cpu.step(&mut bus);
 
         assert_eq!(cpu.regs[2], 0x1122_3344);
+    }
+
+    /// RAM whose words are big-endian, with interrupt lines of its own.
+    struct BigBus {
+        mem: Vec<u8>,
+        lines: u8,
+    }
+
+    impl Bus for BigBus {
+        fn read8(&mut self, phys_addr: u32) -> u8 {
+            self.mem[phys_addr as usize & 0xFFF]
+        }
+
+        fn read16(&mut self, phys_addr: u32) -> u16 {
+            let a = phys_addr as usize & 0xFFE;
+            u16::from_be_bytes([self.mem[a], self.mem[a + 1]])
+        }
+
+        fn read32(&mut self, phys_addr: u32) -> u32 {
+            let a = phys_addr as usize & 0xFFC;
+            u32::from_be_bytes(self.mem[a..a + 4].try_into().unwrap())
+        }
+
+        fn write8(&mut self, phys_addr: u32, value: u8) {
+            self.mem[phys_addr as usize & 0xFFF] = value;
+        }
+
+        fn write16(&mut self, phys_addr: u32, value: u16) {
+            let a = phys_addr as usize & 0xFFE;
+            self.mem[a..a + 2].copy_from_slice(&value.to_be_bytes());
+        }
+
+        fn write32(&mut self, phys_addr: u32, value: u32) {
+            let a = phys_addr as usize & 0xFFC;
+            self.mem[a..a + 4].copy_from_slice(&value.to_be_bytes());
+        }
+
+        fn irq_lines(&self) -> u8 {
+            self.lines
+        }
+
+        fn big_endian(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_big_endian_bus_turns_the_lanes_of_lwl_lwr_swl_and_swr() {
+        let mut bus = BigBus { mem: vec![0; 4096], lines: 0 };
+        bus.mem[0x101..0x105].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        // lwl $2, 0x101($0); lwr $2, 0x104($0); nop; swl $2, 0x201($0); swr $2, 0x204($0)
+        for (n, word) in
+            [0x8802_0101u32, 0x9802_0104, 0, 0xA802_0201, 0xB802_0204].into_iter().enumerate()
+        {
+            bus.write32(4 * n as u32, word);
+        }
+        let mut cpu = Cpu::new();
+        cpu.set_pc(0x8000_0000);
+        for _ in 0..5 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.regs[2], 0x1122_3344);
+        assert_eq!(bus.mem[0x201..0x205], [0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn interrupt_line_four_sets_ip6_and_is_taken_when_unmasked() {
+        let mut bus = BigBus { mem: vec![0; 4096], lines: 1 << 4 };
+        let mut cpu = Cpu::new();
+        cpu.cop0.sr = (1 << 14) | cop0::SR_IEC;
+        cpu.set_pc(0x8000_0200);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, EXCEPTION_VECTOR_RAM);
+        assert_eq!(cpu.cop0.cause & 0xFC00, 1 << 14);
     }
 
     #[test]

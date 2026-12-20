@@ -176,6 +176,12 @@ impl Cop0 {
         }
     }
 
+    /// Update the hardware interrupt bits `Cause.IP2..IP7` (bits 10 to 15) from `lines`, bit 0 being `IP2`.
+    #[inline]
+    pub fn set_irq_lines(&mut self, lines: u8) {
+        self.cause = (self.cause & !0xFC00) | (u32::from(lines & 0x3F) << 10);
+    }
+
     /// Returns `true` if an unmasked hardware or software interrupt should fire now.
     #[inline]
     pub fn interrupt_ready(&self) -> bool {

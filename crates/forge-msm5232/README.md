@@ -33,4 +33,4 @@ Measured at 2 MHz with 1 µF, on the board of The FairyLand Story:
 - In MAME, writing a pitch with the key up and then the control with sustain set starts the voice.
   Here a voice without its key stays quiet. No data sheet or board was at hand to say which is right.
 - The solo pins are the last voice's 16 and 8 foot outputs while its key is down, without its envelope,
-  and the noise pin is the noise's bit. That is how the data sheet draws them; it was not measured.
+  and the noise pin is the noise's bit. This was neither measured nor checked against the data sheet.

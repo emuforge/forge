@@ -248,6 +248,11 @@ impl Cpu {
         self.cycles
     }
 
+    /// Sets the states counted, for a machine that ran the processor at another speed than its own.
+    pub fn set_cycles(&mut self, cycles: u64) {
+        self.cycles = cycles;
+    }
+
     /// Asserts `RESET` (the manual, "Reset"): clears `PC`, disables interrupts (`INTE = 0`),
     /// exits `HLT`, and clears any latched interrupt request. General registers, `SP`, `A`, and
     /// flags retain their values, matching Intel 8080A hardware.

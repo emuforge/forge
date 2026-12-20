@@ -349,6 +349,11 @@ impl Cpu {
         self.cycles
     }
 
+    /// Sets the cycle count, for a machine whose processor runs at another speed than its clock.
+    pub const fn set_cycles(&mut self, cycles: u64) {
+        self.cycles = cycles;
+    }
+
     /// Asserts `RESET`: clears `PC` to `0`, sets `PSU = II` (`F = 0`, `II = 1`, `SP = 0`), clears
     /// `PSL` to `0`, and exits `HALT`. General registers and `RAS` entries retain their contents,
     /// matching Signetics 2650 hardware.

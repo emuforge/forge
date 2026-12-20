@@ -27,13 +27,14 @@
 #![forbid(unsafe_code)]
 
 mod execute;
+pub mod i80186;
 mod i8088;
 mod nec_timing;
 mod spin;
 mod state;
 pub mod v25;
 
-pub use i8088::{I808x, I8086, I8088};
+pub use i8088::{I808x, I8086, I8088, I80186};
 pub use v25::V25Irq;
 
 /// Bit positions in the 16-bit processor status word (`FLAGS`).

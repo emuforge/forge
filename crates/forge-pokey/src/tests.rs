@@ -240,3 +240,26 @@ fn a_pot_shows_the_scans_count_until_it_is_charged() {
     p.tick(114 * 200);
     assert_eq!((p.read(1), p.read(8)), (228, 0));
 }
+
+#[test]
+fn a_tone_keeps_its_time_while_it_is_not_heard() {
+    let mut chips = [Pokey::new(), Pokey::new()];
+    for p in &mut chips {
+        p.write(0x0F, 0x03);
+        p.write(0x00, 12);
+        p.write(0x01, 0xA8);
+    }
+    for silent in [1_000, 1_375, 5_004, 23_571] {
+        chips[0].write(0x01, 0xA0);
+        for p in &mut chips {
+            p.tick(silent);
+        }
+        chips[0].write(0x01, 0xA8);
+        for p in &mut chips {
+            p.clear_audio();
+            p.tick(AUDIO_DIVIDER * 100);
+        }
+        // The first sample holds the moment of the change.
+        assert_eq!(chips[0].audio()[2..], chips[1].audio()[2..], "{silent}");
+    }
+}

@@ -100,6 +100,17 @@ pub trait Bus {
         let _ = at;
         0xFF
     }
+
+    /// An 8085's `SID` pin, which `RIM` reads. Defaults to low.
+    fn serial_in(&mut self, at: u64) -> bool {
+        let _ = at;
+        false
+    }
+
+    /// `SIM` drives an 8085's `SOD` pin. Defaults to a no-op.
+    fn serial_out(&mut self, high: bool, at: u64) {
+        let _ = (high, at);
+    }
 }
 
 /// A bus wrapper that notices accesses capable of altering when `INT` asserts: memory writes,
@@ -152,6 +163,15 @@ impl<B: Bus> Bus for Watched<'_, B> {
     fn acknowledge(&mut self, at: u64) -> u8 {
         self.touched = true;
         self.bus.acknowledge(at)
+    }
+
+    fn serial_in(&mut self, at: u64) -> bool {
+        self.bus.serial_in(at)
+    }
+
+    fn serial_out(&mut self, high: bool, at: u64) {
+        self.touched = true;
+        self.bus.serial_out(high, at);
     }
 }
 
@@ -214,6 +234,10 @@ pub struct Cpu {
     cycles: u64,
     /// An 8085A: its states and its two more instructions.
     i8085: bool,
+    /// The 8085's interrupt masks (bits 0 to 2 for `RST 5.5` to `RST 7.5`).
+    masks: u8,
+    /// `RST 7.5` rose and was not taken.
+    rst75: bool,
 }
 
 impl Default for Cpu {
@@ -242,17 +266,29 @@ impl Cpu {
             int_opcode: 0xFF,
             cycles: 0,
             i8085: false,
+            masks: 7,
+            rst75: false,
         }
     }
 
     /// An Intel 8085A at power on: the same instructions in its own number of T-states, and `RIM`
-    /// and `SIM`, without the interrupt pins that it has beside `INTR` and without the serial
-    /// port. Its undocumented instructions and flags are the 8080's.
+    /// and `SIM`, with its serial pins and [`Cpu::rst75`], but without the other three interrupt
+    /// pins that it has beside `INTR`. Its undocumented instructions and flags are the 8080's.
     #[must_use]
     pub const fn new_8085() -> Self {
         let mut cpu = Self::new();
         cpu.i8085 = true;
         cpu
+    }
+
+    /// The 8085's `RST 7.5` pin rises, which the chip remembers until it takes the interrupt or
+    /// `SIM` forgets it.
+    pub const fn rst75(&mut self) {
+        self.rst75 = true;
+    }
+
+    const fn rst75_taken(&self) -> bool {
+        self.rst75 && self.masks & 4 == 0
     }
 
     /// Total T-states executed since power on.
@@ -275,6 +311,8 @@ impl Cpu {
         self.ei_delay = false;
         self.halted = false;
         self.int_pending = false;
+        self.masks = 7;
+        self.rst75 = false;
     }
 
     /// High byte of [`Cpu::bc`].
@@ -427,6 +465,14 @@ impl Cpu {
         // The 8080 samples INT during the last T-state of the preceding instruction or while
         // halted (the manual, "Interrupt Sequences").
         if self.inte && !self.ei_delay {
+            if self.i8085 && self.rst75_taken() {
+                self.rst75 = false;
+                // As RST 7, a state longer and to another address.
+                self.take_int(bus, 0xFF);
+                self.cycles += 1;
+                self.pc = 0x3C;
+                return;
+            }
             if self.int_pending {
                 self.int_pending = false;
                 let opcode = self.int_opcode;
@@ -496,8 +542,21 @@ impl Cpu {
         };
         self.cycles = self.cycles.wrapping_add_signed(i64::from(more));
         match op {
-            // RIM: nothing is pending or masked, and the serial input is low.
-            0x20 => self.a = if self.inte { 0x08 } else { 0 },
+            0x20 => {
+                self.a = self.masks
+                    | u8::from(self.inte) << 3
+                    | u8::from(self.rst75) << 6
+                    | u8::from(bus.serial_in(self.cycles)) << 7;
+            }
+            0x30 => {
+                if self.a & 0x08 != 0 {
+                    self.masks = self.a & 7;
+                }
+                self.rst75 &= self.a & 0x10 == 0;
+                if self.a & 0x40 != 0 {
+                    bus.serial_out(self.a & 0x80 != 0, self.cycles);
+                }
+            }
             // ANA and ANI set the auxiliary carry.
             0xA0..=0xA7 | 0xE6 => self.f |= flag::AC,
             _ => {}
@@ -514,7 +573,7 @@ impl Cpu {
         let first_sample = start.saturating_sub(1);
         let mut count = (until - start).div_ceil(4);
         if self.inte {
-            if self.int_pending {
+            if self.int_pending || self.rst75_taken() {
                 return;
             }
             let next = bus.next_interrupt(first_sample);
@@ -576,5 +635,39 @@ mod tests_8085 {
                 assert_eq!(cpu.step(&mut m), states, "{code:02X?}");
             }
         }
+    }
+
+    #[test]
+    fn rst_7_5_waits_until_it_is_let_in_and_sod_follows_sim() {
+        struct Pins(Memory, bool);
+        impl Bus for Pins {
+            fn read(&mut self, address: u16, at: u64) -> u8 {
+                self.0.read(address, at)
+            }
+            fn write(&mut self, address: u16, value: u8, at: u64) {
+                self.0.write(address, value, at);
+            }
+            fn serial_in(&mut self, _at: u64) -> bool {
+                true
+            }
+            fn serial_out(&mut self, high: bool, _at: u64) {
+                self.1 = high;
+            }
+        }
+        let mut m = Pins(Memory([0; 0x100]), false);
+        // EI; MVI A,0C8h; SIM: nothing is masked, and SOD is high. RIM is at 3Ch.
+        m.0.0[..4].copy_from_slice(&[0xFB, 0x3E, 0xC8, 0x30]);
+        m.0.0[0x3C] = 0x20;
+        let mut cpu = Cpu::new_8085();
+        cpu.sp = 0x80;
+        cpu.rst75();
+        for _ in 0..3 {
+            cpu.step(&mut m);
+        }
+        assert_eq!((cpu.pc, m.1), (4, true));
+        assert_eq!(cpu.step(&mut m), 12);
+        assert_eq!((cpu.pc, m.0.0[0x7E]), (0x3C, 4));
+        cpu.step(&mut m);
+        assert_eq!(cpu.a, 0x80, "SID is high, and nothing is masked, pending or let in");
     }
 }

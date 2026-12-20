@@ -3,7 +3,7 @@
 
 use forge_state::{StateIo, Stateful};
 
-use crate::tables::{CHIRP, ENERGY, K, K_BITS, STEP_SHIFT, STOP};
+use crate::tables::{K_BITS, STEP_SHIFT, STOP, Tables};
 
 /// Samples in one interpolation step.
 const STEP_SAMPLES: u8 = 25;
@@ -68,13 +68,16 @@ pub enum Edge {
 /// The synthesizer behind both chips' control logic.
 #[derive(Clone, Debug)]
 pub struct Synth {
-    pitch_table: &'static [i16],
+    tables: &'static Tables,
     /// The values the filter uses now and those they move towards.
     now: [i16; PARAMS],
     target: [i16; PARAMS],
     /// The last frame read was silent or unvoiced.
     silent: bool,
     unvoiced: bool,
+    /// The frame being spoken is excited by noise. Its coded pitch says so (US 4,209,836, the P=0
+    /// latches), and not the pitch in use, which is loaded a moment after the energy.
+    pub(crate) noisy: bool,
     /// The values stay as they are until the frame's end.
     hold: bool,
     step: u8,
@@ -86,14 +89,15 @@ pub struct Synth {
 }
 
 impl Synth {
-    /// A synthesizer at rest, for a chip with this pitch table.
-    pub const fn new(pitch_table: &'static [i16]) -> Self {
+    /// A synthesizer at rest, for a chip with these tables.
+    pub const fn new(tables: &'static Tables) -> Self {
         Self {
-            pitch_table,
+            tables,
             now: [0; PARAMS],
             target: [0; PARAMS],
             silent: true,
             unvoiced: true,
+            noisy: true,
             hold: true,
             step: 0,
             at: 0,
@@ -103,12 +107,18 @@ impl Synth {
         }
     }
 
+    /// The chip's tables.
+    pub const fn tables(&self) -> &'static Tables {
+        self.tables
+    }
+
     /// Clears the parameters and the filter, as a speak command does.
     pub fn clear(&mut self) {
         self.now = [0; PARAMS];
         self.target = [0; PARAMS];
         self.silent = true;
         self.unvoiced = true;
+        self.noisy = true;
         self.hold = true;
         self.pitch_count = 0;
         self.x = [0; 10];
@@ -120,18 +130,23 @@ impl Synth {
         self.at = 0;
     }
 
+    /// Goes to a frame's last sample.
+    pub fn end_frame_next(&mut self) {
+        (self.step, self.at) = (STEPS - 1, STEP_SAMPLES - 1);
+    }
+
     /// Takes `frame` as the one to move towards.
     pub fn load(&mut self, frame: &Frame) {
         let (was_silent, was_unvoiced) = (self.silent, self.unvoiced);
-        self.target[0] = ENERGY[usize::from(frame.energy & 15)];
+        self.target[0] = self.tables.energy[usize::from(frame.energy & 15)];
         self.silent = frame.energy == 0;
         if let Some(v) = frame.rest {
-            self.target[1] = self.pitch_table[usize::from(v.pitch)];
+            self.target[1] = self.tables.pitch[usize::from(v.pitch)];
             self.unvoiced = v.pitch == 0;
             if let Some(k) = v.k {
                 let n = if self.unvoiced { 4 } else { 10 };
                 for (i, t) in self.target[2..].iter_mut().enumerate() {
-                    *t = if i < n { K[i][usize::from(k[i])] } else { 0 };
+                    *t = if i < n { self.tables.k[i][usize::from(k[i])] } else { 0 };
                 }
             } else if self.unvoiced {
                 self.target[6..].fill(0);
@@ -166,6 +181,7 @@ impl Synth {
             self.step += 1;
             if self.step == STEPS {
                 self.step = 0;
+                self.noisy = self.unvoiced;
                 edge = Edge::End;
             }
         }
@@ -181,10 +197,10 @@ impl Synth {
             self.noise = ((n << 1) | (bit & 1)) & 0x1FFF;
         }
         let pitch = self.now[1];
-        let excite = if pitch == 0 {
+        let excite = if self.noisy {
             if self.noise & 1 != 0 { -64 } else { 64 }
         } else {
-            CHIRP.get(self.pitch_count as usize).copied().map_or(0, i16::from)
+            self.tables.chirp.get(self.pitch_count as usize).copied().map_or(0, i16::from)
         };
         self.pitch_count += 1;
         if self.pitch_count >= pitch {
@@ -217,6 +233,13 @@ const fn wrap14(v: i16) -> i16 {
 /// converter takes the 8 above the lowest 4. Full scale is the 16-bit range.
 pub fn dac(v: i16) -> i16 {
     (v.clamp(-2048, 2047) & !15) << 4
+}
+
+impl Synth {
+    /// What a state from before [`Self::noisy`] was saved had.
+    pub(crate) fn noisy_from_pitch(&mut self) {
+        self.noisy = self.now[1] == 0;
+    }
 }
 
 impl Stateful for Synth {

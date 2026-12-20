@@ -848,6 +848,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-hd38880"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-hd6309"
 version = "0.1.0"
 dependencies = [
@@ -998,6 +1005,13 @@ version = "0.1.0"
 
 [[package]]
 name = "forge-mips3"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-mos6522"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -1251,6 +1265,20 @@ dependencies = [
 
 [[package]]
 name = "forge-tlcs90"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-tms32010"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-tms320c3x"
 version = "0.1.0"
 dependencies = [
  "forge-state",

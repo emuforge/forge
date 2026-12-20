@@ -3,7 +3,7 @@
 use forge_state::{StateIo, Stateful, state_enum};
 
 use crate::synth::{Edge, Frame, Synth, dac};
-use crate::tables::PITCH_5220;
+use crate::tables::TMS5220;
 use crate::{CLOCKS_PER_SAMPLE, Vsm};
 
 /// Bytes the FIFO holds.
@@ -63,7 +63,7 @@ impl Tms5220 {
     pub const fn new(variant: Variant) -> Self {
         Self {
             variant,
-            synth: Synth::new(&PITCH_5220),
+            synth: Synth::new(&TMS5220),
             fifo: [0; FIFO],
             taken: 0,
             head: 0,
@@ -218,6 +218,9 @@ impl Tms5220 {
             0x70 => {
                 let (access, irq) = (self.access, self.irq);
                 *self = Self { access, irq, clocks: self.clocks, ..Self::new(self.variant) };
+                // TI's documents do not say where the frame stands after this. Measured on MAME 0.289,
+                // with Star Wars: the first frame starts at the second sample after it, not the next.
+                self.synth.end_frame_next();
             }
             _ => {}
         }
@@ -309,9 +312,14 @@ impl Tms5220 {
 
 impl Stateful for Tms5220 {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"5220", 1, |io, _| {
+        io.section(*b"5220", 2, |io, version| {
             self.variant.state(io);
             self.synth.state(io);
+            if version >= 2 {
+                self.synth.noisy.state(io);
+            } else {
+                self.synth.noisy_from_pitch();
+            }
             self.fifo.state(io);
             self.taken.state(io);
             self.head.state(io);

@@ -3,7 +3,7 @@
 use forge_state::{StateIo, Stateful, state_enum};
 
 use crate::synth::{Edge, Frame, Synth, dac};
-use crate::tables::PITCH_5110A;
+use crate::tables::{TMS5110A, Tables};
 use crate::{CLOCKS_PER_SAMPLE, Vsm};
 
 /// What the next `PDC` pulse is for.
@@ -63,8 +63,14 @@ impl Tms5110 {
     /// The chip after power-on.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_tables(&TMS5110A)
+    }
+
+    /// A chip of the family with other tables, such as the TMS5100, after power-on.
+    #[must_use]
+    pub const fn with_tables(tables: &'static Tables) -> Self {
         Self {
-            synth: Synth::new(&PITCH_5110A),
+            synth: Synth::new(tables),
             ctl: 0,
             pdc: false,
             next: Next::Command,
@@ -80,7 +86,7 @@ impl Tms5110 {
 
     /// Puts the chip in its power-on state; the pins keep their levels.
     pub fn reset(&mut self) {
-        *self = Self { ctl: self.ctl, pdc: self.pdc, ..Self::new() };
+        *self = Self { ctl: self.ctl, pdc: self.pdc, ..Self::with_tables(self.synth.tables()) };
     }
 
     /// Sets the four `CTL` pins (`CTL1` lowest).
@@ -194,8 +200,13 @@ impl Tms5110 {
 
 impl Stateful for Tms5110 {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"5110", 1, |io, _| {
+        io.section(*b"5110", 2, |io, version| {
             self.synth.state(io);
+            if version >= 2 {
+                self.synth.noisy.state(io);
+            } else {
+                self.synth.noisy_from_pitch();
+            }
             self.ctl.state(io);
             self.pdc.state(io);
             self.next.state(io);

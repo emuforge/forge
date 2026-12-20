@@ -24,6 +24,8 @@ impl Stateful for Cpu {
                 cycles,
                 // Which chip it is belongs to the machine.
                 i8085: _,
+                masks: _,
+                rst75: _,
             } = self;
             a.state(io);
             f.state(io);
@@ -42,5 +44,12 @@ impl Stateful for Cpu {
                 io.fail("the 8080 status word has invalid fixed flag bits");
             }
         });
+        if self.i8085 {
+            io.section(*b"8085", 1, |io, _| {
+                self.masks.state(io);
+                self.rst75.state(io);
+                self.masks &= 7;
+            });
+        }
     }
 }

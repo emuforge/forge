@@ -577,6 +577,7 @@ impl V30 {
                 // WAIT, or POLL on the NEC models: again until the pin is active.
                 if !bus.test_pin() {
                     self.ip = self.ip.wrapping_sub(1);
+                    self.t_polled = true;
                 }
                 1
             }

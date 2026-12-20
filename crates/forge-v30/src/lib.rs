@@ -587,6 +587,8 @@ pub struct V30 {
     t_op2: u8,
     /// Clocks of interrupts this instruction raised.
     t_int: u32,
+    /// This instruction was a `POLL` whose pin was not active.
+    t_polled: bool,
     /// On-chip NEC V25 / V35 microcontroller peripheral state (internal RAM, SFRs, timers, INTC).
     pub(crate) v25: v25::V25State,
     /// Cached physical base of the 512-byte V25/V35 Internal Data Area (`IDB:E00`), or
@@ -682,6 +684,7 @@ impl V30 {
             t_addr: 0,
             t_op2: 0,
             t_int: 0,
+            t_polled: false,
             v25,
             ida_window,
             emul_8080_mask,
@@ -1340,8 +1343,9 @@ impl V30 {
             self.exec_instruction(bus, 0, icount)
         };
         let extra = self.nec_prefetch(col, cycles);
-        if self.halted && left != u32::MAX {
-            // `HLT` ends the run (`m_icount = 0`); the queue is still charged after it.
+        if (self.halted || std::mem::take(&mut self.t_polled)) && left != u32::MAX {
+            // `HLT` ends the run (`m_icount = 0`); the queue is still charged after it. So does a
+            // `POLL` that waits, as its pin does not change during a run.
             return left.max(irq + cycles) + extra;
         }
         irq + cycles + extra

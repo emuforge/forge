@@ -12,10 +12,14 @@
 //!   - `1`: 16-bit signed little-endian linear PCM (`0x8000` end-of-sample sentinel)
 //!   - `2`: 4-bit Konami power-of-2 DPCM (low nibble first; `0x88` byte end-of-sample sentinel)
 //! - 24-bit frequency increment (`8.16` fixed point; `0x01_0000` = 1.0 sample per native 48 kHz tick);
-//! - Logarithmic volume attenuation (`-0.5 dB` per register step) and 15-step stereo panning;
-//! - 16 KiB internal reverb RAM delay line (`8192` 16-bit samples) with per-channel reverb send;
+//! - Logarithmic volume (36 dB in 64 steps) and 15 pan positions of equal power;
+//! - 16 KiB internal reverb RAM delay line (`8192` 16-bit samples) that each channel writes into at
+//!   a delay and a volume of its own;
 //! - Periodic 480 Hz timer IRQ (`48,000 / 100 = 480 Hz`) gated by global control `0x22F` bit 4;
-//! - `forge-state` serialization (`K545` v1).
+//! - `forge-state` serialization (`K545` v2).
+//!
+//! Levels, pan, loop and direction bits and the reverb are measured from MAME 0.289's chip by playing
+//! test samples through it.
 
 use std::sync::OnceLock;
 
@@ -41,8 +45,8 @@ pub const REVERB_RAM_SAMPLES: usize = 8192;
 /// 24-bit external sample ROM address mask (`16 MiB`).
 pub const ROM_ADDR_MASK: u32 = 0x00FF_FFFF;
 
-/// Konami K054539 4-bit DPCM delta table (exact powers of two, signed 8-bit steps).
-pub const DPCM_DELTA: [i8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, -128, -64, -32, -16, -8, -4, -2, -1];
+/// Konami K054539 4-bit DPCM delta table (powers of two, 8 being none).
+pub const DPCM_DELTA: [i8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 0, -64, -32, -16, -8, -4, -2, -1];
 
 /// Decodes a single 4-bit K054539 DPCM nibble, updating `acc` (`-32768..=32767`) in place.
 #[inline(always)]
@@ -62,8 +66,8 @@ pub fn gain_table() -> &'static [u32; 256] {
             if i >= 0xC0 {
                 *slot = 0;
             } else {
-                // -0.5 dB per step => 10^(-i / 40.0)
-                let lin = 10.0_f64.powf(-(i as f64) / 40.0);
+                // -0.5625 dB a step.
+                let lin = 10.0_f64.powf(-36.0 * (i as f64) / 64.0 / 20.0);
                 *slot = (lin * 65536.0).round() as u32;
             }
         }
@@ -71,20 +75,20 @@ pub fn gain_table() -> &'static [u32; 256] {
     })
 }
 
-/// Returns stereo pan gains `(left, right)` in `0..=256` for 4-bit pan `0..=15`
+/// The square roots of 0 to 14 fourteenths, in 1/4096.
+const PAN: [i32; 15] =
+    [0, 1095, 1548, 1896, 2189, 2448, 2681, 2896, 3096, 3284, 3462, 3631, 3792, 3947, 4096];
+
+/// Returns stereo pan gains `(left, right)` in `0..=4096` for 4-bit pan `0..=15`
 /// (`1` = full left, `8` = center, `15` = full right; `0` defaults to center).
 #[inline]
 #[must_use]
 pub const fn pan_gains(pan: u8) -> (i32, i32) {
-    let p = pan & 0x0F;
-    if p == 0 {
-        return (181, 181);
-    }
-    // Map 1..=15 linearly across 0..=14 with smooth stereo balance.
-    let idx = (p - 1) as i32; // 0..=14
-    let right = (idx * 256) / 14;
-    let left = 256 - right;
-    (left, right)
+    let p = match pan & 0x0F {
+        0 => 8,
+        p => p as usize,
+    };
+    (PAN[15 - p], PAN[p - 1])
 }
 
 /// Sample encoding format per K054539 channel (`0x200 + ch * 2`, bits 3..2).
@@ -126,7 +130,6 @@ struct Channel {
     volume: u8,
     reverb_send: u8,
     pan: u8,
-    reverb_pan: u8,
     loop_addr: u32,
     start_addr: u32,
     ctrl0: u8,
@@ -136,8 +139,9 @@ struct Channel {
     frac: u32,
     high_nibble: bool,
     dpcm_acc: i32,
-    prev_sample: i16,
     cur_sample: i16,
+    /// The board's own gain, 256 being none. Not in savestates.
+    gain: i32,
 }
 
 impl Channel {
@@ -146,122 +150,80 @@ impl Channel {
     }
 
     fn loop_enable(&self) -> bool {
-        (self.ctrl0 & 0x01) != 0
+        (self.ctrl1 & 0x01) != 0
     }
 
     fn reverse(&self) -> bool {
-        (self.ctrl0 & 0x02) != 0
-    }
-
-    fn ignore_end_marker(&self) -> bool {
         (self.ctrl0 & 0x20) != 0
     }
 
-    fn key_on<M: SampleMemory + ?Sized>(&mut self, mem: Option<&M>) {
+    /// Starts at the start address. What lies there is not heard: the first sample that is read is
+    /// the next one.
+    fn key_on(&mut self) {
         self.playing = true;
         self.pos = self.start_addr & ROM_ADDR_MASK;
         self.frac = 0;
         self.high_nibble = false;
         self.dpcm_acc = 0;
-        self.prev_sample = 0;
         self.cur_sample = 0;
-        if let Some(m) = mem {
-            self.fetch_next(m);
-            self.prev_sample = self.cur_sample;
-        }
     }
 
-    fn step_addr(&mut self, bytes: u32) {
-        if self.reverse() {
-            self.pos = self.pos.wrapping_sub(bytes) & ROM_ADDR_MASK;
-        } else {
-            self.pos = self.pos.wrapping_add(bytes) & ROM_ADDR_MASK;
-        }
-    }
-
-    fn handle_end_marker<M: SampleMemory + ?Sized>(&mut self, mem: &M) -> bool {
-        if self.loop_enable() {
-            self.pos = self.loop_addr & ROM_ADDR_MASK;
-            self.high_nibble = false;
-            self.dpcm_acc = 0;
-            // Fetch first sample at loop start (without recursing infinitely if loop_start is sentinel).
-            let raw = mem.read_byte(self.pos);
-            match self.format() {
-                SampleFormat::Pcm8 => {
-                    if !self.ignore_end_marker() && raw == 0x80 {
-                        self.playing = false;
-                        self.cur_sample = 0;
-                        return false;
-                    }
-                    self.cur_sample = i16::from(raw as i8) << 8;
-                    self.step_addr(1);
+    /// Moves on by one sample, of which a byte has two in DPCM.
+    fn advance(&mut self) {
+        let bytes: u32 = match self.format() {
+            SampleFormat::Pcm8 => 1,
+            SampleFormat::Pcm16 => 2,
+            SampleFormat::Dpcm4 => {
+                self.high_nibble = !self.high_nibble;
+                // Forwards the high nibble comes second, backwards it comes first.
+                if self.high_nibble != self.reverse() {
+                    return;
                 }
-                SampleFormat::Pcm16 => {
-                    let hi = mem.read_byte(self.pos.wrapping_add(1) & ROM_ADDR_MASK);
-                    let word = i16::from_le_bytes([raw, hi]);
-                    if !self.ignore_end_marker() && word == i16::MIN {
-                        self.playing = false;
-                        self.cur_sample = 0;
-                        return false;
-                    }
-                    self.cur_sample = word;
-                    self.step_addr(2);
-                }
-                SampleFormat::Dpcm4 => {
-                    if !self.ignore_end_marker() && raw == 0x88 {
-                        self.playing = false;
-                        self.cur_sample = 0;
-                        return false;
-                    }
-                    self.cur_sample = decode_dpcm_nibble(raw & 0x0F, &mut self.dpcm_acc);
-                    self.high_nibble = true;
-                }
+                1
             }
-            true
-        } else {
-            self.playing = false;
-            self.cur_sample = 0;
-            false
+        };
+        let step = if self.reverse() { bytes.wrapping_neg() } else { bytes };
+        self.pos = self.pos.wrapping_add(step) & ROM_ADDR_MASK;
+    }
+
+    /// Reads the sample at the position, or says that the end marker is there.
+    fn read<M: SampleMemory + ?Sized>(&mut self, mem: &M) -> bool {
+        let b0 = mem.read_byte(self.pos);
+        match self.format() {
+            SampleFormat::Pcm8 => {
+                self.cur_sample = i16::from(b0 as i8) << 8;
+                b0 != 0x80
+            }
+            SampleFormat::Pcm16 => {
+                let b1 = mem.read_byte(self.pos.wrapping_add(1) & ROM_ADDR_MASK);
+                self.cur_sample = i16::from_le_bytes([b0, b1]);
+                self.cur_sample != i16::MIN
+            }
+            SampleFormat::Dpcm4 => {
+                if b0 == 0x88 {
+                    return false;
+                }
+                let nibble = if self.high_nibble { b0 >> 4 } else { b0 & 0x0F };
+                self.cur_sample = decode_dpcm_nibble(nibble, &mut self.dpcm_acc);
+                true
+            }
         }
     }
 
     fn fetch_next<M: SampleMemory + ?Sized>(&mut self, mem: &M) {
-        self.prev_sample = self.cur_sample;
-        let b0 = mem.read_byte(self.pos);
-        match self.format() {
-            SampleFormat::Pcm8 => {
-                if !self.ignore_end_marker() && b0 == 0x80 {
-                    self.handle_end_marker(mem);
-                    return;
-                }
-                self.cur_sample = i16::from(b0 as i8) << 8;
-                self.step_addr(1);
-            }
-            SampleFormat::Pcm16 => {
-                let b1 = mem.read_byte(self.pos.wrapping_add(1) & ROM_ADDR_MASK);
-                let word = i16::from_le_bytes([b0, b1]);
-                if !self.ignore_end_marker() && word == i16::MIN {
-                    self.handle_end_marker(mem);
-                    return;
-                }
-                self.cur_sample = word;
-                self.step_addr(2);
-            }
-            SampleFormat::Dpcm4 => {
-                if !self.high_nibble && !self.ignore_end_marker() && b0 == 0x88 {
-                    self.handle_end_marker(mem);
-                    return;
-                }
-                let nibble = if self.high_nibble { (b0 >> 4) & 0x0F } else { b0 & 0x0F };
-                self.cur_sample = decode_dpcm_nibble(nibble, &mut self.dpcm_acc);
-                if self.high_nibble {
-                    self.high_nibble = false;
-                    self.step_addr(1);
-                } else {
-                    self.high_nibble = true;
-                }
+        self.advance();
+        if self.read(mem) {
+            return;
+        }
+        if self.loop_enable() {
+            self.pos = self.loop_addr & ROM_ADDR_MASK;
+            self.high_nibble = false;
+            if self.read(mem) {
+                return;
             }
         }
+        self.playing = false;
+        self.cur_sample = 0;
     }
 
     /// Steps channel by one native 48 kHz sample and returns `(dry_l, dry_r, reverb_send)`.
@@ -270,13 +232,15 @@ impl Channel {
             return (0, 0, 0);
         }
 
-        // Linearly interpolate between prev_sample and cur_sample using 16-bit frac.
-        let s0 = i32::from(self.prev_sample);
-        let s1 = i32::from(self.cur_sample);
-        let interp = s0 + (((s1 - s0) * (self.frac as i32)) >> 16);
+        // The chip holds a sample until the next one: no interpolation.
+        let sample = (i32::from(self.cur_sample) * self.gain) >> 8;
 
-        // Advance 8.16 fractional phase accumulator.
-        let total = u64::from(self.frac) + u64::from(self.delta);
+        // Advance 8.16 fractional phase accumulator, which counts whole bytes in DPCM.
+        let delta = match self.format() {
+            SampleFormat::Dpcm4 => self.delta & !1,
+            _ => self.delta,
+        };
+        let total = u64::from(self.frac) + u64::from(delta);
         let whole_steps = (total >> 16) as u32;
         self.frac = (total & 0xFFFF) as u32;
         for _ in 0..whole_steps {
@@ -287,17 +251,14 @@ impl Channel {
         }
 
         let vol_gain = i64::from(gains[usize::from(self.volume)]);
-        let scaled = ((i64::from(interp) * vol_gain) >> 16) as i32;
+        let scaled = ((i64::from(sample) * vol_gain) >> 16) as i32;
         let (pan_l, pan_r) = pan_gains(self.pan);
-        let dry_l = (scaled * pan_l) >> 8;
-        let dry_r = (scaled * pan_r) >> 8;
+        let dry_l = (scaled * pan_l) >> 12;
+        let dry_r = (scaled * pan_r) >> 12;
 
-        let rev_gain = if (self.ctrl1 & 0x01) != 0 {
-            i64::from(gains[usize::from(self.reverb_send)])
-        } else {
-            0
-        };
-        let rev_in = ((i64::from(interp) * rev_gain) >> 16) as i32;
+        // The two volumes add up on the way to the reverb, which takes half.
+        let send = self.volume.saturating_add(self.reverb_send);
+        let rev_in = ((i64::from(sample) * i64::from(gains[usize::from(send)])) >> 17) as i32;
         (dry_l, dry_r, rev_in)
     }
 }
@@ -309,8 +270,6 @@ pub struct K054539 {
     regs: [u8; 0x230],
     control: u8,
     reverb_pos: u16,
-    reverb_delay: u16,
-    reverb_feedback: u8,
     reverb_ram: Vec<i16>,
     timer_period: u32,
     timer_counter: u32,
@@ -341,6 +300,7 @@ impl K054539 {
         let mut channels: [Channel; 8] = core::array::from_fn(|_| Channel::default());
         for ch in &mut channels {
             ch.pan = 8; // Center default
+            ch.gain = 256;
             ch.reverb_send = 0xFF; // Silent reverb send by default
         }
         Self {
@@ -348,8 +308,6 @@ impl K054539 {
             regs: [0; 0x230],
             control: 0x01, // Master sound output enabled
             reverb_pos: 0,
-            reverb_delay: 1024,
-            reverb_feedback: 96, // ~37.5% reverb decay feedback
             reverb_ram: vec![0i16; REVERB_RAM_SAMPLES],
             timer_period: DEFAULT_TIMER_PERIOD_SAMPLES,
             timer_counter: 0,
@@ -361,7 +319,11 @@ impl K054539 {
     /// Resets the chip while preserving master clock.
     pub fn reset(&mut self) {
         let clk = self.clock_hz;
+        let gains: [i32; 8] = std::array::from_fn(|i| self.channels[i].gain);
         *self = Self::with_clock(clk);
+        for (ch, gain) in self.channels.iter_mut().zip(gains) {
+            ch.gain = gain;
+        }
     }
 
     /// Returns the master clock frequency in Hz.
@@ -381,10 +343,15 @@ impl K054539 {
         self.timer_period = samples.max(1);
     }
 
-    /// Configures the reverb delay tap length (`1..=8191` samples) and feedback (`0..=255`).
-    pub fn set_reverb_params(&mut self, delay_samples: u16, feedback: u8) {
-        self.reverb_delay = delay_samples.clamp(1, (REVERB_RAM_SAMPLES - 1) as u16);
-        self.reverb_feedback = feedback;
+    /// Sets the gain of channel `ch` ahead of its volume, 256 being none, for a board that has some
+    /// voices louder than others. It is not kept in savestates.
+    pub fn set_channel_gain(&mut self, ch: usize, gain_q8: i32) {
+        self.channels[ch].gain = gain_q8;
+    }
+
+    /// How many samples later channel `ch` is heard in the reverb (its registers 6 and 7).
+    fn reverb_delay(&self, ch: usize) -> usize {
+        usize::from(u16::from_le_bytes([self.regs[ch * 0x20 + 6], self.regs[ch * 0x20 + 7]])) >> 3
     }
 
     /// Returns `true` if the K054539 periodic timer IRQ is currently pending.
@@ -418,8 +385,9 @@ impl K054539 {
         }
     }
 
-    /// Writes one K054539 register (`0x000..=0x22F`).
-    pub fn write<M: SampleMemory + ?Sized>(&mut self, addr: u16, data: u8, mem: Option<&M>) {
+    /// Writes one K054539 register (`0x000..=0x22F`). The sample memory is read when the next sample
+    /// is made, not here.
+    pub fn write<M: SampleMemory + ?Sized>(&mut self, addr: u16, data: u8, _mem: Option<&M>) {
         let a = usize::from(addr & 0x03FF);
         if a < self.regs.len() {
             self.regs[a] = data;
@@ -436,7 +404,6 @@ impl K054539 {
                     0x03 => ch.volume = data,
                     0x04 => ch.reverb_send = data,
                     0x05 => ch.pan = data & 0x0F,
-                    0x06 => ch.reverb_pan = data & 0x0F,
                     0x08 => ch.loop_addr = (ch.loop_addr & 0x00FF_FF00) | u32::from(data),
                     0x09 => ch.loop_addr = (ch.loop_addr & 0x00FF_00FF) | (u32::from(data) << 8),
                     0x0A => ch.loop_addr = (ch.loop_addr & 0x0000_FFFF) | (u32::from(data) << 16),
@@ -458,7 +425,7 @@ impl K054539 {
                 // Key-On bitmask (bits 7..0).
                 for (i, ch) in self.channels.iter_mut().enumerate() {
                     if (data & (1 << i)) != 0 {
-                        ch.key_on(mem);
+                        ch.key_on();
                     }
                 }
             }
@@ -470,13 +437,6 @@ impl K054539 {
                         ch.cur_sample = 0;
                     }
                 }
-            }
-            0x22D => {
-                self.reverb_delay = ((self.reverb_delay & 0xFF00) | u16::from(data)).clamp(1, 8191);
-            }
-            0x22E => {
-                self.reverb_delay =
-                    ((self.reverb_delay & 0x00FF) | (u16::from(data & 0x1F) << 8)).clamp(1, 8191);
             }
             0x22F => {
                 self.control = data;
@@ -513,28 +473,21 @@ impl K054539 {
         let gains = gain_table();
         let mut mix_l = 0i32;
         let mut mix_r = 0i32;
-        let mut rev_bus = 0i32;
-
-        for ch in &mut self.channels {
-            let (dl, dr, rv) = ch.step(mem, gains);
+        let pos = usize::from(self.reverb_pos);
+        for i in 0..self.channels.len() {
+            let (dl, dr, rv) = self.channels[i].step(mem, gains);
             mix_l += dl;
             mix_r += dr;
-            rev_bus += rv;
+            if rv != 0 {
+                let at = (pos + self.reverb_delay(i)) & (REVERB_RAM_SAMPLES - 1);
+                let sum = i32::from(self.reverb_ram[at]) + rv;
+                self.reverb_ram[at] = sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            }
         }
-
-        // Process internal 16 KiB reverb delay line if enabled (`control` bit 5).
-        if (self.control & 0x20) != 0 {
-            let write_idx = usize::from(self.reverb_pos) & (REVERB_RAM_SAMPLES - 1);
-            let delay = usize::from(self.reverb_delay).clamp(1, REVERB_RAM_SAMPLES - 1);
-            let read_idx = (write_idx + REVERB_RAM_SAMPLES - delay) & (REVERB_RAM_SAMPLES - 1);
-            let delayed = i32::from(self.reverb_ram[read_idx]);
-            let fb = (delayed * i32::from(self.reverb_feedback)) >> 8;
-            let next_val = (rev_bus + fb).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            self.reverb_ram[write_idx] = next_val;
-            self.reverb_pos = ((write_idx + 1) & (REVERB_RAM_SAMPLES - 1)) as u16;
-            mix_l += delayed >> 1;
-            mix_r += delayed >> 1;
-        }
+        let reverb = i32::from(std::mem::take(&mut self.reverb_ram[pos]));
+        self.reverb_pos = ((pos + 1) & (REVERB_RAM_SAMPLES - 1)) as u16;
+        mix_l += reverb;
+        mix_r += reverb;
 
         if (self.control & 0x01) == 0 {
             return (0, 0);
@@ -558,15 +511,17 @@ impl K054539 {
 }
 
 impl Stateful for K054539 {
-    /// Section `K545`, version 1.
+    /// Section `K545`, version 2.
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"K545", 1, |io, _| {
+        io.section(*b"K545", 2, |io, ver| {
             self.clock_hz.state(io);
             self.regs.state(io);
             self.control.state(io);
             self.reverb_pos.state(io);
-            self.reverb_delay.state(io);
-            self.reverb_feedback.state(io);
+            if ver < 2 {
+                0u16.state(io);
+                0u8.state(io);
+            }
             self.reverb_ram.state(io);
             self.timer_period.state(io);
             self.timer_counter.state(io);
@@ -576,7 +531,9 @@ impl Stateful for K054539 {
                 ch.volume.state(io);
                 ch.reverb_send.state(io);
                 ch.pan.state(io);
-                ch.reverb_pan.state(io);
+                if ver < 2 {
+                    0u8.state(io);
+                }
                 ch.loop_addr.state(io);
                 ch.start_addr.state(io);
                 ch.ctrl0.state(io);
@@ -591,7 +548,9 @@ impl Stateful for K054539 {
                 ch.frac.state(io);
                 ch.high_nibble.state(io);
                 ch.dpcm_acc.state(io);
-                ch.prev_sample.state(io);
+                if ver < 2 {
+                    0i16.state(io);
+                }
                 ch.cur_sample.state(io);
             }
             if io.loading()

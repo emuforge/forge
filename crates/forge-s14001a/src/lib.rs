@@ -34,7 +34,7 @@ pub const CLOCKS_PER_SAMPLE: u32 = 2;
 pub const ROM_SIZE: usize = 0x1000;
 
 const PERIOD: u8 = 128;
-/// Samples from START to the first of the word, and between syllables. The last one ends BUSY.
+/// Samples from START to the first of the word, and between syllables. BUSY ends with the last one.
 const LEAD: u8 = 6;
 const BETWEEN: u8 = 2;
 
@@ -51,6 +51,8 @@ enum Phase {
     Fetch(u8),
     /// Samples played of this period.
     Play(u8),
+    /// The last sample still sounds.
+    Last,
 }
 
 /// The chip.
@@ -90,7 +92,10 @@ impl S14001a {
     /// its middle.
     pub fn sample(&mut self, rom: &[u8]) -> i8 {
         match self.phase {
-            Phase::Idle => 0,
+            Phase::Idle | Phase::Last => {
+                self.phase = Phase::Idle;
+                0
+            }
             Phase::Fetch(n) if n > 1 => {
                 self.phase = Phase::Fetch(n - 1);
                 0
@@ -140,7 +145,7 @@ impl S14001a {
         match (self.count < 32, self.settings & 0x80 != 0) {
             (true, _) => Phase::Play(0),
             (_, false) => Phase::Fetch(BETWEEN),
-            (_, true) => Phase::Idle,
+            (_, true) => Phase::Last,
         }
     }
 
@@ -173,6 +178,7 @@ impl Stateful for Phase {
             Phase::Idle => (0, 0),
             Phase::Fetch(n) => (1, n),
             Phase::Play(n) => (2, n),
+            Phase::Last => (3, 0),
         };
         io.io(&mut kind);
         io.io(&mut n);
@@ -180,6 +186,7 @@ impl Stateful for Phase {
             *self = match kind {
                 1 => Phase::Fetch(n),
                 2 => Phase::Play(n.min(PERIOD - 1)),
+                3 => Phase::Last,
                 _ => Phase::Idle,
             };
         }
@@ -242,7 +249,7 @@ mod tests {
     #[test]
     fn the_counter_says_how_long_a_syllable_is() {
         let periods =
-            |settings: u8| (play(&rom(&[[0x10, settings]])).len() - usize::from(LEAD)) / 128;
+            |settings: u8| (play(&rom(&[[0x10, settings]])).len() - usize::from(LEAD + 1)) / 128;
         for n in 0..32 {
             assert_eq!(periods(0x80 | n), usize::from(32 - n));
             assert_eq!(periods(0xA0 | n), usize::from(32 - n));
@@ -253,7 +260,7 @@ mod tests {
     #[test]
     fn syllables_follow_until_the_marked_one_with_two_samples_between() {
         let v = play(&rom(&[[0x10, 0x1F], [0x10, 0x3F], [0x10, 0x9F]]));
-        assert_eq!(v.len(), usize::from(LEAD + 2 * BETWEEN) + 3 * 128);
+        assert_eq!(v.len(), usize::from(LEAD + 2 * BETWEEN + 1) + 3 * 128);
         let second = usize::from(LEAD + BETWEEN) + 128;
         assert!(v[second..second + 128].iter().all(|&s| s == 0));
         assert_eq!(v[second + 130], 1);

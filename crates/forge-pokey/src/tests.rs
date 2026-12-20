@@ -263,3 +263,18 @@ fn a_tone_keeps_its_time_while_it_is_not_heard() {
         assert_eq!(chips[0].audio()[2..], chips[1].audio()[2..], "{silent}");
     }
 }
+
+#[test]
+fn init_mode_holds_a_pot_scan_until_it_ends() {
+    let mut pokey = Pokey::new();
+    pokey.set_pot(0, 128);
+    pokey.write(0x0F, 0x03);
+    pokey.write(0x0B, 0); // POTGO
+    pokey.tick(114 * 20);
+    pokey.write(0x0F, 0x00);
+    pokey.tick(114 * 400);
+    assert_ne!(pokey.read(0x00), 128, "held");
+    pokey.write(0x0F, 0x03);
+    pokey.tick(114 * 120);
+    assert_eq!(pokey.read(0x00), 128);
+}

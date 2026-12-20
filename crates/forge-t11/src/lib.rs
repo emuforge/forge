@@ -10,7 +10,9 @@
 //! - the instructions, their condition codes and the addressing modes are the PDP-11's, as DEC's
 //!   *PDP-11 Processor Handbook* describes them; what only the T-11 does (the mode register's
 //!   start addresses, the vectors of the four coded interrupt lines, `HALT`, the traps of `JMP`
-//!   and `JSR` to a register) is what DEC's *DCT11-AA User's Guide* gives;
+//!   and `JSR` to a register) is what DEC's *DCT11-AA User's Guide* gives. Neither book was at hand:
+//!   this is what is known of them, checked by 2.4 million instructions of three arcade programs
+//!   that leave the registers as MAME 0.289 does, run as a closed box;
 //! - the times are a fixed part for the operation and one for each operand's mode, in steps of
 //!   three clocks. They were measured in programs running on MAME 0.289, seen from outside
 //!   ([`times`]); modes that no program used follow the same steps.

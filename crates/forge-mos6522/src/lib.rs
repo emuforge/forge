@@ -1,12 +1,13 @@
 //! The MOS Technology 6522 Versatile Interface Adapter (VIA).
 //!
 //! Two ports of eight lines, each with two lines for handshakes, two timers of 16 bits, a shift
-//! register, and flags that interrupt. [`Via::tick`] counts cycles of the bus clock; a machine calls it
-//! before each access and whenever it looks at an output.
+//! register, and flags that interrupt. [`Via::tick`] counts cycles of the bus clock, as many at once as
+//! there are; a machine calls it before each access and whenever it looks at an output.
+//! [`Via::cycles_to_irq`] says how far a processor can run ahead of the chip.
 //!
-//! Source (facts only): MOS Technology, *MCS6522 Versatile Interface Adapter* data sheet, 1977. The
-//! shift register's clock is counted for the modes that the bus clock or timer 2 drives; its data
-//! comes from and goes to the `CB2` line.
+//! Sources (facts only): MOS Technology, *MCS6522 Versatile Interface Adapter* (preliminary data sheet,
+//! 1977), and Synertek, *SY6522/SY6522A* data sheet: the registers, the handshakes, the timers' N + 1.5
+//! and N + 2 cycles, and the eight modes of the shift register.
 //!
 //! ```
 //! use forge_mos6522::Via;
@@ -24,7 +25,9 @@
 //! ```
 #![forbid(unsafe_code)]
 
-use forge_state::{StateIo, Stateful};
+mod state;
+#[cfg(test)]
+mod tests;
 
 /// The interrupt flags, from bit 0.
 mod flag {
@@ -38,7 +41,7 @@ mod flag {
 }
 
 /// One port with its two handshake lines.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Port {
     out: u8,
     direction: u8,
@@ -66,42 +69,40 @@ impl Port {
         }
     }
 
+    /// What the chip drives; its inputs are high.
     const fn lines(&self) -> u8 {
         self.out & self.direction | !self.direction
     }
-}
 
-impl Stateful for Port {
-    fn state(&mut self, io: &mut StateIo) {
-        self.out.state(io);
-        self.direction.state(io);
-        self.pins.state(io);
-        self.latch.state(io);
-        self.c1.state(io);
-        self.c2.state(io);
-        self.c2_out.state(io);
-        self.pulse.state(io);
+    /// The outputs' register, and `pins` for the inputs.
+    const fn levels(&self, pins: u8) -> u8 {
+        self.out & self.direction | pins & !self.direction
     }
 }
 
 /// A 6522.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Via {
     a: Port,
     b: Port,
-    /// Each timer as the next cycle finds it, plus one; below zero once it ran out.
-    t1: i32,
+    /// Each timer's count, and whether the next cycle loads it, which it does not count.
+    t1: u16,
+    t1_load: bool,
     t1_latch: u16,
     t1_armed: bool,
     /// Timer 1's output on `PB7`.
     pb7: bool,
-    t2: i32,
+    t2: u16,
+    t2_load: bool,
     t2_low: u8,
     t2_armed: bool,
     shift: u8,
-    /// Bits still to shift, and cycles until the next one.
+    /// Bits still to shift, cycles until the shift clock's next edge, and the levels of `CB1` and
+    /// `CB2` as the shift register drives them.
     bits: u8,
     until: u32,
+    clock: bool,
+    data: bool,
     /// The auxiliary and the peripheral control register.
     acr: u8,
     pcr: u8,
@@ -123,15 +124,19 @@ impl Via {
             a: Port::new(),
             b: Port::new(),
             t1: 0xFFFF,
+            t1_load: false,
             t1_latch: 0xFFFF,
             t1_armed: false,
             pb7: true,
             t2: 0xFFFF,
+            t2_load: false,
             t2_low: 0xFF,
             t2_armed: false,
             shift: 0,
             bits: 0,
             until: 0,
+            clock: true,
+            data: true,
             acr: 0,
             pcr: 0,
             flags: 0,
@@ -146,28 +151,33 @@ impl Via {
         }
         (self.t1_armed, self.t2_armed, self.pb7, self.bits) = (false, false, true, 0);
         (self.acr, self.pcr, self.flags, self.enabled) = (0, 0, 0, 0);
+        (self.clock, self.data) = (true, true);
     }
 
     /// The interrupt line, true while it is active (low on the pin).
+    #[inline]
     #[must_use]
     pub const fn irq(&self) -> bool {
         self.flags & self.enabled & 0x7F != 0
     }
 
-    /// Cycles after which a timer could change a flag; the chip does nothing by itself before.
+    /// Cycles until a timer or the shift register can first interrupt when nobody touches the chip;
+    /// `u32::MAX` when none can.
     #[must_use]
-    pub fn quiet(&self) -> u32 {
+    pub fn cycles_to_irq(&self) -> u32 {
         let mut n = u32::MAX;
-        if self.t1_armed || self.acr & 0x40 != 0 {
-            n = n.min((self.t1 + 1).max(1) as u32);
+        if self.enabled & flag::T1 != 0 && (self.t1_armed || self.acr & 0x40 != 0) {
+            n = if self.t1_load { u32::from(self.t1_latch) + 2 } else { u32::from(self.t1) + 1 };
         }
-        if self.t2_armed && self.acr & 0x20 == 0 {
-            n = n.min((self.t2 + 1).max(1) as u32);
+        if self.enabled & flag::T2 != 0 && self.t2_armed && self.acr & 0x20 == 0 {
+            n = n.min(u32::from(self.t2) + 1 + u32::from(self.t2_load));
         }
-        if self.bits != 0 {
-            n = n.min(self.until.max(1));
+        if self.enabled & flag::SHIFT != 0 && self.shifting() && self.bits > 0 && self.mode() != 4 {
+            // A bit ends with the clock's rise.
+            let edges = u32::from(self.bits) * 2 - u32::from(!self.clock);
+            n = n.min(self.until + (edges - 1) * self.half_bit());
         }
-        n
+        n.max(1)
     }
 
     /// Counts `cycles` of the bus clock.
@@ -181,81 +191,113 @@ impl Via {
             }
         }
         self.tick_t1(cycles);
+        let counted = cycles - u32::from(std::mem::take(&mut self.t2_load));
         if self.acr & 0x20 == 0 {
-            self.t2 -= cycles.min(0x7FFF_0000) as i32;
-            if self.t2 < 0 {
-                if std::mem::take(&mut self.t2_armed) {
-                    self.flags |= flag::T2;
-                }
-                self.t2 = self.t2.rem_euclid(0x1_0000);
+            if counted > u32::from(self.t2) && std::mem::take(&mut self.t2_armed) {
+                self.flags |= flag::T2;
             }
+            self.t2 = self.t2.wrapping_sub(counted as u16);
         }
-        self.tick_shift(cycles);
+        if self.shifting() {
+            self.tick_shift(cycles);
+        }
     }
 
-    fn tick_t1(&mut self, cycles: u32) {
-        let mut left = i64::from(cycles);
-        while left > i64::from(self.t1) {
-            // It reads $FFFF for a cycle.
-            left -= i64::from(self.t1) + 1;
-            if self.acr & 0x40 != 0 {
-                self.flags |= flag::T1;
-                self.pb7 = !self.pb7;
-                // The next cycle loads the latch.
-                self.t1 = i32::from(self.t1_latch) + 1;
-                if left == 0 {
-                    return;
-                }
+    fn tick_t1(&mut self, mut left: u32) {
+        loop {
+            if self.t1_load {
                 // Many whole periods at once.
-                let period = i64::from(self.t1) + 1;
-                let whole = left / period;
-                if whole > 1 {
+                let period = u32::from(self.t1_latch) + 2;
+                if self.acr & 0x40 != 0 && left > period {
+                    let whole = (left - 1) / period;
+                    self.flags |= flag::T1;
                     self.pb7 ^= whole & 1 != 0;
                     left -= whole * period;
                 }
-            } else {
-                if std::mem::take(&mut self.t1_armed) {
-                    self.flags |= flag::T1;
-                    self.pb7 = true;
-                }
-                self.t1 = 0xFFFF;
+                (self.t1, self.t1_load) = (self.t1_latch, false);
+                left -= 1;
+            }
+            let count = u32::from(self.t1);
+            if left <= count {
+                self.t1 -= left as u16;
+                return;
+            }
+            // It stands at $FFFF for a cycle.
+            left -= count + 1;
+            self.t1 = 0xFFFF;
+            if self.acr & 0x40 != 0 {
+                self.flags |= flag::T1;
+                self.pb7 = !self.pb7;
+                self.t1_load = true;
+            } else if std::mem::take(&mut self.t1_armed) {
+                self.flags |= flag::T1;
+                self.pb7 = true;
+            }
+            if left == 0 {
+                return;
             }
         }
-        self.t1 -= left as i32;
     }
 
-    fn tick_shift(&mut self, mut cycles: u32) {
-        while self.bits != 0 && cycles >= self.until {
-            cycles -= self.until;
-            self.until = self.shift_period();
-            let way = self.acr & 0x10 != 0;
-            let into = if way { self.shift >> 7 != 0 } else { self.b.c2 };
-            if way {
-                self.b.c2_out = into;
-            }
-            self.shift = self.shift << 1 | u8::from(into);
-            // Mode 4 goes round for ever.
-            if self.acr >> 2 & 7 != 4 {
-                self.bits -= 1;
-                if self.bits == 0 {
-                    self.flags |= flag::SHIFT;
-                }
-            }
+    /// The shift register's mode.
+    const fn mode(&self) -> u8 {
+        self.acr >> 2 & 7
+    }
+
+    /// Whether the chip itself clocks the shift register now.
+    const fn shifting(&self) -> bool {
+        match self.mode() {
+            4 => true,
+            1 | 2 | 5 | 6 => self.bits > 0,
+            _ => false,
         }
-        self.until -= cycles.min(self.until);
     }
 
-    /// Cycles for a bit: two of the bus clock, or two runs of timer 2's low half.
-    const fn shift_period(&self) -> u32 {
-        if matches!(self.acr >> 2 & 7, 2 | 6) { 2 } else { 2 * (self.t2_low as u32 + 2) }
+    /// Cycles between two edges of the shift clock: one, or a run of timer 2's low half.
+    const fn half_bit(&self) -> u32 {
+        if matches!(self.mode(), 2 | 6) { 1 } else { self.t2_low as u32 + 2 }
     }
 
     fn start_shift(&mut self) {
         self.flags &= !flag::SHIFT;
-        // Nothing clocks modes 0, 3 and 7 from inside.
-        if !matches!(self.acr >> 2 & 7, 0 | 3 | 7) {
-            self.bits = 8;
-            self.until = self.shift_period();
+        (self.bits, self.until, self.clock) = (8, self.half_bit() + 1, true);
+    }
+
+    fn tick_shift(&mut self, mut cycles: u32) {
+        while self.shifting() && cycles >= self.until {
+            cycles -= self.until;
+            self.until = self.half_bit();
+            self.clock = !self.clock;
+            self.shift_edge(self.clock);
+        }
+        if self.shifting() {
+            self.until -= cycles;
+        }
+    }
+
+    /// An edge of the shift clock: the falling one puts a bit out, the rising one takes one in.
+    fn shift_edge(&mut self, high: bool) {
+        let out = self.acr & 0x10 != 0;
+        if !high {
+            if out {
+                self.data = self.shift & 0x80 != 0;
+                self.shift = self.shift.rotate_left(1);
+            }
+            return;
+        }
+        if !out {
+            self.shift = self.shift << 1 | u8::from(self.b.c2);
+        }
+        match self.mode() {
+            // It goes round for ever.
+            4 => return,
+            // A clock from outside goes on, and every eighth pulse is told.
+            3 | 7 if self.bits == 0 => self.bits = 8,
+            _ => {}
+        }
+        self.bits = self.bits.saturating_sub(1);
+        if self.bits == 0 {
+            self.flags |= flag::SHIFT;
         }
     }
 
@@ -286,8 +328,7 @@ impl Via {
             0 => {
                 let held = self.acr & 2 != 0 && self.flags & flag::CB1 != 0;
                 let pins = if held { self.b.latch } else { self.b.pins };
-                let d = self.b.direction;
-                let mut value = self.b.out & d | pins & !d;
+                let mut value = self.b.levels(pins);
                 if self.acr & 0x80 != 0 {
                     value = value & 0x7F | u8::from(self.pb7) << 7;
                 }
@@ -296,13 +337,12 @@ impl Via {
             }
             n @ (1 | 15) => {
                 let held = self.acr & 1 != 0 && self.flags & flag::CA1 != 0;
-                let pins = if held { self.a.latch } else { self.a.pins };
+                // Port A gives its pins, and nothing pulls an output off its register here.
+                let value = if held { self.a.latch } else { self.a.levels(self.a.pins) };
                 if n == 1 {
                     self.touch(false, false);
                 }
-                // Port A's pins are read as they are: an output that nothing pulls is its register.
-                let d = self.a.direction;
-                self.a.out & d | pins & !d
+                value
             }
             2 => self.b.direction,
             3 => self.a.direction,
@@ -347,8 +387,7 @@ impl Via {
             4 | 6 => self.t1_latch = self.t1_latch & 0xFF00 | u16::from(value),
             5 => {
                 self.t1_latch = self.t1_latch & 0xFF | u16::from(value) << 8;
-                self.t1 = i32::from(self.t1_latch) + 1;
-                self.t1_armed = true;
+                (self.t1_load, self.t1_armed) = (true, true);
                 self.flags &= !flag::T1;
                 self.pb7 = false;
             }
@@ -358,9 +397,8 @@ impl Via {
             }
             8 => self.t2_low = value,
             9 => {
-                self.t2 = i32::from(value) << 8 | i32::from(self.t2_low);
-                self.t2 += i32::from(self.acr & 0x20 == 0);
-                self.t2_armed = true;
+                self.t2 = u16::from_be_bytes([value, self.t2_low]);
+                (self.t2_load, self.t2_armed) = (true, true);
                 self.flags &= !flag::T2;
             }
             10 => {
@@ -368,11 +406,10 @@ impl Via {
                 self.start_shift();
             }
             11 => {
+                let was = self.mode();
                 self.acr = value;
-                if matches!(value >> 2 & 7, 0 | 3 | 7) {
-                    self.bits = 0;
-                } else if value >> 2 & 7 == 4 {
-                    (self.bits, self.until) = (8, self.shift_period());
+                if self.mode() != was {
+                    (self.bits, self.until, self.clock) = (0, self.half_bit(), true);
                 }
             }
             12 => {
@@ -419,7 +456,17 @@ impl Via {
     /// The level that the chip gives `CB2`; high while it is an input.
     #[must_use]
     pub const fn cb2(&self) -> bool {
-        self.b.c2_out
+        match self.mode() {
+            0 => self.b.c2_out,
+            4.. => self.data,
+            _ => true,
+        }
+    }
+
+    /// The level that the chip gives `CB1`: the shift register's clock, when it makes one.
+    #[must_use]
+    pub const fn cb1(&self) -> bool {
+        self.clock
     }
 
     /// The levels on port A's pins.
@@ -432,11 +479,10 @@ impl Via {
         let fell = self.b.pins & !pins & 0x40 != 0;
         self.b.pins = pins;
         if fell && self.acr & 0x20 != 0 {
-            self.t2 -= 1;
+            self.t2 = self.t2.wrapping_sub(1);
             if self.t2 == 0 && std::mem::take(&mut self.t2_armed) {
                 self.flags |= flag::T2;
             }
-            self.t2 = self.t2.rem_euclid(0x1_0000);
         }
     }
 
@@ -445,7 +491,7 @@ impl Via {
         let port = if b { &mut self.b } else { &mut self.a };
         let was = std::mem::replace(&mut port.c1, high);
         if was != high && high == (control & 1 != 0) {
-            port.latch = port.pins;
+            port.latch = port.levels(port.pins);
             self.flags |= if b { flag::CB1 } else { flag::CA1 };
             // The other side answered.
             if control >> 1 & 7 == 4 {
@@ -473,138 +519,16 @@ impl Via {
         self.set_c2(false, high);
     }
 
-    /// The level on `CB1`.
+    /// The level on `CB1`, which is the shift register's clock in two of its modes.
     pub fn set_cb1(&mut self, high: bool) {
+        if high != self.b.c1 && matches!(self.mode(), 3 | 7) {
+            self.shift_edge(high);
+        }
         self.set_c1(true, high);
     }
 
     /// The level on `CB2` from outside.
     pub fn set_cb2(&mut self, high: bool) {
         self.set_c2(true, high);
-    }
-}
-
-impl Stateful for Via {
-    fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"6522", 1, |io, _| {
-            self.a.state(io);
-            self.b.state(io);
-            self.t1.state(io);
-            self.t1_latch.state(io);
-            self.t1_armed.state(io);
-            self.pb7.state(io);
-            self.t2.state(io);
-            self.t2_low.state(io);
-            self.t2_armed.state(io);
-            self.shift.state(io);
-            self.bits.state(io);
-            self.until.state(io);
-            self.acr.state(io);
-            self.pcr.state(io);
-            self.flags.state(io);
-            self.enabled.state(io);
-            if io.loading() {
-                self.t1 = self.t1.clamp(0, 0x1_0000);
-                self.t2 = self.t2.clamp(0, 0x1_0000);
-                self.bits = self.bits.min(8);
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timer_1_runs_again_by_itself_every_n_plus_2_cycles() {
-        let mut via = Via::new();
-        via.write(14, 0xC0);
-        via.write(11, 0xC0);
-        via.write(4, 8);
-        via.write(5, 0);
-        let mut at = Vec::new();
-        for cycle in 1..=40 {
-            via.tick(1);
-            if via.irq() {
-                at.push(cycle);
-                via.read(4);
-            }
-        }
-        assert_eq!(at, [10, 20, 30, 40]);
-    }
-
-    #[test]
-    fn many_cycles_at_once_are_the_same_as_one_by_one() {
-        for mode in [0x00, 0x40, 0xC0] {
-            for n in [1, 9, 10, 11, 57, 400, 70_000] {
-                let mut one = Via::new();
-                one.write(11, mode | 0x18);
-                one.write(4, 8);
-                one.write(8, 50);
-                one.write(5, 0);
-                one.write(9, 0);
-                one.write(10, 0xA5);
-                let mut many = one.clone();
-                for _ in 0..n {
-                    one.tick(1);
-                }
-                many.tick(n);
-                assert_eq!(format!("{one:?}"), format!("{many:?}"), "{mode:02X} {n}");
-            }
-        }
-    }
-
-    #[test]
-    fn timer_2_counts_how_often_pb6_falls() {
-        let mut via = Via::new();
-        via.write(14, 0xA0);
-        via.write(11, 0x20);
-        via.write(8, 3);
-        via.write(9, 0);
-        for n in 1..=3 {
-            via.tick(100);
-            assert!(!via.irq());
-            via.set_port_b(0xBF);
-            assert_eq!(via.irq(), n == 3);
-            via.set_port_b(0xFF);
-        }
-    }
-
-    #[test]
-    fn ca1_sets_its_flag_at_the_chosen_edge_and_a_read_of_port_a_clears_it() {
-        let mut via = Via::new();
-        via.write(14, 0x82);
-        via.write(12, 0x01);
-        via.set_ca1(false);
-        assert!(!via.irq());
-        via.set_ca1(true);
-        assert!(via.irq());
-        via.read(1);
-        assert!(!via.irq());
-    }
-
-    #[test]
-    fn a_write_to_port_a_gives_ca2_a_pulse_of_a_cycle() {
-        let mut via = Via::new();
-        via.write(12, 0x0A);
-        assert!(via.ca2());
-        via.write(1, 0x55);
-        assert!(!via.ca2());
-        via.tick(1);
-        assert!(via.ca2());
-    }
-
-    #[test]
-    fn eight_bits_shifted_with_the_bus_clock_take_sixteen_cycles() {
-        let mut via = Via::new();
-        via.write(14, 0x84);
-        via.write(11, 0x18);
-        via.write(10, 0xF0);
-        via.tick(15);
-        assert!(!via.irq());
-        via.tick(1);
-        assert!(via.irq());
-        assert_eq!(via.read(10), 0xF0);
     }
 }

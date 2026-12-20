@@ -86,7 +86,6 @@ pub(crate) const PAD_TURN: Duration = Duration::from_millis(16);
 pub(crate) const PAD_HOTPLUG: Duration = Duration::from_millis(500);
 
 /// How far a finger moves before a touch is a drag and not a tap, in pixels.
-#[cfg(not(target_family = "wasm"))]
 const SLOP: f64 = 24.0;
 
 /// Reads plain text from the OS clipboard, when available (Wayland, X11, macOS, Windows).
@@ -988,7 +987,6 @@ pub(crate) fn trigger_pressure(
 }
 
 /// Which axis a touch drag locked onto once past slop.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragAxis {
     Vertical,
@@ -996,9 +994,8 @@ enum DragAxis {
 }
 
 /// A touch that may become a vertical or horizontal drag.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
-pub(crate) struct Touch {
+pub struct Touch {
     down: Option<(f64, f64)>,
     last: (f64, f64),
     axis: Option<DragAxis>,
@@ -1006,27 +1003,33 @@ pub(crate) struct Touch {
 }
 
 /// What a touch did.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) enum Touched {
+pub enum Touched {
+    /// No gesture event yet (still within slop or no touch active).
     Nothing,
+    /// Vertical drag scroll delta in pixels.
     Scroll(f64),
+    /// Horizontal drag scroll `(origin, delta_x)` in pixels.
     ScrollX((f64, f64), f64),
+    /// A scroll drag finished (finger lifted).
     ScrollEnd,
+    /// A tap completed without exceeding drag slop.
     Tap((f64, f64)),
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Touch {
-    pub(crate) fn set_scale(&mut self, scale: f32) {
+    /// Sets the display scale factor used to compute the DPI-aware drag slop threshold.
+    pub fn set_scale(&mut self, scale: f32) {
         self.slop = (f64::from(scale.max(1.0)) * 12.0).max(SLOP);
     }
 
-    pub(crate) fn down(&mut self, at: (f64, f64)) {
+    /// Starts tracking a new touch gesture at `at`.
+    pub fn down(&mut self, at: (f64, f64)) {
         let slop = if self.slop > 0.0 { self.slop } else { SLOP };
         *self = Self { down: Some(at), last: at, axis: None, slop };
     }
 
-    pub(crate) fn moved(&mut self, at: (f64, f64)) -> Touched {
+    /// Updates the active touch position, locking to vertical or horizontal scroll once past slop.
+    pub fn moved(&mut self, at: (f64, f64)) -> Touched {
         let Some(down) = self.down else { return Touched::Nothing };
         let slop = if self.slop > 0.0 { self.slop } else { SLOP };
         if self.axis.is_none() {
@@ -1056,7 +1059,8 @@ impl Touch {
         }
     }
 
-    pub(crate) fn up(&mut self, at: (f64, f64)) -> Touched {
+    /// Finishes the active touch gesture, yielding either [`Touched::Tap`] or [`Touched::ScrollEnd`].
+    pub fn up(&mut self, at: (f64, f64)) -> Touched {
         if self.down.is_none() {
             self.axis = None;
             return Touched::Nothing;
@@ -1068,7 +1072,8 @@ impl Touch {
         if was_scrolling { Touched::ScrollEnd } else { Touched::Tap(at) }
     }
 
-    pub(crate) fn cancel(&mut self) -> bool {
+    /// Cancels the active touch gesture, returning `true` if a scroll was in progress.
+    pub fn cancel(&mut self) -> bool {
         let was_scrolling = self.axis.is_some();
         self.down = None;
         self.axis = None;

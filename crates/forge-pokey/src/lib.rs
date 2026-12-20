@@ -270,7 +270,7 @@ impl Pokey {
             poly9: 0,
             poly17: 0,
             pot_target: [114; 8],
-            pot_latch: [114; 8],
+            pot_latch: [228; 8],
             pot_counter: 0,
             allpot: 0,
             pot_scanning: false,
@@ -384,7 +384,15 @@ impl Pokey {
     #[must_use]
     pub fn read(&self, address: u16) -> u8 {
         match address & 0x0F {
-            0x00..=0x07 => self.pot_latch[usize::from(address & 0x07)],
+            0x00..=0x07 => {
+                let i = address & 0x07;
+                // A pot that still charges shows the scan's count.
+                if self.pot_scanning && self.allpot >> i & 1 != 0 {
+                    self.pot_counter
+                } else {
+                    self.pot_latch[usize::from(i)]
+                }
+            }
             0x08 => self.allpot,
             0x09 => self.kbcode,
             0x0A => {

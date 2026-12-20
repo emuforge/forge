@@ -1,4 +1,4 @@
-//! Motorola 68000 CPU core, written from public Motorola documentation and
+//! Motorola 68000 and 68010 CPU core ([`Cpu::new`], [`Cpu::new_68010`]), written from public Motorola documentation and
 //! verified against `SingleStepTests/m68000` (MIT).
 //!
 //! # Sources
@@ -24,6 +24,7 @@
 mod alu;
 mod ea;
 mod execute;
+mod m68010;
 mod state;
 
 /// Status register bit: Carry (bit 0).
@@ -67,6 +68,8 @@ pub mod vector {
     pub const LINE_1010: u8 = 10;
     /// Line 1111 (F-line) Emulator.
     pub const LINE_1111: u8 = 11;
+    /// Format Error (an MC68010's RTE met a frame it does not know).
+    pub const FORMAT_ERROR: u8 = 14;
     /// Base vector for autovectored interrupts (add IPL 1..=7).
     pub const AUTOVECTOR_BASE: u8 = 24;
     /// Base vector for TRAP #0..=#15 (add trap number 0..=15).
@@ -363,6 +366,17 @@ pub struct Cpu {
     /// When `true`, `irq_sample` is lazily computed from `(current_ir, irq_sample_begin, cycles)`
     /// on demand so buses using the default [`Bus::ipl_sampled`] pay zero cost.
     irq_sample_deferred: bool,
+    /// An MC68010's differences in time by opcode; `None` on an MC68000.
+    times: Option<&'static m68010::Times>,
+    /// MC68010: Vector Base Register (0 on an MC68000).
+    pub vbr: u32,
+    /// MC68010: Source Function Code register.
+    pub sfc: u8,
+    /// MC68010: Destination Function Code register.
+    pub dfc: u8,
+    /// MC68010: the address of the `DBcc` that is in loop mode, and the last opcode run.
+    loop_at: u32,
+    last_op: u16,
 }
 
 impl Default for Cpu {
@@ -392,6 +406,12 @@ impl Cpu {
             irq_sample: None,
             irq_sample_begin: 0,
             irq_sample_deferred: false,
+            times: None,
+            vbr: 0,
+            sfc: 0,
+            dfc: 0,
+            loop_at: m68010::NO_LOOP,
+            last_op: 0,
         }
     }
 
@@ -417,6 +437,10 @@ impl Cpu {
         self.irq_sample = None;
         self.irq_sample_deferred = false;
         self.next_irq_check = self.cycles;
+        self.vbr = 0;
+        self.sfc = 0;
+        self.dfc = 0;
+        self.loop_at = m68010::NO_LOOP;
         self.ssp = self.bus_fetch_long_raw(bus, 0x000000);
         self.pc = self.bus_fetch_long_raw(bus, 0x000004);
         self.cycles = self.cycles.wrapping_add(132);
@@ -617,6 +641,9 @@ impl Cpu {
                     true
                 }
             };
+            if !took_exception && let Some(times) = self.times {
+                self.after_68010(times, op, prev_pc, begin);
+            }
             if !took_exception && self.irq_sample.is_none() {
                 self.irq_sample_begin = begin;
                 self.irq_sample_deferred = true;
@@ -721,6 +748,7 @@ impl Cpu {
         self.current_ir = op;
         self.irq_sample = None;
         self.irq_sample_deferred = false;
+        let op_pc = self.pc;
         self.pc = self.pc.wrapping_add(2);
 
         let begin = self.cycles;
@@ -731,6 +759,9 @@ impl Cpu {
                 true
             }
         };
+        if !took_exception && let Some(times) = self.times {
+            self.after_68010(times, op, op_pc, begin);
+        }
         if !took_exception && self.irq_sample.is_none() {
             self.irq_sample_begin = begin;
             self.irq_sample_deferred = true;
@@ -795,12 +826,17 @@ impl Cpu {
             let ack = bus.acknowledge_interrupt(lvl, self.cycles);
             let vec = ack.unwrap_or(vector::AUTOVECTOR_BASE + lvl);
             self.sr = (self.sr & !(SR_T | SR_IPM_MASK)) | SR_S | (u16::from(lvl) << 8);
+            let mut cycles = 44;
+            if self.is_68010() {
+                self.push_format(bus, vec);
+                cycles = 46;
+            }
             self.push_long_raw(bus, self.pc);
             self.push_word_raw(bus, old_sr);
-            self.pc = self.bus_read_long_raw(bus, u32::from(vec) * 4);
+            self.enter(bus, vec);
             // An autovector is fetched through /VPA, a 6800 cycle that waits for E.
             let wait = if ack.is_none() { vpa_wait(self.cycles + 10) } else { 0 };
-            self.cycles = self.cycles.wrapping_add(44 + wait);
+            self.cycles = self.cycles.wrapping_add(cycles + wait);
             self.next_irq_check = self.cycles;
             return true;
         }
@@ -810,19 +846,34 @@ impl Cpu {
     }
 
     /// Take a standard group 1/2 exception (vector number, cycles from Table 8-14).
-    pub(crate) fn take_exception<B: Bus>(&mut self, bus: &mut B, vec: u8, cycles: u64) {
+    pub(crate) fn take_exception<B: Bus>(&mut self, bus: &mut B, vec: u8, mut cycles: u64) {
         let old_sr = self.sr;
         self.stopped = false;
         self.sr = (self.sr & !SR_T) | SR_S;
+        if self.is_68010() {
+            self.push_format(bus, vec);
+            // The format word's write; TRAPV takes 2 clocks more.
+            cycles += if vec == vector::TRAPV { 6 } else { 4 };
+        }
         self.push_long_raw(bus, self.pc);
         self.push_word_raw(bus, old_sr);
-        self.pc = self.bus_read_long_raw(bus, u32::from(vec) * 4);
+        self.enter(bus, vec);
         self.cycles = self.cycles.wrapping_add(cycles);
         self.next_irq_check = self.cycles;
     }
 
+    /// Goes on at exception vector `vec`.
+    #[inline(always)]
+    fn enter<B: Bus>(&mut self, bus: &mut B, vec: u8) {
+        self.pc = self.bus_read_long_raw(bus, self.vbr.wrapping_add(u32::from(vec) * 4));
+    }
+
     /// Take a group 0 Address Error exception (7-word stack frame, 50 cycles).
     fn take_address_error<B: Bus>(&mut self, bus: &mut B, err: AddressError) {
+        if self.is_68010() {
+            self.address_error_68010(bus, err);
+            return;
+        }
         let old_sr = self.sr;
         let fc: u16 =
             if old_sr & SR_S != 0 { 0x04 } else { 0x00 } | if err.program { 0x02 } else { 0x01 };

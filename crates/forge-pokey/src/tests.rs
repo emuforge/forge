@@ -223,3 +223,20 @@ fn switches_on_the_pot_pins_read_0_in_init_mode_until_potgo() {
     p.write(15, 7);
     assert_eq!(p.read_pins(0xFD), 0xFD);
 }
+
+#[test]
+fn a_pot_shows_the_scans_count_until_it_is_charged() {
+    let mut p = Pokey::new();
+    p.write(0x0F, 0x03);
+    p.set_pot(0, 50);
+    p.set_pot(1, 228);
+    p.write(0x0B, 0);
+    p.tick(114 * 20);
+    assert_eq!((p.read(0), p.read(1)), (p.read(1), p.read(1)));
+    assert!((19..=20).contains(&p.read(0)), "{}", p.read(0));
+    p.tick(114 * 80);
+    assert_eq!(p.read(0), 50);
+    assert!((99..=100).contains(&p.read(1)));
+    p.tick(114 * 200);
+    assert_eq!((p.read(1), p.read(8)), (228, 0));
+}

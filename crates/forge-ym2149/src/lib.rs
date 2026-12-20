@@ -45,6 +45,13 @@ pub enum Chip {
     Ay38914,
 }
 
+/// The AY-3-8910's 16 levels. The data manual draws 3 dB a step; the chip's output into a board's load is
+/// not that even. Measured on the AY-3-8910 of MAME 0.289 as it runs, one steady tone at each level.
+const AY38910_LEVELS: [f32; 16] = [
+    0.0000, 0.0136, 0.0178, 0.0231, 0.0315, 0.0436, 0.0585, 0.0952, 0.1177, 0.1923, 0.2663, 0.3537,
+    0.4726, 0.5989, 0.7928, 1.0000,
+];
+
 /// The YM2149F / AY-3-891x sound generators, registers, and I/O ports.
 #[derive(Clone, Debug)]
 pub struct Ym2149 {
@@ -120,14 +127,16 @@ impl Ym2149 {
     #[must_use]
     pub fn with_chip(chip: Chip) -> Self {
         // YM2149F: 32-level logarithmic DAC at 1.5 dB/step; levels 0 and 1 are silent, 31 is 1.0.
-        // AY-3-8910/8914: 16-level logarithmic DAC at 3.0 dB/step (GI data manual); level 0 is
+        // AY-3-8910: `AY38910_LEVELS`.
+        // AY-3-8914: 16-level logarithmic DAC at 3.0 dB/step (GI data manual); level 0 is
         // silent and level 15 is 1.0. We store the 4-bit GI levels at indices 0..16 so both
         // variants index `levels` directly.
         let levels = match chip {
             Chip::Ym2149 => std::array::from_fn(|n| {
                 if n < 2 { 0.0 } else { 10f32.powf(1.5 * (n as f32 - 31.0) / 20.0) }
             }),
-            Chip::Ay38910 | Chip::Ay38914 => std::array::from_fn(|n| {
+            Chip::Ay38910 => std::array::from_fn(|n| AY38910_LEVELS.get(n).copied().unwrap_or(0.0)),
+            Chip::Ay38914 => std::array::from_fn(|n| {
                 if n == 0 || n > 15 { 0.0 } else { 10f32.powf(3.0 * (n as f32 - 15.0) / 20.0) }
             }),
         };
@@ -858,6 +867,20 @@ mod tests {
         psg.write(11, 14);
         let db = 20.0 * psg.output().log10();
         assert!((db + 3.0).abs() < 1e-4, "{db}");
+    }
+
+    #[test]
+    fn an_ay38910_steps_by_less_at_the_top_than_the_manual_draws() {
+        let mut psg = Ym2149::ay38910();
+        let mut level = |v: u8| {
+            psg.write(8, v);
+            psg.write(7, 0x3F);
+            20.0 * psg.output().log10()
+        };
+        assert!(level(15).abs() < 1e-6);
+        assert!((level(14) + 2.0).abs() < 0.05);
+        assert!((level(8) + 18.6).abs() < 0.05);
+        assert!((level(1) + 37.3).abs() < 0.05);
     }
 
     #[test]

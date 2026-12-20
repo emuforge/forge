@@ -86,6 +86,8 @@ pub struct Ym2151 {
     pub channels: [FmChannel; 8],
     /// Precomputed sine, exp, and octave-7 pitch lookup tables.
     tables: Arc<FmTables>,
+    /// [`Self::set_free_prescaler`]: wiring, not state.
+    free_prescaler: bool,
 }
 
 impl fmt::Debug for Ym2151 {
@@ -138,9 +140,18 @@ impl Ym2151 {
             eg_clock: 0,
             channels: std::array::from_fn(|_| FmChannel::new()),
             tables: Arc::new(FmTables::build()),
+            free_prescaler: false,
         };
         ym.recompute_all_phase_incs();
         ym
+    }
+
+    /// Whether Timer B's divider by 16 runs all the time, rather than from 0 at each load. With it, a
+    /// program that loads the timer again in each of its interrupts keeps the programmed period:
+    /// the time it takes to answer does not add up. MAME's chip does so. Off by default: boards
+    /// made before it keep their timing.
+    pub fn set_free_prescaler(&mut self, on: bool) {
+        self.free_prescaler = on;
     }
 
     /// Resets all registers, timers, LFO, noise, and channel states to power-on defaults.
@@ -271,7 +282,9 @@ impl Ym2151 {
                 }
                 if (val & 0x02 != 0) && (prev & 0x02 == 0) {
                     self.timer_b_counter = 256 - u16::from(self.timer_b_reload);
-                    self.timer_b_sub = 0;
+                    if !self.free_prescaler {
+                        self.timer_b_sub = 0;
+                    }
                 }
             }
             0x18 => {
@@ -399,11 +412,13 @@ impl Ym2151 {
                 self.timer_a_counter -= 1;
             }
         }
-        if self.timer_ctrl & 0x02 != 0 {
+        if self.timer_ctrl & 0x02 != 0 || self.free_prescaler {
             self.timer_b_sub += 1;
             if self.timer_b_sub >= 16 {
                 self.timer_b_sub = 0;
-                if self.timer_b_counter <= 1 {
+                if self.timer_ctrl & 0x02 == 0 {
+                    // Stopped: only the prescaler runs.
+                } else if self.timer_b_counter <= 1 {
                     self.timer_b_counter = 256 - u16::from(self.timer_b_reload);
                     if self.timer_ctrl & 0x08 != 0 {
                         self.status |= 0x02;
@@ -524,6 +539,22 @@ impl Ym2151 {
         (left.clamp(-32768, 32767) as i16, right.clamp(-32768, 32767) as i16)
     }
 
+    /// How many samples from now a timer can first raise the IRQ output, if no register is written:
+    /// at least 1, and `u32::MAX` when no running timer may raise it. A board that runs its CPU
+    /// ahead of the chip stops it there.
+    #[must_use]
+    pub fn samples_to_irq(&self) -> u32 {
+        let mut n = u32::MAX;
+        if self.timer_ctrl & 0x05 == 0x05 {
+            n = u32::from(self.timer_a_counter).max(1);
+        }
+        if self.timer_ctrl & 0x0A == 0x0A {
+            let turns = u32::from(self.timer_b_counter).max(1) - 1;
+            n = n.min(turns * 16 + (16 - u32::from(self.timer_b_sub).min(15)));
+        }
+        n
+    }
+
     /// Advances timers only (no FM synthesis) for muted/fast-forward stepping.
     pub fn step_timers_only(&mut self, samples: u32) {
         for _ in 0..samples {
@@ -537,11 +568,13 @@ impl Ym2151 {
                     self.timer_a_counter -= 1;
                 }
             }
-            if self.timer_ctrl & 0x02 != 0 {
+            if self.timer_ctrl & 0x02 != 0 || self.free_prescaler {
                 self.timer_b_sub += 1;
                 if self.timer_b_sub >= 16 {
                     self.timer_b_sub = 0;
-                    if self.timer_b_counter <= 1 {
+                    if self.timer_ctrl & 0x02 == 0 {
+                        // Stopped: only the prescaler runs.
+                    } else if self.timer_b_counter <= 1 {
                         self.timer_b_counter = 256 - u16::from(self.timer_b_reload);
                         if self.timer_ctrl & 0x08 != 0 {
                             self.status |= 0x02;
@@ -630,6 +663,54 @@ mod tests {
         // Clear Timer B flag (bit 5).
         ym.write_reg(0x14, 0x2A);
         assert!(!ym.irq());
+    }
+
+    #[test]
+    fn a_free_prescaler_keeps_timer_b_s_period_when_each_interrupt_loads_it_again_late() {
+        for (free, last) in [(true, 7 * 16 * 10), (false, 7 * 16 + 9 * (7 * 16 + 3))] {
+            let mut ym = Ym2151::new();
+            ym.set_free_prescaler(free);
+            for (reg, val) in [(0x12, 249), (0x14, 0x0A)] {
+                ym.write_reg(reg, val);
+            }
+            let (mut now, mut at) = (0, 0);
+            for _ in 0..10 {
+                while !ym.irq() {
+                    if now % 2 == 0 {
+                        ym.step_timers_only(1)
+                    } else {
+                        _ = ym.step_sample()
+                    }
+                    now += 1;
+                }
+                at = now;
+                ym.write_reg(0x14, 0x20);
+                ym.step_timers_only(3);
+                now += 3;
+                ym.write_reg(0x14, 0x0A);
+            }
+            assert_eq!(at, last, "free {free}");
+        }
+    }
+
+    #[test]
+    fn samples_to_irq_counts_down_to_the_sample_that_raises_it() {
+        let mut ym = Ym2151::new();
+        assert_eq!(ym.samples_to_irq(), u32::MAX);
+        for (reg, val) in [(0x10, 0xF0), (0x11, 1), (0x12, 250), (0x14, 0x0F)] {
+            ym.write_reg(reg, val);
+        }
+        for _ in 0..40 {
+            let n = ym.samples_to_irq();
+            for _ in 1..n {
+                ym.step_sample();
+                assert!(!ym.irq());
+            }
+            ym.step_sample();
+            assert!(ym.irq());
+            ym.write_reg(0x14, 0x3F);
+            assert!(!ym.irq());
+        }
     }
 
     #[test]

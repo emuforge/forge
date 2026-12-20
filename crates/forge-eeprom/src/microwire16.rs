@@ -1,50 +1,61 @@
-//! A 93C46 serial EEPROM of 64 words of 16 bits (its ORG pin tied to VCC), on a Microwire bus: CS,
-//! CLK, DI and DO.
+//! A 93C46 serial EEPROM of 128 bytes, organised as 64 words of 16 bits (its ORG pin high, or a
+//! chip without one, such as the 93C45), on a Microwire bus: CS, CLK, DI and DO.
 //!
-//! The protocol is the chip maker's data sheet's: Microchip's "93AA46A/B/C, 93LC46A/B/C,
-//! 93C46A/B/C" (DS21749), the instruction set for x16 organization. It is
-//! [`crate::microwire`]'s with a start bit, two opcode bits and six address bits, then
-//! sixteen data bits from bit 15 down.
+//! The protocol is Microchip's data sheet's, "93AA46A/B/C, 93LC46A/B/C, 93C46A/B/C" (DS20001749),
+//! Table 2-2 ("Instruction set for x16 organization") and section 2. Bits are taken on rising
+//! edges of CLK while CS is high. An instruction is a start bit (the first 1 on DI), two opcode
+//! bits and six address bits; WRITE and WRAL take sixteen data bits more. A READ puts a dummy 0 on
+//! DO, then the data from bit 15 down, and goes on to the next word while CS stays high. The chip
+//! powers up refusing writes (EWDS) until an EWEN.
 //!
-//! Programming is done at once. DO says "ready" (1) at once too, unless the board gives the chip a
-//! programming time ([`Eeprom93c46::with_programming_time`]) for a game that waits to see
-//! "busy" (0) first.
+//! Programming a word takes the chip up to 2 ms (Table 1-2, "Program cycle time"), ERAL up to 6 and
+//! WRAL up to 15. A board that gives its clock ([`Eeprom93c46::set_write_time`]) reads DO low
+//! ("busy") for that long once CS is high again, and instructions begun before are ignored; by
+//! default it is ready at once, as [`crate::microwire`] is. DO is 1 while nothing drives it.
 
 use forge_state::{StateIo, Stateful};
 
 /// What the chip is doing.
-const IDLE: u8 = 0;
-/// Taking the opcode and the address.
-const COMMAND: u8 = 1;
-/// Taking the data of a WRITE, or of a WRAL.
-const WRITE: u8 = 2;
-const WRITE_ALL: u8 = 3;
-/// Putting out data.
-const READ: u8 = 4;
-/// Done: waiting for CS to fall.
-const DONE: u8 = 5;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for a start bit.
+    #[default]
+    Idle,
+    /// Taking the opcode and the address.
+    Command,
+    /// Taking the word of a WRITE.
+    Write,
+    /// Taking the word of a WRAL.
+    WriteAll,
+    /// Putting out data.
+    Read,
+    /// Done: waiting for CS to fall.
+    Done,
+}
 
-const WORDS: usize = 64;
+impl Phase {
+    const ALL: [Self; 6] =
+        [Self::Idle, Self::Command, Self::Write, Self::WriteAll, Self::Read, Self::Done];
+}
 
 /// The 93C46, in its x16 organisation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Eeprom93c46 {
-    /// The words, high byte first.
-    data: [u8; WORDS * 2],
+    /// The words, each with its high byte first.
+    data: [u8; Self::SIZE],
     clk: bool,
-    phase: u8,
-    /// The bits taken so far in this phase, and how many; for a READ, the next bit to put out.
-    bits: u16,
+    phase: Phase,
+    /// The bits taken so far in this phase, and how many.
+    bits: u32,
     count: u8,
     address: u8,
-    cs: bool,
-    /// DO.
+    /// The bit of a READ that comes next, from 15 down.
+    read_bit: u8,
     out: bool,
-    /// How long programming takes, and what is left of it, in microseconds.
-    programming: u32,
-    busy: u32,
-    /// Whether programming is allowed (EWEN), or not (EWDS).
     writable: bool,
+    /// The board's time when the last programming ends, and how long a word takes in that time.
+    ready_at: u64,
+    write_time: u64,
 }
 
 impl Default for Eeprom93c46 {
@@ -55,175 +66,170 @@ impl Default for Eeprom93c46 {
 
 impl Eeprom93c46 {
     /// The size in bytes.
-    pub const SIZE: usize = WORDS * 2;
+    pub const SIZE: usize = 128;
 
     /// An erased chip: every bit 1.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            data: [0xff; WORDS * 2],
+            data: [0xFF; Self::SIZE],
             clk: false,
-            phase: IDLE,
+            phase: Phase::Idle,
             bits: 0,
             count: 0,
             address: 0,
-            cs: false,
+            read_bit: 15,
             out: true,
-            programming: 0,
-            busy: 0,
             writable: false,
+            ready_at: 0,
+            write_time: 0,
         }
     }
 
-    /// An erased chip that is busy for `micros` microseconds after each programming instruction;
-    /// the board tells it of time with [`Self::advance`]. The data sheet has 2 to 6 ms.
-    #[must_use]
-    pub fn with_programming_time(micros: u32) -> Self {
-        Self { programming: micros, ..Self::new() }
+    /// Back to power on, which keeps the data.
+    pub fn power_on(&mut self) {
+        *self = Self { data: self.data, write_time: self.write_time, ..Self::new() };
     }
 
-    /// Time passes.
-    pub fn advance(&mut self, micros: u32) {
-        self.busy = self.busy.saturating_sub(micros);
+    /// Makes programming a word take `ticks` of the clock that [`Self::wire_at`] and
+    /// [`Self::output_at`] are given: wiring, not state.
+    pub fn set_write_time(&mut self, ticks: u64) {
+        self.write_time = ticks;
+    }
+
+    /// The board drives CS, CLK and DI, with no clock: programming ends at once.
+    pub fn wire(&mut self, cs: bool, clk: bool, di: bool) {
+        self.wire_at(cs, clk, di, u64::MAX);
+    }
+
+    /// The board drives CS, CLK and DI at time `now`.
+    pub fn wire_at(&mut self, cs: bool, clk: bool, di: bool, now: u64) {
+        let rise = clk && !self.clk;
+        self.clk = clk;
+        if !cs {
+            self.phase = Phase::Idle;
+            self.out = true;
+        } else if rise && now >= self.ready_at {
+            self.clock(di, now);
+        }
+    }
+
+    /// DO: the data or the ready status, or 1 while nothing drives it.
+    #[inline]
+    #[must_use]
+    pub const fn output(&self) -> bool {
+        self.out
+    }
+
+    /// DO at time `now`: low while the chip is programming.
+    #[inline]
+    #[must_use]
+    pub const fn output_at(&self, now: u64) -> bool {
+        self.out && now >= self.ready_at
+    }
+
+    /// Programming that takes `words` times a word's time begins at `now`.
+    fn program(&mut self, now: u64, words: u64) {
+        if self.write_time != 0 {
+            self.ready_at = now.saturating_add(self.write_time * words);
+        }
     }
 
     /// The 128 bytes, each word's high byte first.
     #[must_use]
-    pub fn data(&self) -> &[u8] {
+    pub const fn data(&self) -> &[u8; Self::SIZE] {
         &self.data
     }
 
-    /// Puts back what was kept: its start, when it is not longer than the chip.
+    /// Puts back what was kept, when it is the chip's size.
     pub fn load(&mut self, kept: &[u8]) -> bool {
-        if kept.is_empty() || kept.len() > Self::SIZE {
-            return false;
-        }
-        self.data[..kept.len()].copy_from_slice(kept);
+        let Ok(kept) = kept.try_into() else { return false };
+        self.data = kept;
         true
     }
 
-    /// DO: the data or the ready status, or 1 while nothing drives it.
-    #[must_use]
-    pub fn output(&self) -> bool {
-        self.out && !(self.cs && self.busy != 0)
+    fn word(&mut self) -> &mut [u8] {
+        let at = usize::from(self.address & 63) * 2;
+        &mut self.data[at..at + 2]
     }
 
-    /// The board drives CS, CLK and DI.
-    pub fn wire(&mut self, cs: bool, clk: bool, di: bool) {
-        let rise = clk && !self.clk;
-        self.clk = clk;
-        self.cs = cs;
-        if !cs {
-            self.phase = IDLE;
-            self.out = true;
-        } else if rise && self.busy == 0 {
-            self.clock(di);
-        }
-    }
-
-    fn word(&self) -> u16 {
-        let at = usize::from(self.address) * 2;
-        u16::from_be_bytes([self.data[at], self.data[at + 1]])
-    }
-
-    fn store(&mut self, address: u8, val: u16) {
-        if self.writable {
-            let at = usize::from(address) * 2;
-            self.data[at..at + 2].copy_from_slice(&val.to_be_bytes());
-        }
-    }
-
-    /// Takes `n` bits of a phase; true when they are all in.
-    fn take(&mut self, di: bool, n: u8) -> bool {
-        self.bits = (self.bits << 1) | u16::from(di);
+    fn take(&mut self, di: bool) {
+        self.bits = self.bits << 1 | u32::from(di);
         self.count += 1;
-        self.count == n
     }
 
-    fn start(&mut self, phase: u8) {
-        (self.phase, self.bits, self.count) = (phase, 0, 0);
+    fn begin(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.bits = 0;
+        self.count = 0;
     }
 
-    /// A programming instruction is done.
-    fn finish(&mut self) {
-        if self.writable {
-            self.busy = self.programming;
-        }
-        self.phase = DONE;
-        self.out = true;
-    }
-
-    /// One rising edge of CLK with CS high.
-    fn clock(&mut self, di: bool) {
+    /// A rising edge of CLK with CS high.
+    fn clock(&mut self, di: bool, now: u64) {
         match self.phase {
-            IDLE => {
-                if di {
-                    self.start(COMMAND);
+            Phase::Idle if di => self.begin(Phase::Command),
+            Phase::Idle | Phase::Done => {}
+            Phase::Command => {
+                self.take(di);
+                if self.count == 8 {
+                    self.command(now);
                 }
             }
-            COMMAND => {
-                if self.take(di, 8) {
-                    self.command();
-                }
-            }
-            WRITE => {
-                if self.take(di, 16) {
-                    self.store(self.address, self.bits);
-                    self.finish();
-                }
-            }
-            WRITE_ALL => {
-                if self.take(di, 16) {
-                    for n in 0..WORDS as u8 {
-                        self.store(n, self.bits);
-                    }
-                    self.finish();
-                }
-            }
-            READ => {
-                self.out = (self.word() >> (15 - self.count)) & 1 != 0;
-                self.count += 1;
+            Phase::Write | Phase::WriteAll => {
+                self.take(di);
                 if self.count == 16 {
-                    // It goes on with the next word while CS stays high.
-                    self.count = 0;
-                    self.address = (self.address + 1) % WORDS as u8;
+                    let word = (self.bits as u16).to_be_bytes();
+                    if self.writable {
+                        if self.phase == Phase::Write {
+                            self.program(now, 1);
+                            self.word().copy_from_slice(&word);
+                        } else {
+                            self.program(now, 7);
+                            self.data.as_chunks_mut::<2>().0.fill(word);
+                        }
+                    }
+                    self.phase = Phase::Done;
+                    self.out = true;
                 }
             }
-            _ => {}
+            Phase::Read => {
+                let bit = self.read_bit;
+                let word = self.word();
+                let word = u16::from_be_bytes([word[0], word[1]]);
+                self.out = word >> bit & 1 != 0;
+                if bit == 0 {
+                    self.read_bit = 15;
+                    self.address = (self.address + 1) & 63;
+                } else {
+                    self.read_bit = bit - 1;
+                }
+            }
         }
     }
 
     /// The opcode and the address are in.
-    fn command(&mut self) {
-        self.address = self.bits as u8 & 0x3f;
-        match (self.bits >> 6, self.address >> 4) {
-            // READ, with a dummy 0 before the data.
+    fn command(&mut self, now: u64) {
+        self.address = (self.bits & 0x3F) as u8;
+        self.phase = Phase::Done;
+        match (self.bits >> 6 & 3, self.address >> 4) {
             (2, _) => {
-                self.start(READ);
+                self.phase = Phase::Read;
+                self.read_bit = 15;
                 self.out = false;
             }
-            (1, _) => self.start(WRITE),
-            // ERASE.
-            (3, _) => {
-                self.store(self.address, 0xffff);
-                self.finish();
+            (1, _) => self.begin(Phase::Write),
+            (3, _) if self.writable => {
+                self.program(now, 1);
+                self.word().fill(0xFF);
             }
-            // The 00 group, by the two highest address bits: EWEN, ERAL, WRAL, EWDS.
-            (_, 3) => {
-                self.writable = true;
-                self.phase = DONE;
+            (0, 3) => self.writable = true,
+            (0, 0) => self.writable = false,
+            (0, 2) if self.writable => {
+                self.program(now, 3);
+                self.data.fill(0xFF);
             }
-            (_, 2) => {
-                for n in 0..WORDS as u8 {
-                    self.store(n, 0xffff);
-                }
-                self.finish();
-            }
-            (_, 1) => self.start(WRITE_ALL),
-            _ => {
-                self.writable = false;
-                self.phase = DONE;
-            }
+            (0, 1) => self.begin(Phase::WriteAll),
+            _ => {}
         }
     }
 }
@@ -232,15 +238,17 @@ impl Stateful for Eeprom93c46 {
     fn state(&mut self, io: &mut StateIo) {
         io.bytes(&mut self.data);
         self.clk.state(io);
-        self.phase.state(io);
+        let mut phase = self.phase as u8;
+        phase.state(io);
+        self.phase = Phase::ALL.get(usize::from(phase)).copied().unwrap_or_default();
         self.bits.state(io);
         self.count.state(io);
         self.address.state(io);
-        self.cs.state(io);
+        self.read_bit.state(io);
+        self.read_bit &= 15;
         self.out.state(io);
-        self.busy.state(io);
         self.writable.state(io);
-        self.address %= WORDS as u8;
+        self.ready_at.state(io);
     }
 }
 
@@ -248,80 +256,82 @@ impl Stateful for Eeprom93c46 {
 mod tests {
     use super::*;
 
-    /// Sends bits, the highest of `n` first, and gives what DO said after each.
-    fn send(chip: &mut Eeprom93c46, val: u32, n: u32) -> u32 {
-        (0..n).rev().fold(0, |seen, bit| {
-            let di = (val >> bit) & 1 != 0;
-            chip.wire(true, false, di);
-            chip.wire(true, true, di);
-            (seen << 1) | u32::from(chip.output())
-        })
+    /// Clocks `bits` (a string of 0 and 1) in, and returns what DO says after each.
+    fn clock(e: &mut Eeprom93c46, bits: &str) -> String {
+        bits.chars()
+            .map(|b| {
+                e.wire(true, false, b == '1');
+                e.wire(true, true, b == '1');
+                if e.output() { '1' } else { '0' }
+            })
+            .collect()
     }
 
-    fn command(chip: &mut Eeprom93c46, opcode: u32, address: u32) {
-        chip.wire(false, false, false);
-        send(chip, (1 << 8) | (opcode << 6) | address, 9);
+    fn select(e: &mut Eeprom93c46) {
+        e.wire(false, false, false);
     }
 
     #[test]
-    fn a_word_is_written_after_ewen_and_read_back() {
-        let mut chip = Eeprom93c46::new();
-        command(&mut chip, 1, 5);
-        send(&mut chip, 0x1234, 16);
-        command(&mut chip, 2, 5);
-        assert_eq!(send(&mut chip, 0, 16), 0xffff, "not before EWEN");
-        command(&mut chip, 0, 0x30);
-        command(&mut chip, 1, 5);
-        send(&mut chip, 0x1234, 16);
-        assert!(chip.output(), "ready");
-        command(&mut chip, 2, 5);
-        assert!(!chip.output(), "the dummy bit");
-        assert_eq!(send(&mut chip, 0, 32), 0x1234_ffff, "and the next word");
-        assert_eq!(chip.data()[10..12], [0x12, 0x34]);
+    fn a_word_is_written_only_after_ewen_and_read_back_with_a_dummy_zero_before_it() {
+        let mut e = Eeprom93c46::new();
+        clock(&mut e, "0101000010 1010010111000011".replace(' ', "").as_str());
+        select(&mut e);
+        assert_eq!(e.data()[4], 0xFF, "refused: no EWEN yet");
+        clock(&mut e, "100110000");
+        select(&mut e);
+        clock(&mut e, "1010000101010010111000011");
+        select(&mut e);
+        assert_eq!(&e.data()[4..6], &[0xA5, 0xC3]);
+        assert!(clock(&mut e, "110000010").ends_with('0'));
+        assert_eq!(clock(&mut e, &"0".repeat(17)), "10100101110000111");
     }
 
     #[test]
     fn erase_and_write_all_reach_every_word() {
-        let mut chip = Eeprom93c46::new();
-        command(&mut chip, 0, 0x30);
-        command(&mut chip, 0, 0x10);
-        send(&mut chip, 0xa55a, 16);
-        assert!(chip.data().as_chunks::<2>().0.iter().all(|w| *w == [0xa5, 0x5a]));
-        command(&mut chip, 3, 63);
-        assert_eq!(chip.data()[124..], [0xa5, 0x5a, 0xff, 0xff]);
-        command(&mut chip, 0, 0x00);
-        command(&mut chip, 0, 0x20);
-        assert_eq!(chip.data()[0], 0xa5, "EWDS stops it");
+        let mut e = Eeprom93c46::new();
+        for command in ["100110000", "1000100000001001000110100"] {
+            clock(&mut e, command);
+            select(&mut e);
+        }
+        assert!(e.data().chunks(2).all(|w| w == [0x12, 0x34]));
+        clock(&mut e, "111000001");
+        select(&mut e);
+        assert_eq!(&e.data()[..6], &[0x12, 0x34, 0xFF, 0xFF, 0x12, 0x34]);
+        clock(&mut e, "100100000");
+        assert_eq!(e.data(), &[0xFF; 128]);
     }
 
     #[test]
-    fn programming_shows_busy_for_its_time() {
-        let mut chip = Eeprom93c46::with_programming_time(2000);
-        command(&mut chip, 0, 0x30);
-        command(&mut chip, 1, 5);
-        send(&mut chip, 0x1234, 16);
-        chip.wire(false, false, false);
-        assert!(chip.output(), "nothing drives DO without CS");
-        chip.wire(true, false, false);
-        assert!(!chip.output());
-        chip.advance(1999);
-        assert!(!chip.output());
-        chip.advance(1);
-        assert!(chip.output());
-        command(&mut chip, 2, 5);
-        assert_eq!(send(&mut chip, 0, 16), 0x1234);
+    fn a_chip_with_a_write_time_reads_busy_until_it_is_over() {
+        let mut e = Eeprom93c46::new();
+        e.set_write_time(100);
+        let mut now = 0;
+        for command in ["100110000", "1010000100000000000000001"] {
+            for b in command.chars() {
+                now += 1;
+                e.wire_at(true, false, b == '1', now);
+                e.wire_at(true, true, b == '1', now);
+            }
+            e.wire_at(false, false, false, now);
+        }
+        e.wire_at(true, false, false, now);
+        assert!(!e.output_at(now) && !e.output_at(now + 99) && e.output_at(now + 100));
+        assert_eq!(&e.data()[4..6], &[0, 1]);
     }
 
     #[test]
-    fn a_savestate_in_the_middle_of_a_read_goes_on() {
-        let mut chip = Eeprom93c46::new();
-        chip.load(&[0x12, 0x34, 0x56, 0x78]);
-        command(&mut chip, 2, 0);
-        send(&mut chip, 0, 7);
-        let mut io = StateIo::save_into(Vec::new());
-        chip.state(&mut io);
+    fn a_savestate_in_the_middle_of_a_read_goes_on_in_this_layout() {
+        let mut e = Eeprom93c46::new();
+        e.load(&[0x5A; 128]);
+        clock(&mut e, "110000010101");
+        let mut io = StateIo::save();
+        e.state(&mut io);
         let mut other = Eeprom93c46::new();
         other.state(&mut StateIo::load(io.into_bytes()));
-        assert_eq!(send(&mut chip, 0, 25), send(&mut other, 0, 25));
+        assert_eq!(e, other);
+        assert_eq!(clock(&mut e, "0000000"), clock(&mut other, "0000000"));
+        let mut io = StateIo::probe();
+        e.state(&mut io);
+        assert_eq!(io.shape(), "128,1,1,4,1,1,1,1,1,8,");
     }
 }

@@ -150,10 +150,11 @@ impl Msm5232 {
             r @ 12..=13 => {
                 let g = usize::from(r & 1);
                 self.groups[g].control = value;
-                let phase = if self.groups[g].sustains() { Phase::Attack } else { Phase::Decay };
-                for v in &mut self.voices[g * 4..g * 4 + 4] {
-                    if v.pitch & 0x80 != 0 {
-                        v.phase = phase;
+                if self.groups[g].sustains() {
+                    for v in &mut self.voices[g * 4..g * 4 + 4] {
+                        if v.pitch & 0x80 != 0 {
+                            v.phase = Phase::Attack;
+                        }
                     }
                 }
             }
@@ -377,10 +378,26 @@ mod tests {
             top = top.max(m.voices[0].level);
         }
         assert!((0.8..0.81).contains(&top));
+        // The same control again changes nothing, as a program that writes it all the time needs.
+        m.write(12, 0x01);
         let held = run(&mut m, 0.1);
         assert!(held > 0.6 && held < top);
         m.write(0, 0x50);
         assert!(run(&mut m, 0.1) < 0.01);
+    }
+
+    #[test]
+    fn a_control_written_during_an_attack_lets_it_go_on() {
+        let mut m = chip();
+        m.write(8, 5);
+        m.write(10, 5);
+        m.write(0, 0xD0);
+        let mut top = 0f32;
+        for _ in 0..40 {
+            m.write(12, 0x01);
+            top = top.max(run(&mut m, 0.002));
+        }
+        assert!(top > 0.79);
     }
 
     #[test]

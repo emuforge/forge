@@ -38,6 +38,9 @@ impl Stateful for Tms34010 {
             self.nmi_pending.state(io);
             self.vram_color_latch.state(io);
             self.cycles.state(io);
+            if io.loading() {
+                self.spin = crate::spin::Spin::NONE;
+            }
         });
     }
 }

@@ -366,8 +366,8 @@ fn host_interface_shiftreg_scanline_irq_and_reti() {
     bus.write_vec(0xFFFF_FFE0, code);
     bus.write_vec(0xFFFF_FEA0, isr); // Trap 10 = Display Interrupt (DI)
 
-    // Main: EINT (0x0D60), MOVE *A0, A1 (0x8401), MOVE A1, *A0 (0x8020), NOP (0x0300)
-    bus.load_words(code, &[0x0D60, 0x8401, 0x8020, 0x0300]);
+    // Main: EINT (0x0D60), PIXT *A0, A1 (0xFA01), PIXT A1, *A0 (0xF820), NOP (0x0300)
+    bus.load_words(code, &[0x0D60, 0xFA01, 0xF820, 0x0300]);
     // ISR: MOVK 7, A7 (0x1807 | (7 << 5)), RETI (0x0940)
     bus.load_words(isr, &[0x1807 | (7 << 5), 0x0940]);
 
@@ -393,8 +393,8 @@ fn host_interface_shiftreg_scanline_irq_and_reti() {
     cpu.io[io_reg::DPYCTL] = dpyctl::SRT;
     cpu.a[0] = 0x0000_1000; // inside VRAM range [0..0x0010_0000)
     cpu.step(&mut bus); // EINT
-    cpu.step(&mut bus); // MOVE *A0, A1 -> triggers shiftreg_read
-    cpu.step(&mut bus); // MOVE A1, *A0 -> triggers shiftreg_write
+    cpu.step(&mut bus); // PIXT *A0, A1 -> triggers shiftreg_read
+    cpu.step(&mut bus); // PIXT A1, *A0 -> triggers shiftreg_write
     assert_eq!(bus.sr_reads, vec![0x0000_1000]);
     assert_eq!(bus.sr_writes, vec![0x0000_1000]);
     cpu.io[io_reg::DPYCTL] = 0;
@@ -432,9 +432,9 @@ fn tms34020_extensions_and_savestate_roundtrip() {
     // CMPK 5, A2 (0x3400 | (5 << 5) | 2 = 0x34A2)
     // VLCOL (0x0A00)
     // VFILL L (0x0A40)
-    // CLIP (0x0870)
-    // BLMOVE 0,0 (0x0080)
-    bus.load_words(code, &[0x0020, 0x7A22, 0x34A2, 0x0A00, 0x0A40, 0x0870, 0x0080]);
+    // CLIP (0x08F2)
+    // BLMOVE 0,0 (0x00F0)
+    bus.load_words(code, &[0x0020, 0x7A22, 0x34A2, 0x0A00, 0x0A40, 0x08F2, 0x00F0]);
 
     let mut cpu = Tms34010::tms34020();
     cpu.pc = code;
@@ -643,7 +643,7 @@ fn movx_movy_trap_status_and_34020_extensions() {
     assert_eq!(cpu.pc, trap_handler);
     assert_eq!(cpu.st, st::RESET);
 
-    // Verify TMS34020 interleaved I/O registers (io_reg34020), RPIX, BLMOVE M=1/0, and ADDXYI.
+    // Verify TMS34020 interleaved I/O registers (io_reg34020), RPIX, BLMOVE and ADDXYI.
     let mut cpu20 = Tms34010::tms34020();
     cpu20.pc = 0x0003_0000;
     cpu20.io[io_reg::PSIZE] = 8;
@@ -653,16 +653,14 @@ fn movx_movy_trap_status_and_34020_extensions() {
 
     // 0x0280: RPIX A0
     // 0x0C01: ADDXYI 0x0002_0004, A1
-    // 0x00C0: BLMOVE 1, 0 (M=1 inhibits transparency, copies zero pixels too)
-    // 0x0080: BLMOVE 0, 0 (M=0 applies transparency, skips zero pixels)
+    // 0x00F2: BLMOVE 1, 0
     bus.write_u16(0x0003_0000, 0x0280);
     bus.write_u16(0x0003_0010, 0x0C01);
     bus.write_u16(0x0003_0020, 0x0004);
     bus.write_u16(0x0003_0030, 0x0002);
-    bus.write_u16(0x0003_0040, 0x00C0);
-    bus.write_u16(0x0003_0050, 0x0080);
+    bus.write_u16(0x0003_0040, 0x00F2);
 
-    // Seed source bytes [0x11, 0x00] and destination bytes [0xFF, 0xFF] for BLMOVE M=1.
+    // Seed source bytes [0x11, 0x00] and destination bytes [0xFF, 0xFF] for BLMOVE.
     cpu20.write_field(&mut bus, 0x0005_0000, 8, 0x11);
     cpu20.write_field(&mut bus, 0x0005_0008, 8, 0x00);
     cpu20.write_field(&mut bus, 0x0006_0000, 8, 0xFF);
@@ -677,19 +675,9 @@ fn movx_movy_trap_status_and_34020_extensions() {
     cpu20.step(&mut bus); // ADDXYI
     assert_eq!(cpu20.a[1], 0x0007_0007);
 
-    cpu20.step(&mut bus); // BLMOVE 1, 0 (raw copy, preserves zero byte)
+    cpu20.step(&mut bus); // BLMOVE 1, 0: a plain copy, transparency or not
     assert_eq!(cpu20.read_field(&mut bus, 0x0006_0000, 8, false), 0x11);
     assert_eq!(cpu20.read_field(&mut bus, 0x0006_0008, 8, false), 0x00);
-
-    // Now test BLMOVE 0, 0 (PPOP/transparency enabled -> zero byte skipped).
-    cpu20.write_field(&mut bus, 0x0006_0000, 8, 0xFF);
-    cpu20.write_field(&mut bus, 0x0006_0008, 8, 0xFF);
-    cpu20.b[breg::SADDR] = 0x0005_0000;
-    cpu20.b[breg::DADDR] = 0x0006_0000;
-    cpu20.b[breg::DYDX] = 16;
-    cpu20.step(&mut bus); // BLMOVE 0, 0
-    assert_eq!(cpu20.read_field(&mut bus, 0x0006_0000, 8, false), 0x11);
-    assert_eq!(cpu20.read_field(&mut bus, 0x0006_0008, 8, false), 0xFF);
 
     // Verify TMS34020 VCOUNT lives at io_reg34020::VCOUNT (28) when advancing scanlines.
     cpu20.io[io_reg34020::VTOTAL] = 288;
@@ -768,12 +756,12 @@ fn srt_subword_write_does_not_clobber_shiftreg() {
     cpu.io[io_reg::CONTROL] = 0;
 
     // Load blank row 0 into shift register via 8-bit read.
-    let _ = cpu.read_field(&mut bus, 0x0000_0000, 8, false);
+    let _ = cpu.read_pixel(&mut bus, 0x0000_0000, 8);
     assert_eq!(bus.reads, vec![0x0000_0000]);
     assert_eq!(bus.shiftreg, [0x0000; 16]);
 
-    // Write 8-bit field to row 1 while SRT=1: must NOT trigger shiftreg_read on row 1.
-    cpu.write_field(&mut bus, 0x0000_0100, 8, 0xFF);
+    // Write an 8-bit pixel to row 1 while SRT=1: must NOT trigger shiftreg_read on row 1.
+    cpu.write_pixel_linear(&mut bus, 0x0000_0100, 0xFF, 8, true);
     assert_eq!(bus.reads, vec![0x0000_0000]);
     assert_eq!(bus.writes, vec![0x0000_0100]);
     assert_eq!(&bus.vram[16..32], &[0x0000; 16]);
@@ -790,4 +778,74 @@ fn srt_subword_write_does_not_clobber_shiftreg() {
     assert_eq!(bus.reads, vec![0x0000_0000]);
     assert_eq!(bus.writes, vec![0x0000_0100, 0x0000_0200, 0x0000_0300]);
     assert_eq!(&bus.vram[32..64], &[0x0000; 32]);
+}
+
+#[test]
+fn the_34020_s_own_instructions_are_at_their_opcodes() {
+    let mut bus = TestBus::new();
+    let mut cpu = Tms34010::tms34020();
+    cpu.pc = 0x0003_0000;
+    cpu.io[io_reg::PSIZE] = 8;
+    cpu.io[io_reg::INTENB] = int_bit::DI;
+    cpu.b[breg::SPTCH] = 0x1000;
+    cpu.b[breg::OFFSET] = 0x0010_0000;
+    cpu.a[1] = 0x0002_0003;
+    cpu.a[2] = 0x0005_0000;
+    cpu.a[3] = 0x1234;
+    cpu.st = cpu.st & !0x3F | 16;
+    bus.write_u16(0x0005_0000, 0x7777);
+    // MWAIT; SETCSP; CVSXYL A1, A0; GETPS A4; SWAPF *A2, A3, 0; IDLE
+    bus.load_words(0x0003_0000, &[0x0080, 0x0251, 0xEA20, 0x02C4, 0x7E43, 0x0040]);
+    for _ in 0..5 {
+        cpu.step(&mut bus);
+    }
+    assert_eq!(cpu.a[0], 0x0010_0000 + 2 * 0x1000 + 3 * 8);
+    assert_eq!(cpu.a[4], 8);
+    assert_eq!((cpu.a[3], bus.read_u16(0x0005_0000)), (0x7777, 0x1234));
+    let waits = cpu.pc;
+    cpu.step(&mut bus);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, waits);
+}
+
+#[test]
+fn a_wait_loop_is_passed_to_the_same_state_as_one_that_is_run() {
+    struct Waiting {
+        memory: TestBus,
+        pure: bool,
+        reads: u32,
+    }
+    impl Bus for Waiting {
+        fn has_pure_reads(&self) -> bool {
+            self.pure
+        }
+        fn read_is_pure(&self, _addr: u32) -> bool {
+            true
+        }
+        fn read_u16(&mut self, addr: u32) -> u16 {
+            self.reads += 1;
+            self.memory.read_u16(addr)
+        }
+        fn write_u16(&mut self, addr: u32, val: u16) {
+            self.memory.write_u16(addr, val);
+        }
+    }
+    let run = |pure: bool| {
+        let mut bus = Waiting { memory: TestBus::new(), pure, reads: 0 };
+        // MOVE *A0, A1, 0; JREQ back to it; ADDK 1, A2; JR back to the start.
+        bus.memory.load_words(0x0003_0000, &[0x8401, 0xCAFE, 0x1022, 0xC0FC]);
+        let mut cpu = Tms34010::new();
+        cpu.pc = 0x0003_0000;
+        cpu.a[0] = 0x0005_0000;
+        cpu.st = cpu.st & !0x3F | 16;
+        let mut took = 0;
+        for turn in 0..40 {
+            took += cpu.run(&mut bus, 997);
+            bus.write_u16(0x0005_0000, u16::from(turn % 3 == 1));
+        }
+        (cpu.a, cpu.pc, cpu.st, cpu.cycles(), took, bus.reads)
+    };
+    let (slow, fast) = (run(false), run(true));
+    assert_eq!((slow.0, slow.1, slow.2, slow.3, slow.4), (fast.0, fast.1, fast.2, fast.3, fast.4));
+    assert!(fast.5 < slow.5 * 2 / 3, "{} reads instead of {}", fast.5, slow.5);
 }

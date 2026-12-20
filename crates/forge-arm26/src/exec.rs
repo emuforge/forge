@@ -243,7 +243,7 @@ impl Arm26 {
                 let rs = self.rn(op >> 8, 4);
                 let acc = if op & 1 << 21 != 0 { self.rn(op >> 12, 4) } else { 0 };
                 let d = self.rm(op, 4).wrapping_mul(rs).wrapping_add(acc);
-                let steps = ((32 - rs.leading_zeros()) / 2 + 1).min(16);
+                let steps = ((32 - rs.leading_zeros()) / 2 + 1).min(self.costs.multiply);
                 self.cycles += self.costs.s + u64::from(steps) * self.costs.i;
                 let rd = ((op >> 16) & 15) as usize;
                 if rd != 15 {

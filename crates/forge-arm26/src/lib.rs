@@ -81,11 +81,14 @@ pub struct Timing {
     pub i: u8,
     /// All of an IRQ's or FIQ's entry, which the data sheets give as 2S + 1N.
     pub interrupt: u8,
+    /// The most internal cycles of a multiplication. The ARM2's Booth multiplier takes one for
+    /// each two bits of its multiplier, up to 16; a chip with a faster one takes fewer.
+    pub multiply: u8,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { s: 1, n: 1, i: 1, interrupt: 3 }
+        Self { s: 1, n: 1, i: 1, interrupt: 3, multiply: 16 }
     }
 }
 
@@ -197,12 +200,22 @@ pub(crate) struct Costs {
     /// `STR`: 2N.
     pub(crate) str: u64,
     pub(crate) interrupt: u64,
+    pub(crate) multiply: u32,
 }
 
 impl Costs {
     const fn new(t: Timing) -> Self {
         let (s, n, i) = (t.s as u64, t.n as u64, t.i as u64);
-        Self { s, n, i, refill: s + n, ldr: s + n + i, str: 2 * n, interrupt: t.interrupt as u64 }
+        Self {
+            s,
+            n,
+            i,
+            refill: s + n,
+            ldr: s + n + i,
+            str: 2 * n,
+            interrupt: t.interrupt as u64,
+            multiply: t.multiply as u32,
+        }
     }
 }
 

@@ -314,7 +314,8 @@ impl Model {
 /// Memory, I/O, and VRAM shift-register bus interface driven by a [`Tms34010`] processor.
 ///
 /// All memory addresses passed to `read_u16`, `write_u16`, `shiftreg_read`, and `shiftreg_write`
-/// are 16-bit-aligned **bit addresses** (bits `3..=0` are always `0`).
+/// are 16-bit-aligned **bit addresses** (bits `3..=0` are always `0`), but that the shift-register
+/// hooks get a 32-bit pixel's own address, once for the pixel.
 pub trait Bus {
     /// Read a 16-bit little-endian word at 16-bit-aligned bit address `addr`.
     fn read_u16(&mut self, addr: u32) -> u16;

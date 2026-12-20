@@ -201,6 +201,9 @@ impl Tms34010 {
             if transparent && s == 0 {
                 return;
             }
+            if psize == 32 && self.shift_register_cycles() && bus.shiftreg_write(dst_addr) {
+                return;
+            }
             self.write_field(bus, dst_addr, psize, s);
             return;
         }
@@ -225,6 +228,24 @@ impl Tms34010 {
         }
         let final_px = (old_dst & plane_mask) | (processed & !plane_mask);
         self.write_field(bus, dst_addr, psize, final_px);
+    }
+
+    /// Reads a pixel for an instruction that moves one.
+    #[inline]
+    fn read_pixel<B: Bus>(&mut self, bus: &mut B, addr: u32, psize: u32) -> u32 {
+        if psize == 32 && self.shift_register_cycles() {
+            // A 32-bit pixel is one bus cycle, so one transfer.
+            if bus.shiftreg_read(addr) {
+                return 0;
+            }
+        }
+        self.read_field(bus, addr, psize, false)
+    }
+
+    /// Whether `DPYCTL.SRT` turns pixel cycles into shift-register transfers.
+    #[inline]
+    fn shift_register_cycles(&self) -> bool {
+        self.io[io_reg::DPYCTL] & crate::dpyctl::SRT != 0
     }
 
     /// Execute `PIXT Rs, *Rd, XY` (`0xF000`), `PIXT *Rs, XY, Rd` (`0xF200`),
@@ -257,7 +278,7 @@ impl Tms34010 {
             1 => {
                 // PIXT *Rs, XY, Rd
                 let addr = self.xy_to_linear(src_val, convdp);
-                let px = self.read_field(bus, addr, psize, false);
+                let px = self.read_pixel(bus, addr, psize);
                 self.set_reg(b_file, rd, px);
             }
             2 => {
@@ -266,7 +287,7 @@ impl Tms34010 {
                 let y = ((dst_val >> 16) as u16) as i16 as i32;
                 if matches!(self.check_single_pixel_window(x, y), WindowAction::Draw) {
                     let src_addr = self.xy_to_linear(src_val, convsp);
-                    let px = self.read_field(bus, src_addr, psize, false);
+                    let px = self.read_pixel(bus, src_addr, psize);
                     let dst_addr = self.coords_to_linear(x, y, convdp);
                     self.write_pixel_linear(bus, dst_addr, px, psize, true);
                 }
@@ -277,12 +298,12 @@ impl Tms34010 {
             }
             5 => {
                 // PIXT *Rs, Rd (Linear)
-                let px = self.read_field(bus, src_val, psize, false);
+                let px = self.read_pixel(bus, src_val, psize);
                 self.set_reg(b_file, rd, px);
             }
             6 => {
                 // PIXT *Rs, *Rd (Linear to Linear)
-                let px = self.read_field(bus, src_val, psize, false);
+                let px = self.read_pixel(bus, src_val, psize);
                 self.write_pixel_linear(bus, dst_val, px, psize, true);
             }
             _ => {}

@@ -12,7 +12,7 @@ bytes, the loop from its target is run once for real on a bus that watches it. I
 - every write goes to an address for which `Bus::write_is_plain` holds and stores the value
   already there (a watchdog kick into RAM, the same return address pushed again), except at
   most one counter: an `ADDQ`, `SUBQ`, `ADDI` or `SUBI` to memory whose address no other
-  access of the loop reads;
+  access of the loop reads but, at most, one `CMPI` of the same size;
 - it takes no interrupt or other exception, and comes back to its start with every register as
   it was, but for the cycle count and the cached time of the next interrupt check.
 
@@ -20,7 +20,9 @@ An inner loop that comes back to the same start up to 32 instructions before the
 is part of one iteration. Whole iterations are then counted as cycles up to the end of the run
 and the next interrupt check. A counter is stepped by the same number of iterations, and only
 as far as its instruction's flags stay what they were in the watched iteration: no carry,
-overflow, sign change or zero. The rest of the run is stepped, so cycles, registers and memory
+overflow, sign change or zero. With a `CMPI`, it also stops short of every value from the
+watched iteration's on that would change that comparison's flags: the immediate, and the
+immediate plus half the range. The rest of the run is stepped, so cycles, registers and memory
 are what stepping every instruction leaves.
 
 Both bus methods are `false` by default: nothing is skipped until a board opts in, by address
@@ -35,4 +37,5 @@ it; this cache is derived, never saved, and does not change what the CPU does.
 `cargo test -p forge-m68020` runs each form against the same program stepped on a bus that
 declares nothing pure: a poll left when memory changes and when an interrupt comes, a loop that
 stores the same value each pass, an idle counter cut short at its sign boundary, a counter that
-another instruction reads, a counter that ends its loop at zero, and a counted loop.
+another instruction reads, a counter compared with a limit and passed up to it, the same near
+the sign boundary, a counter that ends its loop at zero, and a counted loop.

@@ -67,7 +67,8 @@ impl Eq for SpinCache {}
 /// The most data reads of a watched iteration.
 const MAX_READS: usize = 16;
 
-/// A counter in RAM that a wait loop steps: one `ADDQ`, `SUBQ`, `ADDI` or `SUBI` to memory.
+/// A counter in RAM that a wait loop steps: one `ADDQ`, `SUBQ`, `ADDI` or `SUBI` to memory, which
+/// one `CMPI` of its size may also read.
 #[derive(Clone, Copy)]
 struct Counter {
     addr: u32,
@@ -88,6 +89,8 @@ struct Watch<'a> {
     interrupted: bool,
     /// Data reads `(address, bytes)`, to show that only the counter's own instruction reads it.
     reads: [(u32, u32); MAX_READS],
+    /// The opcode and address of the instruction that made each read.
+    readers: [(u16, u32); MAX_READS],
     n_reads: usize,
     counter: Option<Counter>,
 }
@@ -275,6 +278,7 @@ impl Cpu {
             impure: false,
             interrupted: false,
             reads: [(0, 0); MAX_READS],
+            readers: [(0, 0); MAX_READS],
             n_reads: 0,
             counter: None,
         };
@@ -282,8 +286,12 @@ impl Cpu {
         // `Some(true)`: a wait; `Some(false)`: not one; `None`: cut short by an interrupt or the
         // end of the run, so it is looked at again next time.
         let wait = loop {
+            let (pc, first) = (self.pc, watch.n_reads);
             self.step_inner(&mut watch, Some(until));
             steps += 1;
+            for reader in &mut watch.readers[first..watch.n_reads] {
+                *reader = (self.current_ir, pc);
+            }
             if let Some(c) = &mut watch.counter
                 && c.ir == 0
             {
@@ -316,7 +324,9 @@ impl Cpu {
         }
         let mut skip = (limit - self.cycles) / period;
         if let Some(c) = watch.counter {
-            let Some((room, step)) = counter_room(&c, &watch.reads[..watch.n_reads]) else {
+            let n = watch.n_reads;
+            let compare = compared_with(&c, &watch.reads[..n], &watch.readers[..n], watch.bus);
+            let Some((room, step)) = counter_room(&c, &watch.reads[..n], compare) else {
                 self.spin.set_no(head);
                 return;
             };
@@ -335,11 +345,41 @@ impl Cpu {
     }
 }
 
+/// The immediate of the one `CMPI` of the counter's size, to memory, that reads the counter
+/// besides its own instruction, if there is one.
+fn compared_with(
+    c: &Counter,
+    reads: &[(u32, u32)],
+    readers: &[(u16, u32)],
+    bus: &mut dyn Bus,
+) -> Option<u32> {
+    let size = (c.len / 2).min(2) as u16;
+    let mut found = None;
+    for (&read, &(op, pc)) in reads.iter().zip(readers) {
+        let memory = matches!((op >> 3) & 7, 2 | 5 | 6 | 7);
+        if read != (c.addr, c.len) || op == c.ir || op & 0xFF00 != 0x0C00 || !memory {
+            continue;
+        }
+        if (op >> 6) & 3 != size || found.is_some() || !bus.read_is_pure(pc.wrapping_add(2)) {
+            return None;
+        }
+        let at = pc.wrapping_add(2);
+        found = Some(match c.len {
+            1 => u32::from(bus.fetch_u16(at, 0) & 0xFF),
+            2 => u32::from(bus.fetch_u16(at, 0)),
+            _ => bus.fetch_u32(at, 0),
+        });
+    }
+    found
+}
+
 /// For a counter that a wait loop steps: how many more iterations keep the flags its instruction
 /// sets as they were in the watched one (no carry, overflow, sign change or zero), and the step.
+/// With `compare`, the immediate of a `CMPI` that also reads it, they keep that comparison's flags
+/// too: no value from before the watched write on comes to it or to it plus half the range.
 /// `None` when it is not a counter: not one `ADDQ`, `SUBQ`, `ADDI` or `SUBI` of its size to
 /// memory, or read by any other access.
-fn counter_room(c: &Counter, reads: &[(u32, u32)]) -> Option<(u64, u32)> {
+fn counter_room(c: &Counter, reads: &[(u32, u32)], compare: Option<u32>) -> Option<(u64, u32)> {
     let size = match c.len {
         1 => 0,
         2 => 1,
@@ -354,7 +394,9 @@ fn counter_room(c: &Counter, reads: &[(u32, u32)]) -> Option<(u64, u32)> {
     }
     let end = c.addr.wrapping_add(c.len);
     let overlapping = reads.iter().filter(|&&(a, l)| a < end && c.addr < a.wrapping_add(l));
-    if overlapping.count() != 1 || !reads.contains(&(c.addr, c.len)) {
+    if overlapping.count() != 1 + usize::from(compare.is_some())
+        || !reads.contains(&(c.addr, c.len))
+    {
         return None;
     }
     let bits = 8 * c.len;
@@ -367,7 +409,7 @@ fn counter_room(c: &Counter, reads: &[(u32, u32)]) -> Option<(u64, u32)> {
     if !(lo..=hi).contains(&new) {
         return None;
     }
-    let room = if step < half {
+    let mut room = if step < half {
         (hi - new) / step
     } else {
         let floor = lo.max(1);
@@ -376,6 +418,25 @@ fn counter_room(c: &Counter, reads: &[(u32, u32)]) -> Option<(u64, u32)> {
         }
         (new - floor) / (modulus - step)
     };
+    if let Some(imm) = compare {
+        for edge in [u64::from(imm), (u64::from(imm) + half) % modulus] {
+            let left = if step < half {
+                match old.cmp(&edge) {
+                    std::cmp::Ordering::Less => ((edge - 1 - old) / step).saturating_sub(1),
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => u64::MAX,
+                }
+            } else {
+                let down = modulus - step;
+                match old.cmp(&edge) {
+                    std::cmp::Ordering::Greater => ((old - edge - 1) / down).saturating_sub(1),
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Less => u64::MAX,
+                }
+            };
+            room = room.min(left);
+        }
+    }
     Some((room, step as u32))
 }
 
@@ -534,6 +595,38 @@ mod tests {
             assert_eq!(m[0].1.mem[0x600], m[1].1.mem[0x600]);
         }
         assert_eq!(m[0].1.mem[0x600], 0);
+        assert_eq!(m[0].0.d[0], 1);
+    }
+
+    #[test]
+    fn counter_compared_with_a_limit_is_passed_and_stops_at_it() {
+        // ADDQ.L #1, $600 / CMPI.L #$4000, $600 / BCS $100 / MOVEQ #1, D0 / BRA *.
+        let code = [
+            0x52B9, 0x0000, 0x0600, 0x0CB9, 0x0000, 0x4000, 0x0000, 0x0600, 0x65EE, 0x7001, 0x60FE,
+        ];
+        let mut m = pair(&code);
+        for _ in 0..500 {
+            run_both(&mut m, 1001);
+            assert_eq!(m[0].1.mem[0x600..0x604], m[1].1.mem[0x600..0x604]);
+        }
+        assert!(m[0].1.reads * 5 < m[1].1.reads, "the wait was passed");
+        assert_eq!(m[0].1.mem[0x600..0x604], 0x4000u32.to_be_bytes());
+        assert_eq!(m[0].0.d[0], 1);
+    }
+
+    #[test]
+    fn counter_compared_near_the_sign_edge_is_exact() {
+        // ADDQ.W #1, $600 / CMPI.W #$7FF0, $600 / BLT $100 / MOVEQ #1, D0 / BRA *, from $7F00.
+        let code = [0x5279, 0x0000, 0x0600, 0x0C79, 0x7FF0, 0x0000, 0x0600, 0x6DF0, 0x7001, 0x60FE];
+        let mut m = pair(&code);
+        for (_, ram) in m.iter_mut() {
+            ram.mem[0x600..0x602].copy_from_slice(&0x7F00u16.to_be_bytes());
+        }
+        for _ in 0..30 {
+            run_both(&mut m, 331);
+            assert_eq!(m[0].1.mem[0x600..0x602], m[1].1.mem[0x600..0x602]);
+        }
+        assert_eq!(m[0].1.mem[0x600..0x602], 0x7FF0u16.to_be_bytes());
         assert_eq!(m[0].0.d[0], 1);
     }
 

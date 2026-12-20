@@ -181,7 +181,7 @@ impl Tms34010 {
     /// Write a single pixel at linear bit address `dst_addr`, applying `PPOP`, optional
     /// result transparency (`check_transparency`), and `PMASK` plane protection.
     #[inline]
-    fn write_pixel_linear<B: Bus>(
+    pub(crate) fn write_pixel_linear<B: Bus>(
         &mut self,
         bus: &mut B,
         dst_addr: u32,
@@ -195,30 +195,25 @@ impl Tms34010 {
         let p_mask = Self::pixel_mask(psize);
         let plane_mask = self.plane_mask() & p_mask;
 
+        // With DPYCTL.SRT set, a pixel written to VRAM is a transfer from the shift register, with no
+        // read before it.
+        if self.shift_register_cycles() {
+            if transparent && src_pixel & p_mask == 0 {
+                return;
+            }
+            if bus.shiftreg_write(Self::pixel_cycle(dst_addr, psize)) {
+                return;
+            }
+        }
+
         // Fast path: replace (PPOP=0), no plane mask protection.
         if ppop == 0 && plane_mask == 0 {
             let s = src_pixel & p_mask;
             if transparent && s == 0 {
                 return;
             }
-            if psize == 32 && self.shift_register_cycles() && bus.shiftreg_write(dst_addr) {
-                return;
-            }
             self.write_field(bus, dst_addr, psize, s);
             return;
-        }
-
-        // When DPYCTL.SRT is set, VRAM pixel writes perform shift-register-to-memory
-        // transfers directly without a read-modify-write cycle.
-        if (self.io[io_reg::DPYCTL] & crate::dpyctl::SRT) != 0 {
-            let s = src_pixel & p_mask;
-            if transparent && s == 0 {
-                return;
-            }
-            let base = dst_addr & !15;
-            if bus.shiftreg_write(base) {
-                return;
-            }
         }
 
         let old_dst = self.read_field(bus, dst_addr, psize, false);
@@ -232,14 +227,17 @@ impl Tms34010 {
 
     /// Reads a pixel for an instruction that moves one.
     #[inline]
-    fn read_pixel<B: Bus>(&mut self, bus: &mut B, addr: u32, psize: u32) -> u32 {
-        if psize == 32 && self.shift_register_cycles() {
-            // A 32-bit pixel is one bus cycle, so one transfer.
-            if bus.shiftreg_read(addr) {
-                return 0;
-            }
+    pub(crate) fn read_pixel<B: Bus>(&mut self, bus: &mut B, addr: u32, psize: u32) -> u32 {
+        if self.shift_register_cycles() && bus.shiftreg_read(Self::pixel_cycle(addr, psize)) {
+            return 0;
         }
         self.read_field(bus, addr, psize, false)
+    }
+
+    /// The address of a pixel's bus cycle: a 32-bit pixel has one of its own.
+    #[inline]
+    const fn pixel_cycle(addr: u32, psize: u32) -> u32 {
+        if psize == 32 { addr } else { addr & !15 }
     }
 
     /// Whether `DPYCTL.SRT` turns pixel cycles into shift-register transfers.
@@ -280,6 +278,7 @@ impl Tms34010 {
                 let addr = self.xy_to_linear(src_val, convdp);
                 let px = self.read_pixel(bus, addr, psize);
                 self.set_reg(b_file, rd, px);
+                self.st = if px != 0 { self.st | st::V } else { self.st & !st::V };
             }
             2 => {
                 // PIXT *Rs, XY, *Rd, XY
@@ -300,6 +299,7 @@ impl Tms34010 {
                 // PIXT *Rs, Rd (Linear)
                 let px = self.read_pixel(bus, src_val, psize);
                 self.set_reg(b_file, rd, px);
+                self.st = if px != 0 { self.st | st::V } else { self.st & !st::V };
             }
             6 => {
                 // PIXT *Rs, *Rd (Linear to Linear)
@@ -308,7 +308,12 @@ impl Tms34010 {
             }
             _ => {}
         }
-        6
+        // Writing takes 2 cycles and reading 4; a pixel given by X and Y takes 2 more.
+        match mode {
+            4 => 2,
+            0 | 5 | 6 => 4,
+            _ => 6,
+        }
     }
 
     /// Execute `DRAV Rs, Rd` (`0xF600`): draw `COLOR1` at XY `Rd`, then `Rd = ADDXY(Rs, Rd)`.
@@ -391,7 +396,39 @@ impl Tms34010 {
         self.b[breg::SADDR] = d as u32;
         self.b[breg::DADDR] = u32::from(x as u16) | (u32::from(y as u16) << 16);
         self.b[breg::COUNT] = (self.b[breg::COUNT] & 0xFFFF_0000) | count;
-        4 + pixels_drawn * 2
+        (pixels_drawn * 2).max(1)
+    }
+
+    /// Cycles of one row of `pixels` pixels written from bit address `to`. `source` is what reading the
+    /// source adds to each destination word.
+    ///
+    /// The bus is 16 bits wide. A whole word that is replaced is written in 2 cycles, one that is
+    /// only partly covered is read before, and transparency or another pixel operation reads and tests
+    /// each word. The numbers are measured on MAME 0.289 running Battletoads and Exterminator.
+    fn row_cycles(&self, to: u32, pixels: u32, source: u32) -> u32 {
+        let ctrl = self.io[io_reg::CONTROL];
+        let (whole, part) = if ctrl & control::T != 0 {
+            (8, 6)
+        } else if ctrl & control::PPOP_MASK != 0 {
+            (4, 6)
+        } else {
+            (2, 4)
+        };
+        let start = to & 15;
+        let end = start + pixels * self.pixel_size();
+        let words = end.div_ceil(16);
+        let parts = if words <= 1 {
+            u32::from(end - start < 16) * words
+        } else {
+            u32::from(start != 0) + u32::from(end & 15 != 0)
+        };
+        (words - parts) * (whole + source) + parts * (part + source)
+    }
+
+    /// As [`Self::row_cycles`], for a row that a 1-bit source is expanded into.
+    fn expand_cycles(&self, to: u32, pixels: u32) -> u32 {
+        let words = ((to & 15) + pixels * self.pixel_size()).div_ceil(16);
+        words * 4 + words / 2 * 2
     }
 
     /// Execute `FILL L` (`0x0FC0`) or TMS34020 `VFILL L`.
@@ -405,6 +442,7 @@ impl Tms34010 {
         }
         let dptch = self.b[breg::DPTCH];
         let mut row_addr = self.b[breg::DADDR];
+        let cycles = self.row_cycles(row_addr, dx, 0);
         for _ in 0..dy {
             let mut addr = row_addr;
             for _ in 0..dx {
@@ -414,7 +452,7 @@ impl Tms34010 {
             row_addr = row_addr.wrapping_add(dptch);
         }
         self.b[breg::DADDR] = row_addr;
-        4 + dx.saturating_mul(dy)
+        6 + cycles * dy
     }
 
     /// Execute `FILL XY` (`0x0FE0`), TMS34020 `VFILL XY`, or `TFILL XY`.
@@ -470,33 +508,33 @@ impl Tms34010 {
                     return 4;
                 }
                 self.st &= !st::V;
-                let mut count = 0u32;
+                let first = self.coords_to_linear(cx0, cy0, convdp);
+                let cycles = self.row_cycles(first, (cx1 - cx0 + 1) as u32, 0);
                 for y in cy0..=cy1 {
                     for x in cx0..=cx1 {
                         let addr = self.coords_to_linear(x, y, convdp);
                         self.write_pixel_linear(bus, addr, color, psize, true);
-                        count += 1;
                     }
                 }
                 let final_y = (y0 + dy) as u16;
                 self.b[breg::DADDR] = u32::from(x0 as u16) | (u32::from(final_y) << 16);
-                return 4 + count;
+                return 8 + cycles * (cy1 - cy0 + 1) as u32;
             }
             _ => {}
         }
 
-        let mut count = 0u32;
+        let first = self.coords_to_linear(x0, y0, convdp);
+        let cycles = self.row_cycles(first, dx as u32, 0);
         for row in 0..dy {
             let y = y0 + row;
             for col in 0..dx {
                 let addr = self.coords_to_linear(x0 + col, y, convdp);
                 self.write_pixel_linear(bus, addr, color, psize, true);
-                count += 1;
             }
         }
         let final_y = (y0 + dy) as u16;
         self.b[breg::DADDR] = u32::from(x0 as u16) | (u32::from(final_y) << 16);
-        4 + count
+        8 + cycles * dy as u32
     }
 
     /// Execute TMS34020 `PFILL XY` (Pattern Fill XY using `B13` / `PATTRN` 32-bit pattern).
@@ -563,6 +601,8 @@ impl Tms34010 {
         let mut s_row = self.b[breg::SADDR];
         let mut d_row = self.b[breg::DADDR];
 
+        let first = if pbh { d_row.wrapping_sub(dx * psize) } else { d_row };
+        let cycles = self.row_cycles(first, dx, 2);
         for _ in 0..dy {
             let mut sa = s_row;
             let mut da = d_row;
@@ -571,7 +611,7 @@ impl Tms34010 {
                     sa = sa.wrapping_sub(psize);
                     da = da.wrapping_sub(psize);
                 }
-                let px = self.read_field(bus, sa, psize, false);
+                let px = self.read_pixel(bus, sa, psize);
                 self.write_pixel_linear(bus, da, px, psize, true);
                 if !pbh {
                     sa = sa.wrapping_add(psize);
@@ -588,7 +628,7 @@ impl Tms34010 {
         }
         self.b[breg::SADDR] = s_row;
         self.b[breg::DADDR] = d_row;
-        4 + dx.saturating_mul(dy) * 2
+        9 + cycles * dy
     }
 
     /// Execute `PIXBLT L, XY` (`0x0F20`).
@@ -614,11 +654,11 @@ impl Tms34010 {
         let y_step = if pbv { -1 } else { 1 };
 
         if !self.precheck_rect_window(w_mode, (x0, y0), (dx, dy), pbh, pbv) {
-            return 4;
+            return 0;
         }
 
         let mut s_row = self.b[breg::SADDR];
-        let mut drawn = 0u32;
+        let cycles = self.window_blt_cycles(w_mode, (x0, y0), (dx, dy), pbh, pbv, false);
         for row in 0..dy {
             let y = y0 + row * y_step;
             let mut sa = s_row;
@@ -628,10 +668,9 @@ impl Tms34010 {
                     sa = sa.wrapping_sub(psize);
                 }
                 if w_mode != 3 || self.point_in_window(x, y) {
-                    let px = self.read_field(bus, sa, psize, false);
+                    let px = self.read_pixel(bus, sa, psize);
                     let da = self.coords_to_linear(x, y, convdp);
                     self.write_pixel_linear(bus, da, px, psize, true);
-                    drawn += 1;
                 }
                 if !pbh {
                     sa = sa.wrapping_add(psize);
@@ -642,7 +681,7 @@ impl Tms34010 {
         self.b[breg::SADDR] = s_row;
         let final_y = (y0 + dy * y_step) as u16;
         self.b[breg::DADDR] = u32::from(x0 as u16) | (u32::from(final_y) << 16);
-        4 + drawn * 2
+        cycles
     }
 
     /// Execute `PIXBLT XY, L` (`0x0F40`).
@@ -667,6 +706,8 @@ impl Tms34010 {
         let y_step = if pbv { -1 } else { 1 };
 
         let mut d_row = self.b[breg::DADDR];
+        let first = if pbh { d_row.wrapping_sub(dx as u32 * psize) } else { d_row };
+        let cycles = self.row_cycles(first, dx as u32, 2);
         for row in 0..dy {
             let sy = sy0 + row * y_step;
             let mut da = d_row;
@@ -676,7 +717,7 @@ impl Tms34010 {
                     da = da.wrapping_sub(psize);
                 }
                 let sa = self.coords_to_linear(sx, sy, convsp);
-                let px = self.read_field(bus, sa, psize, false);
+                let px = self.read_pixel(bus, sa, psize);
                 self.write_pixel_linear(bus, da, px, psize, true);
                 if !pbh {
                     da = da.wrapping_add(psize);
@@ -687,7 +728,7 @@ impl Tms34010 {
         let final_sy = (sy0 + dy * y_step) as u16;
         self.b[breg::SADDR] = u32::from(sx0 as u16) | (u32::from(final_sy) << 16);
         self.b[breg::DADDR] = d_row;
-        4 + (dx as u32).saturating_mul(dy as u32) * 2
+        9 + cycles * dy as u32
     }
 
     /// Execute `PIXBLT XY, XY` (`0x0F60`).
@@ -716,10 +757,10 @@ impl Tms34010 {
         let y_step = if pbv { -1 } else { 1 };
 
         if !self.precheck_rect_window(w_mode, (dx0, dy0), (dx, dy), pbh, pbv) {
-            return 4;
+            return 0;
         }
 
-        let mut drawn = 0u32;
+        let cycles = self.window_blt_cycles(w_mode, (dx0, dy0), (dx, dy), pbh, pbv, false);
         for row in 0..dy {
             let sy = sy0 + row * y_step;
             let ty = dy0 + row * y_step;
@@ -728,10 +769,9 @@ impl Tms34010 {
                 let tx = dx0 + col * x_step;
                 if w_mode != 3 || self.point_in_window(tx, ty) {
                     let sa = self.coords_to_linear(sx, sy, convsp);
-                    let px = self.read_field(bus, sa, psize, false);
+                    let px = self.read_pixel(bus, sa, psize);
                     let da = self.coords_to_linear(tx, ty, convdp);
                     self.write_pixel_linear(bus, da, px, psize, true);
-                    drawn += 1;
                 }
             }
         }
@@ -739,7 +779,7 @@ impl Tms34010 {
         let final_dy = (dy0 + dy * y_step) as u16;
         self.b[breg::SADDR] = u32::from(sx0 as u16) | (u32::from(final_sy) << 16);
         self.b[breg::DADDR] = u32::from(dx0 as u16) | (u32::from(final_dy) << 16);
-        4 + drawn * 2
+        cycles
     }
 
     /// Execute `PIXBLT B, L` (`0x0F80`) or TMS34020 `VBLT B, L`.
@@ -760,6 +800,7 @@ impl Tms34010 {
         let mut s_row = self.b[breg::SADDR];
         let mut d_row = self.b[breg::DADDR];
 
+        let cycles = self.expand_cycles(d_row, dx);
         for _ in 0..dy {
             let mut sa = s_row;
             let mut da = d_row;
@@ -780,7 +821,7 @@ impl Tms34010 {
         }
         self.b[breg::SADDR] = s_row;
         self.b[breg::DADDR] = d_row;
-        4 + dx.saturating_mul(dy)
+        8 + cycles * dy
     }
 
     /// Execute `PIXBLT B, XY` (`0x0FA0`).
@@ -805,11 +846,11 @@ impl Tms34010 {
         let y0 = ((daddr >> 16) as u16) as i16 as i32;
 
         if !self.precheck_rect_window(w_mode, (x0, y0), (dx, dy), false, false) {
-            return 4;
+            return 0;
         }
 
         let mut s_row = self.b[breg::SADDR];
-        let mut drawn = 0u32;
+        let cycles = self.window_blt_cycles(w_mode, (x0, y0), (dx, dy), false, false, true);
         for row in 0..dy {
             let y = y0 + row;
             let mut sa = s_row;
@@ -821,12 +862,10 @@ impl Tms34010 {
                         if !transparent {
                             let da = self.coords_to_linear(x, y, convdp);
                             self.write_pixel_linear(bus, da, color0, psize, false);
-                            drawn += 1;
                         }
                     } else {
                         let da = self.coords_to_linear(x, y, convdp);
                         self.write_pixel_linear(bus, da, color1, psize, false);
-                        drawn += 1;
                     }
                 }
                 sa = sa.wrapping_add(1);
@@ -836,11 +875,45 @@ impl Tms34010 {
         self.b[breg::SADDR] = s_row;
         let final_y = (y0 + dy) as u16;
         self.b[breg::DADDR] = u32::from(x0 as u16) | (u32::from(final_y) << 16);
-        4 + drawn
+        cycles
+    }
+
+    /// Cycles of a `PIXBLT` to XY, whose rectangle the window cuts when `w_mode` is 3.
+    fn window_blt_cycles(
+        &self,
+        w_mode: u16,
+        origin: (i32, i32),
+        size: (i32, i32),
+        pbh: bool,
+        pbv: bool,
+        expand: bool,
+    ) -> u32 {
+        let (x0, y0) = origin;
+        let (dx, dy) = size;
+        let (mut left, mut right) = if pbh { (x0 - dx + 1, x0) } else { (x0, x0 + dx - 1) };
+        let (mut top, mut bottom) = if pbv { (y0 - dy + 1, y0) } else { (y0, y0 + dy - 1) };
+        let mut setup = if expand { 8 } else { 9 };
+        if w_mode == 3 {
+            let (xmin, ymin, xmax, ymax) = self.window_bounds();
+            // What the cuts add is measured on Battletoads' scrolling columns.
+            setup += u32::from(right > xmax || bottom > ymax) * 6;
+            setup += u32::from(left < xmin || top < ymin) * 8;
+            (left, right) = (left.max(xmin), right.min(xmax));
+            (top, bottom) = (top.max(ymin), bottom.min(ymax));
+        }
+        let first = self.coords_to_linear(left, top, self.io[io_reg::CONVDP]);
+        let pixels = (right - left + 1).max(0) as u32;
+        let row = if expand {
+            self.expand_cycles(first, pixels)
+        } else {
+            self.row_cycles(first, pixels, 2)
+        };
+        setup + row * (bottom - top + 1).max(0) as u32
     }
 
     /// Pre-check rectangular window bounds for `PIXBLT` variants.
-    /// Returns `true` if drawing should proceed, `false` if aborted/clipped-empty/pick-only.
+    /// Returns `true` if drawing should proceed, `false` if aborted/clipped-empty/pick-only, which
+    /// takes no time in MAME; what it takes on the chip is not known.
     fn precheck_rect_window(
         &mut self,
         w_mode: u16,
@@ -929,36 +1002,23 @@ impl Tms34010 {
         6
     }
 
-    /// Execute TMS34020 `BLMOVE M, B` (`0x0080`/`0x00A0`/`0x00C0`/`0x00E0`).
-    /// Copies `B7` (`DYDX`, 32-bit bit count) bits from `B0` (`SADDR`) to `B2` (`DADDR`).
-    pub(crate) fn exec_blmove<B: Bus>(&mut self, bus: &mut B, use_ppop: bool) -> u32 {
+    /// Execute TMS34020 `BLMOVE S, D` (`0x00F0`): moves as many bits as `B7` (`DYDX`) says from
+    /// `B0` (`SADDR`) to `B2` (`DADDR`), with no pixel processing. `S` and `D` only tell the chip that
+    /// the addresses are aligned.
+    pub(crate) fn exec_blmove<B: Bus>(&mut self, bus: &mut B) -> u32 {
         let mut remaining = self.b[breg::DYDX];
         let mut sa = self.b[breg::SADDR];
         let mut da = self.b[breg::DADDR];
-        let psize = self.pixel_size();
         let mut ops = 0u32;
-
-        if use_ppop {
-            while remaining >= psize {
-                let px = self.read_field(bus, sa, psize, false);
-                self.write_pixel_linear(bus, da, px, psize, true);
-                sa = sa.wrapping_add(psize);
-                da = da.wrapping_add(psize);
-                remaining -= psize;
-                ops += 1;
-            }
-        } else {
-            while remaining > 0 {
-                let chunk = remaining.min(32);
-                let val = self.read_field(bus, sa, chunk, false);
-                self.write_field(bus, da, chunk, val);
-                sa = sa.wrapping_add(chunk);
-                da = da.wrapping_add(chunk);
-                remaining -= chunk;
-                ops += 1;
-            }
+        while remaining > 0 {
+            let chunk = remaining.min(32);
+            let val = self.read_field(bus, sa, chunk, false);
+            self.write_field(bus, da, chunk, val);
+            sa = sa.wrapping_add(chunk);
+            da = da.wrapping_add(chunk);
+            remaining -= chunk;
+            ops += 1;
         }
-
         self.b[breg::SADDR] = sa;
         self.b[breg::DADDR] = da;
         self.b[breg::DYDX] = remaining;

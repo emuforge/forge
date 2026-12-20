@@ -1,6 +1,6 @@
 //! Memory, on-chip I/O register, shift-register, and bit-field access engine for [`Tms34010`].
 
-use crate::{Bus, Tms34010, dpyctl, hstctl, int_bit, io_reg, io_reg34020};
+use crate::{Bus, Tms34010, hstctl, int_bit, io_reg, io_reg34020};
 
 impl Tms34010 {
     /// Returns `Some(reg_idx)` if `aligned_addr` falls in the on-chip I/O register window.
@@ -88,7 +88,7 @@ impl Tms34010 {
     }
 
     /// Read a 16-bit word at 16-bit-aligned bit address `addr` for instruction fetch or host
-    /// access (does not trigger `DPYCTL.SRT` shift-register transfer).
+    /// access.
     #[inline(always)]
     pub(crate) fn read_word_mem<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
         let aligned = addr & !0xF;
@@ -98,8 +98,7 @@ impl Tms34010 {
         bus.read_u16(aligned)
     }
 
-    /// Write a 16-bit word at 16-bit-aligned bit address `addr` for host access (does not
-    /// trigger `DPYCTL.SRT`).
+    /// Write a 16-bit word at 16-bit-aligned bit address `addr` for host access.
     #[inline(always)]
     pub(crate) fn write_word_mem<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u16) {
         let aligned = addr & !0xF;
@@ -110,28 +109,24 @@ impl Tms34010 {
         bus.write_u16(aligned, val);
     }
 
-    /// Read a 16-bit word on a CPU data cycle, honoring on-chip I/O and `DPYCTL.SRT`.
+    /// Read a 16-bit word on a CPU data cycle. Only pixel instructions make
+    /// shift-register transfers (`DPYCTL.SRT`).
     #[inline(always)]
     pub(crate) fn read_word_data<B: Bus>(&mut self, bus: &mut B, addr: u32) -> u16 {
         let aligned = addr & !0xF;
         if let Some(reg) = self.io_index(aligned) {
             return self.read_io_reg(bus, reg);
         }
-        if (self.io[io_reg::DPYCTL] & dpyctl::SRT) != 0 && bus.shiftreg_read(aligned) {
-            return 0;
-        }
         bus.read_u16(aligned)
     }
 
-    /// Write a 16-bit word on a CPU data cycle, honoring on-chip I/O and `DPYCTL.SRT`.
+    /// Write a 16-bit word on a CPU data cycle. Only pixel instructions make
+    /// shift-register transfers (`DPYCTL.SRT`).
     #[inline(always)]
     pub(crate) fn write_word_data<B: Bus>(&mut self, bus: &mut B, addr: u32, val: u16) {
         let aligned = addr & !0xF;
         if let Some(reg) = self.io_index(aligned) {
             self.write_io_reg(bus, reg, val);
-            return;
-        }
-        if (self.io[io_reg::DPYCTL] & dpyctl::SRT) != 0 && bus.shiftreg_write(aligned) {
             return;
         }
         bus.write_u16(aligned, val);
@@ -226,21 +221,11 @@ impl Tms34010 {
     }
 
     /// Write a partial or full 16-bit word on a CPU data cycle.
-    ///
-    /// When `DPYCTL.SRT` is set, VRAM write cycles execute a shift-register-to-memory
-    /// transfer directly without a read-modify-write cycle (which would erroneously trigger
-    /// `shiftreg_read` and clobber the shift register with destination VRAM).
     #[inline(always)]
     fn write_masked_word<B: Bus>(&mut self, bus: &mut B, aligned: u32, mask: u16, val: u16) {
         if mask == 0xFFFF {
             self.write_word_data(bus, aligned, val);
         } else if mask != 0 {
-            if (self.io[io_reg::DPYCTL] & dpyctl::SRT) != 0
-                && self.io_index(aligned).is_none()
-                && bus.shiftreg_write(aligned)
-            {
-                return;
-            }
             let old = self.read_word_data(bus, aligned);
             self.write_word_data(bus, aligned, (old & !mask) | val);
         }

@@ -333,7 +333,7 @@ pub trait Bus {
     /// Optional observer callback invoked whenever on-chip I/O register `reg` is written.
     fn write_io(&mut self, _reg: u16, _val: u16) {}
 
-    /// VRAM memory-to-shift-register transfer callback invoked on data reads when
+    /// VRAM memory-to-shift-register transfer callback invoked on pixel reads when
     /// `DPYCTL.SRT` (bit 11) is set.
     ///
     /// Return `true` if `addr` lies in VRAM and was handled as a shift-register read;
@@ -342,7 +342,7 @@ pub trait Bus {
         false
     }
 
-    /// VRAM shift-register-to-memory transfer callback invoked on data writes when
+    /// VRAM shift-register-to-memory transfer callback invoked on pixel writes when
     /// `DPYCTL.SRT` (bit 11) is set (used by Midway auto-erase and fast row clears).
     ///
     /// Return `true` if `addr` lies in VRAM and was handled as a shift-register write;

@@ -127,6 +127,14 @@ pub trait Bus {
         self.write_word(addr.wrapping_add(2), val as u16, at);
     }
 
+    /// As [`Bus::write_long`], for a long that the CPU writes low word first: the result of an
+    /// instruction that reads its destination (`ADD.L D0,(A0)`, `CLR.L`, `ADDQ.L`...), and `MOVE.L`
+    /// and `MOVEM.L` to `-(An)`. For a device that takes the order of two writes to mean something.
+    #[inline(always)]
+    fn write_long_low_first(&mut self, addr: u32, val: u32, at: u64) {
+        self.write_long(addr, val, at);
+    }
+
     /// Current interrupt priority level driven on IPL2..IPL0 (`0..=7`).
     fn ipl(&mut self, _at: u64) -> u8 {
         0
@@ -234,6 +242,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn write_long(&mut self, addr: u32, val: u32, at: u64) {
         (**self).write_long(addr, val, at)
+    }
+
+    #[inline(always)]
+    fn write_long_low_first(&mut self, addr: u32, val: u32, at: u64) {
+        (**self).write_long_low_first(addr, val, at)
     }
 
     #[inline(always)]
@@ -1083,6 +1096,27 @@ impl Cpu {
         addr: u32,
         val: u32,
     ) -> Result<(), AddressError> {
+        self.write_long_ordered::<B, false>(bus, addr, val)
+    }
+
+    /// Write a big-endian long low word first ([`Bus::write_long_low_first`]).
+    #[inline(always)]
+    pub(crate) fn write_long_low_first<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        addr: u32,
+        val: u32,
+    ) -> Result<(), AddressError> {
+        self.write_long_ordered::<B, true>(bus, addr, val)
+    }
+
+    #[inline(always)]
+    fn write_long_ordered<B: Bus, const LOW_FIRST: bool>(
+        &mut self,
+        bus: &mut B,
+        addr: u32,
+        val: u32,
+    ) -> Result<(), AddressError> {
         if addr & 1 != 0 {
             return Err(AddressError { addr, write: true, program: false, ir: self.current_ir });
         }
@@ -1093,7 +1127,11 @@ impl Cpu {
         if wait != 0 {
             self.cycles = self.cycles.wrapping_add(wait);
         }
-        bus.write_long(a, val, self.cycles);
+        if LOW_FIRST {
+            bus.write_long_low_first(a, val, self.cycles);
+        } else {
+            bus.write_long(a, val, self.cycles);
+        }
         if bus.write_may_affect_ipl(a) || bus.write_may_affect_ipl(a2) {
             self.next_irq_check = self.cycles;
         }
@@ -1219,8 +1257,9 @@ pub const fn vpa_wait(at: u64) -> u64 {
 /// (after their opcode and extension words), `Scc Dn` when it sets, and 2 cycles before the end
 /// for long operations with a memory operand into a register, `CMP.L`, `CMPA`, `CMPI.L #,Dn`,
 /// `CLR`, `NEG`, `NEGX`, `NOT` `.L Dn`, `EXG`, `MOVE SR,Dn`, `NBCD Dn` and `ABCD`/`SBCD Dn`.
-/// `MOVE`s to (xxx).W, to (xxx).L from a register or #imm, and to (d16,An) or (d8,An,Xn) from
-/// memory, and `PEA` (xxx), latch before a write, 8 cycles before the end. `MULx` and `DIVx` set
+/// `MOVE`s to (xxx).W, to (xxx).L from a register, and to (d16,An) or (d8,An,Xn) from
+/// memory, and `PEA` (xxx), latch before a write, 8 cycles before the end. A short branch that is
+/// not taken latches as it begins, and `TRAP` 6 cycles before its end. `MULx` and `DIVx` set
 /// their own. Measured from MAME 0.289's m68000 microcode (BSD-3-Clause, Olivier Galibert).
 #[inline]
 #[must_use]
@@ -1249,13 +1288,14 @@ pub(crate) fn latch_point(op: u16, begin: u64, end: u64) -> Option<u64> {
                 || matches!(op & 0xF1F8, 0xC140 | 0xC148 | 0xC188);
             if (long_into_reg && memory) || bcd_or_exg { from_end(2) } else { None }
         }
+        0x6 if end - begin == 8 => from_end(8),
         0xB if matches!((op >> 6) & 7, 2 | 3 | 7) => from_end(2),
         0x1..=0x3 => {
             let dmode = (op >> 6) & 7;
             let dreg = (op >> 9) & 7;
             let abs_w = dmode == 7 && dreg == 0;
             let abs_l = dmode == 7 && dreg == 1;
-            if abs_w || (abs_l && !memory) || (matches!(dmode, 5 | 6) && memory) {
+            if abs_w || (abs_l && mode < 2) || (matches!(dmode, 5 | 6) && memory) {
                 from_end(8)
             } else {
                 None

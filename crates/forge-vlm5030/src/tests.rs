@@ -215,3 +215,28 @@ fn a_saved_chip_speaks_on_as_it_was() {
         assert_eq!(chip.step_output_sample(&rom, 44_100), other.step_output_sample(&rom, 44_100));
     }
 }
+
+#[test]
+fn a_frame_from_no_energy_is_silent_and_keeps_the_pitch_it_starts_from() {
+    // Measured: pitch 31 runs on unheard until the second frame's end, then comes 57.
+    let (s, _) =
+        say(0, &[speech(10, 0, FLAT), speech(20, 31, FLAT), speech(20, 31, FLAT), Frame::Stop]);
+    assert_eq!(&pulses(&s)[..3], &[(572, 127), (629, 127), (681, 96)]);
+}
+
+#[test]
+fn the_filter_opens_as_speech_fades_into_silence() {
+    let mut k = FLAT;
+    k[0] = 40;
+    let frames = [speech(1, 31, k), speech(1, 31, k), Frame::Silence { frames: 2 }, Frame::Stop];
+    let (s, _) = say(0, &frames);
+    // The sample after a pulse is -K1 times it: 237 of 512, then three quarters, a half, a quarter.
+    let after = |from: usize| {
+        let at = (from..from + 40).find(|&i| s[i] > 20).unwrap();
+        (s[at], s[at + 1])
+    };
+    assert_eq!(after(480), (127, -58));
+    assert_eq!(after(525), (96, -33));
+    assert_eq!(after(565), (64, -14));
+    assert_eq!(after(605), (32, -3));
+}

@@ -1180,6 +1180,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-sn76477"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-sn76489"
 version = "0.1.0"
 dependencies = [

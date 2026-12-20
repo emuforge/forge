@@ -877,6 +877,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-huc6270"
+version = "0.1.0"
+dependencies = [
+ "forge-planar",
+ "forge-state",
+]
+
+[[package]]
 name = "forge-huc6280"
 version = "0.1.0"
 dependencies = [

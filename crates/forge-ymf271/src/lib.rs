@@ -756,17 +756,26 @@ impl Ymf271 {
     /// - `0x06` / `0x07`: Bank 3 (`FM4`: slots `36..=47`)
     /// - `0x08` / `0x09`: Bank 4 (`PCM`: PCM slots `0..=11`)
     /// - `0x0C` / `0x0D`: Bank 6 (Timer / Group / External Memory control)
+    ///
+    /// A byte written to the external memory is lost, as on a board that has ROM there.
     pub fn write(&mut self, offset: u8, data: u8) {
+        self.write_memory(offset, data);
+    }
+
+    /// [`Self::write`] for a board with external memory that can be written: returns the byte that
+    /// goes there, and where.
+    pub fn write_memory(&mut self, offset: u8, data: u8) -> Option<(u32, u8)> {
         let off = offset & 0x0F;
         if off >= 0x0E {
-            return;
+            return None;
         }
         let bank = usize::from(off >> 1);
         if (off & 1) == 0 {
             self.addr_latch[bank] = data;
-            return;
+            return None;
         }
         let reg = self.addr_latch[bank];
+        let stored = (bank == 6 && reg == 0x17).then_some((self.ext_addr, data));
         match bank {
             0 => self.write_fm_bank(0, reg, data),
             1 => self.write_fm_bank(1, reg, data),
@@ -776,6 +785,20 @@ impl Ymf271 {
             6 => self.write_timer_group(reg, data),
             _ => {}
         }
+        stored
+    }
+
+    /// Whether a read of `offset` takes a byte from the external memory.
+    #[must_use]
+    pub fn reads_memory(&self, offset: u8) -> bool {
+        offset & 15 == 2 && self.ext_read
+    }
+
+    /// Takes the next byte from the external memory.
+    pub fn take_memory_byte(&mut self, read: impl Fn(u32) -> u8) -> u8 {
+        self.ext_data = read(self.ext_addr);
+        self.ext_addr = (self.ext_addr + 1) & 0x007F_FFFF;
+        self.ext_data
     }
 
     fn write_timer_group(&mut self, reg: u8, data: u8) {

@@ -17,8 +17,11 @@
 //! - No floating point (the KB's), no faults: an instruction that would fault does nothing more.
 //! - The register cache is not kept: a call writes the caller's local registers to its frame at
 //!   once, and a return reads them back.
-//! - Of the interprocessor messages, those that post interrupts, set the interrupt pins' vectors
-//!   and store or reload the system's bases.
+//! - Of the interprocessor messages, those that post interrupts and store or reload the system's
+//!   bases. The interrupt pins' vectors are the board's to set ([`Cpu::pin_vectors`]).
+//! - A pin's interrupt waits in the interrupt table in memory until its priority is above the
+//!   processor's.
+//! - The cycles are those MAME 0.289 gives the instructions that System FL's games run.
 
 mod execute;
 mod state;

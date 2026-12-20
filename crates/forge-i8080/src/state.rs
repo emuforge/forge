@@ -22,6 +22,8 @@ impl Stateful for Cpu {
                 int_pending,
                 int_opcode,
                 cycles,
+                // Which chip it is belongs to the machine.
+                i8085: _,
             } = self;
             a.state(io);
             f.state(io);

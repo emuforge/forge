@@ -9,7 +9,9 @@
 //! - `01`: silence for 2 to 62 frames, two more for each count in bits 2 to 6 (all ones is none);
 //! - `11`: the end.
 //!
-//! From each frame to the next the chip glides in up to four steps. The data pins as RST falls
+//! From each frame to the next the chip glides in up to four steps, all settings at once; silence and
+//! the end are frames of zeros. A frame that starts from no energy is silent, and holds the settings
+//! it starts from. The data pins as RST falls
 //! choose how long a step is and how many there are, and shift the pitch; a pulse on ST starts the
 //! phrase whose address is in the ROM's table at the byte on the pins.
 //!
@@ -20,7 +22,9 @@
 //! frame held, one coefficient at a time, every setting of the pins) was played through
 //! MAME's VLM5030 as a closed box, and its ten-bit output at the chip's own rate gives each table
 //! entry to the last bit or two: the decay of a pulse through one lattice stage is a
-//! geometric series. Nothing was taken from MAME's source.
+//! geometric series. Over the phrases of Punch-Out!! and Super Punch-Out!! the samples are the same
+//! until the first noise, whose order MAME draws at random. One thing is not taken over: there the
+//! last fade sounds again in every further frame of silence. Nothing was taken from MAME's source.
 #![forbid(unsafe_code)]
 
 use forge_state::{StateIo, Stateful, state_enum};
@@ -34,7 +38,7 @@ pub const NUM_POLES: usize = 10;
 
 /// Pulse heights by the energy bits; noise has the same.
 pub const ENERGY_TABLE: [i32; 32] = [
-    0, 2, 3, 4, 5, 6, 7, 9, 11, 13, 15, 17, 19, 22, 24, 27, 31, 34, 38, 42, 47, 51, 57, 62, 68, 75,
+    0, 1, 2, 3, 5, 6, 7, 9, 11, 13, 15, 17, 19, 22, 24, 27, 31, 34, 38, 42, 47, 51, 57, 62, 68, 75,
     82, 89, 98, 107, 116, 127,
 ];
 
@@ -46,7 +50,7 @@ pub const PITCH_TABLE: [i32; 32] = [
 
 /// K1 in 512ths, the magnitudes of its indices 32 to 48; 49 to 63 are the same, negative.
 const K1_LOW: [i32; 17] =
-    [390, 376, 360, 345, 325, 305, 284, 261, 237, 211, 184, 156, 127, 95, 63, 31, 0];
+    [390, 376, 360, 344, 325, 305, 284, 261, 237, 211, 183, 155, 125, 95, 64, 32, 0];
 /// K1's indices 0 to 31, all negative.
 const K1_HIGH: [i32; 32] = [
     390, 403, 414, 425, 434, 443, 450, 457, 463, 469, 474, 478, 482, 485, 488, 491, 494, 496, 498,
@@ -54,7 +58,7 @@ const K1_HIGH: [i32; 32] = [
 ];
 /// K2's magnitudes for 0 to 15 and, from the other end, 31 to 17: 512 times the sine of their
 /// 32nds of a half turn.
-const K2: [i32; 16] = [0, 50, 100, 149, 196, 241, 284, 325, 361, 396, 426, 452, 473, 490, 502, 510];
+const K2: [i32; 16] = [0, 50, 100, 149, 196, 241, 284, 325, 362, 396, 426, 452, 473, 490, 502, 510];
 
 /// Coefficient `stage` (0 to 9) for its index, in 512ths.
 #[must_use]
@@ -351,7 +355,7 @@ impl Vlm5030 {
         self.old = self.new;
         if self.silence > 0 {
             self.silence -= 1;
-            self.new = Voice { energy: 0, pitch: 0, ..self.old };
+            self.new = Voice::default();
             return;
         }
         let mut frame = Frame::Silence { frames: 0 };
@@ -368,11 +372,11 @@ impl Vlm5030 {
         self.new = match frame {
             Frame::Stop => {
                 self.phase = Phase::Ending;
-                Voice { energy: 0, pitch: 0, ..self.old }
+                Voice::default()
             }
             Frame::Silence { frames } => {
                 self.silence = frames.saturating_sub(1);
-                Voice { energy: 0, pitch: 0, ..self.old }
+                Voice::default()
             }
             Frame::Speech { pitch, energy, k } => {
                 let shift = match self.setting >> 6 {
@@ -388,20 +392,21 @@ impl Vlm5030 {
                 }
             }
         };
-        if self.old.energy == 0 {
-            // Speech starts at once after silence, not faded in.
-            self.old.k = self.new.k;
-        }
     }
 
     /// The settings for the step that starts.
     fn glide(&mut self) {
+        if self.old.energy == 0 {
+            // Speech starts at once after a frame without it, not faded in.
+            self.now = self.old;
+            return;
+        }
         let n = i32::from(self.steps());
         let at = i32::from(self.step) + 1;
         let mix = |a: i32, b: i32| a + (b - a) * at / n;
         let (old, new) = (&self.old, &self.new);
         self.now = Voice {
-            energy: if old.energy == 0 { 0 } else { mix(old.energy, new.energy) },
+            energy: mix(old.energy, new.energy),
             pitch: if old.pitch == 0 { 0 } else { mix(old.pitch, new.pitch) },
             k: std::array::from_fn(|i| mix(old.k[i], new.k[i])),
         };

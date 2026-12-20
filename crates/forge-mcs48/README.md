@@ -12,6 +12,10 @@ without outside tools.
   processor touches it. `program_data` is the read of program memory as data (`MOVP`, `MOVP3`,
   `JMPP`'s table), apart from instruction fetches, so that a machine can watch what a game reads of a
   console's own ROM.
+- **The UPI-41** (8741A and 8742), a slave of another processor: `master_read` and `master_write` are its
+  master's side, with the two buffers, the status and the flags, and the program has `IN A,DBB`,
+  `OUT DBB,A`, `JOBF`, `JNIBF`, `MOV STS,A` and `EN FLAGS`. `EN DMA` does nothing here. The assembler
+  does not know these.
 - **The assembler** (`asm::assemble`, and the `mcs48-asm` command): Intel's mnemonics, labels and
   local labels (`.name`), `org`, `db`, `equ`, `low()` and `high()`, and expressions. It says which
   bytes a source writes, so that a build can fill the rest and refuse a routine that runs into
@@ -20,7 +24,7 @@ without outside tools.
 
 ## Sources
 
-Written from Intel's MCS-48 Family User's Manual as the author knows it, and checked with tests
+Written from Intel's MCS-48 Family User's Manual and UPI-41A User's Manual as the author knows them, and checked with tests
 (`tests/cpu.rs`) for each kind of instruction, the timer and counter, the interrupts and the memory
 bank. odemu's test programs, run against MAME as a closed box, check it in a machine. No other
 emulator's source was read.

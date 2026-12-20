@@ -75,6 +75,9 @@ pub struct Synth {
     /// The last frame read was silent or unvoiced.
     silent: bool,
     unvoiced: bool,
+    /// The frame being spoken is excited by noise. Its coded pitch says so (US 4,209,836, the P=0
+    /// latches), and not the pitch in use, which is loaded a moment after the energy.
+    pub(crate) noisy: bool,
     /// The values stay as they are until the frame's end.
     hold: bool,
     step: u8,
@@ -94,6 +97,7 @@ impl Synth {
             target: [0; PARAMS],
             silent: true,
             unvoiced: true,
+            noisy: true,
             hold: true,
             step: 0,
             at: 0,
@@ -109,6 +113,7 @@ impl Synth {
         self.target = [0; PARAMS];
         self.silent = true;
         self.unvoiced = true;
+        self.noisy = true;
         self.hold = true;
         self.pitch_count = 0;
         self.x = [0; 10];
@@ -118,6 +123,11 @@ impl Synth {
     pub fn start_at(&mut self, step: u8) {
         self.step = step & 7;
         self.at = 0;
+    }
+
+    /// Goes to a frame's last sample.
+    pub fn end_frame_next(&mut self) {
+        (self.step, self.at) = (STEPS - 1, STEP_SAMPLES - 1);
     }
 
     /// Takes `frame` as the one to move towards.
@@ -166,6 +176,7 @@ impl Synth {
             self.step += 1;
             if self.step == STEPS {
                 self.step = 0;
+                self.noisy = self.unvoiced;
                 edge = Edge::End;
             }
         }
@@ -181,7 +192,7 @@ impl Synth {
             self.noise = ((n << 1) | (bit & 1)) & 0x1FFF;
         }
         let pitch = self.now[1];
-        let excite = if pitch == 0 {
+        let excite = if self.noisy {
             if self.noise & 1 != 0 { -64 } else { 64 }
         } else {
             CHIRP.get(self.pitch_count as usize).copied().map_or(0, i16::from)
@@ -217,6 +228,13 @@ const fn wrap14(v: i16) -> i16 {
 /// converter takes the 8 above the lowest 4. Full scale is the 16-bit range.
 pub fn dac(v: i16) -> i16 {
     (v.clamp(-2048, 2047) & !15) << 4
+}
+
+impl Synth {
+    /// What a state from before [`Self::noisy`] was saved had.
+    pub(crate) fn noisy_from_pitch(&mut self) {
+        self.noisy = self.now[1] == 0;
+    }
 }
 
 impl Stateful for Synth {

@@ -67,6 +67,7 @@ impl Pokey {
 impl Stateful for Pokey {
     /// Section `POKY`, version 2: the polynomial counters are places in their sequences.
     fn state(&mut self, io: &mut StateIo) {
+        self.settle();
         io.section(*b"POKY", 2, |io, version| {
             if version < 2 {
                 self.state_v1(io);
@@ -112,6 +113,7 @@ impl Stateful for Pokey {
                 for c in &mut self.ch {
                     c.left = c.left.clamp(1, 0x1_0007);
                 }
+                self.heard = 0;
                 self.plan();
                 self.pending = self.pending.min(self.until - 1);
             }

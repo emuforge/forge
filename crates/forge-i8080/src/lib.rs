@@ -212,6 +212,8 @@ pub struct Cpu {
     /// The opcode waiting to execute when [`Cpu::int_pending`] is true.
     pub int_opcode: u8,
     cycles: u64,
+    /// An 8085A: its states and its two more instructions.
+    i8085: bool,
 }
 
 impl Default for Cpu {
@@ -239,13 +241,29 @@ impl Cpu {
             int_pending: false,
             int_opcode: 0xFF,
             cycles: 0,
+            i8085: false,
         }
+    }
+
+    /// An Intel 8085A at power on: the same instructions in its own number of T-states, and `RIM`
+    /// and `SIM`, without the interrupt pins that it has beside `INTR` and without the serial
+    /// port. Its undocumented instructions and flags are the 8080's.
+    #[must_use]
+    pub const fn new_8085() -> Self {
+        let mut cpu = Self::new();
+        cpu.i8085 = true;
+        cpu
     }
 
     /// Total T-states executed since power on.
     #[must_use]
     pub const fn cycles(&self) -> u64 {
         self.cycles
+    }
+
+    /// Sets the states counted, for a machine that ran the processor at another speed than its own.
+    pub fn set_cycles(&mut self, cycles: u64) {
+        self.cycles = cycles;
     }
 
     /// Asserts `RESET` (the manual, "Reset"): clears `PC`, disables interrupts (`INTE = 0`),
@@ -443,7 +461,47 @@ impl Cpu {
         }
 
         let op = self.fetch_opcode(bus);
+        if self.i8085 {
+            self.execute_8085(bus, op);
+        } else {
+            self.execute(bus, op);
+        }
+    }
+
+    /// An 8085A's instruction: the 8080's, and then the T-states that it has more or fewer
+    /// (Intel, *MCS-80/85 Family User's Manual*, "8085A instruction set").
+    fn execute_8085(&mut self, bus: &mut impl Bus, op: u8) {
+        let taken = self.condition(op >> 3);
         self.execute(bus, op);
+        let more: i8 = match op {
+            0x76 => -2,
+            0x40..=0x7F if op & 7 != 6 && op & 0x38 != 0x30 => -1,
+            // INR and DCR of a register.
+            0x00..=0x3F if matches!(op & 7, 4 | 5) && op & 0x38 != 0x30 => -1,
+            // INX, DCX, PCHL, SPHL, PUSH, CALL, RST and the conditional returns.
+            0x00..=0x3F if op & 7 == 3 => 1,
+            0xE9 | 0xF9 | 0xC5 | 0xD5 | 0xE5 | 0xF5 | 0xCD => 1,
+            0xC0..=0xFF if matches!(op & 7, 0 | 7) => 1,
+            0xE3 => -2,
+            // The conditional calls and jumps leave their address unread when they are not taken.
+            0xC0..=0xFF if op & 7 == 4 => {
+                if taken {
+                    1
+                } else {
+                    -2
+                }
+            }
+            0xC0..=0xFF if op & 7 == 2 && !taken => -3,
+            _ => 0,
+        };
+        self.cycles = self.cycles.wrapping_add_signed(i64::from(more));
+        match op {
+            // RIM: nothing is pending or masked, and the serial input is low.
+            0x20 => self.a = if self.inte { 0x08 } else { 0 },
+            // ANA and ANI set the auxiliary carry.
+            0xA0..=0xA7 | 0xE6 => self.f |= flag::AC,
+            _ => {}
+        }
     }
 
     /// Skips halted idle steps (4 T-states each) up to `until` or the earliest cycle where an
@@ -478,5 +536,45 @@ impl Cpu {
         self.ei_delay = false;
         self.cycles += 4;
         self.execute(bus, opcode);
+    }
+}
+
+#[cfg(test)]
+mod tests_8085 {
+    use super::{Bus, Cpu};
+
+    struct Memory([u8; 0x100]);
+
+    impl Bus for Memory {
+        fn read(&mut self, address: u16, _at: u64) -> u8 {
+            self.0[usize::from(address & 0xFF)]
+        }
+        fn write(&mut self, address: u16, value: u8, _at: u64) {
+            self.0[usize::from(address & 0xFF)] = value;
+        }
+    }
+
+    #[test]
+    fn an_8085_has_the_manuals_states() {
+        // Each with the zero flag clear: MOV B,C; INR B; INX B; PUSH B; JZ; JNZ; CZ; RNZ taken.
+        let cases: [(&[u8], u32, u32); 9] = [
+            (&[0x41], 5, 4),
+            (&[0x04], 5, 4),
+            (&[0x03], 5, 6),
+            (&[0xC5], 11, 12),
+            (&[0xCA, 9, 0], 10, 7),
+            (&[0xC2, 9, 0], 10, 10),
+            (&[0xCC, 9, 0], 11, 9),
+            (&[0xC0], 11, 12),
+            (&[0xE3], 18, 16),
+        ];
+        for (code, old, new) in cases {
+            for (mut cpu, states) in [(Cpu::new(), old), (Cpu::new_8085(), new)] {
+                let mut m = Memory([0; 0x100]);
+                m.0[..code.len()].copy_from_slice(code);
+                cpu.sp = 0x80;
+                assert_eq!(cpu.step(&mut m), states, "{code:02X?}");
+            }
+        }
     }
 }

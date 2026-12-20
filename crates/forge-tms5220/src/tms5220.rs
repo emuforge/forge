@@ -218,6 +218,9 @@ impl Tms5220 {
             0x70 => {
                 let (access, irq) = (self.access, self.irq);
                 *self = Self { access, irq, clocks: self.clocks, ..Self::new(self.variant) };
+                // TI's documents do not say where the frame stands after this. Measured on MAME 0.289,
+                // with Star Wars: the first frame starts at the second sample after it, not the next.
+                self.synth.end_frame_next();
             }
             _ => {}
         }
@@ -309,9 +312,14 @@ impl Tms5220 {
 
 impl Stateful for Tms5220 {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"5220", 1, |io, _| {
+        io.section(*b"5220", 2, |io, version| {
             self.variant.state(io);
             self.synth.state(io);
+            if version >= 2 {
+                self.synth.noisy.state(io);
+            } else {
+                self.synth.noisy_from_pitch();
+            }
             self.fifo.state(io);
             self.taken.state(io);
             self.head.state(io);

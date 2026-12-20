@@ -71,18 +71,16 @@ impl Prescaler {
         }
     }
 
-    /// Returns `Ym2149` input clocks per native FM sample (`clocks_per_sample * 2 / ssg_divider`).
+    /// Returns `Ym2149` input clocks per native FM sample.
     ///
-    /// Because `Ym2149` (`Chip::Ym2149`) divides its input clock by 16 per half-period (32 per
-    /// full tone cycle) while the YM2203 SSG divides its prescaled clock by 8 per half-period
-    /// (16 per full tone cycle), feeding `2x` the prescaled SSG clock yields exact datasheet tone,
-    /// noise, and envelope frequencies across all three prescaler settings.
+    /// An SSG tone is `fM / (8 * ssg_divider * TP)`, `fM / (32 * TP)` after a reset: a PC-8801 plays
+    /// the same programs on a YM2203 at 3.9936 MHz and on a YM2608 at 7.9872 MHz, `124800 / TP` Hz. `Ym2149` (`Chip::Ym2149`, SEL low)
+    /// takes 32 input clocks for `TP` = 1.
     #[must_use]
     pub const fn ssg_clocks_per_sample(self) -> u32 {
         match self {
-            Self::Div6 => 36,
-            Self::Div3 => 36,
-            Self::Div2 => 48,
+            Self::Div6 | Self::Div3 => 72,
+            Self::Div2 => 96,
         }
     }
 }
@@ -567,6 +565,14 @@ impl Ym2203 {
         (i32::from(fm) + i32::from(ssg)).clamp(-32768, 32767) as i16
     }
 
+    /// Advances the YM2203 by one native FM sample and returns its FM and SSG halves at the gains a board
+    /// mixes them with (`256` = unity). The two leave the chip at separate pins, so there is no
+    /// balance that all boards share.
+    pub fn step_sample_mixed(&mut self, fm_q8: i32, ssg_q8: i32) -> i32 {
+        let (fm, ssg) = self.step_sample_parts();
+        (i32::from(fm) * fm_q8 + i32::from(ssg) * ssg_q8) >> 8
+    }
+
     /// Advances the YM2203 by one native FM sample and returns dual-mono `(sample, sample)`.
     pub fn step_sample_stereo(&mut self) -> (i16, i16) {
         let s = self.step_sample();
@@ -676,6 +682,26 @@ mod tests {
     }
 
     #[test]
+    fn an_ssg_tone_is_the_master_clock_over_32_times_its_period() {
+        for (select, divider) in [(0x2D, 32), (0x2E, 16), (0x2F, 8)] {
+            let mut ym = Ym2203::new();
+            ym.write_address(select);
+            for (r, v) in [(0x00, 100), (0x01, 0x00), (0x07, 0x3E), (0x08, 0x0F)] {
+                ym.write_reg(r, v);
+            }
+            // 1000 periods, counted by their rising edges.
+            let samples = 1000 * 100 * divider / ym.clocks_per_sample();
+            let (mut before, mut edges) = (0, 0u32);
+            for _ in 0..samples {
+                let (_, ssg) = ym.step_sample_parts();
+                edges += u32::from(before == 0 && ssg > 0);
+                before = ssg;
+            }
+            assert!(edges.abs_diff(1000) <= 1, "{select:02X}: {edges}");
+        }
+    }
+
+    #[test]
     fn timer_a_and_timer_b_overflow_fire_irq_and_reset() {
         let mut ym = Ym2203::new();
         // Timer A reload = 1020 -> 4 samples.
@@ -717,7 +743,7 @@ mod tests {
         assert_eq!(ym.clocks_per_sample(), 72);
         assert_eq!(ym.prescaler().fm_divider(), 6);
         assert_eq!(ym.prescaler().ssg_divider(), 4);
-        assert_eq!(ym.prescaler().ssg_clocks_per_sample(), 36);
+        assert_eq!(ym.prescaler().ssg_clocks_per_sample(), 72);
 
         // Write $2E -> 1/3 FM, 1/2 SSG (36 clocks/sample).
         ym.write_port(0, 0x2E);
@@ -725,7 +751,7 @@ mod tests {
         assert_eq!(ym.clocks_per_sample(), 36);
         assert_eq!(ym.prescaler().fm_divider(), 3);
         assert_eq!(ym.prescaler().ssg_divider(), 2);
-        assert_eq!(ym.prescaler().ssg_clocks_per_sample(), 36);
+        assert_eq!(ym.prescaler().ssg_clocks_per_sample(), 72);
 
         // Write $2F -> 1/2 FM, 1/1 SSG (24 clocks/sample, 48 SSG clocks/sample).
         ym.write_port(0, 0x2F);
@@ -733,18 +759,18 @@ mod tests {
         assert_eq!(ym.clocks_per_sample(), 24);
         assert_eq!(ym.prescaler().fm_divider(), 2);
         assert_eq!(ym.prescaler().ssg_divider(), 1);
-        assert_eq!(ym.prescaler().ssg_clocks_per_sample(), 48);
+        assert_eq!(ym.prescaler().ssg_clocks_per_sample(), 96);
 
         // Write $2D -> back to 1/6 FM, 1/4 SSG (72 clocks/sample).
         ym.write_reg(0x2D, 0x00);
         assert_eq!(ym.prescaler(), Prescaler::Div6);
         assert_eq!(ym.clocks_per_sample(), 72);
 
-        // Verify SSG runs faster per FM sample in Div2 (48 SSG clocks/sample) than Div6 (36).
+        // Verify SSG runs faster per FM sample in Div2 (96 SSG clocks/sample) than Div6 (72).
         let count_flips = |reg: u8| -> u32 {
             let mut chip = Ym2203::new();
             chip.write_reg(reg, 0x00);
-            chip.write_reg(0x00, 0x04); // period 4
+            chip.write_reg(0x00, 0x40); // period 64
             chip.write_reg(0x07, 0x3E); // tone A on
             chip.write_reg(0x08, 0x0F); // vol 15
             let mut prev = 0i16;
@@ -897,8 +923,8 @@ mod tests {
             "YM2203 FM pitch: measured {measured:.2} Hz, expected {expected:.2} Hz"
         );
 
-        // SSG pitch at 3.0 MHz, Div6 (SSG clock = 750 kHz): f_tone = 750,000 / (16 * TP) = 46,875 / TP Hz.
-        // TP = 106 -> 442.22 Hz.
+        // SSG pitch at 3.0 MHz, Div6: f_tone = 3,000,000 / (32 * TP) = 93,750 / TP Hz.
+        // TP = 106 -> 884.43 Hz.
         let mut ssg_ym = Ym2203::new();
         let tp = 106u16;
         ssg_ym.write_reg(0x00, (tp & 0xFF) as u8);
@@ -914,7 +940,7 @@ mod tests {
         }
         assert!(rises.len() >= 10, "too few SSG edges: {}", rises.len());
         let measured_ssg = ((rises.len() - 1) as f64) * fs / (rises.last().unwrap() - rises[0]);
-        let expected_ssg = 46_875.0 / f64::from(tp);
+        let expected_ssg = 93_750.0 / f64::from(tp);
         assert!(
             (measured_ssg - expected_ssg).abs() / expected_ssg < 0.01,
             "YM2203 SSG pitch: measured {measured_ssg:.2} Hz, expected {expected_ssg:.2} Hz"

@@ -228,6 +228,16 @@ fn the_5110_gives_its_rom_an_address_and_reads_bits_after_one_more_pulse() {
 }
 
 #[test]
+fn a_voiced_phrase_does_not_start_with_noise() {
+    let mut chip = Tms5220::new(Variant::Tms5220);
+    let sound = speak_external(&mut chip, &phrase(20)[..16], 80 * 420);
+    let first = sound.iter().position(|&v| v != 0).expect("speech");
+    // The chirp starts with a step of nothing and grows; noise starts at full strength.
+    let loudest = peak(&sound);
+    assert!(i32::from(sound[first]).abs() * 8 < loudest, "{} of {loudest}", sound[first]);
+}
+
+#[test]
 fn a_loaded_state_speaks_on_as_the_saved_one_does() {
     let mut chip = Tms5220::new(Variant::Tms5220C);
     let data = phrase(20);
@@ -249,8 +259,8 @@ fn a_loaded_state_speaks_on_as_the_saved_one_does() {
 fn the_state_layouts_are_the_recorded_ones() {
     let mut io = StateIo::probe();
     Tms5220::new(Variant::Tms5220).state(&mut io);
-    assert_eq!(io.shape_hash(), 1372755162044465930, "{}", io.shape());
+    assert_eq!(io.shape_hash(), 12705622446736119568, "{}", io.shape());
     let mut io = StateIo::probe();
     Tms5110::new().state(&mut io);
-    assert_eq!(io.shape_hash(), 2134697839659447638, "{}", io.shape());
+    assert_eq!(io.shape_hash(), 8227239355447684808, "{}", io.shape());
 }

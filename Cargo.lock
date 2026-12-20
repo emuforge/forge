@@ -1004,6 +1004,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-mos6522"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-msm5205"
 version = "0.1.0"
 dependencies = [

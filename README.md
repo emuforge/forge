@@ -76,7 +76,7 @@ cargo test --workspace --locked
 | [`forge-tms9918`](crates/forge-tms9918) | TI's TMS9918A video chip and its PAL TMS9929A, drawn lazily and exact to the dot: only register writes, status reads and the frame's end make it draw, and the CPU's writes to its memory wait for the drawing. sgemu uses it |
 | [`forge-planar`](crates/forge-planar) | tile rows kept as bit planes (one, two or four) to the colour numbers of all 8 dots at once, in one 64-bit number, for any video chip that has them. forge-tms9918 and msemu's VDP use it |
 | [`forge-mb88xx`](crates/forge-mb88xx) | Fujitsu MB8840-series 4-bit microcontrollers (MB8841 to MB8844): all instructions, timer, serial buffer, ports and interrupts, counted in machine cycles |
-| [`forge-mos6522`](crates/forge-mos6522) | MOS 6522 VIA: both ports with their handshake lines and latches, both timers, the shift register and the interrupt flags |
+| [`forge-mos6522`](crates/forge-mos6522) | MOS 6522 VIA: both ports with their handshake lines and latches, both timers, the shift register and the interrupt flags; it takes many cycles at once |
 | [`forge-mcs48`](crates/forge-mcs48) | the Intel MCS-48 (8048, 8049, 8050), exact to each machine cycle, for any machine that has one, and an assembler for it (`asm`, the `mcs48-asm` command), so that a console's program of our own is source built without outside tools. odemu uses it |
 | [`forge-6502`](crates/forge-6502) | the MOS 6502 with its decimal mode, and the Ricoh 2A03's version without it, exact to each bus cycle, for any machine that has one: our own implementation from public documents, checked with SingleStepTests' set. No published emulator uses it yet |
 | [`forge-r3000`](crates/forge-r3000) | the MIPS R3000A processor, COP0, and 4 KiB instruction cache, for any machine that has one: our own implementation from the MIPS I manuals and public docs, checked with SingleStepTests' set, with machine hooks on `Bus` and configurable `PRId`. ps1emu and ps2emu's IOP use it |
@@ -109,7 +109,6 @@ cargo test --workspace --locked
 | [`forge-tms32010`](crates/forge-tms32010) | Texas Instruments TMS32010 and TMS320C15, 16-bit signal processors: the whole instruction set, the interrupt, the BIO pin and the ports |
 | [`forge-tms320c3x`](crates/forge-tms320c3x) | Texas Instruments TMS320C31, the 32-bit floating-point signal processor: integer, float and parallel instructions, repeated blocks, delayed branches, circular addresses, interrupts, its RAM and a boot loader |
 | [`forge-tms5220`](crates/forge-tms5220) | Texas Instruments TMS5220, TMS5220C and TMS5110A speech synthesizers, fed through their FIFO or from a serial speech ROM |
-| [`forge-via6522`](crates/forge-via6522) | MOS 6522 VIA: two 8-bit ports with handshake lines, two 16-bit timers, the shift register and the interrupt register; it takes many cycles at once |
 | [`forge-hd38880`](crates/forge-hd38880) | Hitachi HD38880 PARCOR speech synthesizer, from the format found in two machines' speech ROMs; its coefficient tables are estimates |
 | [`forge-ng-video`](crates/forge-ng-video) | SNK Neo Geo LSPC / LSPC2 video processor, palette RAM, and generated L0 shrink table, lifted from ngemu |
 | [`forge-ng-bios`](crates/forge-ng-bios) | open-source built-in Neo Geo MVS/AES and CD BIOS, SFIX font, and SM1 Z80 sound driver replacements, lifted from ngemu |

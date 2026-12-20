@@ -56,7 +56,7 @@ fn ran(program: &[u32], setup: impl Fn(&mut Arm26)) -> (Arm26, Ram) {
 
 /// The clocks that the one instruction `op` takes with S, N and I cycles of 1, 100 and 250.
 fn clocks(op: u32, setup: impl Fn(&mut Arm26)) -> u64 {
-    let mut cpu = Arm26::new(Timing { s: 1, n: 100, i: 250 });
+    let mut cpu = Arm26::new(Timing { s: 1, n: 100, i: 250, interrupt: 3 });
     setup(&mut cpu);
     cpu.step(&mut Ram::new(&[op]));
     cpu.cycles()

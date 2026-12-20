@@ -524,6 +524,22 @@ impl Ym2151 {
         (left.clamp(-32768, 32767) as i16, right.clamp(-32768, 32767) as i16)
     }
 
+    /// How many samples from now a timer can first raise the IRQ output, if no register is written:
+    /// at least 1, and `u32::MAX` when no running timer may raise it. A board that runs its CPU
+    /// ahead of the chip stops it there.
+    #[must_use]
+    pub fn samples_to_irq(&self) -> u32 {
+        let mut n = u32::MAX;
+        if self.timer_ctrl & 0x05 == 0x05 {
+            n = u32::from(self.timer_a_counter).max(1);
+        }
+        if self.timer_ctrl & 0x0A == 0x0A {
+            let turns = u32::from(self.timer_b_counter).max(1) - 1;
+            n = n.min(turns * 16 + (16 - u32::from(self.timer_b_sub).min(15)));
+        }
+        n
+    }
+
     /// Advances timers only (no FM synthesis) for muted/fast-forward stepping.
     pub fn step_timers_only(&mut self, samples: u32) {
         for _ in 0..samples {
@@ -630,6 +646,26 @@ mod tests {
         // Clear Timer B flag (bit 5).
         ym.write_reg(0x14, 0x2A);
         assert!(!ym.irq());
+    }
+
+    #[test]
+    fn samples_to_irq_counts_down_to_the_sample_that_raises_it() {
+        let mut ym = Ym2151::new();
+        assert_eq!(ym.samples_to_irq(), u32::MAX);
+        for (reg, val) in [(0x10, 0xF0), (0x11, 1), (0x12, 250), (0x14, 0x0F)] {
+            ym.write_reg(reg, val);
+        }
+        for _ in 0..40 {
+            let n = ym.samples_to_irq();
+            for _ in 1..n {
+                ym.step_sample();
+                assert!(!ym.irq());
+            }
+            ym.step_sample();
+            assert!(ym.irq());
+            ym.write_reg(0x14, 0x3F);
+            assert!(!ym.irq());
+        }
     }
 
     #[test]

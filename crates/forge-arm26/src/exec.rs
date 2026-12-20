@@ -179,7 +179,8 @@ impl Arm26 {
             }
             _ => {
                 if op >> 24 & 15 == 15 {
-                    self.enter(self.pc, mode::SVC, FLAG_I, vector::SWI);
+                    let clocks = self.costs.s + self.costs.refill;
+                    self.enter(self.pc, mode::SVC, FLAG_I, vector::SWI, clocks);
                 } else {
                     self.undefined();
                 }
@@ -189,8 +190,8 @@ impl Arm26 {
 
     #[cold]
     fn undefined(&mut self) {
-        self.cycles += self.costs.i;
-        self.enter(self.pc, mode::SVC, FLAG_I, vector::UNDEFINED);
+        let clocks = self.costs.s + self.costs.refill + self.costs.i;
+        self.enter(self.pc, mode::SVC, FLAG_I, vector::UNDEFINED, clocks);
     }
 
     /// Data processing: 1S, and a refill when it writes `R15`.
@@ -253,8 +254,8 @@ impl Arm26 {
                 }
             }
             _ if op & 0x0FB0_0FF0 == 0x0100_0090 => {
-                let now = self.cycles;
                 self.cycles += self.costs.s + 2 * self.costs.n + self.costs.i;
+                let now = self.cycles;
                 let (addr, src) = (self.rn(op >> 16, 4), self.rm(op, 4));
                 let d = if op & 1 << 22 != 0 {
                     let d = u32::from(bus.read8(addr, now));
@@ -278,7 +279,6 @@ impl Arm26 {
     /// `LDR` (1S + 1N + 1I) and `STR` (2N), word and byte.
     #[inline(always)]
     fn transfer<B: Bus>(&mut self, bus: &mut B, op: u32, off: u32) {
-        let now = self.cycles;
         let rn = ((op >> 16) & 15) as usize;
         let base = self.rn(op >> 16, 4);
         let moved = if op & 1 << 23 != 0 { base.wrapping_add(off) } else { base.wrapping_sub(off) };
@@ -290,6 +290,7 @@ impl Arm26 {
         self.look = true;
         if op & 1 << 20 != 0 {
             self.cycles += self.costs.ldr;
+            let now = self.cycles;
             let d = if op & 1 << 22 != 0 {
                 u32::from(bus.read8(addr, now))
             } else {
@@ -306,6 +307,7 @@ impl Arm26 {
             }
         } else {
             self.cycles += self.costs.str;
+            let now = self.cycles;
             let d = self.rm(rd as u32, 8);
             if op & 1 << 22 != 0 {
                 bus.write8(addr, d as u8, now);
@@ -321,7 +323,6 @@ impl Arm26 {
     /// `LDM` (nS + 1N + 1I) and `STM` ((n - 1)S + 2N).
     #[inline(never)]
     fn block<B: Bus>(&mut self, bus: &mut B, op: u32) {
-        let now = self.cycles;
         let rn = ((op >> 16) & 15) as usize;
         let base = self.rn(op >> 16, 4);
         let list = op & 0xFFFF;
@@ -342,6 +343,7 @@ impl Arm26 {
         self.look = true;
         if load {
             self.cycles += u64::from(count) * self.costs.s + self.costs.n + self.costs.i;
+            let now = self.cycles;
             if write_back {
                 self.r[rn] = moved;
             }
@@ -366,6 +368,7 @@ impl Arm26 {
             }
         } else {
             self.cycles += u64::from(count.max(1) - 1) * self.costs.s + 2 * self.costs.n;
+            let now = self.cycles;
             if user {
                 self.set_mode(mode::USER);
             }

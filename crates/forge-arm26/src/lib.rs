@@ -79,16 +79,18 @@ pub struct Timing {
     pub n: u8,
     /// Internal cycle.
     pub i: u8,
+    /// All of an IRQ's or FIQ's entry, which the data sheets give as 2S + 1N.
+    pub interrupt: u8,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { s: 1, n: 1, i: 1 }
+        Self { s: 1, n: 1, i: 1, interrupt: 3 }
     }
 }
 
 /// The memory and interrupt lines of the machine around the processor. Word addresses are
-/// aligned; `now` is the cycle count when the instruction began.
+/// aligned; `now` is the cycle count at the instruction's end (a block transfer's for all its words).
 pub trait Bus {
     /// Reads the word at `addr`.
     fn read32(&mut self, addr: u32, now: u64) -> u32;
@@ -121,6 +123,13 @@ pub trait Bus {
     /// The processor took an IRQ (for a line that the board drops then).
     #[inline(always)]
     fn irq_taken(&mut self) {}
+
+    /// Whether the board wants the processor back: [`Arm26::run`] then returns before its end. It
+    /// is asked where [`Bus::irq`] is (a write may have moved the board's next event).
+    #[inline(always)]
+    fn wants_stop(&self) -> bool {
+        false
+    }
 
     /// Whether reading the word at `addr` has no effect and gives the same value until this
     /// processor writes something or its [`Arm26::run`] ends: ROM, RAM that only it writes in a
@@ -166,6 +175,10 @@ impl<T: Bus + ?Sized> Bus for &mut T {
         (**self).irq_taken();
     }
     #[inline(always)]
+    fn wants_stop(&self) -> bool {
+        (**self).wants_stop()
+    }
+    #[inline(always)]
     fn read_is_pure(&self, addr: u32) -> bool {
         (**self).read_is_pure(addr)
     }
@@ -183,12 +196,13 @@ pub(crate) struct Costs {
     pub(crate) ldr: u64,
     /// `STR`: 2N.
     pub(crate) str: u64,
+    pub(crate) interrupt: u64,
 }
 
 impl Costs {
     const fn new(t: Timing) -> Self {
         let (s, n, i) = (t.s as u64, t.n as u64, t.i as u64);
-        Self { s, n, i, refill: s + n, ldr: s + n + i, str: 2 * n }
+        Self { s, n, i, refill: s + n, ldr: s + n + i, str: 2 * n, interrupt: t.interrupt as u64 }
     }
 }
 
@@ -306,33 +320,34 @@ impl Arm26 {
     }
 
     /// Enters an exception: the new mode's `R14` gets `link` with the status bits, and `mask` is
-    /// set. It takes 2S + 1N.
-    pub(crate) fn enter(&mut self, link: u32, new_mode: u32, mask: u32, at: u32) {
+    /// set, in `clocks`.
+    pub(crate) fn enter(&mut self, link: u32, new_mode: u32, mask: u32, at: u32, clocks: u64) {
         let link = (link & PC_MASK) | self.psr;
         self.set_mode(new_mode);
         self.r[14] = link;
         self.psr |= mask;
         self.pc = at;
-        self.cycles += self.costs.s + self.costs.refill;
+        self.cycles += clocks;
         self.look = true;
     }
 
     /// Takes a pending interrupt, if one is unmasked.
     #[inline]
     fn interrupt<B: Bus>(&mut self, bus: &mut B) -> bool {
+        let clocks = self.costs.interrupt;
         if self.psr & FLAG_F == 0 && bus.fiq() {
-            self.enter(self.pc.wrapping_add(4), mode::FIQ, FLAG_I | FLAG_F, vector::FIQ);
+            self.enter(self.pc.wrapping_add(4), mode::FIQ, FLAG_I | FLAG_F, vector::FIQ, clocks);
             return true;
         }
         if self.psr & FLAG_I == 0 && bus.irq() {
-            self.enter(self.pc.wrapping_add(4), mode::IRQ, FLAG_I, vector::IRQ);
+            self.enter(self.pc.wrapping_add(4), mode::IRQ, FLAG_I, vector::IRQ, clocks);
             bus.irq_taken();
             return true;
         }
         false
     }
 
-    /// Runs instructions until [`Arm26::cycles`] is `until` or more.
+    /// Runs instructions until [`Arm26::cycles`] is `until` or more, or [`Bus::wants_stop`].
     pub fn run<B: Bus>(&mut self, bus: &mut B, until: u64) {
         #[cfg(feature = "dyn-bus")]
         {
@@ -349,6 +364,9 @@ impl Arm26 {
         while self.cycles < until {
             if self.look {
                 self.look = false;
+                if bus.wants_stop() {
+                    break;
+                }
                 if self.interrupt(bus) {
                     continue;
                 }

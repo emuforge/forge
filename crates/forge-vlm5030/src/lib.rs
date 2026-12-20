@@ -6,7 +6,7 @@
 //!
 //! - bit 0 clear: 48 bits, low first: that bit, 5 of pitch (0 is noise), 5 of energy, then the
 //!   coefficients K10 to K1 in 3, 3, 3, 3, 3, 3, 4, 4, 5 and 6 bits;
-//! - `01`: silence for 2, 4, 6 or 8 frames, by bits 2 and 3;
+//! - `01`: silence for 2 to 62 frames, two more for each count in bits 2 to 6 (all ones is none);
 //! - `11`: the end.
 //!
 //! From each frame to the next the chip glides in up to four steps. The data pins as RST falls
@@ -108,7 +108,7 @@ impl Frame {
     pub fn decode(bytes: [u8; 6]) -> (Self, u16) {
         match bytes[0] & 3 {
             3 => (Self::Stop, 1),
-            1 => (Self::Silence { frames: (bytes[0] >> 2 & 3) * 2 + 2 }, 1),
+            1 => (Self::Silence { frames: ((bytes[0] >> 2 & 31) * 2 + 2) & 63 }, 1),
             _ => {
                 let mut w = [0; 8];
                 w[..6].copy_from_slice(&bytes);
@@ -125,7 +125,9 @@ impl Frame {
     pub fn encode(&self) -> ([u8; 6], usize) {
         match *self {
             Self::Stop => ([3, 0, 0, 0, 0, 0], 1),
-            Self::Silence { frames } => ([(frames / 2 - 1) << 2 | 1, 0, 0, 0, 0, 0], 1),
+            Self::Silence { frames } => {
+                ([((frames / 2).wrapping_sub(1) & 31) << 2 | 1, 0, 0, 0, 0, 0], 1)
+            }
             Self::Speech { pitch, energy, k } => {
                 let mut w = u64::from(pitch) << 1 | u64::from(energy) << 6;
                 for (v, (at, _)) in k.into_iter().zip(FIELDS) {
@@ -353,16 +355,24 @@ impl Vlm5030 {
             self.new = Voice { energy: 0, pitch: 0, ..self.old };
             return;
         }
-        let bytes = std::array::from_fn(|i| fetch(rom, self.address.wrapping_add(i as u16)));
-        let (frame, length) = Frame::decode(bytes);
-        self.address = self.address.wrapping_add(length);
+        let mut frame = Frame::Silence { frames: 0 };
+        // A silence of no frames takes no time. Data of nothing else must still end.
+        for _ in 0..16 {
+            let bytes = std::array::from_fn(|i| fetch(rom, self.address.wrapping_add(i as u16)));
+            let length;
+            (frame, length) = Frame::decode(bytes);
+            self.address = self.address.wrapping_add(length);
+            if frame != (Frame::Silence { frames: 0 }) {
+                break;
+            }
+        }
         self.new = match frame {
             Frame::Stop => {
                 self.phase = Phase::Ending;
                 Voice { energy: 0, pitch: 0, ..self.old }
             }
             Frame::Silence { frames } => {
-                self.silence = frames - 1;
+                self.silence = frames.saturating_sub(1);
                 Voice { energy: 0, pitch: 0, ..self.old }
             }
             Frame::Speech { pitch, energy, k } => {

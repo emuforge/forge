@@ -51,7 +51,9 @@ fn frames_go_into_bytes_and_back() {
     for f in [
         Frame::Stop,
         Frame::Silence { frames: 2 },
+        Frame::Silence { frames: 0 },
         Frame::Silence { frames: 8 },
+        Frame::Silence { frames: 62 },
         speech(31, 17, [63, 1, 15, 2, 7, 1, 6, 2, 5, 3]),
     ] {
         let (bytes, n) = f.encode();
@@ -107,7 +109,7 @@ fn a_stage_of_the_lattice_decays_as_measured() {
 
 #[test]
 fn silence_lasts_its_frames() {
-    for (frames, first) in [(2, 680), (4, 1000), (8, 1640)] {
+    for (frames, first) in [(0, 360), (2, 680), (4, 1000), (8, 1640), (62, 10_280)] {
         let (s, _) = say(0, &[Frame::Silence { frames }, speech(20, 25, FLAT), Frame::Stop]);
         assert_eq!(pulses(&s)[0].0, first);
     }

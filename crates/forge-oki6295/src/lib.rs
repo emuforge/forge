@@ -2,7 +2,7 @@
 //!
 //! Features:
 //! - 4 independent channels decoding 4-bit OKI/Dialogic ADPCM (high nibble first);
-//! - 127-entry phrase address table (`0x00008..=0x003FF`) with 18-bit (`256 KiB`) ROM addressing;
+//! - 128-entry phrase address table (`0x00000..=0x003FF`) with 18-bit (`256 KiB`) ROM addressing;
 //! - 9-level hardware volume attenuation (`0 dB` down to `-24 dB`);
 //! - Pin 7 (`SS`) clock divider selection (`132` when high, `165` when low);
 //! - Channel busy status bitmask (`read_status`, bits `3..0`);
@@ -65,17 +65,14 @@ pub fn decode_nibble(nibble: u8, signal: &mut i32, step_idx: &mut i32) -> i32 {
     *signal
 }
 
-/// Decodes the 18-bit `(start, stop)` byte addresses for phrase `phrase` (`1..=127`) from `rom`.
+/// Decodes the 18-bit `(start, stop)` byte addresses for phrase `phrase` (`0..=127`) from `rom`.
 ///
-/// Returns `None` if `phrase == 0`, the phrase header lies outside `rom`, `stop == 0`, or
-/// `start > stop`.
+/// The data sheet numbers phrases from 1. The chip reads a header for 0 like for any other, and
+/// boards that bank their music keep it there.
+///
+/// Returns `None` if the phrase header lies outside `rom`, `stop == 0`, or `start > stop`.
 #[must_use]
 pub fn lookup_phrase(rom: &[u8], phrase: u8) -> Option<(u32, u32)> {
-    if phrase & 0x7F == 0 { None } else { phrase_at(rom, phrase) }
-}
-
-/// The addresses in header `phrase`, 0 included ([`Oki6295::set_phrase_zero`]).
-fn phrase_at(rom: &[u8], phrase: u8) -> Option<(u32, u32)> {
     let phrase = phrase & 0x7F;
     let off = usize::from(phrase) * 8;
     let hdr = rom.get(off..off + 6)?;
@@ -183,14 +180,12 @@ impl OkiChannel {
 pub struct Oki6295 {
     /// Four independent ADPCM playback channels.
     pub channels: [OkiChannel; 4],
-    /// Pending phrase number from the first byte of a 2-byte play command (`Some(1..=127)`).
+    /// Pending phrase number from the first byte of a 2-byte play command (`Some(0..=127)`).
     pub pending_phrase: Option<u8>,
     /// Pin 7 (`SS`) state: `true` = divider `132`, `false` = divider `165`.
     pub pin7_high: bool,
     /// Last mixed mono PCM output sample.
     pub last_sample: i16,
-    /// [`Self::set_phrase_zero`]: wiring, not state.
-    phrase_zero: bool,
 }
 
 impl Default for Oki6295 {
@@ -209,14 +204,7 @@ impl Oki6295 {
             pending_phrase: None,
             pin7_high,
             last_sample: 0,
-            phrase_zero: false,
         }
-    }
-
-    /// Whether phrase 0 plays the header at the ROM's start. The data sheet numbers phrases from 1,
-    /// but some boards bank their music as phrase 0 of each bank. Off by default.
-    pub fn set_phrase_zero(&mut self, on: bool) {
-        self.phrase_zero = on;
     }
 
     /// Resets all channels and clears any pending 2-byte command while keeping Pin 7 state.
@@ -271,8 +259,7 @@ impl Oki6295 {
         if let Some(phrase) = self.pending_phrase.take() {
             // Second byte of play command: bits 7..4 = channel mask (ch3..ch0), bits 3..0 = vol.
             let vol = data & 0x0F;
-            let known = if self.phrase_zero { phrase_at } else { lookup_phrase };
-            if let Some((start, stop)) = known(rom, phrase) {
+            if let Some((start, stop)) = lookup_phrase(rom, phrase) {
                 for (i, ch) in self.channels.iter_mut().enumerate() {
                     if (data & (0x10 << i)) != 0 && !ch.playing {
                         ch.start(start, stop, vol);
@@ -280,7 +267,7 @@ impl Oki6295 {
                 }
             }
         } else if (data & 0x80) != 0 {
-            // First byte of play command: bits 6..0 = phrase number (1..=127).
+            // First byte of play command: bits 6..0 = phrase number (0..=127).
             self.pending_phrase = Some(data & 0x7F);
         } else {
             // Stop command: bits 6..3 = channel mask (ch3..ch0).
@@ -357,15 +344,12 @@ mod tests {
     }
 
     #[test]
-    fn phrase_0_plays_only_where_a_board_asks_for_it() {
+    fn phrase_0_plays_as_any_other() {
         let rom = build_test_rom(&[(0, 0x400, &[0x77; 16])]);
-        for on in [false, true] {
-            let mut oki = Oki6295::new(true);
-            oki.set_phrase_zero(on);
-            oki.write(0x80, &rom);
-            oki.write(0x10, &rom);
-            assert_eq!(oki.read_status() & 1 != 0, on);
-        }
+        let mut oki = Oki6295::new(true);
+        oki.write(0x80, &rom);
+        oki.write(0x10, &rom);
+        assert_eq!(oki.read_status() & 1, 1);
     }
 
     #[test]

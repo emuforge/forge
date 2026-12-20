@@ -84,6 +84,8 @@ pub struct Msm5232 {
     rates: [Rates; 8],
     noise: u32,
     noise_left: u32,
+    /// The last sample of the solo pins.
+    solo: [f32; 2],
 }
 
 /// `1 - exp(-x)` for a small `x`, the same on every platform.
@@ -125,6 +127,7 @@ impl Msm5232 {
             rates,
             noise: 1,
             noise_left: NOISE_CLOCKS,
+            solo: [0.0; 2],
         }
     }
 
@@ -134,6 +137,20 @@ impl Msm5232 {
             *v = Voice { left: 1, ..Voice::default() };
         }
         self.groups = [Group::default(); 2];
+        self.solo = [0.0; 2];
+    }
+
+    /// The solo pins in the last sample, from -1 to 1: the 16 and 8 foot outputs of the last voice
+    /// while its key is down, without its envelope.
+    #[must_use]
+    pub const fn solo(&self) -> [f32; 2] {
+        self.solo
+    }
+
+    /// The noise pin.
+    #[must_use]
+    pub const fn noise(&self) -> bool {
+        self.noise & 1 != 0
     }
 
     /// Writes register `register`, 0 to 13: a voice's key (bit 7) and pitch, then for each group the
@@ -205,12 +222,17 @@ impl Msm5232 {
                     }
                 }
             }
+            let square = |h: u32| h as f32 * (2.0 / TICKS as f32) - 1.0;
+            if i == 7 {
+                let sounds = v.pitch & 0x80 != 0;
+                self.solo = [high[0], high[1]].map(|h| if sounds { square(h) } else { 0.0 });
+            }
             if v.level == 0.0 {
                 continue;
             }
             for (foot, h) in high.into_iter().enumerate() {
                 if group.control >> foot & 1 != 0 {
-                    out[i / 4 * 4 + foot] += v.level * (h as f32 * (2.0 / TICKS as f32) - 1.0);
+                    out[i / 4 * 4 + foot] += v.level * square(h);
                 }
             }
         }
@@ -240,7 +262,7 @@ impl Voice {
 }
 
 impl Stateful for Msm5232 {
-    /// Section `5232`, version 1.
+    /// Section `5232`, version 1. The solo pins' sample is the next step's again.
     fn state(&mut self, io: &mut StateIo) {
         io.section(*b"5232", 1, |io, _| {
             for v in &mut self.voices {

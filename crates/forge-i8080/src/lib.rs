@@ -238,6 +238,8 @@ pub struct Cpu {
     masks: u8,
     /// `RST 7.5` rose and was not taken.
     rst75: bool,
+    /// What `INTE` was before a `TRAP`, for the first `RIM` after it.
+    before_trap: Option<bool>,
 }
 
 impl Default for Cpu {
@@ -268,12 +270,13 @@ impl Cpu {
             i8085: false,
             masks: 7,
             rst75: false,
+            before_trap: None,
         }
     }
 
     /// An Intel 8085A at power on: the same instructions in its own number of T-states, and `RIM`
-    /// and `SIM`, with its serial pins and [`Cpu::rst75`], but without the other three interrupt
-    /// pins that it has beside `INTR`. Its undocumented instructions and flags are the 8080's.
+    /// and `SIM`, with its serial pins, [`Cpu::rst75`] and [`Cpu::trap`], but without `RST 5.5` and
+    /// `RST 6.5`. Its undocumented instructions and flags are the 8080's.
     #[must_use]
     pub const fn new_8085() -> Self {
         let mut cpu = Self::new();
@@ -285,6 +288,16 @@ impl Cpu {
     /// `SIM` forgets it.
     pub const fn rst75(&mut self) {
         self.rst75 = true;
+    }
+
+    /// The 8085's `TRAP` pin rises: the interrupt that nothing holds back, after the instruction
+    /// that has just run.
+    pub fn trap(&mut self, bus: &mut impl Bus) {
+        let before = self.inte;
+        self.take_int(bus, 0xFF);
+        self.cycles += 1;
+        self.pc = 0x24;
+        self.before_trap = Some(before);
     }
 
     const fn rst75_taken(&self) -> bool {
@@ -313,6 +326,7 @@ impl Cpu {
         self.int_pending = false;
         self.masks = 7;
         self.rst75 = false;
+        self.before_trap = None;
     }
 
     /// High byte of [`Cpu::bc`].
@@ -543,8 +557,9 @@ impl Cpu {
         self.cycles = self.cycles.wrapping_add_signed(i64::from(more));
         match op {
             0x20 => {
+                let enabled = self.before_trap.take().unwrap_or(self.inte);
                 self.a = self.masks
-                    | u8::from(self.inte) << 3
+                    | u8::from(enabled) << 3
                     | u8::from(self.rst75) << 6
                     | u8::from(bus.serial_in(self.cycles)) << 7;
             }
@@ -669,5 +684,22 @@ mod tests_8085 {
         assert_eq!((cpu.pc, m.0.0[0x7E]), (0x3C, 4));
         cpu.step(&mut m);
         assert_eq!(cpu.a, 0x80, "SID is high, and nothing is masked, pending or let in");
+    }
+
+    #[test]
+    fn trap_comes_through_a_di_and_the_next_rim_says_what_was_let_in() {
+        for before in [false, true] {
+            let mut m = Memory([0; 0x100]);
+            // RIM twice.
+            m.0[0x24..0x26].copy_from_slice(&[0x20, 0x20]);
+            let mut cpu = Cpu::new_8085();
+            (cpu.sp, cpu.pc, cpu.inte, cpu.halted) = (0x80, 0x50, before, true);
+            cpu.trap(&mut m);
+            assert_eq!((cpu.pc, m.0[0x7E], cpu.inte, cpu.cycles()), (0x24, 0x50, false, 12));
+            cpu.step(&mut m);
+            assert_eq!(cpu.a & 8 != 0, before);
+            cpu.step(&mut m);
+            assert_eq!(cpu.a & 8, 0);
+        }
     }
 }

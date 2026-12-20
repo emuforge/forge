@@ -32,4 +32,5 @@ Measured at 2 MHz with 1 µF, on the board of The FairyLand Story:
 - Envelope times at other clocks are scaled with the clock, which was not measured.
 - In MAME, writing a pitch with the key up and then the control with sustain set starts the voice.
   Here a voice without its key stays quiet. No data sheet or board was at hand to say which is right.
-- The solo and noise pins are not given out.
+- The solo pins are the last voice's 16 and 8 foot outputs while its key is down, without its envelope,
+  and the noise pin is the noise's bit. That is how the data sheet draws them; it was not measured.

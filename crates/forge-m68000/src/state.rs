@@ -5,7 +5,8 @@ use forge_state::{StateIo, Stateful};
 use crate::{Cpu, SR_VALID_MASK, latch_point};
 
 impl Stateful for Cpu {
-    /// Section `M68K`, version 2 (version 1 has no interrupt sample point).
+    /// Section `M68K`, version 2 (version 1 has no interrupt sample point), and on an MC68010
+    /// `M010`, version 1.
     fn state(&mut self, io: &mut StateIo) {
         if !io.loading() && self.irq_sample_deferred {
             self.irq_sample = latch_point(self.current_ir, self.irq_sample_begin, self.cycles);
@@ -29,6 +30,7 @@ impl Stateful for Cpu {
                 irq_sample,
                 irq_sample_begin,
                 irq_sample_deferred,
+                ..
             } = self;
             d.state(io);
             a.state(io);
@@ -59,6 +61,15 @@ impl Stateful for Cpu {
                 *loop_dirty = true;
             }
         });
+        if self.is_68010() {
+            io.section(*b"M010", 1, |io, _| {
+                self.vbr.state(io);
+                self.sfc.state(io);
+                self.dfc.state(io);
+                self.loop_at.state(io);
+                self.last_op.state(io);
+            });
+        }
     }
 }
 

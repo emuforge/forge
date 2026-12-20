@@ -48,12 +48,20 @@ impl Cpu {
     }
 
     fn illegal<B: Bus>(&mut self, bus: &mut B) -> Result<bool, AddressError> {
+        if self.is_68010()
+            && let Some(done) = self.exec_68010(bus, self.current_ir)?
+        {
+            return Ok(done);
+        }
         self.pc = self.pc.wrapping_sub(2);
         self.take_exception(bus, vector::ILLEGAL_INSTRUCTION, 34);
         Ok(true)
     }
 
-    fn privilege_violation<B: Bus>(&mut self, bus: &mut B) -> Result<bool, AddressError> {
+    pub(crate) fn privilege_violation<B: Bus>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<bool, AddressError> {
         self.pc = self.pc.wrapping_sub(2);
         self.take_exception(bus, vector::PRIVILEGE_VIOLATION, 34);
         Ok(true)
@@ -390,6 +398,9 @@ impl Cpu {
                         if !is_data_alterable_ea(mode, reg) {
                             return self.illegal(bus);
                         }
+                        if self.is_68010() && !self.is_supervisor() {
+                            return self.privilege_violation(bus);
+                        }
                         let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, Size::Word)?;
                         let sr = self.sr;
                         self.write_ea(bus, ea, Size::Word, u32::from(sr))?;
@@ -420,7 +431,9 @@ impl Cpu {
                 let size = decode_size(sz);
                 let (ea, ea_cyc) = self.resolve_ea(bus, mode, reg, size)?;
                 // MC68000 CLR performs a dummy read of the destination before writing 0.
-                let _ = self.read_ea(bus, ea, size)?;
+                if !self.is_68010() {
+                    let _ = self.read_ea(bus, ea, size)?;
+                }
                 self.write_ea(bus, ea, size, 0)?;
                 self.set_nz_clear_vc(0, size);
                 self.add_cycles(unary_cycles(ea, size) + ea_cyc);
@@ -665,6 +678,9 @@ impl Cpu {
                             // RTE (privileged)
                             if !self.is_supervisor() {
                                 return self.privilege_violation(bus);
+                            }
+                            if self.is_68010() {
+                                return self.rte_68010(bus);
                             }
                             let sr = self.pop_word(bus)?;
                             let pc = self.pop_long(bus)?;
@@ -992,6 +1008,7 @@ impl Cpu {
                 self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 match self.alu_divu(self.d[dn], divisor) {
                     Some((res, cyc)) => {
+                        let cyc = if self.is_68010() { 108 } else { cyc };
                         self.d[dn] = res;
                         self.add_cycles(cyc + ea_cyc);
                         Ok(false)
@@ -1013,6 +1030,7 @@ impl Cpu {
                 self.irq_sample = Some(self.cycles + ea_cyc + 4);
                 match self.alu_divs(self.d[dn], divisor) {
                     Some((res, cyc)) => {
+                        let cyc = if self.is_68010() { 122 } else { cyc };
                         self.d[dn] = res;
                         self.add_cycles(cyc + ea_cyc);
                         Ok(false)
@@ -1288,7 +1306,8 @@ impl Cpu {
                 self.d[rx] = res;
                 self.set_nz_clear_vc(res, Size::Long);
                 // MC68000 MULU: 38 + 2 * popcount(src) cycles.
-                self.add_cycles(38 + 2 * u64::from(src.count_ones()) + ea_cyc);
+                let cyc = if self.is_68010() { 40 } else { 38 + 2 * u64::from(src.count_ones()) };
+                self.add_cycles(cyc + ea_cyc);
                 Ok(false)
             }
             7 => {
@@ -1305,7 +1324,8 @@ impl Cpu {
                 self.set_nz_clear_vc(res, Size::Long);
                 // MC68000 MULS: 38 + 2 * transitions(src << 1) cycles.
                 let transitions = (u32::from(src) ^ (u32::from(src) << 1)).count_ones();
-                self.add_cycles(38 + 2 * u64::from(transitions) + ea_cyc);
+                let cyc = if self.is_68010() { 42 } else { 38 + 2 * u64::from(transitions) };
+                self.add_cycles(cyc + ea_cyc);
                 Ok(false)
             }
             4 if mode <= 1 => {

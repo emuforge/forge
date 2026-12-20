@@ -161,5 +161,5 @@ pub static PHONEMES: [Phoneme; 64] = [
     vowel(38, 2, 5539.0, 7627.0, 15.00, (4.75, 2.50)), // 3C E1
     vowel(76, 13, 1249.0, 5930.0, 11.00, (5.00, 3.25)), // 3D AW
     pause(58, (3.75, 4.00)), // 3E PA1
-    pause(15, (0.00, 4.50)), // 3F STOP
+    Phoneme { gate_delay: 1.5, closed: true, ..pause(15, (0.00, 4.50)) }, // 3F STOP
 ];

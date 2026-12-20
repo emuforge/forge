@@ -1,4 +1,5 @@
-//! Intel 8088: the 8-bit-bus 8086 (Gottlieb's games, early PCs).
+//! Intel 8086 and 8088: the first of the family, with a 16-bit and an 8-bit bus (Tatsumi's and
+//! Gottlieb's games, early PCs).
 //!
 //! Written from Intel's public *iAPX 86, 88 User's Manual* and 8088 data sheet. It is a core
 //! of its own next to the NEC ones: it has none of their instructions, shift counts are not
@@ -7,15 +8,17 @@
 //! `POP CS`, `0xD6` is `SALC`).
 //!
 //! **Clocks.** Each instruction takes the manual's clocks, with the manual's 4 clocks more for
-//! each 16-bit memory operand, as the 8088 moves a word in two bus cycles. The manual's numbers
-//! hold when the instruction is already in the prefetch queue, and on an 8088 the bus often
-//! cannot keep up: one byte takes a 4-clock bus cycle. The queue is therefore kept as fetched
-//! clocks, four for each byte and no more than its four bytes: an instruction gives the bus unit
-//! the clocks in which it does not use the bus itself, takes four for each of its own bytes,
-//! and waits for what is missing. A taken jump empties the queue; the manual's clocks for it
-//! include the fetch of the first byte at the target.
+//! each 16-bit memory operand that takes two bus cycles: every one on the 8088, and on the 8086
+//! those at odd addresses. The manual's numbers hold when the instruction is already in the prefetch
+//! queue, and the bus often cannot keep up, above all the 8088's: a 4-clock bus cycle brings it one
+//! byte, and the 8086 two. The queue is therefore kept as fetched clocks, four or two for each byte
+//! and no more than its four or six bytes: an instruction gives the bus unit the clocks in which it
+//! does not use the bus itself, takes those of its own bytes, and waits for what is missing. A taken
+//! jump empties the queue; the manual's clocks for it include the first fetch at the target.
 //!
-//! [`I8088::run`] counts the rounds of a loop that only waits (see [`Bus::read_is_pure`])
+//! `WAIT` looks at the `TEST` pin through [`Bus::test_pin`].
+//!
+//! [`I8086::run`] counts the rounds of a loop that only waits (see [`Bus::read_is_pure`])
 //! instead of running them, with the same registers, memory and clocks at the end.
 
 use forge_state::{StateIo, Stateful};
@@ -24,8 +27,6 @@ use crate::{Bus, SZP8_TABLE, flag, reg16, seg};
 
 /// Bits of `FLAGS` that read as one on the 8086 and 8088.
 const FIXED: u16 = 0xF002;
-/// Clocks that a full prefetch queue stands for: four bytes of one bus cycle each.
-const QUEUE_FULL: i32 = 16;
 /// Clocks of one bus cycle.
 const BUS: i32 = 4;
 
@@ -47,8 +48,14 @@ enum Rep {
 }
 
 /// An Intel 8088.
+pub type I8088 = I808x<false>;
+/// An Intel 8086. Its words at even addresses are read and written at once
+/// ([`Bus::read_u16`], [`Bus::write_u16`]).
+pub type I8086 = I808x<true>;
+
+/// An Intel 8086 (`WIDE`) or 8088.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct I8088 {
+pub struct I808x<const WIDE: bool> {
     /// General-purpose registers (`AX`, `CX`, `DX`, `BX`, `SP`, `BP`, `SI`, `DI`).
     pub gpr: [u16; 8],
     /// Segment registers (`ES`, `CS`, `SS`, `DS`).
@@ -59,6 +66,8 @@ pub struct I8088 {
     pub flags: u16,
     /// Stopped by `HLT` until an interrupt.
     pub halted: bool,
+    /// `WAIT` waits for the `TEST` pin.
+    waiting: bool,
     /// Interrupts wait one instruction (after `POP SS`, `MOV SS` and `STI`).
     inhibit: bool,
     /// An edge on `NMI` that was not taken yet.
@@ -78,13 +87,18 @@ pub struct I8088 {
     no_spin: (u16, u16),
 }
 
-impl Default for I8088 {
+impl<const WIDE: bool> Default for I808x<WIDE> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl I8088 {
+impl<const WIDE: bool> I808x<WIDE> {
+    /// Clocks of fetching a byte, and those that a full prefetch queue stands for: four bytes of
+    /// one bus cycle each, or six of half of one.
+    const BYTE: i32 = if WIDE { 2 } else { 4 };
+    const QUEUE_FULL: i32 = if WIDE { 12 } else { 16 };
+
     /// A CPU as after `RESET`: at `FFFF:0000`, with everything else zero.
     #[must_use]
     pub const fn new() -> Self {
@@ -94,6 +108,7 @@ impl I8088 {
             ip: 0,
             flags: FIXED,
             halted: false,
+            waiting: false,
             inhibit: false,
             nmi: false,
             cycles: 0,
@@ -119,6 +134,17 @@ impl I8088 {
     #[must_use]
     pub const fn cycles(&self) -> u64 {
         self.cycles
+    }
+
+    /// Whether it does nothing until an interrupt or, after `WAIT`, the `TEST` pin.
+    #[must_use]
+    pub const fn waits(&self) -> bool {
+        self.halted || self.waiting
+    }
+
+    /// Sets the clock count.
+    pub fn set_cycles(&mut self, cycles: u64) {
+        self.cycles = cycles;
     }
 
     /// Passes `clocks` without running, as with `READY` or `RESET` held.
@@ -169,6 +195,11 @@ impl I8088 {
             if bus.stop_run() {
                 return;
             }
+            if std::mem::take(&mut self.waiting) && !self.wants(bus) && self.cycles < until {
+                // The pin changes only between runs.
+                self.cycles += (until - self.cycles).div_ceil(5) * 5;
+                return;
+            }
             if self.halted && !self.nmi {
                 if bus.poll_irq().is_none() || self.flags & flag::IF == 0 {
                     self.cycles = self.cycles.max(until);
@@ -177,6 +208,11 @@ impl I8088 {
                 self.try_spin(bus, until);
             }
         }
+    }
+
+    /// Whether an interrupt would be taken.
+    fn wants<B: Bus>(&self, bus: &mut B) -> bool {
+        self.nmi || self.flags & flag::IF != 0 && bus.poll_irq().is_some()
     }
 
     /// At the start of a loop: counts its rounds when it only waits.
@@ -259,9 +295,9 @@ impl I8088 {
     /// Adds the instruction's clocks and what it waited for its own bytes.
     #[inline(always)]
     fn finish(&mut self) {
-        let ready = self.queue + self.clk - BUS * (self.xfer + self.len);
+        let ready = self.queue + self.clk - BUS * self.xfer - Self::BYTE * self.len;
         let wait = if ready < 0 { -ready } else { 0 };
-        self.queue = if self.flushed { BUS } else { ready.clamp(0, QUEUE_FULL) };
+        self.queue = if self.flushed { BUS } else { ready.clamp(0, Self::QUEUE_FULL) };
         self.cycles += (self.clk + wait) as u64;
     }
 
@@ -297,9 +333,13 @@ impl I8088 {
         bus.write_u8((base + u32::from(off)) & 0xF_FFFF, v);
     }
 
-    /// A word takes two bus cycles, so four clocks more than the 8086's count.
+    /// A word that takes two bus cycles takes four clocks more than the manual's count.
     #[inline(always)]
     fn rd16<B: Bus>(&mut self, bus: &mut B, base: u32, off: u16) -> u16 {
+        if WIDE && off & 1 == 0 {
+            self.xfer += 1;
+            return bus.read_u16((base + u32::from(off)) & 0xF_FFFF);
+        }
         self.clk += BUS;
         let lo = self.rd8(bus, base, off);
         let hi = self.rd8(bus, base, off.wrapping_add(1));
@@ -308,6 +348,11 @@ impl I8088 {
 
     #[inline(always)]
     fn wr16<B: Bus>(&mut self, bus: &mut B, base: u32, off: u16, v: u16) {
+        if WIDE && off & 1 == 0 {
+            self.xfer += 1;
+            bus.write_u16((base + u32::from(off)) & 0xF_FFFF, v);
+            return;
+        }
         self.clk += BUS;
         let [lo, hi] = v.to_le_bytes();
         self.wr8(bus, base, off, lo);
@@ -803,7 +848,16 @@ impl I8088 {
                 self.clk += 28;
                 self.call_far(bus, cs, ip);
             }
-            0x9B => self.clk += 4,
+            0x9B => {
+                // It looks at the pin every 5 clocks, and interrupts come in between.
+                if bus.test_pin() {
+                    self.clk += 3;
+                } else {
+                    self.clk += 5;
+                    self.waiting = true;
+                    self.ip = start;
+                }
+            }
             0x9C => {
                 self.clk += 10;
                 let f = self.flags;
@@ -1399,6 +1453,18 @@ impl<B: Bus> Bus for Watch<'_, B> {
         self.pure &= self.bus.read_is_pure(addr);
         self.bus.fetch_u8(addr)
     }
+    fn read_u16(&mut self, addr: u32) -> u16 {
+        self.pure &= self.bus.read_is_pure(addr);
+        self.bus.read_u16(addr)
+    }
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        self.pure = false;
+        self.bus.write_u16(addr, val);
+    }
+    fn test_pin(&mut self) -> bool {
+        self.pure = false;
+        self.bus.test_pin()
+    }
     fn in_u8(&mut self, port: u16) -> u8 {
         self.pure = false;
         self.bus.in_u8(port)
@@ -1416,7 +1482,7 @@ impl<B: Bus> Bus for Watch<'_, B> {
     }
 }
 
-impl Stateful for I8088 {
+impl<const WIDE: bool> Stateful for I808x<WIDE> {
     fn state(&mut self, io: &mut StateIo) {
         io.section(*b"I088", 1, |io, _| {
             self.gpr.state(io);
@@ -1431,7 +1497,7 @@ impl Stateful for I8088 {
             self.queue.state(io);
         });
         if io.loading() {
-            self.queue = self.queue.clamp(0, QUEUE_FULL);
+            self.queue = self.queue.clamp(0, Self::QUEUE_FULL);
             self.begin();
             self.no_spin = (0, 0);
         }
@@ -1473,7 +1539,7 @@ mod tests {
     /// The clocks of one instruction that was already in the queue.
     fn time(code: &[u8]) -> u64 {
         let (mut cpu, mut ram) = at(code);
-        cpu.queue = QUEUE_FULL;
+        cpu.queue = I8088::QUEUE_FULL;
         cpu.step(&mut ram);
         cpu.cycles()
     }
@@ -1544,7 +1610,7 @@ mod tests {
         let (mut cpu, mut ram) = at(&[0xD3, 0xE0]); // SHL AX,CL
         cpu.gpr[0] = 0xFFFF;
         cpu.gpr[reg16::CX] = 33;
-        cpu.queue = QUEUE_FULL;
+        cpu.queue = I8088::QUEUE_FULL;
         cpu.step(&mut ram);
         assert_eq!(cpu.gpr[0], 0);
         assert_eq!(cpu.cycles(), 8 + 4 * 33);
@@ -1670,5 +1736,59 @@ mod tests {
         other.state(&mut io);
         assert_eq!(io.failed(), None);
         assert_eq!(cpu, other);
+    }
+
+    /// A bus that counts its words and has a `TEST` pin.
+    struct Words {
+        mem: Vec<u8>,
+        words: u32,
+        test: bool,
+    }
+
+    impl Bus for Words {
+        fn read_u8(&mut self, addr: u32) -> u8 {
+            self.mem[addr as usize]
+        }
+        fn write_u8(&mut self, addr: u32, val: u8) {
+            self.mem[addr as usize] = val;
+        }
+        fn read_u16(&mut self, addr: u32) -> u16 {
+            self.words += 1;
+            u16::from_le_bytes([self.mem[addr as usize], self.mem[addr as usize + 1]])
+        }
+        fn test_pin(&mut self) -> bool {
+            self.test
+        }
+    }
+
+    fn wide(code: &[u8]) -> (I8086, Words) {
+        let mut ram = Words { mem: vec![0; 1 << 20], words: 0, test: false };
+        ram.mem[0x100..0x100 + code.len()].copy_from_slice(code);
+        let mut cpu = I8086::new();
+        cpu.sreg = [0; 4];
+        cpu.ip = 0x100;
+        cpu.queue = I8086::QUEUE_FULL;
+        (cpu, ram)
+    }
+
+    #[test]
+    fn an_8086_reads_a_word_at_an_even_address_at_once() {
+        // MOV BX,[1000h] and MOV BX,[1001h]: 8 clocks and 6 for the address, then 4 more.
+        let (mut cpu, mut ram) = wide(&[0x8B, 0x1E, 0x00, 0x10]);
+        cpu.step(&mut ram);
+        assert_eq!((cpu.cycles(), ram.words), (14, 1));
+        let (mut cpu, mut ram) = wide(&[0x8B, 0x1E, 0x01, 0x10]);
+        cpu.step(&mut ram);
+        assert_eq!((cpu.cycles(), ram.words), (18, 0));
+    }
+
+    #[test]
+    fn a_wait_lasts_until_the_test_pin_is_active() {
+        let (mut cpu, mut ram) = wide(&[0x9B, 0x40]); // WAIT; INC AX
+        cpu.run(&mut ram, 1000);
+        assert_eq!((cpu.ip, cpu.cycles(), cpu.gpr[0]), (0x100, 1000, 0));
+        ram.test = true;
+        cpu.run(&mut ram, 1005);
+        assert_eq!((cpu.ip, cpu.cycles(), cpu.gpr[0]), (0x102, 1005, 1));
     }
 }

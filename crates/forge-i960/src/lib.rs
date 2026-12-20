@@ -374,4 +374,4 @@ impl Cpu {
 }
 
 /// Cycles to enter an interrupt.
-const INTERRUPT_CYCLES: u32 = 18;
+const INTERRUPT_CYCLES: u32 = 9;

@@ -132,3 +132,20 @@ fn a_saved_chip_speaks_on_as_it_was() {
         assert_eq!(chip.sample(), other.sample());
     }
 }
+
+#[test]
+fn a_stop_cuts_the_voice_off_and_a_pause_lets_it_fade() {
+    let loudest_after = |phone: u8, from: usize| {
+        let mut c = Sc01::new();
+        c.write(0x24);
+        for _ in 0..8_000 {
+            c.sample();
+        }
+        c.write(phone);
+        let s: Vec<i16> = (0..1_200).map(|_| c.sample()).collect();
+        s[from..].iter().map(|v| v.unsigned_abs()).max().unwrap()
+    };
+    assert!(loudest_after(0x3F, 0) > 2_000);
+    assert_eq!(loudest_after(0x3F, 300), 0);
+    assert!(loudest_after(0x3E, 300) > 1_000);
+}

@@ -972,6 +972,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-mb88xx"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-mcs48"
 version = "0.1.0"
 dependencies = [
@@ -998,6 +1005,13 @@ dependencies = [
 
 [[package]]
 name = "forge-msm5205"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-msm5232"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -1174,6 +1188,13 @@ dependencies = [
 
 [[package]]
 name = "forge-sh3"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-sn76477"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -1411,6 +1432,13 @@ dependencies = [
  "forge-state",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "forge-z8000"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
 ]
 
 [[package]]

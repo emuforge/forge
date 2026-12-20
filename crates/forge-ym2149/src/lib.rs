@@ -555,6 +555,27 @@ impl Ym2149 {
         }
     }
 
+    /// The output of channel `ch` (0 to 2) by itself, for a board that filters or weighs the pins
+    /// apart. Full volume is `1.0`.
+    #[must_use]
+    pub fn channel_output(&self, ch: usize) -> f32 {
+        self.levels[usize::from(self.channel(ch))]
+    }
+
+    /// The three outputs tied together with no resistors between them, where each channel loads the
+    /// others: in the unit of [`Ym2149::output`], one channel at full volume is 0.44, two are 0.71 and
+    /// three 0.89. Fitted to one, two and three channels at levels 8, 12 and 15 in MAME 0.289's
+    /// Jungle King.
+    #[must_use]
+    pub fn output_tied(&self) -> f32 {
+        const LOAD: f32 = 0.307;
+        let sum: f32 = (0..3)
+            .map(|ch| self.channel_output(ch))
+            .map(|level| level / (1.0 + LOAD * (1.0 - level)))
+            .sum();
+        0.569 * sum / (1.0 + LOAD * sum)
+    }
+
     /// The three channels mixed linearly. One channel at full volume is `1.0`.
     #[must_use]
     pub fn output(&self) -> f32 {

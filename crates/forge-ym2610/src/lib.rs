@@ -91,6 +91,8 @@ pub struct Ym2610 {
     adpcm_a_vol: [i32; 128],
     /// Bitmask of currently playing ADPCM-A channels (bits 0..5).
     adpcm_a_active: u8,
+    /// How loud ADPCM-A is against the rest ([`Ym2610::set_adpcm_a_level`]).
+    adpcm_a_level: i32,
 }
 
 impl Default for Ym2610 {
@@ -133,7 +135,15 @@ impl Ym2610 {
             fm_tables: std::sync::Arc::new(FmTables::build()),
             adpcm_a_vol: build_adpcm_a_vol_lut(),
             adpcm_a_active: 0,
+            adpcm_a_level: 256,
         }
+    }
+
+    /// Sets how loud the ADPCM-A channels are against the others, 256 being as they come. It is
+    /// the board's and is not kept in savestates. Blazing Tornado's sound in MAME 0.289 (ymfm)
+    /// has them at 1.91 times that, with FM and ADPCM-B at 0.99.
+    pub const fn set_adpcm_a_level(&mut self, level: i32) {
+        self.adpcm_a_level = level;
     }
 
     /// Reset YM2610 registers and channels.
@@ -600,7 +610,7 @@ impl Ym2610 {
                     if ch.playing {
                         let ch_att = usize::from(31 - (ch.level & 31));
                         let gain = self.adpcm_a_vol[(master_att + ch_att).min(127)];
-                        let out = (ch.sample * gain) >> 8;
+                        let out = ((ch.sample * gain) >> 8) * self.adpcm_a_level >> 8;
                         if ch.pan_l {
                             left += out;
                         }

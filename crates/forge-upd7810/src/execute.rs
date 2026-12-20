@@ -351,7 +351,7 @@ impl Cpu {
             }
             0x4D => {
                 let sr = self.imm8(bus) & 0x3F;
-                self.write_sr(bus, sr, self.r[A]);
+                self.write_sr(bus, sr, self.r[A], 10);
                 10
             }
             0x4E | 0x4F => {
@@ -399,13 +399,13 @@ impl Cpu {
                 let sr = op2 & 7 | op2 >> 4 & 8;
                 let alu = op2 >> 3 & 15;
                 if alu == 0 {
-                    self.write_sr(bus, sr, y);
+                    self.write_sr(bus, sr, y, 14);
                     return 14;
                 }
                 let x = self.read_sr(bus, sr);
                 let res = self.alu8(alu, x, y);
                 if stores(alu) {
-                    self.write_sr(bus, sr, res);
+                    self.write_sr(bus, sr, res, 20);
                     20
                 } else {
                     14
@@ -562,11 +562,8 @@ impl Cpu {
                 // Digits turn through `A`'s low one.
                 let addr = self.pair(3);
                 let (m, a) = (self.rd(bus, addr), self.r[A]);
-                let (m, digit) = if op == 0x38 {
-                    (m << 4 | a & 15, m >> 4)
-                } else {
-                    (m >> 4 | a << 4, m & 15)
-                };
+                let (m, digit) =
+                    if op == 0x38 { (m << 4 | a & 15, m >> 4) } else { (m >> 4 | a << 4, m & 15) };
                 self.wr(bus, addr, m);
                 self.r[A] = a & 0xF0 | digit;
                 17

@@ -145,6 +145,14 @@ pub trait Bus {
     #[inline(always)]
     fn serial_out(&mut self, _val: u8, _at: u64) {}
 
+    /// The state at which the board lets `INT2` fall next, later than `at`; asked after each
+    /// port write and after that edge. A board without a timed source there keeps the default, and
+    /// calls [`Cpu::request`].
+    #[inline(always)]
+    fn next_int2(&mut self, _at: u64) -> u64 {
+        u64::MAX
+    }
+
     /// The A/D converter's result for input `channel` (`0..=7`).
     #[inline(always)]
     fn read_adc(&mut self, _channel: u8) -> u8 {
@@ -195,6 +203,11 @@ impl<T: Bus + ?Sized> Bus for &mut T {
     #[inline(always)]
     fn serial_out(&mut self, val: u8, at: u64) {
         (**self).serial_out(val, at);
+    }
+
+    #[inline(always)]
+    fn next_int2(&mut self, at: u64) -> u64 {
+        (**self).next_int2(at)
     }
 
     #[inline(always)]

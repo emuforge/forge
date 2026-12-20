@@ -99,6 +99,8 @@ pub struct Io {
     pub(crate) tx_bits: u8,
     pub(crate) rx_at: u64,
     pub(crate) tx_at: u64,
+    /// When the board lets `INT2` fall.
+    pub(crate) int2_at: u64,
     /// `ANM`: A/D converter mode.
     pub anm: u8,
     /// `CR0` to `CR3`: A/D results.
@@ -172,6 +174,7 @@ impl Io {
             tx_bits: 0,
             rx_at: 0,
             tx_at: 0,
+            int2_at: u64::MAX,
             anm: 0,
             cr: [0; 4],
             adc_at: 0,
@@ -199,6 +202,7 @@ impl Io {
         self.sml = 0;
         self.rx_bits = 0;
         self.tx_bits = 0;
+        self.int2_at = u64::MAX;
         self.anm = 0;
         self.adc_at = at;
         self.adc_slot = 0;
@@ -222,8 +226,11 @@ impl Io {
 
     /// States of one tick of timer `t`'s own clock; `None` when the other timer or a pin gives it.
     const fn timer_clock(&self, t: usize) -> Option<u64> {
-        let (stopped, source) =
-            if t == 0 { (self.tmm & 0x10, self.tmm >> 2 & 3) } else { (self.tmm & 0x80, self.tmm >> 5 & 3) };
+        let (stopped, source) = if t == 0 {
+            (self.tmm & 0x10, self.tmm >> 2 & 3)
+        } else {
+            (self.tmm & 0x80, self.tmm >> 5 & 3)
+        };
         match source {
             0 if stopped == 0 => Some(PHI12),
             1 if stopped == 0 => Some(PHI384),
@@ -315,7 +322,7 @@ impl Io {
 
     /// The state at which [`Cpu::sync`] is needed next.
     pub(crate) fn next_event(&self) -> u64 {
-        let mut next = u64::MAX;
+        let mut next = self.int2_at;
         let base = self.synced;
         let mut at = |clock: u64, ticks: u64| next = next.min((base / clock + ticks) * clock);
         if self.wants(flag::FT0)
@@ -439,6 +446,10 @@ impl Cpu {
             io.irr |= 1 << flag::FST;
             bus.serial_out(io.txb, io.tx_at);
         }
+        if now >= io.int2_at {
+            io.irr |= 1 << flag::F2;
+            io.int2_at = bus.next_int2(now);
+        }
         let step = io.conversion();
         let done = (now - io.adc_at) / step;
         if done != 0 {
@@ -446,11 +457,8 @@ impl Cpu {
             let rounds = u64::from(io.adc_slot) + done;
             for i in done.saturating_sub(4)..done {
                 let slot = (u64::from(io.adc_slot) + i) as u8 & 3;
-                let channel = if io.anm & 1 != 0 {
-                    io.anm >> 1 & 7
-                } else {
-                    io.anm >> 1 & 4 | slot
-                };
+                let channel =
+                    if io.anm & 1 != 0 { io.anm >> 1 & 7 } else { io.anm >> 1 & 4 | slot };
                 io.cr[usize::from(slot)] = bus.read_adc(channel);
             }
             if rounds >= 4 {
@@ -555,12 +563,17 @@ impl Cpu {
         }
     }
 
-    /// Writes a special register.
-    pub(crate) fn write_sr(&mut self, bus: &mut impl Bus, sr: u8, val: u8) {
+    /// Writes a special register, in an instruction of `states`, whose end starts the serial clock.
+    pub(crate) fn write_sr(&mut self, bus: &mut impl Bus, sr: u8, val: u8, states: u32) {
         self.spin.touched = true;
         if let Some(port) = Self::port(sr) {
             self.io.latch[port as usize] = val;
             bus.write_port(port, self.io.pins(port as usize), self.cycles);
+            let int2_at = bus.next_int2(self.cycles);
+            if int2_at != self.io.int2_at {
+                self.io.int2_at = int2_at;
+                self.refresh();
+            }
             return;
         }
         self.sync(bus);
@@ -575,7 +588,11 @@ impl Cpu {
                 };
                 let p = port as usize;
                 let before = io.pins(p);
-                if sr == sr::MCC { io.mcc = val } else { io.mode[p] = val }
+                if sr == sr::MCC {
+                    io.mcc = val
+                } else {
+                    io.mode[p] = val
+                }
                 let after = io.pins(p);
                 if after != before {
                     bus.write_port(port, after, self.cycles);
@@ -616,7 +633,7 @@ impl Cpu {
                 io.smh = val & !TSK;
                 if val & (IOE | RXE | TSK) == IOE | RXE | TSK && val & 3 != 3 {
                     io.rx_bits = 8;
-                    io.rx_at = self.cycles + io.bit_time();
+                    io.rx_at = self.cycles + u64::from(states) + io.bit_time();
                 } else if val & RXE == 0 {
                     io.rx_bits = 0;
                 }
@@ -628,10 +645,12 @@ impl Cpu {
                     let frame = if io.smh & IOE != 0 || io.sml & 3 == 0 {
                         data
                     } else {
-                        1 + data + u64::from(io.sml >> 4 & 1) + if io.sml & 0x80 != 0 { 2 } else { 1 }
+                        1 + data
+                            + u64::from(io.sml >> 4 & 1)
+                            + if io.sml & 0x80 != 0 { 2 } else { 1 }
                     };
                     io.tx_bits = 1;
-                    io.tx_at = self.cycles + frame * io.bit_time();
+                    io.tx_at = self.cycles + u64::from(states) + frame * io.bit_time();
                 }
             }
             _ => {}

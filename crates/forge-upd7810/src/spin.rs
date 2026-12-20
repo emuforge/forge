@@ -97,6 +97,10 @@ impl Bus for Watch<'_> {
         self.bus.serial_out(val, at);
     }
 
+    fn next_int2(&mut self, at: u64) -> u64 {
+        self.bus.next_int2(at)
+    }
+
     fn read_adc(&mut self, channel: u8) -> u8 {
         self.bus.read_adc(channel)
     }

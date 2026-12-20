@@ -32,6 +32,7 @@ impl Stateful for Io {
             tx_bits,
             rx_at,
             tx_at,
+            int2_at,
             anm,
             cr,
             adc_at,
@@ -59,6 +60,7 @@ impl Stateful for Io {
         ecpt.state(io);
         rx_at.state(io);
         tx_at.state(io);
+        int2_at.state(io);
         adc_at.state(io);
         synced.state(io);
         if io.loading() && (*adc_slot > 3 || *rx_bits > 8 || *tx_bits > 1) {

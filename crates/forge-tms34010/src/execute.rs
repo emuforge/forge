@@ -702,6 +702,7 @@ impl Tms34010 {
             0 => {
                 let res = self.do_sla(val, raw_k);
                 self.set_reg(b_file, rd, res);
+                return 3;
             }
             1 => {
                 let res = self.do_sll(val, raw_k);

@@ -404,10 +404,10 @@ impl WaveVoice {
             self.tl_current = target_tl;
         } else if self.tl_current > target_tl {
             // Louder: the whole range in 78.2 ms.
-            if eg_clock % TL_UP_SAMPLES == 0 {
+            if eg_clock.is_multiple_of(TL_UP_SAMPLES) {
                 self.tl_current = self.tl_current.saturating_sub(4).max(target_tl);
             }
-        } else if self.tl_current < target_tl && eg_clock % (TL_UP_SAMPLES * 2) == 0 {
+        } else if self.tl_current < target_tl && eg_clock.is_multiple_of(TL_UP_SAMPLES * 2) {
             // Quieter: in 156.4 ms.
             self.tl_current = (self.tl_current + 4).min(target_tl);
         }

@@ -610,7 +610,7 @@ impl Ym2610 {
                     if ch.playing {
                         let ch_att = usize::from(31 - (ch.level & 31));
                         let gain = self.adpcm_a_vol[(master_att + ch_att).min(127)];
-                        let out = ((ch.sample * gain) >> 8) * self.adpcm_a_level >> 8;
+                        let out = (((ch.sample * gain) >> 8) * self.adpcm_a_level) >> 8;
                         if ch.pan_l {
                             left += out;
                         }

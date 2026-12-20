@@ -97,6 +97,7 @@ cargo test --workspace --locked
 | [`forge-hc55516`](crates/forge-hc55516) | Harris HC55516 / Motorola MC3417 CVSD 1-bit delta speech synthesizer with 3/4-bit overload detector and leaky syllabic/integrator filters |
 | [`forge-mcs51`](crates/forge-mcs51) | Intel MCS-51 (`8031` / `8051` / `8751` / `8052`) 8-bit MCU with full 255-opcode ISA, bit-addressable RAM/SFRs, 4 register banks, Timers 0/1/2, 2-level priority interrupts, and Ports P0-P3 |
 | [`forge-m6805`](crates/forge-m6805) | Motorola HMOS MC6805 / MC68705 (`P2`/`P3`/`R3`/`U3`) 8-bit MCU with full bit-manipulation ISA, internal RAM, Ports A-D + DDRs, prescaled timer/IRQ, and `INT`/`SWI` |
+| [`forge-upd7810`](crates/forge-upd7810) | NEC uPD7810 / uPD78C10 8-bit MCU with both register sets, the 16-bit `EA`, skips, two 8-bit timers, the timer/event counter, A/D converter, serial interface and eleven interrupt sources; waits are passed at once |
 | [`forge-s2650`](crates/forge-s2650) | Signetics 2650 / 2650A 8-bit CPU with 13-bit page-wrapped addressing, 15-bit memory space, banked registers, 8-level return stack, `PSU`/`PSL`, `DAR`, Sense/Flag I/O, and vectored interrupts |
 | [`forge-ng-video`](crates/forge-ng-video) | SNK Neo Geo LSPC / LSPC2 video processor, palette RAM, and generated L0 shrink table, lifted from ngemu |
 | [`forge-ng-bios`](crates/forge-ng-bios) | open-source built-in Neo Geo MVS/AES and CD BIOS, SFIX font, and SM1 Z80 sound driver replacements, lifted from ngemu |

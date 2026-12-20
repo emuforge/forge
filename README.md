@@ -98,6 +98,8 @@ cargo test --workspace --locked
 | [`forge-mcs51`](crates/forge-mcs51) | Intel MCS-51 (`8031` / `8051` / `8751` / `8052`) 8-bit MCU with full 255-opcode ISA, bit-addressable RAM/SFRs, 4 register banks, Timers 0/1/2, 2-level priority interrupts, and Ports P0-P3 |
 | [`forge-m6805`](crates/forge-m6805) | Motorola HMOS MC6805 / MC68705 (`P2`/`P3`/`R3`/`U3`) 8-bit MCU with full bit-manipulation ISA, internal RAM, Ports A-D + DDRs, prescaled timer/IRQ, and `INT`/`SWI` |
 | [`forge-s2650`](crates/forge-s2650) | Signetics 2650 / 2650A 8-bit CPU with 13-bit page-wrapped addressing, 15-bit memory space, banked registers, 8-level return stack, `PSU`/`PSL`, `DAR`, Sense/Flag I/O, and vectored interrupts |
+| [`forge-t11`](crates/forge-t11) | DEC T-11 (DCT11), the PDP-11 on one chip: the whole instruction set, four coded interrupt lines, trace trap, and times by addressing mode |
+| [`forge-tms5220`](crates/forge-tms5220) | Texas Instruments TMS5220, TMS5220C and TMS5110A speech synthesizers, fed through their FIFO or from a serial speech ROM |
 | [`forge-ng-video`](crates/forge-ng-video) | SNK Neo Geo LSPC / LSPC2 video processor, palette RAM, and generated L0 shrink table, lifted from ngemu |
 | [`forge-ng-bios`](crates/forge-ng-bios) | open-source built-in Neo Geo MVS/AES and CD BIOS, SFIX font, and SM1 Z80 sound driver replacements, lifted from ngemu |
 | [`forge-v30`](crates/forge-v30) | NEC V20 / V30 / V33 / V25 / V30MZ 16-bit CPU family (Intel 80186 + NEC `0x0F` bit/BCD/bitfield/`BRKEM`, `REPC`/`REPNC`, `FPO1`/`FPO2`, 8080 mode hook), lifted from wsemu; the V20, V30 and V33 count clocks as MAME does, with its prefetch queue and `REP` that stops at the end of a run; an Intel 8088 of its own, with a 4-byte prefetch queue |

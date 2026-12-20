@@ -207,3 +207,19 @@ spin:   jmp spin & $7FF",
     cpu.run(&mut machine, 20);
     assert!(cpu.ram[5] > 0, "the interrupt's JMP went to $020, not $820");
 }
+
+#[test]
+fn a_conditional_jump_stays_in_the_page_of_its_second_byte() {
+    // As Tac/Scan's sound program runs at 0xDB8: JC not taken, then JNZ taken to 0xDD7.
+    let mut rom = vec![0; 0x1000];
+    rom[..5].copy_from_slice(&[0x23, 0x01, 0xF5, 0xA4, 0xB8]);
+    let code = [0xA0, 0x91, 0xAA, 0x18, 0xF0, 0xF6, 0xC1, 0x91, 0x4A, 0x96, 0xD7];
+    rom[0xDB8..0xDB8 + 6].copy_from_slice(&code[..6]);
+    rom[0xDBD..0xDBF].copy_from_slice(&code[5..7]);
+    rom[0xDC1..0xDC5].copy_from_slice(&code[7..]);
+    rom[0xDD7..0xDD9].copy_from_slice(&[0xA4, 0xD7]);
+    let mut machine = Machine { rom, external: [0; 256], int: false, p2_pins: 0xFF };
+    let mut cpu = Cpu::new(Model::I8048);
+    cpu.run(&mut machine, 200);
+    assert_eq!(cpu.pc, 0xDD7);
+}

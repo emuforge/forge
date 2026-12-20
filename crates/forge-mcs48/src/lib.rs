@@ -473,9 +473,10 @@ impl Cpu {
         self.a = sum as u8;
     }
 
-    /// A conditional jump: the target is in the page of its second byte. Kept out of line: where
-    /// rustc 1.100 inlines it with its fetch into a machine's run loop at `opt-level` 2 and 3, the jump
-    /// can go to page 0 instead.
+    /// A conditional jump: the target is in the page of its second byte. Kept out of line: rustc
+    /// 1.100.0 and 1.100.1 at `opt-level` 1 and above, inlining it into cab-vector's sound board,
+    /// send a `JNZ` at 0x5C3 to page 0 (cab-vector's test
+    /// `a_conditional_jump_stays_in_the_page_of_its_second_byte`).
     #[inline(never)]
     fn jump_if<B: Bus>(&mut self, bus: &mut B, at: u64, condition: bool) {
         let page = self.pc & 0xF00;

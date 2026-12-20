@@ -347,3 +347,26 @@ fn a_jump_through_a_table_drops_the_low_bits_or_rounds_up_where_it_is_told_to() 
         assert_eq!(cpu.pc, to);
     }
 }
+
+#[test]
+fn a_wait_that_counts_its_turns_is_passed_with_the_count() {
+    // ADD R2,R2,#8; SUB R3,R3,#1; LDR R1,[R4]; TEQ R1,R0; BEQ, as Data East's games wait.
+    let wait = [0xE282_2008, 0xE243_3001, 0xE594_1000, 0xE131_0000, 0x0AFF_FFFA];
+    // The same with the count in what is compared: ADD R0,R0,#8, which is no wait.
+    let uses = [0xE280_0008, 0xE243_3001, 0xE594_1000, 0xE131_0000, 0x1AFF_FFFA];
+    for program in [wait, uses] {
+        for until in [50, 1_000, 99_991] {
+            let states = [true, false].map(|skip| {
+                let (mut cpu, mut ram) = (Arm26::default(), Ram::new(&program));
+                cpu.r[4] = 0x100;
+                ram.words[0x40] = if program == uses { 0x4000 } else { 0 };
+                cpu.set_idle_skip(skip);
+                cpu.run(&mut ram, until);
+                ram.words[0x40] = 1;
+                cpu.run(&mut ram, until + 9);
+                cpu
+            });
+            assert_eq!(states[0], states[1], "until {until}");
+        }
+    }
+}

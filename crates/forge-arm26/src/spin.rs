@@ -6,6 +6,10 @@
 //! nothing and read only addresses whose value stands for the rest of the run
 //! ([`Bus::read_is_pure`]). Each later turn then does the same, so whole turns up to the end of the
 //! run are counted as cycles; what is left of the last one runs as usual.
+//!
+//! Registers may also count the turns, as programs do that draw random numbers from how long they
+//! waited: when nothing in the turn touches them but additions and subtractions of constants to
+//! themselves ([`only_counts`]), each turn adds the same to them and is otherwise as the first.
 
 use crate::{Arm26, Bus};
 
@@ -119,8 +123,12 @@ impl Arm26 {
             self.spin.not[i].left -= 1;
             return;
         }
-        if let Some(turn) = self.turn(bus, head, until) {
-            self.cycles += (until - self.cycles) / turn * turn;
+        if let Some(after) = self.turn(bus, head, until) {
+            let turns = (until - self.cycles) / (after.cycles - self.cycles);
+            for (r, after) in self.r.iter_mut().zip(after.r) {
+                *r = r.wrapping_add(after.wrapping_sub(*r).wrapping_mul(turns as u32));
+            }
+            self.cycles += (after.cycles - self.cycles) * turns;
             if let Some(i) = known {
                 self.spin.not[i] = NONE;
             }
@@ -136,8 +144,8 @@ impl Arm26 {
         e.wait = (e.wait * 2).min(1024);
     }
 
-    /// The clocks of one turn of the loop at `head`, when it is a wait.
-    fn turn<B: Bus>(&self, bus: &mut B, head: u32, until: u64) -> Option<u64> {
+    /// The processor after one turn of the loop at `head`, when it is a wait.
+    fn turn<B: Bus>(&self, bus: &mut B, head: u32, until: u64) -> Option<Self> {
         let mut cpu = self.clone();
         cpu.spin.off = true;
         let mut watch = Watch { bus, broken: false };
@@ -149,8 +157,13 @@ impl Arm26 {
                 return None;
             }
             if cpu.pc == head {
-                if cpu.r == self.r && cpu.psr == self.psr {
-                    return Some(cpu.cycles - self.cycles);
+                if cpu.psr == self.psr {
+                    let changed = (0..15).filter(|&i| cpu.r[i] != self.r[i]);
+                    let counters = changed.fold(0, |bits, i| bits | 1 << i);
+                    let alone = arrivals == 0 && self.only_counts(&mut watch, head, counters);
+                    if counters == 0 || alone {
+                        return Some(cpu);
+                    }
                 }
                 arrivals += 1;
                 if arrivals == ARRIVALS {
@@ -160,4 +173,43 @@ impl Arm26 {
         }
         None
     }
+
+    /// Whether the turn of the loop at `head` up to its first return uses the registers in
+    /// `counters` (a bit each) only to add constants to them.
+    fn only_counts<B: Bus>(&self, watch: &mut Watch<'_, B>, head: u32, counters: u32) -> bool {
+        let mut cpu = self.clone();
+        cpu.spin.off = true;
+        for _ in 0..STEPS {
+            if !leaves_alone(watch.fetch(cpu.pc), counters) {
+                return false;
+            }
+            cpu.exec(watch);
+            if cpu.pc == head {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Whether the instruction `op` does not touch the registers in `counters`, or only adds a constant
+/// to one of them without setting the flags.
+fn leaves_alone(op: u32, counters: u32) -> bool {
+    let reg = |at: u32| 1u32 << (op >> at & 15);
+    let touched = match op >> 25 & 7 {
+        0 => reg(0) | reg(8) | reg(12) | reg(16),
+        1 => {
+            let adds = matches!(op >> 20 & 0x1F, 0b0_0100 | 0b0_1000);
+            if adds && reg(12) == reg(16) {
+                return true;
+            }
+            reg(12) | reg(16)
+        }
+        2 => reg(12) | reg(16),
+        3 => reg(0) | reg(12) | reg(16),
+        4 => op & 0xFFFF | reg(16),
+        5 => 1 << 14,
+        _ => return false,
+    };
+    touched & counters == 0
 }

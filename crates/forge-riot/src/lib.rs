@@ -249,6 +249,17 @@ impl Riot {
         }
     }
 
+    /// Clocks until the timer next passes from 0 to $FF, the only moment at which the chip raises an
+    /// interrupt by itself: [`Riot::tick`] of fewer changes neither flag.
+    #[must_use]
+    pub fn clocks_to_underflow(&self) -> u32 {
+        if self.underflowed {
+            u32::from(self.timer) + 1
+        } else {
+            u32::from(self.sub) + u32::from(self.timer) * u32::from(self.prescaler)
+        }
+    }
+
     /// Advances the timer by one CPU clock cycle.
     #[inline(always)]
     pub fn tick_one(&mut self) {

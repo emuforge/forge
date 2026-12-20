@@ -720,6 +720,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-arm26"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-arm7tdmi"
 version = "0.1.0"
 dependencies = [
@@ -834,6 +841,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-h8"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-hc55516"
 version = "0.1.0"
 dependencies = [
@@ -849,6 +863,13 @@ dependencies = [
 
 [[package]]
 name = "forge-huc6280"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-i386"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -1109,6 +1130,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-s14001a"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
 name = "forge-s2650"
 version = "0.1.0"
 dependencies = [
@@ -1132,6 +1160,13 @@ dependencies = [
 
 [[package]]
 name = "forge-sh2"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-sh3"
 version = "0.1.0"
 dependencies = [
  "forge-state",
@@ -1188,6 +1223,13 @@ dependencies = [
 
 [[package]]
 name = "forge-tms34010"
+version = "0.1.0"
+dependencies = [
+ "forge-state",
+]
+
+[[package]]
+name = "forge-tms5220"
 version = "0.1.0"
 dependencies = [
  "forge-state",

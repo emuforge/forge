@@ -21,5 +21,6 @@ under MPL-2.0.
 | 93AA46A/B/C, 93LC46A/B/C, 93C46A/B/C data sheet (DS21749) | Microchip | the 93C46: the same instructions with six address bits and words of 16 bits, and the programming time |
 
 Each rule names the section it rests on. **Writes are done at once**, where the chips take a few
-milliseconds, and the chip answers "ready" at once. What a board reads on a line that no chip drives
+milliseconds, and the chip answers "ready" at once. `microwire16` can also stay busy for a time that the
+board gives (`with_programming_time`, `advance`), for programs that wait to see it busy. What a board reads on a line that no chip drives
 is the board's to say.

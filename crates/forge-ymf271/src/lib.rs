@@ -1,8 +1,8 @@
 //! Yamaha YMF271-F (OPX): 48 slots in 12 groups, each slot an FM operator or a voice that plays
 //! external memory.
 //!
-//! The registers, waveforms, algorithms, levels, envelope times and LFO are those of Yamaha's
-//! *YMF271-F (OPX)* data sheet. `README.md` says what was measured and how.
+//! The registers, sync modes and waveforms are those of Yamaha's *YMF271-F (OPX)* data sheet. The
+//! levels, times and depths were measured: `README.md` says on what.
 //!
 //! The chip makes a sample every 384 master clocks, 44,100 a second at 16.9344 MHz. A board
 //! counts samples with [`Ymf271::tick`], which moves the timers, and has them made in runs: before

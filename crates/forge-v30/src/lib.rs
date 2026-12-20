@@ -337,7 +337,7 @@ pub trait Bus {
         false
     }
 
-    /// The `TEST` pin of an 8086 or 8088: true when it is active (low), which ends a `WAIT`. It must
+    /// The `TEST` pin (NEC: `POLL`): true when it is active (low), which ends a `WAIT`. It must
     /// not change by itself during a run.
     fn test_pin(&mut self) -> bool {
         true

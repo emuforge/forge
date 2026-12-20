@@ -573,7 +573,13 @@ impl V30 {
                 self.ip = new_ip;
                 10
             }
-            0x9B => 1, // WAIT / FWAIT
+            0x9B => {
+                // WAIT, or POLL on the NEC models: again until the pin is active.
+                if !bus.test_pin() {
+                    self.ip = self.ip.wrapping_sub(1);
+                }
+                1
+            }
             0x9C => {
                 self.push(bus, self.flags);
                 2

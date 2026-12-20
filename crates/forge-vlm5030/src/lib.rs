@@ -283,8 +283,8 @@ impl Vlm5030 {
         self.rst = high;
     }
 
-    /// The ST pin, with the speech ROM: it latches a phrase as it rises, and the chip starts as it
-    /// falls.
+    /// The ST pin, with the speech ROM: the chip stops and is busy as it rises, and takes the data
+    /// pins and starts as it falls.
     pub fn set_st(&mut self, high: bool, rom: &[u8]) {
         if high == self.st {
             return;
@@ -293,28 +293,27 @@ impl Vlm5030 {
         if self.rst {
             return;
         }
-        if high {
-            if self.vcu {
-                self.high = Some(self.data);
-                return;
-            }
-            self.address = match self.high.take() {
-                Some(h) => u16::from_be_bytes([h, self.data]),
-                None => {
-                    // The table's words are big-endian; D0 is the address's ninth bit.
-                    let at = u16::from(self.data & 0xFE) | u16::from(self.data & 1) << 8;
-                    u16::from_be_bytes([fetch(rom, at), fetch(rom, at + 1)])
-                }
-            };
+        if high || self.vcu {
             self.phase = Phase::Starting;
-        } else if self.phase == Phase::Starting {
-            self.phase = Phase::Preparing;
-            (self.step, self.sample) = (0, 0);
-            self.silence = 0;
-            (self.old, self.new, self.now) = Default::default();
-            self.delay = [0; NUM_POLES];
-            self.pitch_count = 0;
+            if !high {
+                self.high = Some(self.data);
+            }
+            return;
         }
+        self.address = match self.high.take() {
+            Some(h) => u16::from_be_bytes([h, self.data]),
+            None => {
+                // The table's words are big-endian; D0 is the address's ninth bit.
+                let at = u16::from(self.data & 0xFE) | u16::from(self.data & 1) << 8;
+                u16::from_be_bytes([fetch(rom, at), fetch(rom, at + 1)])
+            }
+        };
+        self.phase = Phase::Preparing;
+        (self.step, self.sample) = (0, 0);
+        self.silence = 0;
+        (self.old, self.new, self.now) = Default::default();
+        self.delay = [0; NUM_POLES];
+        self.pitch_count = 0;
     }
 
     /// The BSY pin.

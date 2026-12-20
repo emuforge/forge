@@ -130,8 +130,8 @@ fn a_phrase_is_found_by_its_table_entry_and_by_a_direct_address() {
     let mut chip = Vlm5030::default();
     chip.write_data(2);
     chip.set_st(true, &rom);
-    assert_eq!(chip.address, 0x100);
     chip.set_st(false, &rom);
+    assert_eq!(chip.address, 0x100);
     chip.set_vcu(true);
     chip.write_data(0x12);
     chip.set_st(true, &rom);
@@ -139,7 +139,26 @@ fn a_phrase_is_found_by_its_table_entry_and_by_a_direct_address() {
     chip.set_vcu(false);
     chip.write_data(0x34);
     chip.set_st(true, &rom);
+    chip.set_st(false, &rom);
     assert_eq!(chip.address, 0x1234);
+}
+
+#[test]
+fn the_fall_of_st_takes_the_phrase_also_when_its_rise_was_before_a_reset() {
+    let rom = rom(&[speech(20, 25, FLAT), Frame::Stop]);
+    let mut chip = Vlm5030::default();
+    chip.write_data(8);
+    chip.set_st(true, &rom);
+    assert!(chip.bsy());
+    chip.set_rst(true);
+    chip.set_rst(false);
+    assert!(!chip.bsy());
+    chip.write_data(2);
+    chip.set_st(true, &rom);
+    assert!(!chip.bsy());
+    chip.set_st(false, &rom);
+    assert!(chip.bsy());
+    assert_eq!(chip.address, 0x100);
 }
 
 #[test]

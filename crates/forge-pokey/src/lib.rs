@@ -366,15 +366,17 @@ impl Pokey {
     }
 
     /// What `ALLPOT` gives a board that wires switches, not potentiometers, to the eight pot pins:
-    /// the pins as they are (bit 0 for `POT0`), or the last scan's state while init mode holds the
-    /// chip: none runs then.
+    /// the pins as they are (bit 0 for `POT0`), but 0 in init mode until `POTGO` is written. Asteroids
+    /// Deluxe's self test expects that 0, and Major Havoc reads its switches after a `POTGO` in init
+    /// mode.
     #[must_use]
     pub fn read_pins(&self, pins: u8) -> u8 {
-        if self.init_mode() { self.allpot } else { pins }
+        if self.init_mode() && !self.pot_scanning { 0 } else { pins }
     }
 
     /// Whether `SKCTL` holds the chip in init mode.
-    fn init_mode(&self) -> bool {
+    #[must_use]
+    pub fn init_mode(&self) -> bool {
         self.skctl & 0x03 == 0
     }
 

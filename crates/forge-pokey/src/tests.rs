@@ -211,3 +211,15 @@ fn a_capacitor_charges_slower_than_it_discharges() {
     assert!((216..=228).contains(&rise), "{rise}");
     assert!((50..=60).contains(&fall), "{fall}");
 }
+
+#[test]
+fn switches_on_the_pot_pins_read_0_in_init_mode_until_potgo() {
+    let mut p = Pokey::new();
+    p.write(15, 0);
+    assert_eq!(p.read_pins(0xFD), 0);
+    p.write(11, 0);
+    assert_eq!(p.read_pins(0xFD), 0xFD);
+    p.write(15, 0);
+    p.write(15, 7);
+    assert_eq!(p.read_pins(0xFD), 0xFD);
+}

@@ -228,7 +228,13 @@ impl Tms34010 {
 
     /// Write a partial or full 16-bit word on a CPU data cycle.
     #[inline(always)]
-    fn write_masked_word<B: Bus>(&mut self, bus: &mut B, aligned: u32, mask: u16, val: u16) {
+    pub(crate) fn write_masked_word<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        aligned: u32,
+        mask: u16,
+        val: u16,
+    ) {
         if mask == 0xFFFF {
             self.write_word_data(bus, aligned, val);
         } else if mask != 0 {

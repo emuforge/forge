@@ -13,9 +13,12 @@
 //!   LFO vibrato/tremolo, 7-bit total level with optional level-direct smoothing, 4-bit stereo
 //!   panpot, external memory read/write ports (`0x02..=0x06`), and FM/PCM mix attenuation
 //!   (`0xF8`/`0xF9`).
+//! - **Clocks:** the PCM section makes a sample in 768 master clocks and the FM section in 684
+//!   ([`CLOCKS_PER_FM_SAMPLE`]), as the manual's timer steps of 80.8 us and 323.1 us (4 and 16 FM
+//!   samples) give; the FM sound is brought to the PCM section's rate.
 //! - **Output**: native `44,100 Hz` stereo (`33.8688 MHz / 768`), safe Rust
 //!   (`#![forbid(unsafe_code)]`), zero per-sample heap allocations, and versioned `forge-state`
-//!   serialization (`OPL4` v1).
+//!   serialization (`OPL4` v2).
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +34,9 @@ pub const YMF278B_CLOCK_HZ: u32 = 33_868_800;
 
 /// Master clocks per native stereo output sample (`768`).
 pub const CLOCKS_PER_SAMPLE: u32 = 768;
+
+/// Master clocks per sample of the FM section and tick of its timers (`684`).
+pub const CLOCKS_PER_FM_SAMPLE: u32 = 684;
 
 /// Native stereo output sample rate in Hz (`33,868,800 / 768 = 44,100 Hz`).
 pub const NATIVE_SAMPLE_RATE: f64 = 44_100.0;
@@ -594,6 +600,10 @@ pub struct Ymf278b {
     pub eg_clock: u32,
     /// 24 independent wavetable PCM voices.
     pub voices: [WaveVoice; NUM_VOICES],
+    /// Master clocks from the FM section's last sample to the output's last one (`0..684`).
+    fm_clock: u32,
+    /// The FM section's last two samples, left and right, the older one first.
+    fm_out: [[i16; 2]; 2],
 }
 
 impl Default for Ymf278b {
@@ -620,6 +630,8 @@ impl Ymf278b {
             pcm_mix_r: 0,
             eg_clock: 0,
             voices: core::array::from_fn(|_| WaveVoice::new()),
+            fm_clock: 0,
+            fm_out: [[0; 2]; 2],
         }
     }
 
@@ -640,6 +652,29 @@ impl Ymf278b {
         for voice in &mut self.voices {
             *voice = WaveVoice::new();
         }
+        self.fm_clock = 0;
+        self.fm_out = [[0; 2]; 2];
+    }
+
+    /// Output samples until a running, unmasked timer next raises the interrupt, or `None` when
+    /// no timer will or it is raised already.
+    #[must_use]
+    pub fn samples_to_irq(&self) -> Option<u64> {
+        let c = &self.opl;
+        if c.irq() {
+            return None;
+        }
+        let left = |on: bool, count: u16, sub: u8, per: u64| {
+            on.then(|| u64::from(count.max(1)) * per - u64::from(sub))
+        };
+        let t1 = left(c.timer_ctrl & 0x41 == 0x01, c.timer1_counter, c.timer1_sub, 4);
+        let t2 = left(c.timer_ctrl & 0x22 == 0x02, c.timer2_counter, c.timer2_sub, 16);
+        let fm = match (t1, t2) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b)?,
+        };
+        let clocks = fm * u64::from(CLOCKS_PER_FM_SAMPLE) - u64::from(self.fm_clock);
+        Some(clocks.div_ceil(u64::from(CLOCKS_PER_SAMPLE)))
     }
 
     /// Returns `true` if the OPL3 FM timers have an active unmasked IRQ.
@@ -922,8 +957,18 @@ impl Ymf278b {
         let eg_clock = self.eg_clock;
         let wth = self.wave_table_header;
 
-        // 1. Step OPL3 FM core and apply FM mix attenuation (register 0xF8).
-        let (fm_l_raw, fm_r_raw) = self.opl.step_sample_stereo();
+        // 1. Step OPL3 FM core at its own rate and apply FM mix attenuation (register 0xF8).
+        self.fm_clock += CLOCKS_PER_SAMPLE;
+        while self.fm_clock >= CLOCKS_PER_FM_SAMPLE {
+            self.fm_clock -= CLOCKS_PER_FM_SAMPLE;
+            self.fm_out[0] = self.fm_out[1];
+            self.fm_out[1] = self.opl.step_sample_stereo().into();
+        }
+        let between = |ch: usize| {
+            let (old, new) = (i32::from(self.fm_out[0][ch]), i32::from(self.fm_out[1][ch]));
+            old + (new - old) * self.fm_clock as i32 / CLOCKS_PER_FM_SAMPLE as i32
+        };
+        let (fm_l_raw, fm_r_raw) = (between(0), between(1));
         let fm_gain_l = i64::from(att_to_linear(MIX_3DB_ATT[(self.fm_mix_l & 7) as usize]));
         let fm_gain_r = i64::from(att_to_linear(MIX_3DB_ATT[(self.fm_mix_r & 7) as usize]));
         let fm_l = ((i64::from(fm_l_raw) * fm_gain_l) >> 16) as i32;
@@ -1317,5 +1362,22 @@ mod tests {
         let mut bad_load = StateIo::load(bad_bytes);
         check.state(&mut bad_load);
         assert!(bad_load.failed().is_some());
+    }
+
+    #[test]
+    fn the_fm_sections_timer_1_steps_every_80_8_microseconds() {
+        let mut ymf = Ymf278b::new();
+        ymf.write_fm_reg(0, 0x02, 256u16.wrapping_sub(250) as u8);
+        ymf.write_fm_reg(0, 0x04, 0x01);
+        let expected = ymf.samples_to_irq();
+        let mut n = 0;
+        while !ymf.irq() {
+            ymf.step_sample(&[] as &[u8]);
+            n += 1;
+        }
+        assert_eq!(expected, Some(n));
+        // 250 steps are 20.2 ms: 891 samples of 44.1 kHz.
+        assert_eq!(n, 891);
+        assert_eq!(ymf.samples_to_irq(), None);
     }
 }

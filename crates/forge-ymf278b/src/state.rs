@@ -2,12 +2,12 @@
 
 use forge_state::{StateIo, Stateful};
 
-use crate::{SampleBits, WaveEnvState, Ymf278b};
+use crate::{CLOCKS_PER_FM_SAMPLE, SampleBits, WaveEnvState, Ymf278b};
 
 impl Stateful for Ymf278b {
-    /// Section `OPL4`, version 1.
+    /// Section `OPL4`, version 2. Version 1 has no FM clock: it starts with a sample.
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"OPL4", 1, |io, _| {
+        io.section(*b"OPL4", 2, |io, version| {
             self.opl.state(io);
             self.opl4_mode.state(io);
             self.wave_addr.state(io);
@@ -76,8 +76,19 @@ impl Stateful for Ymf278b {
                 v.lfo_phase.state(io);
             }
 
+            if version >= 2 {
+                self.fm_clock.state(io);
+                for out in self.fm_out.as_flattened_mut() {
+                    out.state(io);
+                }
+            } else {
+                self.fm_clock = 0;
+                self.fm_out = [[0; 2]; 2];
+            }
+
             if io.loading() {
-                let mut sane = self.wave_table_header <= 7
+                let mut sane = self.fm_clock < CLOCKS_PER_FM_SAMPLE
+                    && self.wave_table_header <= 7
                     && self.mem_type <= 1
                     && self.mem_addr <= 0x3F_FFFF
                     && self.fm_mix_l <= 7

@@ -650,6 +650,10 @@ impl<'a> AgentHost<'a> {
         }
 
         if let Some(app) = &mut self.playing {
+            if !self.game_menu_open && app.host_hotkey_named(key) {
+                self.sync_bar();
+                return Ok(self.action_reply(&before, None, false, grid));
+            }
             if !self.game_menu_open {
                 return Err((
                     "in_game",
@@ -1108,11 +1112,11 @@ impl<'a> AgentHost<'a> {
         let hotkeys = app.take_host_hotkeys();
         let _ = app.take_host_presses();
         let Some(bar) = self.view.game_bar() else { return };
+        for action in hotkeys {
+            bar.hotkey(action);
+        }
         if !bar.shows() {
             return;
-        }
-        if !hotkeys.is_empty() {
-            bar.toggle();
         }
         if bar.changed() {
             // Drawn as the window would draw it, so that its places are where they are shown.

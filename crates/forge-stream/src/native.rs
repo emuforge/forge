@@ -142,6 +142,15 @@ pub struct Measured {
     pub decode_ms: f64,
     /// What the client counted.
     pub client: selkies_client::Stats,
+    /// The last round trip to the game, in milliseconds: a [`ToGame::Ping`] sent with
+    /// [`ping_now`] and its answer, timed as the answer comes.
+    pub rtt_ms: Option<f64>,
+}
+
+/// The time to put in a [`ToGame::Ping`], for the round trip that [`Measured::rtt_ms`] gives.
+#[must_use]
+pub fn ping_now() -> f64 {
+    now_ms()
 }
 
 #[derive(Default)]
@@ -318,6 +327,9 @@ fn run_game(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 if let Some(event) = FromGame::parse(text.as_str()) {
+                    if let FromGame::Pong { at } = event {
+                        lock(&shared.measured).rtt_ms = Some(now_ms() - at);
+                    }
                     if let FromGame::Ended { reason } = &event {
                         end(shared, reason.clone());
                     }

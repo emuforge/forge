@@ -643,6 +643,17 @@ impl Hotkeys {
         None
     }
 
+    /// The hotkey that is the host's to act on for `key` (the co-op bar's, the stats overlay's),
+    /// where it is one.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn host_key(&self, key: KeyCode) -> Option<HotkeyAction> {
+        let name = format!("{key:?}");
+        [HotkeyAction::CoopBar, HotkeyAction::StatsOverlay]
+            .into_iter()
+            .find(|&action| self.key_for(action).eq_ignore_ascii_case(&name))
+    }
+
     /// Whether `key` is the configured Fast-Forward (Hold) key.
     #[cfg(not(target_family = "wasm"))]
     #[must_use]

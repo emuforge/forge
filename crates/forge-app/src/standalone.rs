@@ -1426,7 +1426,10 @@ impl App {
             for act in hotkey_actions {
                 if let Some(action) = act.to_action() {
                     self.act(action);
-                } else if act == crate::hotkeys::HotkeyAction::CoopBar {
+                } else if matches!(
+                    act,
+                    crate::hotkeys::HotkeyAction::CoopBar | crate::hotkeys::HotkeyAction::StatsOverlay
+                ) {
                     self.host_hotkeys.push(act);
                 }
             }
@@ -1438,6 +1441,18 @@ impl App {
         {
             self.press(press);
         }
+    }
+
+    /// A key by its name, for a host without a window: whether it is one of the host's hotkeys,
+    /// which is then kept for it as a press of it would be.
+    pub(crate) fn host_hotkey_named(&mut self, name: &str) -> bool {
+        let found = [crate::hotkeys::HotkeyAction::CoopBar, crate::hotkeys::HotkeyAction::StatsOverlay]
+            .into_iter()
+            .find(|&action| self.hotkeys.key_for(action).eq_ignore_ascii_case(name));
+        if let Some(action) = found {
+            self.host_hotkeys.push(action);
+        }
+        found.is_some()
     }
 
     /// The hotkeys that the host acts on, since the last call.
@@ -1959,6 +1974,8 @@ impl App {
             if !repeat {
                 self.act(action);
             }
+        } else if let Some(host) = self.hotkeys.host_key(key).filter(|_| listens.is_none() && !repeat) {
+            self.host_hotkeys.push(host);
         } else if self.menu.is_open()
             && let Some(press) = basics::menu_press(key)
         {

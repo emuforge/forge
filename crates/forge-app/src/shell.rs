@@ -474,6 +474,13 @@ pub trait GameBar {
     fn press(&mut self, button: Button);
     /// Opens or folds it.
     fn toggle(&mut self);
+    /// A hotkey that is the host's (`CoopBar`, `StatsOverlay`), whether the bar shows or not.
+    /// By default the co-op bar's opens and folds it.
+    fn hotkey(&mut self, action: crate::hotkeys::HotkeyAction) {
+        if action == crate::hotkeys::HotkeyAction::CoopBar && self.shows() {
+            self.toggle();
+        }
+    }
     /// Whether the person chose to leave the game from it.
     fn leaves(&mut self) -> bool {
         false
@@ -2008,6 +2015,11 @@ mod desktop {
             let Some(app) = &mut self.playing else { return };
             let hotkeys = app.take_host_hotkeys();
             let presses = app.take_host_presses();
+            if let Some(bar) = self.view.game_bar() {
+                for action in hotkeys {
+                    bar.hotkey(action);
+                }
+            }
             let bar = match self.view.game_bar() {
                 Some(bar) if bar.shows() => Some(bar),
                 _ => None,
@@ -2019,9 +2031,6 @@ mod desktop {
                 }
                 return;
             };
-            if !hotkeys.is_empty() {
-                bar.toggle();
-            }
             for press in presses {
                 let button = match press {
                     forge_menu::Press::Up => Button::Up,
@@ -2085,9 +2094,6 @@ mod desktop {
                             _ => key.text.as_ref().map(|t| t.to_string()).unwrap_or_default(),
                         };
                         bar.text(&typed);
-                        true
-                    } else if code == KeyCode::F8 {
-                        bar.toggle();
                         true
                     } else if bar.is_open() {
                         match key_button(code) {

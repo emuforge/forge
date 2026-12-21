@@ -137,6 +137,9 @@ pub enum FromRoom {
     Welcome {
         /// Their id.
         you: u32,
+        /// Their own secret for the room's other sockets (the stream's and the game's), which say
+        /// who they are with it.
+        ticket: String,
         /// The room.
         room: RoomState,
         /// Its links, for its host only.
@@ -268,7 +271,13 @@ mod tests {
 
     #[test]
     fn messages_read_back_as_they_were_written() {
-        let welcome = FromRoom::Welcome { you: 2, room: room(), links: None, chat: Vec::new() };
+        let welcome = FromRoom::Welcome {
+            you: 2,
+            ticket: "t".into(),
+            room: room(),
+            links: None,
+            chat: Vec::new(),
+        };
         assert_eq!(FromRoom::parse(&welcome.to_text()), Some(welcome));
         let line = FromRoom::Chat(Line { from: 3, name: "m3".into(), text: "hi".into() });
         assert!(line.to_text().contains(r#""type":"chat""#));

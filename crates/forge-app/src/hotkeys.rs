@@ -449,11 +449,13 @@ pub enum HotkeyAction {
     FastForwardToggle,
     /// Toggle fullscreen.
     Fullscreen,
+    /// Cycle streaming stats overlay (Off / Compact / Detailed).
+    StatsOverlay,
 }
 
 impl HotkeyAction {
     /// All chordable actions in display order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Menu,
         Self::Quit,
         Self::SaveState,
@@ -465,6 +467,7 @@ impl HotkeyAction {
         Self::FastForwardHold,
         Self::FastForwardToggle,
         Self::Fullscreen,
+        Self::StatsOverlay,
     ];
 
     /// Canonical key in `hotkeys.txt`.
@@ -482,6 +485,7 @@ impl HotkeyAction {
             Self::FastForwardHold => "fast_forward_hold",
             Self::FastForwardToggle => "fast_forward_toggle",
             Self::Fullscreen => "fullscreen",
+            Self::StatsOverlay => "stats_overlay",
         }
     }
 
@@ -500,6 +504,7 @@ impl HotkeyAction {
             Self::FastForwardHold => "Fast-Forward (Hold)",
             Self::FastForwardToggle => "Fast-Forward (Toggle)",
             Self::Fullscreen => "Toggle Fullscreen",
+            Self::StatsOverlay => "Stats Overlay (Cycle)",
         }
     }
 
@@ -518,7 +523,7 @@ impl HotkeyAction {
             Self::Screenshot => Action::Screenshot,
             Self::FastForwardToggle => Action::FastForwardToggle,
             Self::Fullscreen => Action::Fullscreen,
-            Self::FastForwardHold => return None,
+            Self::FastForwardHold | Self::StatsOverlay => return None,
         })
     }
 }
@@ -537,9 +542,9 @@ pub struct Hotkeys {
     /// Whether the physical Guide/Home button always toggles the in-game menu.
     pub guide_opens_menu: bool,
     /// Gamepad button paired with `enable` for each [`HotkeyAction`] (in `HotkeyAction::ALL` order).
-    pub pad: [PadInput; 11],
+    pub pad: [PadInput; 12],
     /// Optional custom keyboard key name (e.g. `"F2"`, `"KeyP"`, `""` for default) per action.
-    pub keys: [String; 11],
+    pub keys: [String; 12],
 }
 
 impl Default for Hotkeys {
@@ -562,6 +567,7 @@ impl Default for Hotkeys {
                 PadInput::L2,    // FastForwardHold: Select + L2
                 PadInput::R3,    // FastForwardToggle: Select + R3
                 PadInput::None,  // Fullscreen
+                PadInput::Down,  // StatsOverlay: Select + Down
             ],
             keys: [
                 "F1".into(),
@@ -575,6 +581,7 @@ impl Default for Hotkeys {
                 "Tab".into(),
                 String::new(),
                 "F11".into(),
+                "F3".into(),
             ],
         }
     }

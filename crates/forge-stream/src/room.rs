@@ -83,6 +83,10 @@ pub struct RoomState {
     /// Whether it was started for co-op, and every profile of the server sees it.
     #[serde(default)]
     pub listed: bool,
+    /// The host's theme, as a front end's settings have it (its lines): the room looks the same
+    /// to everyone in it, guests who came by a link with no theme of their own above all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 impl RoomState {
@@ -223,6 +227,11 @@ pub enum ToRoom {
         /// Which.
         seat: Option<usize>,
     },
+    /// The host says what the room looks like: its theme's lines.
+    Theme {
+        /// Its lines.
+        lines: String,
+    },
     /// The host frees a seat, whoever holds it.
     Release {
         /// Which.
@@ -260,7 +269,12 @@ impl ToRoom {
     pub fn host_only(&self) -> bool {
         matches!(
             self,
-            Self::Seat { .. } | Self::Release { .. } | Self::Kick { .. } | Self::ChangeGame { .. } | Self::End
+            Self::Seat { .. }
+                | Self::Release { .. }
+                | Self::Theme { .. }
+                | Self::Kick { .. }
+                | Self::ChangeGame { .. }
+                | Self::End
         )
     }
 }

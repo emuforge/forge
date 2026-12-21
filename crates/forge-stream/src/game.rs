@@ -89,6 +89,15 @@ pub enum ToGame {
         /// Its choice.
         value: String,
     },
+    /// One of the stream's own settings, by its id in the menu (`stream_encoder`,
+    /// `stream_fullcolor`, `stream_rate_control`, `stream_crf`, `stream_paint_over`, `stream_turbo`,
+    /// `stream_use_cpu`, `stream_cpu_threads`): the stream starts again with it.
+    Stream {
+        /// The setting's id.
+        id: String,
+        /// Its value, as the menu shows it.
+        value: String,
+    },
     /// The game ends.
     Quit,
 }

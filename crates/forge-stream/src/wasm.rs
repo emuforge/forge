@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use selkies_client::{Client, Event};
+use crate::selkies::{Client, Event};
 
 use crate::game::ToGame;
 
@@ -30,7 +30,7 @@ enum Kind {
 enum Item {
     MediaText(String),
     GameText(String),
-    Video(selkies_client::VideoFrame, Option<String>),
+    Video(crate::selkies::VideoFrame, Option<String>),
     Audio(Vec<u8>),
     Reset,
     Quiet,
@@ -199,7 +199,7 @@ pub extern "C" fn fs_data_len() -> usize {
     with(|state| data(state).len())
 }
 
-fn header() -> Option<selkies_client::wire::VideoHeader> {
+fn header() -> Option<crate::selkies::wire::VideoHeader> {
     with(|state| match &state.current {
         Some(Item::Video(frame, _)) => Some(frame.header),
         _ => None,

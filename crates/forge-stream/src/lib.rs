@@ -1,6 +1,6 @@
 //! **Playing a game that runs on a server**, the same in the app and in the page.
 //!
-//! Three sockets carry it. The stream's ([`selkies_client`], Selkies' WebSockets stream) brings the
+//! Three sockets carry it. The stream's ([`selkies`], Selkies' WebSockets stream) brings the
 //! picture and the sound; the game's ([`game`]) takes the buttons and the menu's calls; the
 //! room's ([`room`]) has the people around the game. Everything that decides what is sent and
 //! what is made of what comes is here, as state machines without sockets or threads, and every
@@ -18,8 +18,9 @@ pub mod room;
 #[cfg(target_family = "wasm")]
 pub mod wasm;
 
-pub use selkies_client;
-pub use selkies_client::wire::{Codec, VideoHeader};
+pub mod caps;
+pub mod selkies;
+pub use selkies::wire::{Codec, VideoHeader};
 
 /// The NAL units of an Annex B stream, each without its start code.
 pub fn nal_units(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {

@@ -2,7 +2,7 @@
 //!
 //! [`Stream::start`] takes the stream's socket and the game's, opened by the app (which knows the
 //! server, its certificate and its key), and runs each on a thread. The stream's thread reads
-//! every message into the [`selkies_client::Client`], decodes the video with openh264 and the
+//! every message into the [`crate::selkies::Client`], decodes the video with openh264 and the
 //! sound with libopus as they come, and hands the newest picture over ([`Stream::picture`]) and
 //! the sound to the app's own feed ([`Hooks::sound`]), which only that thread pushes. The game's
 //! thread sends what the app queues ([`Stream::send`]) and passes on what the game says
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use selkies_client::{Client, Event, VideoFrame};
+use crate::selkies::{Client, Event, VideoFrame};
 use tungstenite::{Message, WebSocket};
 
 use crate::game::{FromGame, ToGame};
@@ -99,7 +99,7 @@ impl OpenH264 {
 impl Decoder for OpenH264 {
     fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
         use openh264::formats::YUVSource;
-        if frame.header.codec != selkies_client::wire::Codec::H264 {
+        if frame.header.codec != crate::selkies::wire::Codec::H264 {
             return Err(format!("{} is not decoded here", frame.header.codec.name()));
         }
         let Some(yuv) = self.0.decode(frame.data()).map_err(|e| e.to_string())? else {
@@ -141,7 +141,7 @@ pub struct Measured {
     /// The last picture's decode, in milliseconds.
     pub decode_ms: f64,
     /// What the client counted.
-    pub client: selkies_client::Stats,
+    pub client: crate::selkies::Stats,
     /// The last round trip to the game, in milliseconds: a [`ToGame::Ping`] sent with
     /// [`ping_now`] and its answer, timed as the answer comes.
     pub rtt_ms: Option<f64>,

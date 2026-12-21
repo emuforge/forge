@@ -1291,6 +1291,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tungstenite",
+ "yuv",
 ]
 
 [[package]]
@@ -4268,6 +4269,15 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "yuv"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "617aa725cf8a3c24f6d1664de9f8f778335e82c07f3e6ecf5630cb7bf2df8810"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "zerocopy"

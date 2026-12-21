@@ -20,7 +20,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 # The app's side: sockets on threads, and the decoders that run on the CPU.
-native = ["dep:tungstenite", "dep:openh264", "dep:opus"]
+native = ["dep:tungstenite", "dep:openh264", "dep:opus", "dep:yuv"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +34,8 @@ tungstenite = { version = "0.29", optional = true, default-features = false, fea
 openh264 = { version = "0.9", optional = true }
 # MIT OR Apache-2.0 over BSD-3-Clause libopus: the stream's sound.
 opus = { version = "0.3", optional = true }
+# BSD-3-Clause OR Apache-2.0: the decoded picture to RGBA with SIMD, as pixelflux converts the other way.
+yuv = { version = "0.8", optional = true, features = ["fast_mode"] }
 
 [[example]]
 name = "probe"

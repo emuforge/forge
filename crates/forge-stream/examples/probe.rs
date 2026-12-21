@@ -36,11 +36,16 @@ fn main() {
     let started = Instant::now();
     let mut last = None;
     let mut decode_total = 0.0;
+    let mut convert_total = 0.0;
     let mut decodes = 0u64;
     while started.elapsed().as_secs_f64() < seconds {
         if let Some(picture) = stream.picture() {
             decode_total += stream.measured().decode_ms;
             decodes += 1;
+            let mut rgba = vec![0; (picture.width * picture.height * 4) as usize];
+            let at = Instant::now();
+            picture.to_rgba(&mut rgba);
+            convert_total += at.elapsed().as_secs_f64() * 1000.0;
             last = Some(picture);
         }
         for event in stream.events() {
@@ -68,6 +73,7 @@ fn main() {
         samples.load(std::sync::atomic::Ordering::Relaxed) as f64 / secs,
         stream.ended(),
     );
+    println!("{:.2} ms a conversion to RGBA", convert_total / decodes.max(1) as f64);
     if let (Some(picture), Some(out)) = (last, args.get(3)) {
         let mut rgba = vec![0; (picture.width * picture.height * 4) as usize];
         picture.to_rgba(&mut rgba);

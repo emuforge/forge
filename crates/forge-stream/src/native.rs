@@ -51,26 +51,26 @@ pub struct Picture {
 
 impl Picture {
     /// Writes it as RGBA, four bytes for each dot and no gaps, into `out`, which has room for
-    /// exactly that. Its colors are BT.709 at limited range, as the stream's 4:2:0 is coded.
+    /// exactly that. Its colors are BT.709 at limited range, as the stream's 4:2:0 is coded; the
+    /// conversion runs on the processor's vector units (`yuv`).
     pub fn to_rgba(&self, out: &mut [u8]) {
-        let width = self.width as usize;
-        for (row, line) in out.chunks_exact_mut(width * 4).enumerate() {
-            let y_row = &self.y[row * self.y_stride..][..width];
-            let u_row = &self.u[(row / 2) * self.uv_stride..];
-            let v_row = &self.v[(row / 2) * self.uv_stride..];
-            for (x, dot) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let luma = (i32::from(y_row[x]) - 16) * 76_309;
-                let cb = i32::from(u_row[x / 2]) - 128;
-                let cr = i32::from(v_row[x / 2]) - 128;
-                let clamp = |value: i32| ((value + 32_768) >> 16).clamp(0, 255) as u8;
-                *dot = [
-                    clamp(luma + 117_489 * cr),
-                    clamp(luma - 13_975 * cb - 34_925 * cr),
-                    clamp(luma + 138_438 * cb),
-                    255,
-                ];
-            }
-        }
+        let image = yuv::YuvPlanarImage {
+            y_plane: &self.y,
+            y_stride: self.y_stride as u32,
+            u_plane: &self.u,
+            u_stride: self.uv_stride as u32,
+            v_plane: &self.v,
+            v_stride: self.uv_stride as u32,
+            width: self.width,
+            height: self.height,
+        };
+        let _ = yuv::yuv420_to_rgba(
+            &image,
+            out,
+            self.width * 4,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt709,
+        );
     }
 }
 

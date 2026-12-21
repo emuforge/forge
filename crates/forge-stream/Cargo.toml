@@ -30,8 +30,8 @@ serde_json = "1"
 tungstenite = { version = "0.29", optional = true, default-features = false, features = ["handshake"] }
 # BSD-2-Clause: Cisco's H.264 decoder, the fallback where the GPU does not decode.
 openh264 = { version = "0.9", optional = true }
-# MIT OR Apache-2.0 over BSD-3-Clause libopus: the stream's sound.
-opus = { version = "0.3", optional = true }
+# MIT OR Apache-2.0 over BSD-3-Clause libopus (opusic-sys, which builds it with CMake): the stream's sound.
+opus = { version = "0.4", optional = true }
 # BSD-3-Clause OR Apache-2.0: the decoded picture to RGBA with SIMD, as pixelflux converts the other way.
 yuv = { version = "0.8", optional = true, features = ["fast_mode"] }
 

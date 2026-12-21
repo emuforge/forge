@@ -50,6 +50,18 @@ on:
         description: Bundle Khronos MoltenVK.framework in the iOS app (for emulators using Vulkan)
         type: boolean
         default: false
+      apple_split:
+        description: Build the macOS app and the iOS app on two Mac runners at once, not one after the other on one
+        type: boolean
+        default: false
+      wasm_lto:
+        description: Link-time optimisation of the Wasm core (fat, or thin for a core too large to link fat on a runner)
+        type: string
+        default: fat
+      wasm_codegen_units:
+        description: Code generation units of the Wasm core (1 is the smallest and slowest to build)
+        type: number
+        default: 1
       windows:
         description: Build and publish the Windows app and libretro core
         type: boolean
@@ -376,6 +388,8 @@ jobs:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
           FILE_PREFIX: ${{ needs.label.outputs.prefix }}
+          WASM_LTO: ${{ inputs.wasm_lto }}
+          WASM_CODEGEN_UNITS: ${{ inputs.wasm_codegen_units }}
         run: forge/release/build-wasm.sh emulator "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -384,10 +398,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   apple:
-    name: ${{ inputs.macos && inputs.ios && format('Apple / macOS {0} + iOS arm64', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || inputs.macos && format('macOS / {0}', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || 'iOS / arm64' }}
+    name: ${{ matrix.part == 'macos' && format('macOS / {0}', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || matrix.part == 'ios' && 'iOS / arm64' || inputs.macos && inputs.ios && format('Apple / macOS {0} + iOS arm64', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || inputs.macos && format('macOS / {0}', inputs.macos_archs == 'arm64' && 'arm64' || inputs.macos_archs == 'x86_64' && 'x86_64' || 'universal') || 'iOS / arm64' }}
     if: ${{ (inputs.macos || inputs.ios) && needs.label.outputs.skip_nightly != 'true' }}
     needs: label
     runs-on: macos-26
+    # One runner does both, unless the emulator asks for two that run at once (apple_split).
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.apple_split && inputs.macos && inputs.ios && '["macos", "ios"]' || '["both"]') }}
     env:
       CARGO_NET_RETRY: 10
     steps:
@@ -402,9 +421,9 @@ jobs:
           persist-credentials: false
       - name: Install Rust Apple targets
         env:
-          BUILD_MACOS: ${{ inputs.macos }}
+          BUILD_MACOS: ${{ (inputs.macos && matrix.part != 'ios') }}
           ARCHS: ${{ inputs.macos_archs }}
-          BUILD_IOS: ${{ inputs.ios }}
+          BUILD_IOS: ${{ (inputs.ios && matrix.part != 'macos') }}
         run: |
           set -euo pipefail
           # shellcheck source=release/retry.sh
@@ -425,7 +444,7 @@ jobs:
           fi
           (cd emulator && retry rustup target add "${targets[@]}")
       - name: Install MoltenVK for macOS
-        if: ${{ inputs.macos && inputs.macos_moltenvk }}
+        if: ${{ (inputs.macos && matrix.part != 'ios') && inputs.macos_moltenvk }}
         run: |
           set -euo pipefail
           # shellcheck source=release/retry.sh
@@ -433,7 +452,7 @@ jobs:
           retry brew install molten-vk
           brew list --versions molten-vk
       - name: Build and package macOS
-        if: ${{ inputs.macos }}
+        if: ${{ (inputs.macos && matrix.part != 'ios') }}
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
@@ -443,7 +462,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/emulator/target/release-apple
         run: forge/release/build-macos.sh emulator "$LABEL"
       - name: Start the packaged macOS app
-        if: ${{ inputs.macos }}
+        if: ${{ (inputs.macos && matrix.part != 'ios') }}
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
@@ -471,17 +490,17 @@ jobs:
             cmp "$stage/$ID.app/Contents/MacOS/lib${ID}_libretro.dylib" "$cores/${ID}_libretro.dylib"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ inputs.macos }}
+        if: ${{ (inputs.macos && matrix.part != 'ios') }}
         with:
           name: dist-macos
           path: emulator/target/release-macos/dist/*.zip
           if-no-files-found: error
           retention-days: 7
       - name: Fetch MoltenVK for iOS
-        if: ${{ inputs.ios && inputs.ios_moltenvk }}
+        if: ${{ (inputs.ios && matrix.part != 'macos') && inputs.ios_moltenvk }}
         run: forge/release/fetch-ios-moltenvk.sh moltenvk-ios
       - name: Build and package iOS IPA
-        if: ${{ inputs.ios }}
+        if: ${{ (inputs.ios && matrix.part != 'macos') }}
         env:
           ID: ${{ needs.label.outputs.id }}
           LABEL: ${{ needs.label.outputs.label }}
@@ -491,7 +510,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/emulator/target/release-apple
         run: forge/release/build-ios.sh emulator "$LABEL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ inputs.ios }}
+        if: ${{ (inputs.ios && matrix.part != 'macos') }}
         with:
           name: dist-ios
           path: |

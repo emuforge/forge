@@ -4,7 +4,8 @@
 #   release/build-wasm.sh <emulator dir> [label]
 #
 # Where there is apps/<id>-wasm/Cargo.toml, builds it for wasm32-unknown-unknown (+simd128,
-# opt-level=3, fat LTO, strip), runs wasm-opt if available, smoke-tests the resulting .wasm under
+# opt-level=3, strip; fat LTO in one unit unless WASM_LTO and WASM_CODEGEN_UNITS say otherwise),
+# runs wasm-opt if available, smoke-tests the resulting .wasm under
 # Node (verifying zero host imports and reading emuforge_hello), writes <id>.json, and packages
 # <dir>/target/release-wasm/dist/<id>-<label>-wasm32.zip with <id>.wasm, <id>.json,
 # emuforge-wasm.mjs, emuforge-wasm.d.ts, COPYING and ATTRIBUTION.md.
@@ -34,6 +35,12 @@ if ! rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unkno
   retry rustup target add wasm32-unknown-unknown
 fi
 
+# Fat link-time optimisation in one unit gives the smallest core, but a large emulator's link may
+# need more memory than a runner has: WASM_LTO=thin and more WASM_CODEGEN_UNITS build it in less.
+lto=${WASM_LTO:-fat}
+units=${WASM_CODEGEN_UNITS:-1}
+[[ $lto =~ ^(fat|thin)$ ]] || { echo "build-wasm: WASM_LTO is fat or thin, not '$lto'" >&2; exit 1; }
+[[ $units =~ ^[1-9][0-9]{0,2}$ ]] || { echo "build-wasm: WASM_CODEGEN_UNITS is a number from 1, not '$units'" >&2; exit 1; }
 out="$dir/target/release-wasm"
 rm -rf "$out/dist" "$out/stage"
 mkdir -p "$out/dist" "$out/stage"
@@ -41,8 +48,8 @@ mkdir -p "$out/dist" "$out/stage"
 EMUFORGE_BUILD_COMMIT="$label" \
 CARGO_TARGET_DIR="$out" \
 CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
-CARGO_PROFILE_RELEASE_LTO=fat \
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+CARGO_PROFILE_RELEASE_LTO=$lto \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$units \
 CARGO_PROFILE_RELEASE_PANIC=abort \
 CARGO_PROFILE_RELEASE_STRIP=true \
 RUSTFLAGS="-C target-feature=+simd128" \

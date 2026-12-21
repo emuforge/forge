@@ -1428,7 +1428,8 @@ impl App {
                     self.act(action);
                 } else if matches!(
                     act,
-                    crate::hotkeys::HotkeyAction::CoopBar | crate::hotkeys::HotkeyAction::StatsOverlay
+                    crate::hotkeys::HotkeyAction::CoopBar
+                        | crate::hotkeys::HotkeyAction::StatsOverlay
                 ) {
                     self.host_hotkeys.push(act);
                 }
@@ -1446,9 +1447,10 @@ impl App {
     /// A key by its name, for a host without a window: whether it is one of the host's hotkeys,
     /// which is then kept for it as a press of it would be.
     pub(crate) fn host_hotkey_named(&mut self, name: &str) -> bool {
-        let found = [crate::hotkeys::HotkeyAction::CoopBar, crate::hotkeys::HotkeyAction::StatsOverlay]
-            .into_iter()
-            .find(|&action| self.hotkeys.key_for(action).eq_ignore_ascii_case(name));
+        let found =
+            [crate::hotkeys::HotkeyAction::CoopBar, crate::hotkeys::HotkeyAction::StatsOverlay]
+                .into_iter()
+                .find(|&action| self.hotkeys.key_for(action).eq_ignore_ascii_case(name));
         if let Some(action) = found {
             self.host_hotkeys.push(action);
         }
@@ -1589,7 +1591,11 @@ impl App {
 
     /// **A part of the window that a view's bar draws on the GPU** ([`crate::video::Video::set_ui_layer`]),
     /// or none. Whether the GPU draws it.
-    pub(crate) fn set_host_layer(&mut self, frame: Option<&crate::ui_gpu::UiFrame>, place: [i32; 4]) -> bool {
+    pub(crate) fn set_host_layer(
+        &mut self,
+        frame: Option<&crate::ui_gpu::UiFrame>,
+        place: [i32; 4],
+    ) -> bool {
         let Some(video) = &mut self.video else { return false };
         let drawn = video.set_ui_layer(frame, place);
         self.redraw();
@@ -2000,7 +2006,9 @@ impl App {
             if !repeat {
                 self.act(action);
             }
-        } else if let Some(host) = self.hotkeys.host_key(key).filter(|_| listens.is_none() && !repeat) {
+        } else if let Some(host) =
+            self.hotkeys.host_key(key).filter(|_| listens.is_none() && !repeat)
+        {
             self.host_hotkeys.push(host);
         } else if self.menu.is_open()
             && let Some(press) = basics::menu_press(key)

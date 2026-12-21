@@ -522,11 +522,11 @@ impl Video {
         }
         // SAFETY: the context is current, and everything used was made with it.
         unsafe {
-            if gl_state.ui_layer.as_ref().is_some_and(|l| l.size != size) {
-                if let Some(layer) = gl_state.ui_layer.take() {
-                    gl.delete_framebuffer(layer.framebuffer);
-                    gl.delete_texture(layer.texture);
-                }
+            if gl_state.ui_layer.as_ref().is_some_and(|l| l.size != size)
+                && let Some(layer) = gl_state.ui_layer.take()
+            {
+                gl.delete_framebuffer(layer.framebuffer);
+                gl.delete_texture(layer.texture);
             }
             if gl_state.ui_layer.is_none() {
                 let Ok(texture) = gl.create_texture() else { return false };

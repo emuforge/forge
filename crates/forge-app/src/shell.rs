@@ -1399,7 +1399,9 @@ mod desktop {
         out.extend_from_slice(bar);
         let rows = (CHROME_BAR_H as usize + 2) * width as usize * 4;
         let end = rows.min(out.len()).min(chrome.len());
-        for (dst, src) in out[..end].chunks_exact_mut(4).zip(chrome[..end].chunks_exact(4)) {
+        for (dst, src) in
+            out[..end].as_chunks_mut::<4>().0.iter_mut().zip(chrome[..end].as_chunks::<4>().0)
+        {
             let a = u32::from(src[3]);
             if a == 0 {
                 continue;
@@ -1407,7 +1409,11 @@ mod desktop {
             for c in 0..4 {
                 let under = u32::from(dst[c]);
                 let top = u32::from(src[c]);
-                dst[c] = if c == 3 { (a + under * (255 - a) / 255) as u8 } else { ((top * a + under * (255 - a)) / 255) as u8 };
+                dst[c] = if c == 3 {
+                    (a + under * (255 - a) / 255) as u8
+                } else {
+                    ((top * a + under * (255 - a)) / 255) as u8
+                };
             }
         }
     }
@@ -2218,7 +2224,11 @@ mod desktop {
                     false
                 }
                 WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
-                    let what = if *state == ElementState::Pressed { super::Pointer::Down } else { super::Pointer::Up };
+                    let what = if *state == ElementState::Pressed {
+                        super::Pointer::Down
+                    } else {
+                        super::Pointer::Up
+                    };
                     self.bar.pointer.is_some_and(|at| bar.pointer(at, what))
                 }
                 WindowEvent::MouseWheel { delta, .. } => {

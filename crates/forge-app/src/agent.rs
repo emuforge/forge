@@ -321,7 +321,8 @@ impl<'a> AgentHost<'a> {
                     Some("up") => Pointer::Up,
                     _ => Pointer::Move,
                 };
-                let taken = self.view.game_bar().is_some_and(|bar| bar.shows() && bar.pointer(at, what));
+                let taken =
+                    self.view.game_bar().is_some_and(|bar| bar.shows() && bar.pointer(at, what));
                 self.sync_bar();
                 Ok(json!({ "taken": taken, "bar": self.bar_json() }))
             }

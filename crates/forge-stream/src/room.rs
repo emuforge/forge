@@ -1,0 +1,281 @@
+//! **A room**: the people around one game that runs on a server, apart from how the game reaches
+//! them. Each message is one JSON text on the room's own socket, tagged by `type`.
+//!
+//! A room has a host, who started it and whose saves the game uses, players in seats, and
+//! viewers who watch and chat. It has two links: one to play ([`Role::Player`]) and one to watch
+//! ([`Role::Viewer`]), so that a host hands each to whom it is for. The seats are the game's
+//! controller ports: a seat is held by one person, and a person can hold several (two pads on
+//! one device). A device's own controllers go to the seats its person holds, in order
+//! ([`RoomState::port_of`]).
+//!
+//! The room outlives its games: the host changes the game ([`ToRoom::ChangeGame`]), and the
+//! seats, the people and the chat stay. Each game is a new [`Game::generation`], at which the
+//! players open the game again. Nothing here says how the game reaches them: today it is a
+//! stream from the server, and a room of players who each run the game themselves would be the
+//! same room.
+
+use serde::{Deserialize, Serialize};
+
+use crate::game::PLAYERS;
+
+/// Who someone in a room is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The one who started it: changes the game, moves people, and ends it.
+    Host,
+    /// Someone who came by the link to play: takes a seat, and plays in it.
+    Player,
+    /// Someone who came by the link to watch: watches and chats.
+    Viewer,
+}
+
+/// Someone in a room.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// Theirs while they are in it.
+    pub id: u32,
+    /// Their name.
+    pub name: String,
+    /// Who they are in it.
+    pub role: Role,
+    /// What they came with: `app` or `web`.
+    #[serde(default)]
+    pub client: String,
+}
+
+/// The game a room plays now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Game {
+    /// Its id on the server.
+    pub id: String,
+    /// Its name.
+    pub title: String,
+    /// Its system's folder name, such as `md`.
+    pub system: String,
+    /// Counts the games of the room: a new one means that the players open the game again.
+    pub generation: u32,
+}
+
+/// The two links of a room, which only its host is given.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Links {
+    /// To play.
+    pub play: String,
+    /// To watch and chat.
+    pub watch: String,
+}
+
+/// A room as it is now: sent whole to everyone in it at each change.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomState {
+    /// The room's id.
+    pub id: String,
+    /// The game.
+    pub game: Game,
+    /// Who holds each seat.
+    pub seats: [Option<u32>; PLAYERS],
+    /// Everyone in it, the host first.
+    pub members: Vec<Member>,
+    /// Whether a game is being started in place of the last.
+    #[serde(default)]
+    pub changing: Option<String>,
+}
+
+impl RoomState {
+    /// Someone in it, by id.
+    #[must_use]
+    pub fn member(&self, id: u32) -> Option<&Member> {
+        self.members.iter().find(|m| m.id == id)
+    }
+
+    /// The seats someone holds, in order.
+    #[must_use]
+    pub fn seats_of(&self, id: u32) -> Vec<usize> {
+        (0..PLAYERS).filter(|&seat| self.seats[seat] == Some(id)).collect()
+    }
+
+    /// The game's controller port that a device's own controller `local` drives for someone:
+    /// the `local`-th seat they hold.
+    #[must_use]
+    pub fn port_of(&self, id: u32, local: usize) -> Option<usize> {
+        self.seats_of(id).get(local).copied()
+    }
+
+    /// The first seat no one holds.
+    #[must_use]
+    pub fn free_seat(&self) -> Option<usize> {
+        self.seats.iter().position(Option::is_none)
+    }
+
+    /// Which ports have someone in them.
+    #[must_use]
+    pub fn plugged(&self) -> [bool; PLAYERS] {
+        self.seats.map(|seat| seat.is_some())
+    }
+}
+
+/// A line of the room's chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    /// Who said it.
+    pub from: u32,
+    /// Their name, as it was then.
+    pub name: String,
+    /// What they said.
+    pub text: String,
+}
+
+/// The longest line of chat, in bytes.
+pub const MAX_LINE: usize = 500;
+
+/// What the room tells someone in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromRoom {
+    /// First, once: who they are, and the room.
+    Welcome {
+        /// Their id.
+        you: u32,
+        /// The room.
+        room: RoomState,
+        /// Its links, for its host only.
+        #[serde(default)]
+        links: Option<Links>,
+        /// The chat so far, oldest first.
+        #[serde(default)]
+        chat: Vec<Line>,
+    },
+    /// The room changed.
+    State {
+        /// The room.
+        room: RoomState,
+    },
+    /// Someone said something.
+    Chat(Line),
+    /// Something the room says, in words for everyone: who came, who left, a game that did not start.
+    Notice {
+        /// What it says.
+        text: String,
+    },
+    /// The room ended.
+    Ended {
+        /// Why, in words for everyone.
+        reason: String,
+    },
+}
+
+impl FromRoom {
+    /// Reads a message; `None` for one of a kind this side does not know.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
+    /// The message as it is sent.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+/// What someone in a room asks of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToRoom {
+    /// Says something in the chat.
+    Chat {
+        /// What.
+        text: String,
+    },
+    /// Changes their own name.
+    Name {
+        /// The new one.
+        name: String,
+    },
+    /// A player takes a seat no one holds, or leaves theirs (`None`), and watches.
+    Sit {
+        /// Which.
+        seat: Option<usize>,
+    },
+    /// The host puts someone in a seat, or takes them out of theirs (`None`).
+    Seat {
+        /// Who.
+        member: u32,
+        /// Which.
+        seat: Option<usize>,
+    },
+    /// The host sends someone away.
+    Kick {
+        /// Who.
+        member: u32,
+    },
+    /// The host starts another game in the room.
+    ChangeGame {
+        /// Its id on the server.
+        game_id: String,
+    },
+    /// The host ends the room.
+    End,
+}
+
+impl ToRoom {
+    /// Reads a message; `None` for one of a kind this side does not know.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
+    /// The message as it is sent.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Whether only the host may ask it.
+    #[must_use]
+    pub fn host_only(&self) -> bool {
+        matches!(self, Self::Seat { .. } | Self::Kick { .. } | Self::ChangeGame { .. } | Self::End)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room() -> RoomState {
+        let member = |id, role| Member { id, name: format!("m{id}"), role, client: "web".into() };
+        RoomState {
+            id: "r".into(),
+            game: Game { id: "g".into(), title: "Game".into(), system: "md".into(), generation: 1 },
+            seats: [Some(1), Some(2), Some(1), None],
+            members: vec![member(1, Role::Host), member(2, Role::Player), member(3, Role::Viewer)],
+            changing: None,
+        }
+    }
+
+    #[test]
+    fn a_devices_controllers_go_to_its_persons_seats_in_order() {
+        let room = room();
+        assert_eq!(room.seats_of(1), [0, 2]);
+        assert_eq!(room.port_of(1, 1), Some(2));
+        assert_eq!(room.port_of(2, 0), Some(1));
+        assert_eq!(room.port_of(2, 1), None);
+        assert_eq!(room.port_of(3, 0), None, "a viewer drives nothing");
+        assert_eq!(room.free_seat(), Some(3));
+        assert_eq!(room.plugged(), [true, true, true, false]);
+    }
+
+    #[test]
+    fn messages_read_back_as_they_were_written() {
+        let welcome = FromRoom::Welcome { you: 2, room: room(), links: None, chat: Vec::new() };
+        assert_eq!(FromRoom::parse(&welcome.to_text()), Some(welcome));
+        let line = FromRoom::Chat(Line { from: 3, name: "m3".into(), text: "hi".into() });
+        assert!(line.to_text().contains(r#""type":"chat""#));
+        assert_eq!(FromRoom::parse(&line.to_text()), Some(line));
+        let sit = ToRoom::parse(r#"{"type":"sit","seat":2}"#);
+        assert_eq!(sit, Some(ToRoom::Sit { seat: Some(2) }));
+        assert!(!sit.unwrap().host_only());
+        assert!(ToRoom::ChangeGame { game_id: "x".into() }.host_only());
+    }
+}

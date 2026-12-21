@@ -1,0 +1,40 @@
+[package]
+name = "forge-stream"
+description = "Playing a game that runs on a server: the game socket, the room, and the stream's receiving side, the same for the app and the page, with each platform's decoders plugged in."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[lib]
+# A page loads it as a module of its own (`wasm`), apart from the app's.
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# The app's side: sockets on threads, and the decoders that run on the CPU.
+native = ["dep:tungstenite", "dep:openh264", "dep:opus"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# MPL-2.0: the receiving side of the Selkies WebSockets stream.
+selkies-client = { path = "../../../selkies/crates/selkies-client" }
+
+# MIT OR Apache-2.0: WebSockets on the app's own sockets.
+tungstenite = { version = "0.29", optional = true, default-features = false, features = ["handshake"] }
+# BSD-2-Clause: Cisco's H.264 decoder, the fallback where the GPU does not decode.
+openh264 = { version = "0.9", optional = true }
+# MIT OR Apache-2.0 over BSD-3-Clause libopus: the stream's sound.
+opus = { version = "0.3", optional = true }
+
+[[example]]
+name = "probe"
+required-features = ["native"]

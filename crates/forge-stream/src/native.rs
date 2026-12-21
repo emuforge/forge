@@ -1,0 +1,372 @@
+//! **The app's side**: the sockets on threads of their own, and the decoders that run on the CPU.
+//!
+//! [`Stream::start`] takes the stream's socket and the game's, opened by the app (which knows the
+//! server, its certificate and its key), and runs each on a thread. The stream's thread reads
+//! every message into the [`selkies_client::Client`], decodes the video with openh264 and the
+//! sound with libopus as they come, and hands the newest picture over ([`Stream::picture`]) and
+//! the sound to the app's own feed ([`Hooks::sound`]), which only that thread pushes. The game's
+//! thread sends what the app queues ([`Stream::send`]) and passes on what the game says
+//! ([`Stream::events`]). Dropping a [`Stream`] leaves the game running, as a guest who leaves a
+//! room does: a game ends only by [`ToGame::Quit`], sent before.
+//!
+//! Decoding on the CPU is the path that works everywhere; a GPU's decoder plugs in at
+//! [`Decoder`], with the same frames in and pictures out.
+
+use std::io::{ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use selkies_client::{Client, Event, VideoFrame};
+use tungstenite::{Message, WebSocket};
+
+use crate::game::{FromGame, ToGame};
+
+/// A connection that a socket runs on: TCP, or TLS over it. Its reads have to time out (a
+/// socket's read timeout), so that the thread that reads it also sends.
+pub trait Duplex: Read + Write + Send {}
+impl<T: Read + Write + Send> Duplex for T {}
+
+/// A WebSocket that the app opened.
+pub type Socket = WebSocket<Box<dyn Duplex>>;
+
+/// How long a read waits before the thread looks at what it has to send.
+pub const READ_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// A decoded picture, in the YUV 4:2:0 planes it was coded in.
+#[derive(Clone, Debug, Default)]
+pub struct Picture {
+    /// Its width.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    y_stride: usize,
+    uv_stride: usize,
+}
+
+impl Picture {
+    /// Writes it as RGBA, four bytes for each dot and no gaps, into `out`, which has room for
+    /// exactly that. Its colors are BT.709 at limited range, as the stream's 4:2:0 is coded.
+    pub fn to_rgba(&self, out: &mut [u8]) {
+        let width = self.width as usize;
+        for (row, line) in out.chunks_exact_mut(width * 4).enumerate() {
+            let y_row = &self.y[row * self.y_stride..][..width];
+            let u_row = &self.u[(row / 2) * self.uv_stride..];
+            let v_row = &self.v[(row / 2) * self.uv_stride..];
+            for (x, dot) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let luma = (i32::from(y_row[x]) - 16) * 76_309;
+                let cb = i32::from(u_row[x / 2]) - 128;
+                let cr = i32::from(v_row[x / 2]) - 128;
+                let clamp = |value: i32| ((value + 32_768) >> 16).clamp(0, 255) as u8;
+                *dot = [
+                    clamp(luma + 117_489 * cr),
+                    clamp(luma - 13_975 * cb - 34_925 * cr),
+                    clamp(luma + 138_438 * cb),
+                    255,
+                ];
+            }
+        }
+    }
+}
+
+/// A video decoder: frames of the stream in, pictures out.
+pub trait Decoder: Send {
+    /// Decodes a frame. `Ok(None)` is a frame that gave no picture yet.
+    ///
+    /// # Errors
+    /// The frame could not be decoded: the stream predicts past it ([`Client::lost_frame`]).
+    fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String>;
+}
+
+/// Cisco's openh264, on the CPU.
+pub struct OpenH264(openh264::decoder::Decoder);
+
+impl OpenH264 {
+    /// A decoder.
+    ///
+    /// # Errors
+    /// openh264 could not start.
+    pub fn new() -> Result<Self, String> {
+        openh264::decoder::Decoder::new().map(Self).map_err(|e| e.to_string())
+    }
+}
+
+impl Decoder for OpenH264 {
+    fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
+        use openh264::formats::YUVSource;
+        if frame.header.codec != selkies_client::wire::Codec::H264 {
+            return Err(format!("{} is not decoded here", frame.header.codec.name()));
+        }
+        let Some(yuv) = self.0.decode(frame.data()).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let (width, height) = yuv.dimensions();
+        let (y_stride, uv_stride, _) = yuv.strides();
+        let rows = |plane: &[u8], stride: usize, rows: usize| plane[..stride * rows].to_vec();
+        Ok(Some(Picture {
+            width: width as u32,
+            height: height as u32,
+            y: rows(yuv.y(), y_stride, height),
+            u: rows(yuv.u(), uv_stride, height.div_ceil(2)),
+            v: rows(yuv.v(), uv_stride, height.div_ceil(2)),
+            y_stride,
+            uv_stride,
+        }))
+    }
+}
+
+/// The sound's rate, which the stream always has.
+pub const SOUND_RATE: u32 = 48_000;
+
+/// What the app gives the stream's thread.
+pub struct Hooks {
+    /// A new picture is there ([`Stream::picture`]): it wakes the app.
+    pub picture: Box<dyn Fn() + Send>,
+    /// Decoded sound at [`SOUND_RATE`], left and right in turn.
+    pub sound: Box<dyn FnMut(&[i16]) + Send>,
+    /// The video decoder.
+    pub decoder: Box<dyn Decoder>,
+}
+
+/// What the stream's thread measured.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Measured {
+    /// Pictures decoded.
+    pub pictures: u64,
+    /// The last picture's decode, in milliseconds.
+    pub decode_ms: f64,
+    /// What the client counted.
+    pub client: selkies_client::Stats,
+}
+
+#[derive(Default)]
+struct Shared {
+    picture: Mutex<Option<Picture>>,
+    measured: Mutex<Measured>,
+    ended: Mutex<Option<String>>,
+    stop: AtomicBool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+fn timed_out(error: &tungstenite::Error) -> bool {
+    matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
+
+/// **A game that plays from a server**: its stream and its game socket, each on a thread.
+pub struct Stream {
+    shared: Arc<Shared>,
+    to_game: Sender<String>,
+    from_game: Receiver<FromGame>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Stream {
+    /// Starts both threads on sockets that are open.
+    #[must_use]
+    pub fn start(media: Socket, game: Socket, hooks: Hooks) -> Self {
+        let shared = Arc::new(Shared::default());
+        let (to_game, game_out) = channel();
+        let (game_in, from_game) = channel();
+        let media_shared = Arc::clone(&shared);
+        let game_shared = Arc::clone(&shared);
+        let threads = vec![
+            std::thread::Builder::new()
+                .name("stream".into())
+                .spawn(move || run_media(media, hooks, &media_shared))
+                .expect("a thread for the stream"),
+            std::thread::Builder::new()
+                .name("stream-game".into())
+                .spawn(move || run_game(game, &game_out, &game_in, &game_shared))
+                .expect("a thread for the game socket"),
+        ];
+        Self { shared, to_game, from_game, threads }
+    }
+
+    /// The newest picture, if there is one that was not taken yet.
+    #[must_use]
+    pub fn picture(&self) -> Option<Picture> {
+        lock(&self.shared.picture).take()
+    }
+
+    /// Sends the game a message.
+    pub fn send(&self, message: &ToGame) {
+        let _ = self.to_game.send(message.to_text());
+    }
+
+    /// What the game said since the last call.
+    #[must_use]
+    pub fn events(&self) -> Vec<FromGame> {
+        self.from_game.try_iter().collect()
+    }
+
+    /// Why it ended, once it did.
+    #[must_use]
+    pub fn ended(&self) -> Option<String> {
+        lock(&self.shared.ended).clone()
+    }
+
+    /// What the stream's thread measured.
+    #[must_use]
+    pub fn measured(&self) -> Measured {
+        *lock(&self.shared.measured)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn end(shared: &Shared, why: impl Into<String>) {
+    lock(&shared.ended).get_or_insert_with(|| why.into());
+}
+
+fn run_media(mut socket: Socket, mut hooks: Hooks, shared: &Shared) {
+    let mut client = Client::new();
+    let mut opus = match opus::Decoder::new(SOUND_RATE, opus::Channels::Stereo) {
+        Ok(opus) => Some(opus),
+        Err(e) => {
+            eprintln!("[stream] no sound: {e}");
+            None
+        }
+    };
+    let mut pcm = vec![0i16; 5760 * 2];
+    for text in client.opened() {
+        if socket.send(Message::text(text)).is_err() {
+            return end(shared, "the stream did not open");
+        }
+    }
+    while !shared.stop.load(Ordering::Acquire) {
+        let event = match socket.read() {
+            Ok(Message::Binary(bytes)) => client.binary(bytes.to_vec(), now_ms()),
+            Ok(Message::Text(text)) => client.text(text.as_str()),
+            Ok(Message::Close(_)) => return end(shared, "the stream closed"),
+            Ok(_) => None,
+            Err(e) if timed_out(&e) => None,
+            Err(e) => return end(shared, format!("the stream was cut: {e}")),
+        };
+        match event {
+            Some(Event::Video(frame)) => {
+                let started = Instant::now();
+                match hooks.decoder.decode(&frame) {
+                    Ok(Some(picture)) => {
+                        *lock(&shared.picture) = Some(picture);
+                        let mut measured = lock(&shared.measured);
+                        measured.pictures += 1;
+                        measured.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        drop(measured);
+                        (hooks.picture)();
+                    }
+                    Ok(None) => {}
+                    Err(_) if frame.header.key => client.need_keyframe(now_ms()),
+                    Err(_) => client.lost_frame(frame.header.id),
+                }
+            }
+            Some(Event::Audio(packets)) => {
+                for packet in packets {
+                    let Some(opus) = opus.as_mut() else { break };
+                    if let Ok(samples) = opus.decode(&packet, &mut pcm, false) {
+                        (hooks.sound)(&pcm[..samples * 2]);
+                    }
+                }
+            }
+            Some(Event::Reset) => {
+                if let Ok(fresh) = OpenH264::new() {
+                    hooks.decoder = Box::new(fresh);
+                }
+            }
+            Some(Event::Quiet | Event::Text(_)) | None => {}
+        }
+        for text in client.poll(now_ms()) {
+            if socket.send(Message::text(text)).is_err() {
+                return end(shared, "the stream was cut");
+            }
+        }
+        lock(&shared.measured).client = client.stats();
+    }
+    let _ = socket.close(None);
+}
+
+fn run_game(mut socket: Socket, out: &Receiver<String>, events: &Sender<FromGame>, shared: &Shared) {
+    while !shared.stop.load(Ordering::Acquire) {
+        for text in out.try_iter() {
+            if socket.send(Message::text(text)).is_err() {
+                return end(shared, "the game's connection was cut");
+            }
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                if let Some(event) = FromGame::parse(text.as_str()) {
+                    if let FromGame::Ended { reason } = &event {
+                        end(shared, reason.clone());
+                    }
+                    let _ = events.send(event);
+                }
+            }
+            Ok(Message::Close(_)) => return end(shared, "the game ended"),
+            Ok(_) => {}
+            Err(e) if timed_out(&e) => {}
+            Err(e) => return end(shared, format!("the game's connection was cut: {e}")),
+        }
+    }
+    for text in out.try_iter() {
+        let _ = socket.send(Message::text(text));
+    }
+    let _ = socket.close(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grey_stays_grey_and_limited_range_reaches_the_ends() {
+        let picture = Picture {
+            width: 2,
+            height: 2,
+            y: vec![16, 235, 126, 126],
+            u: vec![128],
+            v: vec![128],
+            y_stride: 2,
+            uv_stride: 1,
+        };
+        let mut rgba = vec![0; 16];
+        picture.to_rgba(&mut rgba);
+        assert_eq!(&rgba[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(&rgba[8..12], &[128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn pure_red_comes_back_red() {
+        // BT.709 limited red: Y 63, Cb 102, Cr 240.
+        let picture = Picture {
+            width: 2,
+            height: 2,
+            y: vec![63; 4],
+            u: vec![102],
+            v: vec![240],
+            y_stride: 2,
+            uv_stride: 1,
+        };
+        let mut rgba = vec![0; 16];
+        picture.to_rgba(&mut rgba);
+        let [r, g, b, _] = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        assert!(r >= 250 && g <= 4 && b <= 4, "{r} {g} {b}");
+    }
+}

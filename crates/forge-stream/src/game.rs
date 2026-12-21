@@ -127,8 +127,16 @@ impl ToGame {
             let byte = (triggers[at].clamp(0.0, 1.0) * 255.0).round() as u8;
             if byte > 0 { byte } else { full(bit) }
         };
-        let pressure =
-            vec![full(0), full(1), full(2), full(3), full(4), full(5), trigger(0, 6), trigger(1, 7)];
+        let pressure = vec![
+            full(0),
+            full(1),
+            full(2),
+            full(3),
+            full(4),
+            full(5),
+            trigger(0, 6),
+            trigger(1, 7),
+        ];
         Self::Input { player, buttons, axes, pressure }
     }
 
@@ -282,7 +290,8 @@ mod tests {
 
     #[test]
     fn a_view_without_a_ratio_is_one_pixel_for_one() {
-        let view: ToGame = serde_json::from_str(r#"{"type":"view","width":800,"height":600}"#).unwrap();
+        let view: ToGame =
+            serde_json::from_str(r#"{"type":"view","width":800,"height":600}"#).unwrap();
         assert_eq!(view, ToGame::View { width: 800, height: 600, pixel_ratio: 1.0 });
         assert_eq!(ToGame::Quit.to_text(), r#"{"type":"quit"}"#);
     }
@@ -294,7 +303,8 @@ mod tests {
             "width": 1280, "height": 896, "base_width": 320, "base_height": 224, "shape": 1.25,
             "encoder": "VAAPI", "hardware": true, "zero_copy": true, "kbps": 7000, "note": "",
         });
-        let Some(FromGame::Hello { hello, shape, hardware, .. }) = FromGame::parse(&text.to_string())
+        let Some(FromGame::Hello { hello, shape, hardware, .. }) =
+            FromGame::parse(&text.to_string())
         else {
             panic!("a hello");
         };

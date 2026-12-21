@@ -303,7 +303,12 @@ fn run_media(mut socket: Socket, mut hooks: Hooks, shared: &Shared) {
     let _ = socket.close(None);
 }
 
-fn run_game(mut socket: Socket, out: &Receiver<String>, events: &Sender<FromGame>, shared: &Shared) {
+fn run_game(
+    mut socket: Socket,
+    out: &Receiver<String>,
+    events: &Sender<FromGame>,
+    shared: &Shared,
+) {
     while !shared.stop.load(Ordering::Acquire) {
         for text in out.try_iter() {
             if socket.send(Message::text(text)).is_err() {

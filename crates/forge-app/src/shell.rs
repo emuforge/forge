@@ -137,7 +137,8 @@ pub fn write_clipboard(text: &str) -> bool {
         else {
             return false;
         };
-        let written = child.stdin.take().is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
+        let written =
+            child.stdin.take().is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
         written && child.wait().is_ok_and(|status| status.success())
     };
     #[cfg(target_os = "macos")]
@@ -443,6 +444,45 @@ pub enum WindowCommand {
     DragMove,
     /// Close the application window.
     Close,
+}
+
+/// **A view's bar over a game that goes on**: drawn over the picture while the game runs, unlike
+/// its menu, which holds the game. A point on it, the keys while it is open, the text typed into it
+/// and the controllers' buttons while it is open are its; everything else is the game's. Its hotkey
+/// (`HotkeyAction::CoopBar`) opens and folds it.
+pub trait GameBar {
+    /// Whether it shows now.
+    fn shows(&self) -> bool;
+    /// Whether it has to be drawn again.
+    fn changed(&mut self) -> bool;
+    /// When it changes by itself next.
+    fn next(&self) -> Option<Instant> {
+        None
+    }
+    /// Draws itself over the game: four bytes for each pixel of the window, which is `size`, that
+    /// start transparent.
+    fn draw(&mut self, rgba: &mut [u8], size: (u32, u32));
+    /// A point of the window, in its pixels, was chosen: whether it was on the bar.
+    fn point(&mut self, at: (f64, f64)) -> bool;
+    /// Whether it is open, and takes the keys and the controllers' buttons.
+    fn is_open(&self) -> bool;
+    /// Whether it takes typed text now.
+    fn typing(&self) -> bool;
+    /// Text that was typed (Enter as `\r`, Backspace as `\u{8}`, Escape as `\u{1b}`).
+    fn text(&mut self, text: &str);
+    /// A button, from the keyboard or a controller, while it is open.
+    fn press(&mut self, button: Button);
+    /// Opens or folds it.
+    fn toggle(&mut self);
+    /// Whether the person chose to leave the game from it.
+    fn leaves(&mut self) -> bool {
+        false
+    }
+    /// What can be chosen on it as it was drawn last, for checks and inspectors: each place
+    /// (`x`, `y`, width, height) and what it is.
+    fn targets(&self) -> Vec<([f32; 4], String)> {
+        Vec::new()
+    }
 }
 
 /// What a press in a [`GameMenu`] does to it.
@@ -761,6 +801,12 @@ pub trait View {
 
     /// **Its own menu over its games,** if it has one. Then the core's menu is never shown.
     fn game_menu(&mut self) -> Option<&mut dyn GameMenu> {
+        None
+    }
+
+    /// **A bar over a game that goes on**, if it has one now, such as the bar of a game that
+    /// several play ([`GameBar`]).
+    fn game_bar(&mut self) -> Option<&mut dyn GameBar> {
         None
     }
 
@@ -1198,6 +1244,7 @@ mod desktop {
             failed: None,
             menu: MenuHost::default(),
             chrome: GameChrome::default(),
+            bar: BarDrawn::default(),
             last_cursor: None,
         };
         events.run_app(&mut shell).map_err(|e| e.to_string())?;
@@ -1243,6 +1290,8 @@ mod desktop {
         menu: MenuHost,
         /// Hover top titlebar overlay for borderless CSD windows while a game runs.
         chrome: GameChrome,
+        /// The view's bar over the game, as it was drawn last.
+        bar: BarDrawn,
         last_cursor: Option<winit::window::CursorIcon>,
     }
 
@@ -1253,6 +1302,15 @@ mod desktop {
     const CHROME_TRIGGER_H: f64 = 24.0;
     /// Rendered height of the floating in-game CSD titlebar once hovered.
     const CHROME_BAR_H: u32 = 34;
+
+    /// The view's bar as the window has it.
+    #[derive(Default)]
+    struct BarDrawn {
+        shown: bool,
+        size: (u32, u32),
+        pixels: Vec<u8>,
+        pointer: Option<(f64, f64)>,
+    }
 
     #[derive(Default)]
     struct GameChrome {
@@ -1944,8 +2002,118 @@ mod desktop {
             self.game_menu();
         }
 
+        /// Brings the view's bar over the game up to date: the hotkeys and presses that are its,
+        /// a leave from it, and its picture where it changed.
+        fn sync_game_bar(&mut self) {
+            let Some(app) = &mut self.playing else { return };
+            let hotkeys = app.take_host_hotkeys();
+            let presses = app.take_host_presses();
+            let bar = match self.view.game_bar() {
+                Some(bar) if bar.shows() => Some(bar),
+                _ => None,
+            };
+            let Some(bar) = bar else {
+                app.set_host_bar_open(false);
+                if std::mem::take(&mut self.bar.shown) {
+                    app.set_host_chrome(None);
+                }
+                return;
+            };
+            if !hotkeys.is_empty() {
+                bar.toggle();
+            }
+            for press in presses {
+                let button = match press {
+                    forge_menu::Press::Up => Button::Up,
+                    forge_menu::Press::Down => Button::Down,
+                    forge_menu::Press::Left => Button::Left,
+                    forge_menu::Press::Right => Button::Right,
+                    forge_menu::Press::Select | forge_menu::Press::Save => Button::South,
+                    forge_menu::Press::Back | forge_menu::Press::Close => Button::East,
+                };
+                bar.press(button);
+            }
+            if bar.leaves() {
+                crate::control::Control::quit(app);
+                return;
+            }
+            app.set_host_bar_open(bar.is_open());
+            let size = app.window_pixels();
+            if size.0 == 0 || size.1 == 0 {
+                return;
+            }
+            if bar.changed() || size != self.bar.size || !self.bar.shown {
+                let len = size.0 as usize * size.1 as usize * 4;
+                self.bar.pixels.clear();
+                self.bar.pixels.resize(len, 0);
+                bar.draw(&mut self.bar.pixels, size);
+                self.bar.size = size;
+                self.bar.shown = true;
+                self.chrome.visible = false;
+                app.set_host_chrome(Some((&self.bar.pixels, size)));
+            }
+        }
+
+        /// What the window says to the view's bar while a game goes on: `true` where it was the bar's.
+        fn bar_event(&mut self, event: &WindowEvent) -> bool {
+            if !self.bar.shown {
+                if let WindowEvent::CursorMoved { position, .. } = event {
+                    self.bar.pointer = Some((position.x, position.y));
+                }
+                return false;
+            }
+            let Some(bar) = self.view.game_bar() else { return false };
+            let taken = match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.bar.pointer = Some((position.x, position.y));
+                    false
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => self.bar.pointer.is_some_and(|at| bar.point(at)),
+                WindowEvent::KeyboardInput { event: key, .. }
+                    if key.state == ElementState::Pressed =>
+                {
+                    let PhysicalKey::Code(code) = key.physical_key else { return false };
+                    if bar.typing() {
+                        let typed = match code {
+                            KeyCode::Enter | KeyCode::NumpadEnter => "\r".to_owned(),
+                            KeyCode::Backspace => "\u{8}".to_owned(),
+                            KeyCode::Escape => "\u{1b}".to_owned(),
+                            _ => key.text.as_ref().map(|t| t.to_string()).unwrap_or_default(),
+                        };
+                        bar.text(&typed);
+                        true
+                    } else if code == KeyCode::F8 {
+                        bar.toggle();
+                        true
+                    } else if bar.is_open() {
+                        match key_button(code) {
+                            Some(button) => {
+                                bar.press(button);
+                                true
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if taken {
+                self.sync_game_bar();
+            }
+            taken
+        }
+
         /// Updates or hides the desktop floating hover titlebar overlay over a running game.
         fn sync_game_chrome(&mut self) {
+            if self.bar.shown {
+                return;
+            }
             let Some(app) = &mut self.playing else { return };
             if !self.view.custom_decorations() || app.host_menu_open() || app.is_fullscreen() {
                 if self.chrome.visible {
@@ -1987,6 +2155,7 @@ mod desktop {
         /// The game ended: the window is the view's again.
         fn game_ended(&mut self) {
             self.menu.open = false;
+            self.bar.shown = false;
             self.chrome.visible = false;
             self.chrome.hovered = None;
             let Some(app) = self.playing.take() else { return };
@@ -2277,6 +2446,7 @@ mod desktop {
                 if self.pending.swap(false, Ordering::AcqRel) {
                     self.woken_meanwhile = true;
                 }
+                self.sync_game_bar();
                 return;
             }
             #[cfg(target_os = "ios")]
@@ -2389,6 +2559,9 @@ mod desktop {
                         }
                     }
                     return self.menu_event(events, event);
+                }
+                if self.bar_event(&event) {
+                    return;
                 }
 
                 // Borderless CSD window chrome while playing a game: edge resize + top-sliver
@@ -2655,6 +2828,8 @@ mod desktop {
                     Turn::End => self.game_ended(),
                     Turn::Until(next) => {
                         self.game_menu();
+                        self.sync_game_bar();
+                        let bar_next = self.view.game_bar().and_then(|bar| bar.next());
                         // The view's menu looks at the gamepads and animations as the view does.
                         let pads = if self.menu.open && self.pads.connected_any() {
                             Some(Instant::now() + PAD_TURN)
@@ -2668,7 +2843,7 @@ mod desktop {
                             .open
                             .then(|| self.view.game_menu().and_then(|m| m.next()))
                             .flatten();
-                        let next = [Some(next), pads, menu_anim]
+                        let next = [Some(next), pads, menu_anim, bar_next]
                             .into_iter()
                             .flatten()
                             .min()

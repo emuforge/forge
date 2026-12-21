@@ -48,7 +48,9 @@ fn main() {
                 println!("hello: {} {}x{}", hello["emulator"]["name"], shape.width, shape.height);
             }
         }
-        if started.elapsed() > Duration::from_secs(1) && started.elapsed() < Duration::from_millis(1100) {
+        if started.elapsed() > Duration::from_secs(1)
+            && started.elapsed() < Duration::from_millis(1100)
+        {
             stream.send(&forge_stream::game::ToGame::input(0, 1 << 9, [0; 4], [0.0; 2]));
         }
         std::thread::sleep(Duration::from_millis(2));

@@ -907,6 +907,12 @@ pub(crate) struct App {
     hotkeys: Hotkeys,
     hotkey_tracker: HotkeyTracker,
     hotkey_block: bool,
+    /// The hotkeys that are the host's to act on (the co-op bar's), since the last look.
+    host_hotkeys: Vec<crate::hotkeys::HotkeyAction>,
+    /// Whether the host's bar over the game is open: the controllers' presses are then its.
+    host_bar_open: bool,
+    /// Those presses, for the host.
+    host_presses: Vec<Press>,
     quit: bool,
     failed: bool,
     /// Keeps the screen awake while the game runs.
@@ -1401,7 +1407,7 @@ impl App {
             }
         }
         self.fast_pad = hotkey_ff;
-        self.hotkey_block = hotkey_block;
+        self.hotkey_block = hotkey_block || self.host_bar_open;
         if self.players != before {
             self.plug(false);
         }
@@ -1420,14 +1426,33 @@ impl App {
             for act in hotkey_actions {
                 if let Some(action) = act.to_action() {
                     self.act(action);
+                } else if act == crate::hotkeys::HotkeyAction::CoopBar {
+                    self.host_hotkeys.push(act);
                 }
             }
+        } else if let Some(press) = press.filter(|_| self.host_bar_open && !taken) {
+            self.host_presses.push(press);
         } else if let Some(press) = press
             && !taken
             && self.menu_by == MenuBy::Core
         {
             self.press(press);
         }
+    }
+
+    /// The hotkeys that the host acts on, since the last call.
+    pub(crate) fn take_host_hotkeys(&mut self) -> Vec<crate::hotkeys::HotkeyAction> {
+        std::mem::take(&mut self.host_hotkeys)
+    }
+
+    /// Whether the host's bar is open: the controllers then drive it, and the game sees nothing held.
+    pub(crate) fn set_host_bar_open(&mut self, open: bool) {
+        self.host_bar_open = open;
+    }
+
+    /// The controllers' presses for the host's bar, since the last call.
+    pub(crate) fn take_host_presses(&mut self) -> Vec<Press> {
+        std::mem::take(&mut self.host_presses)
     }
 
     /// Whether the app has been asked to quit.
@@ -2704,6 +2729,9 @@ pub(crate) fn open(
         hotkeys,
         hotkey_tracker: HotkeyTracker::default(),
         hotkey_block: false,
+        host_hotkeys: Vec::new(),
+        host_bar_open: false,
+        host_presses: Vec::new(),
         quit: false,
         failed: false,
         awake: crate::awake::Awake::new(emulator.name, "Playing a game"),

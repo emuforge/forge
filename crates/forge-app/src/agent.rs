@@ -239,6 +239,7 @@ impl<'a> AgentHost<'a> {
                     "click", "double_click", "right_click", "click_ref", "scroll", "scroll_x", "drag",
                     "tap", "tap_ref", "swipe",
                     "tick", "settle", "game_input", "step_frames", "open_game_menu", "close_game_menu",
+                    "bar", "bar_click", "bar_text", "bar_toggle",
                     "audit_nav", "audit_matrix", "render_png", "batch", "quit"
                 ],
             })),
@@ -292,6 +293,31 @@ impl<'a> AgentHost<'a> {
             "settle" => self.cmd_settle(req),
             "game_input" => self.cmd_game_input(req),
             "step_frames" => self.cmd_step_frames(req),
+            "bar" => Ok(self.bar_json()),
+            "bar_click" => {
+                let at = (
+                    req.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                    req.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                );
+                let taken = self.view.game_bar().is_some_and(|bar| bar.shows() && bar.point(at));
+                self.sync_bar();
+                Ok(json!({ "taken": taken, "bar": self.bar_json() }))
+            }
+            "bar_text" => {
+                let text = req.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();
+                if let Some(bar) = self.view.game_bar() {
+                    bar.text(&text);
+                }
+                self.sync_bar();
+                Ok(self.bar_json())
+            }
+            "bar_toggle" => {
+                if let Some(bar) = self.view.game_bar() {
+                    bar.toggle();
+                }
+                self.sync_bar();
+                Ok(self.bar_json())
+            }
             "open_game_menu" => self.cmd_open_game_menu(),
             "close_game_menu" => self.cmd_close_game_menu(),
             "audit_nav" => self.cmd_audit_nav(req),
@@ -1066,12 +1092,50 @@ impl<'a> AgentHost<'a> {
                 Err(why) => return Err(("game_stopped", why)),
             }
         }
+        self.sync_bar();
         let _ = self.post_action_sync()?;
         Ok(json!({
             "stepped": ran,
             "mode": self.mode_str(),
             "game": self.game_status_json(),
         }))
+    }
+
+    /// The view's bar over the game, as a running game's host has it: the hotkeys and presses
+    /// that are its, and a leave from it.
+    fn sync_bar(&mut self) {
+        let Some(app) = &mut self.playing else { return };
+        let hotkeys = app.take_host_hotkeys();
+        let _ = app.take_host_presses();
+        let Some(bar) = self.view.game_bar() else { return };
+        if !bar.shows() {
+            return;
+        }
+        if !hotkeys.is_empty() {
+            bar.toggle();
+        }
+        if bar.changed() {
+            // Drawn as the window would draw it, so that its places are where they are shown.
+            let (w, h) = self.size;
+            let mut scratch = vec![0u8; w as usize * h as usize * 4];
+            bar.draw(&mut scratch, (w, h));
+        }
+        if bar.leaves() {
+            crate::control::Control::quit(app);
+        }
+        app.set_host_bar_open(bar.is_open());
+    }
+
+    /// The bar: whether it shows and is open, and its places.
+    fn bar_json(&mut self) -> Value {
+        self.sync_bar();
+        let Some(bar) = self.view.game_bar() else { return json!({ "shows": false }) };
+        json!({
+            "shows": bar.shows(),
+            "open": bar.is_open(),
+            "typing": bar.typing(),
+            "hits": bar.targets().into_iter().map(|(r, name)| json!({ "name": name, "rect": r })).collect::<Vec<_>>(),
+        })
     }
 
     fn cmd_open_game_menu(&mut self) -> Result<Value, (&'static str, String)> {
@@ -1255,6 +1319,10 @@ impl<'a> AgentHost<'a> {
             {
                 let mut overlay = vec![0u8; (w as usize) * (h as usize) * 4];
                 menu.draw(&mut overlay, (w, h), app);
+                alpha_composite(&mut rgba, &overlay);
+            } else if let Some(bar) = self.view.game_bar().filter(|bar| bar.shows()) {
+                let mut overlay = vec![0u8; rgba.len()];
+                bar.draw(&mut overlay, (w, h));
                 alpha_composite(&mut rgba, &overlay);
             }
         } else {

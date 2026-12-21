@@ -12,9 +12,9 @@
 //! has the sockets and the browser's decoders, and hands each message in.
 
 pub mod game;
-pub mod room;
 #[cfg(feature = "native")]
 pub mod native;
+pub mod room;
 #[cfg(target_family = "wasm")]
 pub mod wasm;
 

@@ -2013,6 +2013,11 @@ mod desktop {
         /// a leave from it, and its picture where it changed.
         fn sync_game_bar(&mut self) {
             let Some(app) = &mut self.playing else { return };
+            // The menu has the overlay while it is open; the bar is drawn again once it closes.
+            if app.host_menu_open() {
+                self.bar.shown = false;
+                return;
+            }
             let hotkeys = app.take_host_hotkeys();
             let presses = app.take_host_presses();
             if let Some(bar) = self.view.game_bar() {

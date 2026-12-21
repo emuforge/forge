@@ -98,6 +98,16 @@ pub enum ToGame {
         /// Its value, as the menu shows it.
         value: String,
     },
+    /// Whether this player wants the stream's figures ([`FromGame::Stats`]), once a second.
+    Stats {
+        /// On or off.
+        on: bool,
+    },
+    /// Asks for a [`FromGame::Pong`] with the same time, for the round trip.
+    Ping {
+        /// The player's clock, in milliseconds.
+        at: f64,
+    },
     /// The game ends.
     Quit,
 }
@@ -198,11 +208,36 @@ pub enum FromGame {
         /// What it answered.
         reply: Value,
     },
+    /// The answer to a [`ToGame::Ping`].
+    Pong {
+        /// The time the ping had.
+        at: f64,
+    },
+    /// What the stream and its server did in the last second, for a player that asked.
+    Stats(Stats),
     /// The game ended.
     Ended {
         /// Why, in words for the player.
         reason: String,
     },
+}
+
+/// What the stream and its server did in the last second.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    /// Frames encoded.
+    pub encoded_fps: f64,
+    /// What they came to, in megabits a second.
+    pub video_mbps: f64,
+    /// The server's processors, in percent.
+    pub cpu_percent: f64,
+    /// Its GPU, in percent, where it says.
+    #[serde(default)]
+    pub gpu_percent: Option<f64>,
+    /// Its memory, used and in all, in bytes.
+    pub mem_used: u64,
+    /// Its memory in all.
+    pub mem_total: u64,
 }
 
 impl FromGame {

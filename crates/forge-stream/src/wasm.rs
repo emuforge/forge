@@ -59,7 +59,11 @@ impl State {
                 let codec = frame
                     .header
                     .key
-                    .then(|| crate::codec_string(frame.header.codec, frame.data()))
+                    .then(|| {
+                        let (codec, width, height) =
+                            (frame.header.codec, u32::from(frame.header.width), u32::from(frame.header.height));
+                        crate::codec_string(codec, frame.data(), width, height)
+                    })
                     .flatten();
                 Item::Video(frame, codec)
             }

@@ -19,6 +19,7 @@ pub mod room;
 pub mod wasm;
 
 pub mod caps;
+pub mod codecs;
 pub mod selkies;
 pub use selkies::wire::{Codec, VideoHeader};
 
@@ -43,19 +44,11 @@ pub fn nal_units(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// **The codec string a WebCodecs decoder is configured with**, read from a key frame's own
-/// parameter sets where the codec has them, so that it always matches the stream: `avc1.PPCCLL`
-/// from an H.264 sequence parameter set. `None` where the frame does not say (a delta frame, or
-/// a codec whose string this does not read).
+/// **The codec string a WebCodecs decoder is configured with**, from a key frame and its coded
+/// size ([`codecs`]). `None` for H.264 without a sequence parameter set.
 #[must_use]
-pub fn codec_string(codec: Codec, data: &[u8]) -> Option<String> {
-    match codec {
-        Codec::H264 => nal_units(data)
-            .find(|nal| nal.len() >= 4 && nal[0] & 0x80 == 0 && nal[0] & 0x1f == 7)
-            .map(|sps| format!("avc1.{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3])),
-        Codec::Vp8 => Some("vp8".to_owned()),
-        _ => None,
-    }
+pub fn codec_string(codec: Codec, key: &[u8], width: u32, height: u32) -> Option<String> {
+    codecs::codec_string(codec, key, width, height)
 }
 
 #[cfg(test)]
@@ -72,7 +65,7 @@ mod tests {
     #[test]
     fn an_h264_key_frame_names_its_profile_and_level() {
         let key = [0, 0, 0, 1, 0x67, 0x64, 0x0c, 0x2a, 0xac, 0, 0, 0, 1, 0x65, 0x88];
-        assert_eq!(codec_string(Codec::H264, &key).as_deref(), Some("avc1.640C2A"));
-        assert_eq!(codec_string(Codec::H264, &[0, 0, 0, 1, 0x41, 0x9a]), None);
+        assert_eq!(codec_string(Codec::H264, &key, 1280, 720).as_deref(), Some("avc1.640C2A"));
+        assert_eq!(codec_string(Codec::H264, &[0, 0, 0, 1, 0x41, 0x9a], 1280, 720), None);
     }
 }

@@ -191,7 +191,8 @@ pub fn chosen_kbps(raw: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|&mbps| mbps > 0).map(|mbps| mbps * 1000)
 }
 
-/// One line saying what a stream runs at: `256x224 → 1440x1080 for this screen, 9.5 Mbps`.
+/// One line saying what a stream runs at: `256x224 to 1440x1080 for this screen, 9.5 Mbps`, in
+/// words every menu font draws.
 #[must_use]
 pub fn describe(frame: (u32, u32), sizing: Sizing, kbps: u32) -> String {
     let how = match sizing.why {
@@ -202,7 +203,7 @@ pub fn describe(frame: (u32, u32), sizing: Sizing, kbps: u32) -> String {
         Why::First(k) => format!("{k}x until the screen size is known"),
     };
     format!(
-        "{}x{} → {}x{} {how}, {:.1} Mbps",
+        "{}x{} to {}x{} {how}, {:.1} Mbps",
         frame.0,
         frame.1,
         sizing.width,

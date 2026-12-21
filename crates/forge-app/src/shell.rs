@@ -509,6 +509,11 @@ pub trait GameBar {
     fn wants_menu(&mut self) -> bool {
         false
     }
+    /// Whether the view's own work is to go on while the game plays, as it does while no game
+    /// does: a bar that shows the view's library, whose pictures and lists keep coming.
+    fn keeps_view_awake(&self) -> bool {
+        false
+    }
     /// What can be chosen on it as it was drawn last, for checks and inspectors: each place
     /// (`x`, `y`, width, height) and what it is.
     fn targets(&self) -> Vec<([f32; 4], String)> {
@@ -2544,7 +2549,11 @@ mod desktop {
                 // The game's console and the view's work wake the app the same way.
                 app.woke();
                 if self.pending.swap(false, Ordering::AcqRel) {
-                    self.woken_meanwhile = true;
+                    if self.view.game_bar().is_some_and(|bar| bar.keeps_view_awake()) {
+                        let _ = self.view.woken();
+                    } else {
+                        self.woken_meanwhile = true;
+                    }
                 }
                 self.sync_game_bar();
                 return;

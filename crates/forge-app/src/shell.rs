@@ -509,6 +509,25 @@ pub trait GameBar {
     fn wants_menu(&mut self) -> bool {
         false
     }
+    /// **A part of the bar that the GPU draws**, where the window has one: its place in the
+    /// window (`x`, `y` from the top left, width and height), as the bar was drawn last. The bar's
+    /// own picture leaves it to [`GameBar::draw_layer`] while [`GameBar::set_gpu`] says so.
+    fn layer(&self) -> Option<[f32; 4]> {
+        None
+    }
+    /// Whether the GPU draws the bar's [`GameBar::layer`] from now on, before it is drawn.
+    fn set_gpu(&mut self, on: bool) {
+        let _ = on;
+    }
+    /// Whether the layer has to be drawn again, while the rest of the bar does not.
+    fn layer_changed(&mut self) -> bool {
+        false
+    }
+    /// Records the layer into `frame`, whose size is the layer's. Whether it did.
+    fn draw_layer(&mut self, frame: &mut crate::ui_gpu::UiFrame) -> bool {
+        let _ = frame;
+        false
+    }
     /// Whether the view's own work is to go on while the game plays, as it does while no game
     /// does: a bar that shows the view's library, whose pictures and lists keep coming.
     fn keeps_view_awake(&self) -> bool {
@@ -1353,6 +1372,11 @@ mod desktop {
     /// The view's bar as the window has it.
     #[derive(Default)]
     struct BarDrawn {
+        /// The display list of the bar's layer on the GPU, whether the window shows one, and whether
+        /// the GPU could not draw it.
+        layer_frame: crate::ui_gpu::UiFrame,
+        layered: bool,
+        layer_failed: bool,
         shown: bool,
         size: (u32, u32),
         pixels: Vec<u8>,
@@ -2077,6 +2101,9 @@ mod desktop {
             // The menu has the overlay while it is open; the bar is drawn again once it closes.
             if app.host_menu_open() {
                 self.bar.shown = false;
+                if std::mem::take(&mut self.bar.layered) {
+                    app.set_host_layer(None, [0; 4]);
+                }
                 return;
             }
             let hotkeys = app.take_host_hotkeys();
@@ -2095,6 +2122,9 @@ mod desktop {
                 if std::mem::take(&mut self.bar.shown) {
                     app.set_host_chrome(None);
                     app.set_host_inset(0);
+                }
+                if std::mem::take(&mut self.bar.layered) {
+                    app.set_host_layer(None, [0; 4]);
                 }
                 return;
             };
@@ -2125,11 +2155,14 @@ mod desktop {
             if size.0 == 0 || size.1 == 0 {
                 return;
             }
-            if bar.changed() || size != self.bar.size || !self.bar.shown {
+            let gpu = app.is_gpu_accelerated() && !self.bar.layer_failed;
+            let redraw = bar.changed() || size != self.bar.size || !self.bar.shown;
+            if redraw {
                 let len = size.0 as usize * size.1 as usize * 4;
                 self.bar.pixels.clear();
                 self.bar.pixels.resize(len, 0);
                 bar.set_scale(app.scale_factor() as f32);
+                bar.set_gpu(gpu);
                 bar.draw(&mut self.bar.pixels, size);
                 app.set_host_inset(bar.inset());
                 self.bar.size = size;
@@ -2140,6 +2173,31 @@ mod desktop {
                 } else {
                     self.chrome.visible = false;
                     app.set_host_chrome(Some((&self.bar.pixels, size)));
+                }
+            }
+            // The bar's layer on the GPU, which the game's pictures then show in its place. Where
+            // the GPU cannot draw it, the bar draws it in its own picture from now on.
+            if gpu && (redraw || bar.layer_changed()) {
+                match bar.layer() {
+                    Some([x, y, w, h]) if w >= 1.0 && h >= 1.0 => {
+                        self.bar.layer_frame.begin((w as u32, h as u32), app.gpu_epoch());
+                        let drawn = bar.draw_layer(&mut self.bar.layer_frame)
+                            && app.set_host_layer(
+                                Some(&self.bar.layer_frame),
+                                [x as i32, y as i32, w as i32, h as i32],
+                            );
+                        self.bar.layered = drawn;
+                        if !drawn {
+                            self.bar.layer_failed = true;
+                            bar.set_gpu(false);
+                            self.bar.shown = false;
+                        }
+                    }
+                    _ => {
+                        if std::mem::take(&mut self.bar.layered) {
+                            app.set_host_layer(None, [0; 4]);
+                        }
+                    }
                 }
             }
         }
@@ -2261,6 +2319,7 @@ mod desktop {
         fn game_ended(&mut self) {
             self.menu.open = false;
             self.bar.shown = false;
+            self.bar.layered = false;
             self.chrome.visible = false;
             self.chrome.hovered = None;
             let Some(app) = self.playing.take() else { return };

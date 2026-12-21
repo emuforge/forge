@@ -1587,6 +1587,15 @@ impl App {
         self.video.as_ref().map_or((0, 0), Video::window_pixels)
     }
 
+    /// **A part of the window that a view's bar draws on the GPU** ([`crate::video::Video::set_ui_layer`]),
+    /// or none. Whether the GPU draws it.
+    pub(crate) fn set_host_layer(&mut self, frame: Option<&crate::ui_gpu::UiFrame>, place: [i32; 4]) -> bool {
+        let Some(video) = &mut self.video else { return false };
+        let drawn = video.set_ui_layer(frame, place);
+        self.redraw();
+        drawn
+    }
+
     /// The pixels at the window's bottom that a view's bar takes: the game is fitted above them.
     pub(crate) fn set_host_inset(&mut self, bottom: u32) {
         let Some(video) = &mut self.video else { return };
@@ -2269,6 +2278,7 @@ impl App {
         let stopped = self.session.stopped.take();
         let mut video = self.video.take();
         if let Some(video) = &mut video {
+            video.set_ui_layer(None, [0; 4]);
             video.set_picture_bounds(None);
             video.set_overlay_whole(false);
             video.set_overlay(None);

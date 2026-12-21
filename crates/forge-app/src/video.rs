@@ -69,6 +69,24 @@ out vec4 color;
 uniform sampler2D image;
 void main() { color = texture(image, at); }";
 
+/// Draws a texture that OpenGL drew itself (its first row at the bottom) over the whole viewport.
+const LAYER: &str = "
+in vec2 at;
+out vec4 color;
+uniform sampler2D image;
+void main() { color = texture(image, vec2(at.x, 1.0 - at.y)); }";
+
+/// **A part of the window that the GPU draws a view's display list into** ([`Video::set_ui_layer`]):
+/// drawn into a texture of its own when it changes, which every picture of the game then shows
+/// in its place.
+struct UiLayer {
+    framebuffer: glow::Framebuffer,
+    texture: glow::Texture,
+    size: (u32, u32),
+    /// Where it is in the window: `x`, `y` from the top left, width and height.
+    place: [i32; 4],
+}
+
 /// Dots from a texture buffer: `first` is the top left dot's texel, and `stride` the texels from
 /// one row to the next.
 #[cfg(unix)]
@@ -136,6 +154,9 @@ struct GlState {
     vertices: glow::VertexArray,
     /// Instanced 2D GPU UI renderer (disabled when running on software GL like `llvmpipe`).
     ui_gl: Option<UiGl>,
+    /// A view's display list in a part of the window, over the game ([`Video::set_ui_layer`]).
+    ui_layer: Option<UiLayer>,
+    layer_program: glow::Program,
     gpu_accelerated: bool,
     gpu_epoch: u64,
     surface: Surface<WindowSurface>,
@@ -147,6 +168,13 @@ impl Drop for GlState {
         if let Some(ui) = &mut self.ui_gl {
             // SAFETY: this GL context is current while `GlState` is dropped.
             unsafe { ui.destroy(&self.gl) };
+        }
+        if let Some(layer) = self.ui_layer.take() {
+            // SAFETY: as above.
+            unsafe {
+                self.gl.delete_framebuffer(layer.framebuffer);
+                self.gl.delete_texture(layer.texture);
+            }
         }
         #[cfg(target_os = "android")]
         if let Err(e) = self.context.make_not_current_in_place() {
@@ -453,6 +481,8 @@ impl Video {
                     #[cfg(unix)]
                     holding: None,
                     vertices: gl.create_vertex_array()?,
+                    ui_layer: None,
+                    layer_program: program(&gl, LAYER)?,
                     ui_gl,
                     gpu_accelerated,
                     gpu_epoch,
@@ -463,6 +493,87 @@ impl Video {
                 window,
             })
         }
+    }
+
+    /// **Draws a view's display list into a part of the window on the GPU**, where it shows over
+    /// every picture of the game from now on, above the image over the picture; `None` takes it
+    /// away. It is drawn here, once, when the list changed: the game's pictures only show it.
+    /// `place` is `x`, `y` from the top left, width and height, in the window's pixels, and the
+    /// frame's size is the place's. Returns `false` where the GPU does not draw the interface.
+    pub fn set_ui_layer(&mut self, frame: Option<&UiFrame>, place: [i32; 4]) -> bool {
+        let Backend::Gl(gl_state) = &mut self.backend else { return false };
+        let gl = &gl_state.gl;
+        let Some(frame) = frame else {
+            if let Some(layer) = gl_state.ui_layer.take() {
+                // SAFETY: the context is current, and the layer's objects were made with it.
+                unsafe {
+                    gl.delete_framebuffer(layer.framebuffer);
+                    gl.delete_texture(layer.texture);
+                }
+            }
+            return true;
+        };
+        if !gl_state.gpu_accelerated || gl_state.ui_gl.is_none() {
+            return false;
+        }
+        let size = frame.size;
+        if size.0 == 0 || size.1 == 0 {
+            return false;
+        }
+        // SAFETY: the context is current, and everything used was made with it.
+        unsafe {
+            if gl_state.ui_layer.as_ref().is_some_and(|l| l.size != size) {
+                if let Some(layer) = gl_state.ui_layer.take() {
+                    gl.delete_framebuffer(layer.framebuffer);
+                    gl.delete_texture(layer.texture);
+                }
+            }
+            if gl_state.ui_layer.is_none() {
+                let Ok(texture) = gl.create_texture() else { return false };
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    size.0 as i32,
+                    size.1 as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::NEAREST as i32);
+                }
+                let Ok(framebuffer) = gl.create_framebuffer() else {
+                    gl.delete_texture(texture);
+                    return false;
+                };
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
+                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    gl.delete_framebuffer(framebuffer);
+                    gl.delete_texture(texture);
+                    return false;
+                }
+                gl_state.ui_layer = Some(UiLayer { framebuffer, texture, size, place });
+            }
+            let Some(layer) = gl_state.ui_layer.as_mut() else { return false };
+            layer.place = place;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(layer.framebuffer));
+            if let Some(ui) = &mut gl_state.ui_gl {
+                ui.draw(gl, frame, size, true);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        true
     }
 
     /// Returns `true` when hardware GPU acceleration is active for 2D UI rendering.
@@ -1405,6 +1516,14 @@ impl Video {
                 gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.overlay));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 gl.disable(glow::BLEND);
+            }
+            if let Some(layer) = &gl_state.ui_layer {
+                let [x, y, w, h] = layer.place;
+                gl.viewport(x, window.height as i32 - y - h, w, h);
+                gl.use_program(Some(gl_state.layer_program));
+                gl.bind_vertex_array(Some(gl_state.vertices));
+                gl.bind_texture(glow::TEXTURE_2D, Some(layer.texture));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
         }
         true

@@ -882,6 +882,14 @@ impl Video {
     }
 
     /// Renders the paused game picture and composites a GPU 2D UI display list directly on top.
+    /// A view's display list in a part of the window, on the GPU: not drawn here yet, so its
+    /// view draws it on the CPU.
+    pub fn set_ui_layer(&mut self, frame: Option<&UiFrame>, place: [i32; 4]) -> bool {
+        let _ = (frame, place);
+        false
+    }
+
+    /// See the OpenGL video's `draw_ui_over`.
     pub fn draw_ui_over(&mut self, frame: &UiFrame) -> bool {
         self.draw_ui_inner(frame, true)
     }

@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 /* The version of this interface: major version in the upper 16 bits, minor in the lower 16. */
-#define EMUFORGE_INTERFACE ((0u << 16) | 3u)
+#define EMUFORGE_INTERFACE ((0u << 16) | 4u)
 
 /* How many players a session has input for. */
 #define EMUFORGE_PLAYERS 4
@@ -107,6 +107,18 @@ typedef struct emuforge_shared_picture {
     uint32_t stride;
 } emuforge_shared_picture;
 
+/* One picture exported as a Linux DRM PRIME DMA-BUF (Unix, since 0.4). */
+typedef struct emuforge_dmabuf_picture {
+    uint32_t size;        /* sizeof(emuforge_dmabuf_picture) */
+    int32_t fd;           /* borrowed DMA-BUF FD, valid for the duration of show_dmabuf() */
+    uint32_t width;
+    uint32_t height;
+    uint64_t offset;
+    uint32_t stride;
+    uint32_t drm_format;  /* DRM FourCC (0x34324241 = ABGR8888 for RGBA8 in memory) */
+    uint64_t modifier;    /* DRM format modifier (0 = DRM_FORMAT_MOD_LINEAR) */
+} emuforge_dmabuf_picture;
+
 /* Host presentation callbacks for zero-copy emuforge_present(). */
 typedef struct emuforge_screen_host {
     uint32_t size; /* sizeof(emuforge_screen_host) */
@@ -122,6 +134,11 @@ typedef struct emuforge_screen_host {
     int (*share_buffers)(void *ctx, const emuforge_shared_buffer *buffers, size_t count);
     /* Optional (Unix GPU sharing): presents a shared picture. Returns 0 on success. */
     int (*show_shared)(void *ctx, const emuforge_shared_picture *picture);
+    /* Optional (Unix DMA-BUF zero-copy, since 0.4): returns non-zero if show_dmabuf is supported. */
+    int (*accepts_dmabuf)(void *ctx);
+    /* Optional (Unix DMA-BUF zero-copy, since 0.4): consumes one DMA-BUF picture before returning.
+     * Returns 0 on success. */
+    int (*show_dmabuf)(void *ctx, const emuforge_dmabuf_picture *picture);
 } emuforge_screen_host;
 
 /* Host sound sink callbacks for zero-copy live (EMUFORGE_PACE_OWN) core audio. */

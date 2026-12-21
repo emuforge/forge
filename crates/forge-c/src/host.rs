@@ -25,8 +25,8 @@ use serde_json::{Map, Value, json};
 
 use crate::Identity;
 use crate::ffi::{
-    FilesC, INTERFACE, Input as CInput, Options, READS_FILES, ScreenHostC, Session, SharedBufferC,
-    SharedPictureC, SoundHostC,
+    DmabufPictureC, FilesC, INTERFACE, Input as CInput, Options, READS_FILES, ScreenHostC, Session,
+    SharedBufferC, SharedPictureC, SoundHostC,
 };
 
 /// Function table resolved from a dynamic `emuforge_*` library (or an in-process core).
@@ -1049,6 +1049,30 @@ unsafe extern "C" fn host_show_shared(ctx: *mut c_void, pic: *const SharedPictur
     if screen.shared(sp).is_ok() { 0 } else { -1 }
 }
 
+#[cfg(unix)]
+unsafe extern "C" fn host_accepts_dmabuf(ctx: *mut c_void) -> c_int {
+    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    c_int::from(screen.accepts_dmabuf())
+}
+
+#[cfg(unix)]
+unsafe extern "C" fn host_show_dmabuf(ctx: *mut c_void, pic: *const DmabufPictureC) -> c_int {
+    // SAFETY: `pic` is a valid pointer per `emuforge.h`.
+    let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
+    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    let dp = forge_app::screen::DmabufPicture {
+        fd: pic.fd,
+        size: (pic.width, pic.height),
+        offset: pic.offset,
+        stride: pic.stride,
+        drm_format: pic.drm_format,
+        modifier: pic.modifier,
+    };
+    if screen.dmabuf(dp).is_ok() { 0 } else { -1 }
+}
+
 // --- Zero-copy SoundHostC trampolines forwarding straight into `SoundFeed` ---
 
 unsafe extern "C" fn host_sound_push(ctx: *mut c_void, samples: *const i16, len: usize) {
@@ -1326,6 +1350,14 @@ impl Console for DynamicConsole {
                 #[cfg(not(unix))]
                 share_buffers: None,
                 show_shared: Some(host_show_shared),
+                #[cfg(unix)]
+                accepts_dmabuf: Some(host_accepts_dmabuf),
+                #[cfg(not(unix))]
+                accepts_dmabuf: None,
+                #[cfg(unix)]
+                show_dmabuf: Some(host_show_dmabuf),
+                #[cfg(not(unix))]
+                show_dmabuf: None,
             };
             // SAFETY: `session` is live and `screen` stays valid for the duration of `present_fn`.
             let rc = unsafe { present_fn(self.session, &raw const host) };

@@ -11,7 +11,7 @@
 //! the picture.
 
 #[cfg(unix)]
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::video::Video;
@@ -45,6 +45,36 @@ pub struct SharedBuffer {
     /// A binary semaphore, exported likewise: the app signals it when it no longer reads the
     /// buffer.
     pub released: OwnedFd,
+}
+
+/// DRM FourCC `AB24`: R,G,B,A bytes in little-endian memory (matching `Screen::pixels`).
+#[cfg(unix)]
+pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+
+/// Pitch-linear DRM format modifier (`DRM_FORMAT_MOD_LINEAR`).
+#[cfg(unix)]
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+/// One frame in GPU memory exported as a Linux DRM PRIME DMA-BUF, for a zero-copy consumer such as
+/// a hardware video encoder (VA-API or NVENC).
+///
+/// The host consumes (or encodes) the picture before [`ScreenHost::dmabuf`] returns, so the core
+/// keeps ownership of `fd` across frames and may reuse the backing buffer once the call returns.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmabufPicture {
+    /// Borrowed Linux DMA-BUF file descriptor valid for the duration of [`ScreenHost::dmabuf`].
+    pub fd: RawFd,
+    /// Picture dimensions `(width, height)` in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of the first row inside the DMA-BUF.
+    pub offset: u64,
+    /// Row stride in bytes (4 bytes per pixel, aligned for GPU encoders).
+    pub stride: u32,
+    /// DRM FourCC code (for example [`DRM_FORMAT_ABGR8888`]).
+    pub drm_format: u32,
+    /// DRM format modifier (for example [`DRM_FORMAT_MOD_LINEAR`]).
+    pub modifier: u64,
 }
 
 /// A picture in a [`SharedBuffer`].
@@ -85,6 +115,9 @@ pub(crate) enum Shown {
     /// A shared picture.
     #[cfg(not(target_family = "wasm"))]
     Shared(SharedPicture),
+    /// A zero-copy Linux DMA-BUF picture.
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    Dmabuf(DmabufPicture),
 }
 
 impl Shown {
@@ -93,6 +126,8 @@ impl Shown {
             Shown::Pixels(size) => size,
             #[cfg(not(target_family = "wasm"))]
             Shown::Shared(picture) => picture.size,
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            Shown::Dmabuf(picture) => picture.size,
         }
     }
 }
@@ -129,6 +164,21 @@ pub trait ScreenHost {
     /// The buffer id is unknown or too small.
     fn shared(&mut self, _picture: SharedPicture) -> Result<(), String> {
         Err("this host does not support shared GPU buffers".into())
+    }
+
+    /// Whether this host accepts zero-copy Linux DMA-BUF pictures via [`Self::dmabuf`].
+    #[cfg(unix)]
+    fn accepts_dmabuf(&self) -> bool {
+        false
+    }
+
+    /// Consumes one zero-copy Linux DMA-BUF picture before returning.
+    ///
+    /// # Errors
+    /// The host cannot import or encode the DMA-BUF.
+    #[cfg(unix)]
+    fn dmabuf(&mut self, _picture: DmabufPicture) -> Result<(), String> {
+        Err("this host does not support DMA-BUF pictures".into())
     }
 }
 
@@ -281,6 +331,31 @@ impl<'a> Screen<'a> {
         #[cfg(target_family = "wasm")]
         let _ = picture;
         Err("there is no window to share buffers with".into())
+    }
+
+    /// Whether the active host accepts zero-copy Linux DMA-BUF pictures via [`Self::dmabuf`].
+    #[cfg(unix)]
+    #[must_use]
+    pub fn accepts_dmabuf(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.accepts_dmabuf())
+    }
+
+    /// Hands a zero-copy Linux DMA-BUF picture to the host, which finishes reading it before this
+    /// call returns.
+    ///
+    /// # Errors
+    /// The host does not accept DMA-BUF pictures, or importing/encoding failed.
+    #[cfg(unix)]
+    pub fn dmabuf(&mut self, picture: DmabufPicture) -> Result<(), String> {
+        if let Some(host) = &mut self.host {
+            host.dmabuf(picture)?;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.shown = Some(Shown::Dmabuf(picture));
+            }
+            return Ok(());
+        }
+        Err("this host does not support DMA-BUF pictures".into())
     }
 
     /// Whether the console presented a new picture (either pixels or a shared GPU buffer).

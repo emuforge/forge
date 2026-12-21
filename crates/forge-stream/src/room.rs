@@ -45,6 +45,12 @@ pub struct Member {
     /// The encoders their decoder takes ([`crate::caps`]), once they said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plays: Option<Vec<String>>,
+    /// Whether this member's camera is currently on.
+    #[serde(default)]
+    pub camera: bool,
+    /// Whether this member's microphone is currently on.
+    #[serde(default)]
+    pub mic: bool,
 }
 
 /// The game a room plays now.
@@ -299,6 +305,13 @@ pub enum ToRoom {
         #[serde(default)]
         role: Option<Role>,
     },
+    /// Updates this member's camera and microphone on/off state.
+    Media {
+        /// Whether the camera is on.
+        camera: bool,
+        /// Whether the microphone is on.
+        mic: bool,
+    },
     /// The host ends the room.
     End,
 }
@@ -332,6 +345,65 @@ impl ToRoom {
     }
 }
 
+/// Binary media frame kind: H.264 Annex-B video frame (`flags & 1` = key frame).
+pub const MEDIA_VIDEO: u8 = 0x01;
+/// Binary media frame kind: Opus audio packet.
+pub const MEDIA_AUDIO_OPUS: u8 = 0x02;
+/// Binary media frame kind: video decoder configuration / SPS+PPS.
+pub const MEDIA_VIDEO_CONFIG: u8 = 0x03;
+/// Maximum size in bytes of a client-sent binary media frame.
+pub const MEDIA_FRAME_MAX: usize = 256 * 1024;
+
+/// Encodes a client-to-server binary media frame: `[kind, flags, payload...]`.
+/// Returns `None` if `kind` is unknown or the frame exceeds [`MEDIA_FRAME_MAX`].
+#[must_use]
+pub fn encode_client_frame(kind: u8, flags: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(kind, MEDIA_VIDEO | MEDIA_AUDIO_OPUS | MEDIA_VIDEO_CONFIG) {
+        return None;
+    }
+    if 2 + payload.len() > MEDIA_FRAME_MAX {
+        return None;
+    }
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.push(kind);
+    out.push(flags);
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+/// Validates and splits a client-to-server binary media frame into `(kind, flags, payload)`.
+#[must_use]
+pub fn decode_client_frame(bytes: &[u8]) -> Option<(u8, u8, &[u8])> {
+    if bytes.len() < 2 || bytes.len() > MEDIA_FRAME_MAX {
+        return None;
+    }
+    let kind = bytes[0];
+    if !matches!(kind, MEDIA_VIDEO | MEDIA_AUDIO_OPUS | MEDIA_VIDEO_CONFIG) {
+        return None;
+    }
+    Some((kind, bytes[1], &bytes[2..]))
+}
+
+/// Prefixes a validated client binary frame with the server-assigned sender member id (`u32` BE).
+#[must_use]
+pub fn prefix_sender(sender: u32, frame: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + frame.len());
+    out.extend_from_slice(&sender.to_be_bytes());
+    out.extend_from_slice(frame);
+    out
+}
+
+/// Splits a server-to-client binary media frame into `(sender, kind, flags, payload)`.
+#[must_use]
+pub fn decode_server_frame(bytes: &[u8]) -> Option<(u32, u8, u8, &[u8])> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let sender = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (kind, flags, payload) = decode_client_frame(&bytes[4..])?;
+    Some((sender, kind, flags, payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +415,8 @@ mod tests {
             role,
             client: "web".into(),
             plays: None,
+            camera: false,
+            mic: false,
         };
         RoomState {
             id: "r".into(),
@@ -426,5 +500,35 @@ mod tests {
         let deny = ToRoom::parse(r#"{"type":"admit","knock":"k1"}"#);
         assert_eq!(deny, Some(ToRoom::Admit { knock: "k1".into(), role: None }));
         assert!(deny.unwrap().host_only());
+        let media = ToRoom::parse(r#"{"type":"media","camera":true,"mic":false}"#);
+        assert_eq!(media, Some(ToRoom::Media { camera: true, mic: false }));
+        assert!(!media.unwrap().host_only());
+    }
+
+    #[test]
+    fn member_media_flags_default_to_false() {
+        let m: Member =
+            serde_json::from_str(r#"{"id":1,"name":"a","role":"player"}"#).expect("valid member");
+        assert!(!m.camera);
+        assert!(!m.mic);
+    }
+
+    #[test]
+    fn binary_media_frames_roundtrip_and_cap_size() {
+        let payload = [1u8, 2, 3, 4];
+        let client = encode_client_frame(MEDIA_VIDEO, 1, &payload).expect("valid frame");
+        assert_eq!(decode_client_frame(&client), Some((MEDIA_VIDEO, 1, payload.as_slice())));
+        let server = prefix_sender(42, &client);
+        assert_eq!(decode_server_frame(&server), Some((42, MEDIA_VIDEO, 1, payload.as_slice())));
+
+        assert_eq!(encode_client_frame(0x99, 0, &payload), None, "unknown kind rejected");
+        assert_eq!(decode_client_frame(&[MEDIA_VIDEO]), None, "short frame rejected");
+        assert_eq!(decode_server_frame(&[0, 0, 0, 1, MEDIA_VIDEO]), None, "short server frame");
+
+        let too_big = vec![0u8; MEDIA_FRAME_MAX - 1];
+        assert_eq!(encode_client_frame(MEDIA_AUDIO_OPUS, 0, &too_big), None, "oversized rejected");
+        let mut raw = vec![MEDIA_AUDIO_OPUS, 0];
+        raw.extend_from_slice(&too_big);
+        assert_eq!(decode_client_frame(&raw), None, "oversized decode rejected");
     }
 }

@@ -157,6 +157,20 @@ pub struct Line {
     pub reply_to: Option<u64>,
 }
 
+/// Someone on the server asking the host to let them into a room.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Knock {
+    /// Their request's id while it is pending.
+    pub id: String,
+    /// Their name.
+    pub name: String,
+    /// Whether they asked to play or to watch.
+    pub wants: Role,
+    /// When they asked, in milliseconds since 1970.
+    #[serde(default)]
+    pub since: u64,
+}
+
 /// The longest line of chat, in bytes.
 pub const MAX_LINE: usize = 500;
 
@@ -164,6 +178,11 @@ pub const MAX_LINE: usize = 500;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromRoom {
+    /// Sent to someone waiting for the host to approve their request to join.
+    Waiting {
+        /// What is shown while they wait.
+        text: String,
+    },
     /// First, once: who they are, and the room.
     Welcome {
         /// Their id.
@@ -191,6 +210,11 @@ pub enum FromRoom {
     Notice {
         /// What it says.
         text: String,
+    },
+    /// The pending join requests, sent to the host on change and on welcome.
+    Knocks {
+        /// Everyone currently waiting for approval, oldest first.
+        knocks: Vec<Knock>,
     },
     /// The room ended.
     Ended {
@@ -267,6 +291,14 @@ pub enum ToRoom {
         /// Its id on the server.
         game_id: String,
     },
+    /// The host answers a pending join request: `Some(role)` admits them, `None` denies them.
+    Admit {
+        /// The request's id.
+        knock: String,
+        /// The role they are admitted as, or `None` to deny.
+        #[serde(default)]
+        role: Option<Role>,
+    },
     /// The host ends the room.
     End,
 }
@@ -294,6 +326,7 @@ impl ToRoom {
                 | Self::Theme { .. }
                 | Self::Kick { .. }
                 | Self::ChangeGame { .. }
+                | Self::Admit { .. }
                 | Self::End
         )
     }
@@ -375,5 +408,23 @@ mod tests {
         assert_eq!(sit, Some(ToRoom::Sit { seat: Some(2) }));
         assert!(!sit.unwrap().host_only());
         assert!(ToRoom::ChangeGame { game_id: "x".into() }.host_only());
+        let waiting = FromRoom::Waiting { text: "Waiting for host".into() };
+        assert_eq!(FromRoom::parse(&waiting.to_text()), Some(waiting));
+        let knocks = FromRoom::Knocks {
+            knocks: vec![Knock {
+                id: "k1".into(),
+                name: "Alex".into(),
+                wants: Role::Player,
+                since: 1234,
+            }],
+        };
+        assert!(knocks.to_text().contains(r#""type":"knocks""#));
+        assert_eq!(FromRoom::parse(&knocks.to_text()), Some(knocks));
+        let admit = ToRoom::Admit { knock: "k1".into(), role: Some(Role::Viewer) };
+        assert!(admit.host_only());
+        assert_eq!(ToRoom::parse(&admit.to_text()), Some(admit));
+        let deny = ToRoom::parse(r#"{"type":"admit","knock":"k1"}"#);
+        assert_eq!(deny, Some(ToRoom::Admit { knock: "k1".into(), role: None }));
+        assert!(deny.unwrap().host_only());
     }
 }

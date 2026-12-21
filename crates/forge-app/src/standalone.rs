@@ -788,6 +788,12 @@ pub trait LoadPaths: Sync {
     /// # Errors
     /// Why it cannot, in words for the player.
     fn load(&self, path: &Path, start: &Start) -> Result<Box<dyn Console>, String>;
+
+    /// Whether its games are elsewhere, such as on a server that runs them: then a game's path
+    /// only names it, and no file is looked for there. By default they are files here.
+    fn elsewhere(&self) -> bool {
+        false
+    }
 }
 
 /// One core as a front end takes it: what it is, and how its games are opened.

@@ -71,6 +71,9 @@ impl Game {
             {
                 Ok((Self::Disc(path.into(), load), fallback, Vec::new()))
             }
+            Opens::Loaded(core) if core.elsewhere() => {
+                Ok((Self::Loaded(path.into(), core), fallback, Vec::new()))
+            }
             Opens::Paths(_) | Opens::Loaded(_) => {
                 if !emulator.files.iter().any(|kind| end.eq_ignore_ascii_case(kind)) {
                     let kinds = emulator.files.join(" or .");

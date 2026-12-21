@@ -505,6 +505,10 @@ pub trait GameBar {
     fn wants_fullscreen(&mut self) -> bool {
         false
     }
+    /// Whether the person asked for the game's own menu from it.
+    fn wants_menu(&mut self) -> bool {
+        false
+    }
     /// What can be chosen on it as it was drawn last, for checks and inspectors: each place
     /// (`x`, `y`, width, height) and what it is.
     fn targets(&self) -> Vec<([f32; 4], String)> {
@@ -2106,6 +2110,10 @@ mod desktop {
             }
             if bar.wants_fullscreen() {
                 app.toggle_fullscreen();
+            }
+            if bar.wants_menu() && !app.host_menu_open() {
+                app.toggle_menu();
+                return;
             }
             app.set_host_bar_open(bar.is_open());
             let size = app.window_pixels();

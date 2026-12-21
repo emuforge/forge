@@ -239,7 +239,7 @@ impl<'a> AgentHost<'a> {
                     "click", "double_click", "right_click", "click_ref", "scroll", "scroll_x", "drag",
                     "tap", "tap_ref", "swipe",
                     "tick", "settle", "game_input", "step_frames", "open_game_menu", "close_game_menu",
-                    "bar", "bar_click", "bar_pointer", "bar_text", "bar_toggle",
+                    "bar", "bar_click", "bar_pointer", "bar_press", "bar_text", "bar_toggle",
                     "audit_nav", "audit_matrix", "render_png", "batch", "quit"
                 ],
             })),
@@ -324,6 +324,19 @@ impl<'a> AgentHost<'a> {
                 let taken = self.view.game_bar().is_some_and(|bar| bar.shows() && bar.pointer(at, what));
                 self.sync_bar();
                 Ok(json!({ "taken": taken, "bar": self.bar_json() }))
+            }
+            "bar_press" => {
+                let name = req.get("button").and_then(Value::as_str).unwrap_or_default();
+                match parse_button(name) {
+                    Some(button) => {
+                        if let Some(bar) = self.view.game_bar() {
+                            bar.press(button);
+                        }
+                        self.sync_bar();
+                        Ok(json!({ "bar": self.bar_json() }))
+                    }
+                    None => Err(("bad_button", format!("no button {name:?}"))),
+                }
             }
             "bar_text" => {
                 let text = req.get("text").and_then(Value::as_str).unwrap_or_default().to_owned();

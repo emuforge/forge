@@ -4,7 +4,7 @@
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use forge_stream::native::{Duplex, Hooks, OpenH264, READ_TIMEOUT, Socket, Stream};
+use forge_stream::native::{Auto, Duplex, Hooks, READ_TIMEOUT, Socket, Stream};
 
 fn open(addr: &str, path: &str) -> Socket {
     let tcp = TcpStream::connect(addr).expect("connect");
@@ -30,7 +30,7 @@ fn main() {
             sound: Box::new(move |pcm| {
                 counted.fetch_add(pcm.len() as u64 / 2, std::sync::atomic::Ordering::Relaxed);
             }),
-            decoder: Box::new(OpenH264::new().expect("openh264")),
+            decoder: Box::new(Auto::new().expect("a decoder")),
         },
     );
     let started = Instant::now();

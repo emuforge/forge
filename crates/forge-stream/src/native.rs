@@ -10,7 +10,9 @@
 //! room does: a game ends only by [`ToGame::Quit`], sent before.
 //!
 //! Decoding on the CPU is the path that works everywhere; a GPU's decoder plugs in at
-//! [`Decoder`], with the same frames in and pictures out.
+//! [`Decoder`], with the same frames in and pictures out. [`Auto`] is the one to use: the GPU's
+//! decoder through the system's FFmpeg where there is one ([`hardware`]: VAAPI or NVDEC on Linux),
+//! and openh264 where there is not, or where the GPU's stops decoding.
 
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +26,10 @@ use tungstenite::{Message, WebSocket};
 
 use crate::game::{FromGame, ToGame};
 
+pub mod hardware;
+
+pub use hardware::Auto;
+
 /// A connection that a socket runs on: TCP, or TLS over it. Its reads have to time out (a
 /// socket's read timeout), so that the thread that reads it also sends.
 pub trait Duplex: Read + Write + Send {}
@@ -34,6 +40,16 @@ pub type Socket = WebSocket<Box<dyn Duplex>>;
 
 /// How long a read waits before the thread looks at what it has to send.
 pub const READ_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// How a picture's two chroma planes are laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Chroma {
+    /// U and V each in a plane of its own (I420), as openh264 gives them.
+    #[default]
+    Planar,
+    /// U and V in turn in one plane (NV12), as a GPU's decoder gives them; `u` holds it.
+    Interleaved,
+}
 
 /// A decoded picture, in the YUV 4:2:0 planes it was coded in.
 #[derive(Clone, Debug, Default)]
@@ -47,6 +63,7 @@ pub struct Picture {
     v: Vec<u8>,
     y_stride: usize,
     uv_stride: usize,
+    chroma: Chroma,
 }
 
 impl Picture {
@@ -54,6 +71,25 @@ impl Picture {
     /// exactly that. Its colors are BT.709 at limited range, as the stream's 4:2:0 is coded; the
     /// conversion runs on the processor's vector units (`yuv`).
     pub fn to_rgba(&self, out: &mut [u8]) {
+        if self.chroma == Chroma::Interleaved {
+            let image = yuv::YuvBiPlanarImage {
+                y_plane: &self.y,
+                y_stride: self.y_stride as u32,
+                uv_plane: &self.u,
+                uv_stride: self.uv_stride as u32,
+                width: self.width,
+                height: self.height,
+            };
+            let _ = yuv::yuv_nv12_to_rgba(
+                &image,
+                out,
+                self.width * 4,
+                yuv::YuvRange::Limited,
+                yuv::YuvStandardMatrix::Bt709,
+                yuv::YuvConversionMode::default(),
+            );
+            return;
+        }
         let image = yuv::YuvPlanarImage {
             y_plane: &self.y,
             y_stride: self.y_stride as u32,
@@ -81,6 +117,22 @@ pub trait Decoder: Send {
     /// # Errors
     /// The frame could not be decoded: the stream predicts past it ([`Client::lost_frame`]).
     fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String>;
+
+    /// Starts over, for a stream whose server restarted its pipeline: what it held is dropped,
+    /// and it decodes from the next key frame.
+    fn reset(&mut self) {}
+
+    /// Whether it started over since it was last asked (a GPU's decoder that gave way to one on
+    /// the CPU), so that it needs a key frame: the stream asks for one rather than predicting past
+    /// the frame that failed.
+    fn started_over(&mut self) -> bool {
+        false
+    }
+
+    /// What decodes, for the stats: `openh264`, `VAAPI`, `NVDEC` and so on.
+    fn name(&self) -> &'static str {
+        "custom"
+    }
 }
 
 /// Cisco's openh264, on the CPU.
@@ -116,7 +168,18 @@ impl Decoder for OpenH264 {
             v: rows(yuv.v(), uv_stride, height.div_ceil(2)),
             y_stride,
             uv_stride,
+            chroma: Chroma::Planar,
         }))
+    }
+
+    fn reset(&mut self) {
+        if let Ok(fresh) = Self::new() {
+            *self = fresh;
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "openh264"
     }
 }
 
@@ -143,6 +206,8 @@ pub struct Measured {
     pub pictures: u64,
     /// The last picture's decode, in milliseconds.
     pub decode_ms: f64,
+    /// What decoded the last picture ([`Decoder::name`]); empty before the first.
+    pub decoder: &'static str,
     /// What the client counted.
     pub client: crate::selkies::Stats,
     /// The last round trip to the game, in milliseconds: a [`ToGame::Ping`] sent with
@@ -282,12 +347,19 @@ fn run_media(mut socket: Socket, mut hooks: Hooks, shared: &Shared) {
                         let mut measured = lock(&shared.measured);
                         measured.pictures += 1;
                         measured.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        measured.decoder = hooks.decoder.name();
                         drop(measured);
                         (hooks.picture)();
                     }
                     Ok(None) => {}
-                    Err(_) if frame.header.key => client.need_keyframe(now_ms()),
-                    Err(_) => client.lost_frame(frame.header.id),
+                    Err(_) => {
+                        let started_over = hooks.decoder.started_over();
+                        if frame.header.key || started_over {
+                            client.need_keyframe(now_ms());
+                        } else {
+                            client.lost_frame(frame.header.id);
+                        }
+                    }
                 }
             }
             Some(Event::Audio(packets)) => {
@@ -298,11 +370,7 @@ fn run_media(mut socket: Socket, mut hooks: Hooks, shared: &Shared) {
                     }
                 }
             }
-            Some(Event::Reset) => {
-                if let Ok(fresh) = OpenH264::new() {
-                    hooks.decoder = Box::new(fresh);
-                }
-            }
+            Some(Event::Reset) => hooks.decoder.reset(),
             Some(Event::Quiet | Event::Text(_)) | None => {}
         }
         for text in client.poll(now_ms()) {
@@ -365,6 +433,7 @@ mod tests {
             v: vec![128],
             y_stride: 2,
             uv_stride: 1,
+            chroma: Chroma::Planar,
         };
         let mut rgba = vec![0; 16];
         picture.to_rgba(&mut rgba);
@@ -383,10 +452,40 @@ mod tests {
             v: vec![240],
             y_stride: 2,
             uv_stride: 1,
+            chroma: Chroma::Planar,
         };
         let mut rgba = vec![0; 16];
         picture.to_rgba(&mut rgba);
         let [r, g, b, _] = [rgba[0], rgba[1], rgba[2], rgba[3]];
         assert!(r >= 250 && g <= 4 && b <= 4, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn interleaved_chroma_gives_the_same_colors_as_planar() {
+        // The GPU's NV12 (U and V in turn) and openh264's I420 of the same red and grey.
+        let planar = Picture {
+            width: 4,
+            height: 2,
+            y: vec![63, 63, 126, 126, 63, 63, 126, 126],
+            u: vec![102, 128],
+            v: vec![240, 128],
+            y_stride: 4,
+            uv_stride: 2,
+            chroma: Chroma::Planar,
+        };
+        let interleaved = Picture {
+            u: vec![102, 240, 128, 128],
+            v: Vec::new(),
+            uv_stride: 4,
+            chroma: Chroma::Interleaved,
+            ..planar.clone()
+        };
+        let (mut a, mut b) = (vec![0; 32], vec![0; 32]);
+        planar.to_rgba(&mut a);
+        interleaved.to_rgba(&mut b);
+        for (x, y) in a.iter().zip(&b) {
+            assert!(x.abs_diff(*y) <= 2, "{a:?} {b:?}");
+        }
+        assert!(b[0] >= 250 && b[1] <= 4 && b[2] <= 4, "{b:?}");
     }
 }

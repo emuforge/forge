@@ -1274,6 +1274,7 @@ version = "0.1.0"
 name = "forge-stream"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "openh264",
  "opus",
  "serde",

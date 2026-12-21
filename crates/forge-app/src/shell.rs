@@ -1356,6 +1356,27 @@ mod desktop {
         hovered: Option<u8>,
         drawn: (u32, u32, bool, Option<u8>),
         pixels: Vec<u8>,
+        /// The view's bar with this over its top, while both show.
+        both: Vec<u8>,
+    }
+
+    /// The title bar's rows over a copy of the view's bar, into `out`.
+    fn over_bar(bar: &[u8], chrome: &[u8], width: u32, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(bar);
+        let rows = (CHROME_BAR_H as usize + 2) * width as usize * 4;
+        let end = rows.min(out.len()).min(chrome.len());
+        for (dst, src) in out[..end].chunks_exact_mut(4).zip(chrome[..end].chunks_exact(4)) {
+            let a = u32::from(src[3]);
+            if a == 0 {
+                continue;
+            }
+            for c in 0..4 {
+                let under = u32::from(dst[c]);
+                let top = u32::from(src[c]);
+                dst[c] = if c == 3 { (a + under * (255 - a) / 255) as u8 } else { ((top * a + under * (255 - a)) / 255) as u8 };
+            }
+        }
     }
 
     /// Returns which top-right window button (`0` = Min, `1` = Max, `2` = Close) is under `at`.
@@ -2100,8 +2121,13 @@ mod desktop {
                 app.set_host_inset(bar.inset());
                 self.bar.size = size;
                 self.bar.shown = true;
-                self.chrome.visible = false;
-                app.set_host_chrome(Some((&self.bar.pixels, size)));
+                if self.chrome.visible && self.chrome.pixels.len() == self.bar.pixels.len() {
+                    over_bar(&self.bar.pixels, &self.chrome.pixels, size.0, &mut self.chrome.both);
+                    app.set_host_chrome(Some((&self.chrome.both, size)));
+                } else {
+                    self.chrome.visible = false;
+                    app.set_host_chrome(Some((&self.bar.pixels, size)));
+                }
             }
         }
 
@@ -2166,15 +2192,21 @@ mod desktop {
 
         /// Updates or hides the desktop floating hover titlebar overlay over a running game.
         fn sync_game_chrome(&mut self) {
-            if self.bar.shown {
-                return;
-            }
             let Some(app) = &mut self.playing else { return };
+            // While the view's bar shows, the title bar is drawn over its top and taken off it again.
+            let bar_shown = self.bar.shown;
+            let hide = |app: &mut App, bar: &BarDrawn| {
+                if bar_shown {
+                    app.set_host_chrome(Some((&bar.pixels, bar.size)));
+                } else {
+                    app.set_host_chrome(None);
+                }
+            };
             if !self.view.custom_decorations() || app.host_menu_open() || app.is_fullscreen() {
                 if self.chrome.visible {
                     self.chrome.visible = false;
                     self.chrome.hovered = None;
-                    app.set_host_chrome(None);
+                    hide(app, &self.bar);
                 }
                 return;
             }
@@ -2192,7 +2224,7 @@ mod desktop {
                 if self.chrome.visible {
                     self.chrome.visible = false;
                     self.chrome.hovered = None;
-                    app.set_host_chrome(None);
+                    hide(app, &self.bar);
                 }
                 return;
             }
@@ -2203,7 +2235,12 @@ mod desktop {
                 self.chrome.hovered = hovered;
                 self.chrome.drawn = key;
                 draw_game_chrome_bar(&mut self.chrome.pixels, size, maximized, hovered);
-                app.set_host_chrome(Some((&self.chrome.pixels, size)));
+                if bar_shown && self.bar.size == size {
+                    over_bar(&self.bar.pixels, &self.chrome.pixels, size.0, &mut self.chrome.both);
+                    app.set_host_chrome(Some((&self.chrome.both, size)));
+                } else {
+                    app.set_host_chrome(Some((&self.chrome.pixels, size)));
+                }
             }
         }
 

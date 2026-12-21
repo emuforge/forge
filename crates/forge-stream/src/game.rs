@@ -233,6 +233,9 @@ pub enum FromGame {
 /// What the stream and its server did in the last second.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Stats {
+    /// Frames the game ran, a second: under the console's own rate, the game fell behind.
+    #[serde(default)]
+    pub game_fps: f64,
     /// Frames encoded.
     pub encoded_fps: f64,
     /// What they came to, in megabits a second.

@@ -43,6 +43,8 @@ pub mod shell;
 #[cfg(not(target_family = "wasm"))]
 pub mod slots;
 pub mod standalone;
+/// The size a streamed game is encoded at, and the bitrate it is sent at.
+pub mod stream;
 pub use standalone::session;
 pub mod texts;
 pub mod touch_controls;

@@ -78,7 +78,7 @@ fn main() {
         let mut rgba = vec![0; (picture.width * picture.height * 4) as usize];
         picture.to_rgba(&mut rgba);
         let mut ppm = format!("P6 {} {} 255\n", picture.width, picture.height).into_bytes();
-        for dot in rgba.chunks_exact(4) {
+        for dot in rgba.as_chunks::<4>().0 {
             ppm.extend_from_slice(&dot[..3]);
         }
         std::fs::write(out, ppm).expect("write the picture");

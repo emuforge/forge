@@ -42,6 +42,9 @@ pub struct Member {
     /// What they came with: `app` or `web`.
     #[serde(default)]
     pub client: String,
+    /// The encoders their decoder takes ([`crate::caps`]), once they said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plays: Option<Vec<String>>,
 }
 
 /// The game a room plays now.
@@ -87,9 +90,21 @@ pub struct RoomState {
     /// to everyone in it, guests who came by a link with no theme of their own above all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// The encoder the game's stream is in, by the name the stream's settings give it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<String>,
 }
 
 impl RoomState {
+    /// **The stream's encoder, where someone said that their decoder does not take it**: they
+    /// see no picture until the host chooses another. Nothing is changed for them.
+    #[must_use]
+    pub fn cannot_play(&self, id: u32) -> Option<&str> {
+        let encoder = self.encoder.as_deref()?;
+        let plays = self.member(id)?.plays.as_ref()?;
+        (!plays.iter().any(|p| p == encoder)).then_some(encoder)
+    }
+
     /// Someone in it, by id.
     #[must_use]
     pub fn member(&self, id: u32) -> Option<&Member> {
@@ -242,6 +257,11 @@ pub enum ToRoom {
         /// Who.
         member: u32,
     },
+    /// Says which encoders their decoder takes ([`crate::caps::Decodes::encoders`]).
+    Decodes {
+        /// Their names, as the stream's settings give them.
+        plays: Vec<String>,
+    },
     /// The host starts another game in the room.
     ChangeGame {
         /// Its id on the server.
@@ -284,7 +304,13 @@ mod tests {
     use super::*;
 
     fn room() -> RoomState {
-        let member = |id, role| Member { id, name: format!("m{id}"), role, client: "web".into() };
+        let member = |id, role| Member {
+            id,
+            name: format!("m{id}"),
+            role,
+            client: "web".into(),
+            plays: None,
+        };
         RoomState {
             id: "r".into(),
             game: Game { id: "g".into(), title: "Game".into(), system: "md".into(), generation: 1 },
@@ -293,6 +319,7 @@ mod tests {
             changing: None,
             listed: false,
             theme: None,
+            encoder: None,
         }
     }
 
@@ -309,6 +336,22 @@ mod tests {
     }
 
     #[test]
+    fn someone_whose_decoder_does_not_take_the_stream_is_said_to() {
+        let mut room = room();
+        assert_eq!(room.cannot_play(2), None, "no encoder said");
+        room.encoder = Some("H.265".into());
+        assert_eq!(room.cannot_play(2), None, "they said nothing");
+        room.members[1].plays = Some(vec!["H.264".into(), "VP9".into()]);
+        room.members[2].plays = Some(vec!["H.264".into(), "H.265".into()]);
+        assert_eq!(room.cannot_play(2), Some("H.265"));
+        assert_eq!(room.cannot_play(3), None);
+        assert_eq!(
+            ToRoom::parse(r#"{"type":"decodes","plays":["H.264"]}"#),
+            Some(ToRoom::Decodes { plays: vec!["H.264".into()] })
+        );
+    }
+
+    #[test]
     fn messages_read_back_as_they_were_written() {
         let welcome = FromRoom::Welcome {
             you: 2,
@@ -318,7 +361,14 @@ mod tests {
             chat: Vec::new(),
         };
         assert_eq!(FromRoom::parse(&welcome.to_text()), Some(welcome));
-        let line = FromRoom::Chat(Line { id: 1, at: 0, from: 3, name: "m3".into(), text: "hi".into(), reply_to: None });
+        let line = FromRoom::Chat(Line {
+            id: 1,
+            at: 0,
+            from: 3,
+            name: "m3".into(),
+            text: "hi".into(),
+            reply_to: None,
+        });
         assert!(line.to_text().contains(r#""type":"chat""#));
         assert_eq!(FromRoom::parse(&line.to_text()), Some(line));
         let sit = ToRoom::parse(r#"{"type":"sit","seat":2}"#);

@@ -123,12 +123,15 @@ impl Decoder for OpenH264 {
 /// The sound's rate, which the stream always has.
 pub const SOUND_RATE: u32 = 48_000;
 
+/// Where decoded sound goes: left and right in turn, at [`SOUND_RATE`].
+pub type SoundSink = Box<dyn FnMut(&[i16]) + Send>;
+
 /// What the app gives the stream's thread.
 pub struct Hooks {
     /// A new picture is there ([`Stream::picture`]): it wakes the app.
     pub picture: Box<dyn Fn() + Send>,
     /// Decoded sound at [`SOUND_RATE`], left and right in turn.
-    pub sound: Box<dyn FnMut(&[i16]) + Send>,
+    pub sound: SoundSink,
     /// The video decoder.
     pub decoder: Box<dyn Decoder>,
 }

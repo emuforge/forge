@@ -60,8 +60,11 @@ impl State {
                     .header
                     .key
                     .then(|| {
-                        let (codec, width, height) =
-                            (frame.header.codec, u32::from(frame.header.width), u32::from(frame.header.height));
+                        let (codec, width, height) = (
+                            frame.header.codec,
+                            u32::from(frame.header.width),
+                            u32::from(frame.header.height),
+                        );
                         crate::codec_string(codec, frame.data(), width, height)
                     })
                     .flatten();

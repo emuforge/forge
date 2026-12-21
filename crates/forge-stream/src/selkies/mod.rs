@@ -111,10 +111,7 @@ impl Client {
     #[must_use]
     pub fn opened(&mut self) -> Vec<String> {
         *self = Self::default();
-        ["_pad,1", "_frag,1", "START_VIDEO", "START_AUDIO"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        ["_pad,1", "_frag,1", "START_VIDEO", "START_AUDIO"].into_iter().map(str::to_owned).collect()
     }
 
     /// Takes one binary message, at `now_ms` on the player's clock in milliseconds since the Unix
@@ -137,9 +134,7 @@ impl Client {
                 if packets.is_empty() {
                     return frame.quiet.then_some(Event::Quiet);
                 }
-                Some(Event::Audio(
-                    packets.into_iter().map(<[u8]>::to_vec).collect(),
-                ))
+                Some(Event::Audio(packets.into_iter().map(<[u8]>::to_vec).collect()))
             }
             _ => None,
         }
@@ -190,10 +185,7 @@ impl Client {
     }
 
     fn ask_keyframe(&mut self, now_ms: f64) {
-        if self
-            .keyframe_asked_at
-            .is_some_and(|at| now_ms - at < KEYFRAME_RETRY_MS)
-        {
+        if self.keyframe_asked_at.is_some_and(|at| now_ms - at < KEYFRAME_RETRY_MS) {
             return;
         }
         self.keyframe_asked_at = Some(now_ms);
@@ -217,10 +209,7 @@ impl Client {
             return out;
         }
         let held = (now_ms - self.last_at).max(0.0).round();
-        out.push(format!(
-            "CLIENT_FRAME_ACK {id} {held} {now_ms:.1} {}",
-            self.stats.received_bytes
-        ));
+        out.push(format!("CLIENT_FRAME_ACK {id} {held} {now_ms:.1} {}", self.stats.received_bytes));
         self.acked_id = Some(id);
         self.acked_at = now_ms;
         out
@@ -229,11 +218,7 @@ impl Client {
     /// When [`Client::poll`] has something to send next, on the same clock.
     #[must_use]
     pub fn next_poll(&self) -> f64 {
-        if self.outbox.is_empty() {
-            self.next_ack
-        } else {
-            0.0
-        }
+        if self.outbox.is_empty() { self.next_ack } else { 0.0 }
     }
 
     /// What the client counted.
@@ -275,10 +260,7 @@ mod tests {
         };
         assert!(frame.header.key);
         assert_eq!(frame.data(), &[0, 0, 0, 1, 0x65]);
-        assert!(matches!(
-            client.binary(video(0x10, 4), 40.0),
-            Some(Event::Video(_))
-        ));
+        assert!(matches!(client.binary(video(0x10, 4), 40.0), Some(Event::Video(_))));
         assert_eq!(client.stats().dropped, 2);
         assert_eq!(client.stats().frames, 2);
     }
@@ -287,15 +269,9 @@ mod tests {
     fn a_reset_waits_for_the_next_key_frame() {
         let mut client = Client::new();
         client.binary(video(0x11, 1), 0.0);
-        assert!(matches!(
-            client.text("PIPELINE_RESETTING primary"),
-            Some(Event::Reset)
-        ));
+        assert!(matches!(client.text("PIPELINE_RESETTING primary"), Some(Event::Reset)));
         assert!(client.binary(video(0x10, 2), 10.0).is_none());
-        assert!(matches!(
-            client.binary(video(0x11, 3), 20.0),
-            Some(Event::Video(_))
-        ));
+        assert!(matches!(client.binary(video(0x11, 3), 20.0), Some(Event::Video(_))));
     }
 
     #[test]
@@ -324,15 +300,8 @@ mod tests {
         assert!(client.poll(20.0).is_empty(), "acks keep their cadence");
         client.binary(video(0x10, 8), 100.0);
         assert!(client.poll(120.0)[0].starts_with("CLIENT_FRAME_ACK 8 20 120.0 "));
-        assert_eq!(
-            client.poll(1050.0).len(),
-            1,
-            "a recent frame is acked every tick"
-        );
-        assert!(
-            client.poll(1150.0).is_empty(),
-            "a still stream waits for the heartbeat"
-        );
+        assert_eq!(client.poll(1050.0).len(), 1, "a recent frame is acked every tick");
+        assert!(client.poll(1150.0).is_empty(), "a still stream waits for the heartbeat");
         assert!(client.poll(2100.0)[0].starts_with("CLIENT_FRAME_ACK 8 2000 2100.0 "));
     }
 

@@ -61,7 +61,8 @@ impl Decodes {
         let mut decodes = Self { codecs: [true; 4], full_color: [false; 4] };
         for at in 0..LADDER.len() {
             decodes.codecs[at] = codecs[at] != Some(false);
-            decodes.full_color[at] = decodes.codecs[at] && full_color[at] == Some(true) && PROBES[at].2.is_some();
+            decodes.full_color[at] =
+                decodes.codecs[at] && full_color[at] == Some(true) && PROBES[at].2.is_some();
         }
         decodes
     }
@@ -99,6 +100,18 @@ impl Decodes {
     }
 }
 
+/// An encoder by the name the stream's settings give it, however a setting spells it (`h265`,
+/// `hevc`, `h265enc`).
+#[must_use]
+pub fn encoder_named(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "h.265" | "h265" | "h265enc" | "hevc" => "H.265",
+        "vp9" | "vp9enc" => "VP9",
+        "av1" | "av1enc" => "AV1",
+        _ => "H.264",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,7 +119,9 @@ mod tests {
     #[test]
     fn the_app_decodes_h264_alone_and_falls_back_to_it() {
         let app = Decodes::openh264();
-        assert!(app.plays("H.264") && !app.plays("H.265") && !app.plays("AV1") && !app.plays("VP9"));
+        assert!(
+            app.plays("H.264") && !app.plays("H.265") && !app.plays("AV1") && !app.plays("VP9")
+        );
         assert!(!app.full_color("H.264"));
         assert_eq!(app.encoder("VP9"), "H.264");
         assert_eq!(app.encoders(), ["H.264"]);

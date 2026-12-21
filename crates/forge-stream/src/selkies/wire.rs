@@ -147,10 +147,7 @@ impl<'a> Piece<'a> {
         if frame.len() < 2 || frame[0] != OPCODE_PIECE {
             return None;
         }
-        Some(Self {
-            flags: frame[1],
-            bytes: &frame[2..],
-        })
+        Some(Self { flags: frame[1], bytes: &frame[2..] })
     }
 }
 
@@ -217,11 +214,7 @@ impl<'a> AudioFrame<'a> {
         let n_red = usize::from(frame[1] & !AUDIO_QUIET);
         if n_red == 0 {
             let opus = &frame[2..];
-            let packets = if opus.is_empty() {
-                Vec::new()
-            } else {
-                vec![(None, opus)]
-            };
+            let packets = if opus.is_empty() { Vec::new() } else { vec![(None, opus)] };
             return Some(Self { quiet, packets });
         }
         let fixed = 6 + n_red * 4 + 1;
@@ -240,10 +233,7 @@ impl<'a> AudioFrame<'a> {
             at += len;
         }
         blocks.push((Some(pts), &frame[at..]));
-        Some(Self {
-            quiet,
-            packets: blocks,
-        })
+        Some(Self { quiet, packets: blocks })
     }
 }
 
@@ -314,10 +304,7 @@ mod tests {
         assert_eq!((header.id, header.width, header.height), (597, 1280, 896));
         assert_eq!(header.reference, 597);
         assert!(!VideoHeader::parse(&video(0x10, 598, 597, &[])).unwrap().key);
-        assert_eq!(
-            VideoHeader::parse(&video(0x51, 1, 1, &[])).unwrap().codec,
-            Codec::H265
-        );
+        assert_eq!(VideoHeader::parse(&video(0x51, 1, 1, &[])).unwrap().codec, Codec::H265);
     }
 
     #[test]
@@ -332,65 +319,20 @@ mod tests {
     #[test]
     fn pieces_join_into_the_message_they_cut() {
         let mut joiner = Joiner::default();
-        assert_eq!(
-            joiner.push(Piece {
-                flags: PIECE_FIRST,
-                bytes: b"ab"
-            }),
-            None
-        );
-        assert_eq!(
-            joiner.push(Piece {
-                flags: PIECE_STARVES,
-                bytes: b"cd"
-            }),
-            None
-        );
-        assert_eq!(
-            joiner.push(Piece {
-                flags: PIECE_LAST,
-                bytes: b"e"
-            }),
-            Some(b"abcde".to_vec())
-        );
-        let whole = joiner.push(Piece {
-            flags: PIECE_FIRST | PIECE_LAST,
-            bytes: b"x",
-        });
+        assert_eq!(joiner.push(Piece { flags: PIECE_FIRST, bytes: b"ab" }), None);
+        assert_eq!(joiner.push(Piece { flags: PIECE_STARVES, bytes: b"cd" }), None);
+        assert_eq!(joiner.push(Piece { flags: PIECE_LAST, bytes: b"e" }), Some(b"abcde".to_vec()));
+        let whole = joiner.push(Piece { flags: PIECE_FIRST | PIECE_LAST, bytes: b"x" });
         assert_eq!(whole, Some(b"x".to_vec()));
     }
 
     #[test]
     fn a_piece_without_its_first_is_dropped() {
         let mut joiner = Joiner::default();
-        assert_eq!(
-            joiner.push(Piece {
-                flags: PIECE_LAST,
-                bytes: b"tail"
-            }),
-            None
-        );
-        assert_eq!(
-            joiner.push(Piece {
-                flags: PIECE_FIRST,
-                bytes: b"a"
-            }),
-            None
-        );
-        assert_eq!(
-            joiner.push(Piece {
-                flags: PIECE_FIRST,
-                bytes: b"b"
-            }),
-            None
-        );
-        assert_eq!(
-            joiner.push(Piece {
-                flags: PIECE_LAST,
-                bytes: b"c"
-            }),
-            Some(b"bc".to_vec())
-        );
+        assert_eq!(joiner.push(Piece { flags: PIECE_LAST, bytes: b"tail" }), None);
+        assert_eq!(joiner.push(Piece { flags: PIECE_FIRST, bytes: b"a" }), None);
+        assert_eq!(joiner.push(Piece { flags: PIECE_FIRST, bytes: b"b" }), None);
+        assert_eq!(joiner.push(Piece { flags: PIECE_LAST, bytes: b"c" }), Some(b"bc".to_vec()));
     }
 
     #[test]

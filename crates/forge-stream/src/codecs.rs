@@ -22,7 +22,9 @@ pub fn codec_string(codec: Codec, key: &[u8], width: u32, height: u32) -> Option
             vp9_level(width, height),
             vp9_bit_depth(key)
         )),
-        Codec::Av1 => Some(av1(key).unwrap_or_else(|| format!("av01.0.{:02}M.08", av1_level(width, height)))),
+        Codec::Av1 => {
+            Some(av1(key).unwrap_or_else(|| format!("av01.0.{:02}M.08", av1_level(width, height))))
+        }
     }
 }
 
@@ -155,11 +157,7 @@ fn av1_sequence(r: &mut Bits) -> String {
         }
     }
     r.skip(3);
-    let depth = if r.u(1) == 1 {
-        if profile == 2 && r.u(1) == 1 { 12 } else { 10 }
-    } else {
-        8
-    };
+    let depth = if r.u(1) == 1 { if profile == 2 && r.u(1) == 1 { 12 } else { 10 } } else { 8 };
     format!("av01.{profile}.{level:02}{}.{depth:02}", if tier == 1 { 'H' } else { 'M' })
 }
 
@@ -203,7 +201,10 @@ fn vp9_level(width: u32, height: u32) -> &'static str {
         ("61", 2_353_004_544, 35_651_584),
         ("62", 4_706_009_088, 35_651_584),
     ];
-    LEVELS.iter().find(|&&(_, max_rate, max_size)| rate <= max_rate && size <= max_size).map_or("62", |l| l.0)
+    LEVELS
+        .iter()
+        .find(|&&(_, max_rate, max_size)| rate <= max_rate && size <= max_size)
+        .map_or("62", |l| l.0)
 }
 
 /// The lowest AV1 level (`seq_level_idx`) that admits the stream, where its header is unread.
@@ -225,7 +226,9 @@ fn av1_level(width: u32, height: u32) -> u32 {
     ];
     LEVELS
         .iter()
-        .find(|&&(_, max_size, max_w, max_h, max_rate)| size <= max_size && w <= max_w && h <= max_h && rate <= max_rate)
+        .find(|&&(_, max_size, max_w, max_h, max_rate)| {
+            size <= max_size && w <= max_w && h <= max_h && rate <= max_rate
+        })
         .map_or(19, |l| l.0)
 }
 
@@ -260,7 +263,10 @@ impl Bits {
     fn u(&mut self, n: u32) -> u32 {
         let mut v = 0;
         for _ in 0..n {
-            let bit = self.data.get((self.pos >> 3) as usize).map_or(0, |b| (b >> (7 - (self.pos & 7))) & 1);
+            let bit = self
+                .data
+                .get((self.pos >> 3) as usize)
+                .map_or(0, |b| (b >> (7 - (self.pos & 7))) & 1);
             v = v << 1 | u32::from(bit);
             self.pos += 1;
         }
@@ -280,10 +286,14 @@ mod tests {
     fn an_h265_key_frame_names_its_profile_tier_and_level() {
         // The SPS of an Intel VA-API encoder: Main profile, High tier, level 4.1 (123).
         let key = [
-            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x21, 0x60, 0, 0, 0x03, 0, 0xb0, 0, 0, 0x03, 0, 0, 0x03, 0, 0x7b, 0xa0, 0x02,
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x21, 0x60, 0, 0, 0x03, 0, 0xb0, 0, 0, 0x03, 0, 0, 0x03,
+            0, 0x7b, 0xa0, 0x02,
         ];
         assert_eq!(codec_string(Codec::H265, &key, 1280, 896).as_deref(), Some("hev1.1.6.H123.B0"));
-        assert_eq!(codec_string(Codec::H265, &[0, 0, 1, 0x26, 1], 1280, 720).as_deref(), Some("hev1.1.6.L153.B0"));
+        assert_eq!(
+            codec_string(Codec::H265, &[0, 0, 1, 0x26, 1], 1280, 720).as_deref(),
+            Some("hev1.1.6.L153.B0")
+        );
     }
 
     #[test]
@@ -298,10 +308,13 @@ mod tests {
     fn an_av1_sequence_header_names_its_level_and_depth() {
         // An Intel VA-API key frame's sequence header: profile 0, level 4.0 (8), main tier, 8-bit.
         let key = [
-            0x0a, 0x8e, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x42, 0xa6, 0x7f, 0xef, 0xe0, 0x10, 0xe8, 0x80, 0x80, 0x80,
-            0x82, 0x1a, 0x98,
+            0x0a, 0x8e, 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x42, 0xa6, 0x7f, 0xef, 0xe0, 0x10,
+            0xe8, 0x80, 0x80, 0x80, 0x82, 0x1a, 0x98,
         ];
         assert_eq!(codec_string(Codec::Av1, &key, 1280, 896).as_deref(), Some("av01.0.08M.08"));
-        assert_eq!(codec_string(Codec::Av1, &[0x32, 0x01, 0], 1280, 720).as_deref(), Some("av01.0.08M.08"));
+        assert_eq!(
+            codec_string(Codec::Av1, &[0x32, 0x01, 0], 1280, 720).as_deref(),
+            Some("av01.0.08M.08")
+        );
     }
 }

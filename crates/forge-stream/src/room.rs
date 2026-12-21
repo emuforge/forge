@@ -121,12 +121,21 @@ impl RoomState {
 /// A line of the room's chat.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
+    /// Its number in the room, which a reply names.
+    #[serde(default)]
+    pub id: u64,
+    /// When it was said, in milliseconds since 1970.
+    #[serde(default)]
+    pub at: u64,
     /// Who said it.
     pub from: u32,
     /// Their name, as it was then.
     pub name: String,
     /// What they said.
     pub text: String,
+    /// The line it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
 }
 
 /// The longest line of chat, in bytes.
@@ -193,6 +202,9 @@ pub enum ToRoom {
     Chat {
         /// What.
         text: String,
+        /// The line it answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<u64>,
     },
     /// Changes their own name.
     Name {
@@ -210,6 +222,11 @@ pub enum ToRoom {
         member: u32,
         /// Which.
         seat: Option<usize>,
+    },
+    /// The host frees a seat, whoever holds it.
+    Release {
+        /// Which.
+        seat: usize,
     },
     /// The host sends someone away.
     Kick {
@@ -241,7 +258,10 @@ impl ToRoom {
     /// Whether only the host may ask it.
     #[must_use]
     pub fn host_only(&self) -> bool {
-        matches!(self, Self::Seat { .. } | Self::Kick { .. } | Self::ChangeGame { .. } | Self::End)
+        matches!(
+            self,
+            Self::Seat { .. } | Self::Release { .. } | Self::Kick { .. } | Self::ChangeGame { .. } | Self::End
+        )
     }
 }
 
@@ -283,7 +303,7 @@ mod tests {
             chat: Vec::new(),
         };
         assert_eq!(FromRoom::parse(&welcome.to_text()), Some(welcome));
-        let line = FromRoom::Chat(Line { from: 3, name: "m3".into(), text: "hi".into() });
+        let line = FromRoom::Chat(Line { id: 1, at: 0, from: 3, name: "m3".into(), text: "hi".into(), reply_to: None });
         assert!(line.to_text().contains(r#""type":"chat""#));
         assert_eq!(FromRoom::parse(&line.to_text()), Some(line));
         let sit = ToRoom::parse(r#"{"type":"sit","seat":2}"#);

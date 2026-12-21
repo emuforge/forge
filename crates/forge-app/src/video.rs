@@ -684,6 +684,15 @@ impl Video {
         }
     }
 
+    /// The window's pixels for one of its points.
+    #[must_use]
+    pub fn scale_factor(&self) -> f64 {
+        #[cfg(not(target_os = "android"))]
+        return self.window.scale_factor();
+        #[cfg(target_os = "android")]
+        1.0
+    }
+
     /// The window's size in pixels, which a picture of its own size fills dot for dot.
     pub fn window_pixels(&self) -> (u32, u32) {
         let size = self.window_size();

@@ -239,7 +239,7 @@ impl<'a> AgentHost<'a> {
                     "click", "double_click", "right_click", "click_ref", "scroll", "scroll_x", "drag",
                     "tap", "tap_ref", "swipe",
                     "tick", "settle", "game_input", "step_frames", "open_game_menu", "close_game_menu",
-                    "bar", "bar_click", "bar_text", "bar_toggle",
+                    "bar", "bar_click", "bar_pointer", "bar_text", "bar_toggle",
                     "audit_nav", "audit_matrix", "render_png", "batch", "quit"
                 ],
             })),
@@ -299,7 +299,29 @@ impl<'a> AgentHost<'a> {
                     req.get("x").and_then(Value::as_f64).unwrap_or(0.0),
                     req.get("y").and_then(Value::as_f64).unwrap_or(0.0),
                 );
-                let taken = self.view.game_bar().is_some_and(|bar| bar.shows() && bar.point(at));
+                let taken = self.view.game_bar().is_some_and(|bar| {
+                    use crate::shell::Pointer;
+                    bar.shows() && {
+                        bar.pointer(at, Pointer::Move);
+                        let down = bar.pointer(at, Pointer::Down);
+                        bar.pointer(at, Pointer::Up) || down
+                    }
+                });
+                self.sync_bar();
+                Ok(json!({ "taken": taken, "bar": self.bar_json() }))
+            }
+            "bar_pointer" => {
+                use crate::shell::Pointer;
+                let at = (
+                    req.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                    req.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                );
+                let what = match req.get("what").and_then(Value::as_str) {
+                    Some("down") => Pointer::Down,
+                    Some("up") => Pointer::Up,
+                    _ => Pointer::Move,
+                };
+                let taken = self.view.game_bar().is_some_and(|bar| bar.shows() && bar.pointer(at, what));
                 self.sync_bar();
                 Ok(json!({ "taken": taken, "bar": self.bar_json() }))
             }

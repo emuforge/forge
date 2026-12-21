@@ -1587,6 +1587,23 @@ impl App {
         self.video.as_ref().map_or((0, 0), Video::window_pixels)
     }
 
+    /// The pixels at the window's bottom that a view's bar takes: the game is fitted above them.
+    pub(crate) fn set_host_inset(&mut self, bottom: u32) {
+        let Some(video) = &mut self.video else { return };
+        let (w, h) = video.window_pixels();
+        if bottom == 0 || bottom >= h {
+            video.set_picture_bounds(None);
+        } else {
+            video.set_picture_bounds(Some([0, 0, w as i32, (h - bottom) as i32]));
+        }
+        self.redraw();
+    }
+
+    /// The window's pixels for one of its points.
+    pub(crate) fn scale_factor(&self) -> f64 {
+        self.video.as_ref().map_or(1.0, Video::scale_factor)
+    }
+
     /// Shows or clears the desktop shell's floating in-game hover titlebar overlay.
     #[cfg(not(target_os = "android"))]
     pub(crate) fn set_host_chrome(&mut self, overlay: Option<(&[u8], (u32, u32))>) {
@@ -1906,7 +1923,7 @@ impl App {
         format!("{}-{}-{:06}", self.session.emulator.name, &self.session.id[..8], self.frames)
     }
 
-    fn toggle_fullscreen(&mut self) {
+    pub(crate) fn toggle_fullscreen(&mut self) {
         let full = i32::from(!self.video.as_ref().is_some_and(Video::is_fullscreen));
         self.change(FULLSCREEN, full);
     }

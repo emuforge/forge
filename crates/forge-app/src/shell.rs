@@ -462,8 +462,24 @@ pub trait GameBar {
     /// Draws itself over the game: four bytes for each pixel of the window, which is `size`, that
     /// start transparent.
     fn draw(&mut self, rgba: &mut [u8], size: (u32, u32));
-    /// A point of the window, in its pixels, was chosen: whether it was on the bar.
-    fn point(&mut self, at: (f64, f64)) -> bool;
+    /// The pointer, at a point of the window in its pixels: pressed, moved or let go. Whether it
+    /// was the bar's: a press or a release there is not the game's.
+    fn pointer(&mut self, at: (f64, f64), what: Pointer) -> bool;
+    /// The wheel turned at a point of the window, by lines (down is positive): whether the bar
+    /// took it.
+    fn wheel(&mut self, at: (f64, f64), lines: f32) -> bool {
+        let _ = (at, lines);
+        false
+    }
+    /// How many of the window's pixels at its bottom the bar takes from the game, which is fitted
+    /// above them.
+    fn inset(&self) -> u32 {
+        0
+    }
+    /// The window's pixels for one of its points (its scale factor), before it is drawn.
+    fn set_scale(&mut self, scale: f32) {
+        let _ = scale;
+    }
     /// Whether it is open, and takes the keys and the controllers' buttons.
     fn is_open(&self) -> bool;
     /// Whether it takes typed text now.
@@ -485,11 +501,26 @@ pub trait GameBar {
     fn leaves(&mut self) -> bool {
         false
     }
+    /// Whether the person asked for the whole screen from it, or the window back.
+    fn wants_fullscreen(&mut self) -> bool {
+        false
+    }
     /// What can be chosen on it as it was drawn last, for checks and inspectors: each place
     /// (`x`, `y`, width, height) and what it is.
     fn targets(&self) -> Vec<([f32; 4], String)> {
         Vec::new()
     }
+}
+
+/// What the pointer did, for [`GameBar::pointer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    /// Pressed.
+    Down,
+    /// Moved.
+    Move,
+    /// Let go.
+    Up,
 }
 
 /// What a press in a [`GameMenu`] does to it.
@@ -2033,6 +2064,7 @@ mod desktop {
                 app.set_host_bar_open(false);
                 if std::mem::take(&mut self.bar.shown) {
                     app.set_host_chrome(None);
+                    app.set_host_inset(0);
                 }
                 return;
             };
@@ -2051,6 +2083,9 @@ mod desktop {
                 crate::control::Control::quit(app);
                 return;
             }
+            if bar.wants_fullscreen() {
+                app.toggle_fullscreen();
+            }
             app.set_host_bar_open(bar.is_open());
             let size = app.window_pixels();
             if size.0 == 0 || size.1 == 0 {
@@ -2060,7 +2095,9 @@ mod desktop {
                 let len = size.0 as usize * size.1 as usize * 4;
                 self.bar.pixels.clear();
                 self.bar.pixels.resize(len, 0);
+                bar.set_scale(app.scale_factor() as f32);
                 bar.draw(&mut self.bar.pixels, size);
+                app.set_host_inset(bar.inset());
                 self.bar.size = size;
                 self.bar.shown = true;
                 self.chrome.visible = false;
@@ -2080,13 +2117,20 @@ mod desktop {
             let taken = match event {
                 WindowEvent::CursorMoved { position, .. } => {
                     self.bar.pointer = Some((position.x, position.y));
+                    bar.pointer((position.x, position.y), super::Pointer::Move);
                     false
                 }
-                WindowEvent::MouseInput {
-                    state: ElementState::Pressed,
-                    button: MouseButton::Left,
-                    ..
-                } => self.bar.pointer.is_some_and(|at| bar.point(at)),
+                WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                    let what = if *state == ElementState::Pressed { super::Pointer::Down } else { super::Pointer::Up };
+                    self.bar.pointer.is_some_and(|at| bar.pointer(at, what))
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let lines = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => -*y,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / 40.0,
+                    };
+                    self.bar.pointer.is_some_and(|at| bar.wheel(at, lines))
+                }
                 WindowEvent::KeyboardInput { event: key, .. }
                     if key.state == ElementState::Pressed =>
                 {

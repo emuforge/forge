@@ -617,6 +617,12 @@ impl Video {
         self.window.theme().map(|t| t == winit::window::Theme::Dark)
     }
 
+    /// The window's pixels for one of its points.
+    #[must_use]
+    pub fn scale_factor(&self) -> f64 {
+        self.window.scale_factor()
+    }
+
     /// The window's size in pixels, which a picture of its own size fills dot for dot.
     pub fn window_pixels(&self) -> (u32, u32) {
         let size = self.window_size();

@@ -121,6 +121,47 @@ pub fn read_clipboard() -> Option<String> {
     }
 }
 
+/// Puts plain text on the OS clipboard, and says whether that worked (Wayland, X11, macOS,
+/// Windows), through the system's own tool as [`read_clipboard`] reads it: `wl-copy`, `xclip` or
+/// `xsel`, `pbcopy`, PowerShell.
+#[cfg(not(any(target_os = "android", target_os = "ios", target_family = "wasm")))]
+pub fn write_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    let run = |cmd: &str, args: &[&str]| -> bool {
+        let Ok(mut child) = std::process::Command::new(cmd)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let written = child.stdin.take().is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
+        written && child.wait().is_ok_and(|status| status.success())
+    };
+    #[cfg(target_os = "macos")]
+    {
+        run("pbcopy", &[])
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run("clip", &[])
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        (std::env::var_os("WAYLAND_DISPLAY").is_some() && run("wl-copy", &[]))
+            || run("xclip", &["-selection", "clipboard"])
+            || run("xsel", &["-ib"])
+    }
+}
+
+/// The clipboard cannot be written here: the host does it.
+#[cfg(any(target_os = "android", target_os = "ios", target_family = "wasm"))]
+pub fn write_clipboard(_text: &str) -> bool {
+    false
+}
+
 /// Reads plain text from Android's clipboard via `ForgeActivity.readClipboard()`.
 #[cfg(target_os = "android")]
 pub fn read_clipboard() -> Option<String> {

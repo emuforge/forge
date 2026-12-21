@@ -451,11 +451,13 @@ pub enum HotkeyAction {
     Fullscreen,
     /// Cycle streaming stats overlay (Off / Compact / Detailed).
     StatsOverlay,
+    /// Opens or folds the co-op bar of a game that several play.
+    CoopBar,
 }
 
 impl HotkeyAction {
     /// All chordable actions in display order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Menu,
         Self::Quit,
         Self::SaveState,
@@ -468,6 +470,7 @@ impl HotkeyAction {
         Self::FastForwardToggle,
         Self::Fullscreen,
         Self::StatsOverlay,
+        Self::CoopBar,
     ];
 
     /// Canonical key in `hotkeys.txt`.
@@ -486,6 +489,7 @@ impl HotkeyAction {
             Self::FastForwardToggle => "fast_forward_toggle",
             Self::Fullscreen => "fullscreen",
             Self::StatsOverlay => "stats_overlay",
+            Self::CoopBar => "coop_bar",
         }
     }
 
@@ -505,6 +509,7 @@ impl HotkeyAction {
             Self::FastForwardToggle => "Fast-Forward (Toggle)",
             Self::Fullscreen => "Toggle Fullscreen",
             Self::StatsOverlay => "Stats Overlay (Cycle)",
+            Self::CoopBar => "Co-op Bar",
         }
     }
 
@@ -523,7 +528,7 @@ impl HotkeyAction {
             Self::Screenshot => Action::Screenshot,
             Self::FastForwardToggle => Action::FastForwardToggle,
             Self::Fullscreen => Action::Fullscreen,
-            Self::FastForwardHold | Self::StatsOverlay => return None,
+            Self::FastForwardHold | Self::StatsOverlay | Self::CoopBar => return None,
         })
     }
 }
@@ -542,9 +547,9 @@ pub struct Hotkeys {
     /// Whether the physical Guide/Home button always toggles the in-game menu.
     pub guide_opens_menu: bool,
     /// Gamepad button paired with `enable` for each [`HotkeyAction`] (in `HotkeyAction::ALL` order).
-    pub pad: [PadInput; 12],
+    pub pad: [PadInput; 13],
     /// Optional custom keyboard key name (e.g. `"F2"`, `"KeyP"`, `""` for default) per action.
-    pub keys: [String; 12],
+    pub keys: [String; 13],
 }
 
 impl Default for Hotkeys {
@@ -568,6 +573,7 @@ impl Default for Hotkeys {
                 PadInput::R3,    // FastForwardToggle: Select + R3
                 PadInput::None,  // Fullscreen
                 PadInput::Down,  // StatsOverlay: Select + Down
+                PadInput::Up,    // CoopBar: Select + Up
             ],
             keys: [
                 "F1".into(),
@@ -582,6 +588,7 @@ impl Default for Hotkeys {
                 String::new(),
                 "F11".into(),
                 "F3".into(),
+                "F8".into(),
             ],
         }
     }

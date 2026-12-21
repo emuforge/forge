@@ -80,6 +80,9 @@ pub struct RoomState {
     /// Whether a game is being started in place of the last.
     #[serde(default)]
     pub changing: Option<String>,
+    /// Whether it was started for co-op, and every profile of the server sees it.
+    #[serde(default)]
+    pub listed: bool,
 }
 
 impl RoomState {
@@ -254,6 +257,7 @@ mod tests {
             seats: [Some(1), Some(2), Some(1), None],
             members: vec![member(1, Role::Host), member(2, Role::Player), member(3, Role::Viewer)],
             changing: None,
+            listed: false,
         }
     }
 

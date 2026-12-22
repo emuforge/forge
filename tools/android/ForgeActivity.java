@@ -22,6 +22,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -162,6 +163,21 @@ public class ForgeActivity extends NativeActivity {
                     keyboard.open(sends);
                 } else {
                     keyboard.close();
+                }
+            }
+        });
+    }
+
+    /** Draws the status and the navigation bar's own signs dark, for a light picture under them. */
+    public void lightBars(boolean on) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                WindowInsetsController bars = getWindow().getInsetsController();
+                if (bars != null) {
+                    int signs = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    bars.setSystemBarsAppearance(on ? signs : 0, signs);
                 }
             }
         });

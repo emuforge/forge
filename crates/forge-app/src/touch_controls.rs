@@ -989,7 +989,7 @@ fn arcade(pad: &str, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement
     let [mut portrait, mut landscape] = sides;
     let coin = |x, y| c_pill("coin", "COIN", PadButton::Select, GREY, x, y);
     let start = |x, y| c_pill("start", "START", PadButton::Start, GREY, x, y);
-    let pills = if tall { 0.722 } else { 0.60 };
+    let pills = if tall { 0.724 } else { 0.60 };
     portrait.extend([coin(0.14, pills), c_menu(0.50, pills), start(0.86, pills)]);
     landscape.extend([coin(0.06, 0.08), c_menu(0.165, 0.08), start(0.94, 0.08)]);
     (portrait, landscape)
@@ -1077,7 +1077,7 @@ fn panel(buttons: u8, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacemen
     let coin = |x, y| c_pill("coin", "COIN", PadButton::Select, GREY, x, y);
     let start = |x, y| c_pill("start", "START", PadButton::Start, GREY, x, y);
     let (mut portrait, pills, steers) = if tall {
-        (caps(low, sizes[1]), 0.722, stick(0.21, 0.865, 1.0))
+        (caps(low, sizes[1]), 0.724, stick(0.21, 0.865, 1.0))
     } else {
         (caps(upright, sizes[0]), 0.60, stick(0.22, 0.79, 1.15))
     };
@@ -1156,6 +1156,61 @@ fn playstation(dualshock: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement>
         press("r3", "R3", right, 0.815, 0.64),
         select(0.05, 0.955),
         analog(0.15, 0.955),
+        start(0.95, 0.955),
+    ]);
+    (portrait, landscape)
+}
+
+/// The Xbox controller. Its thumbs have what the DualShock's have, so it is laid out as that is: the
+/// left stick and the four buttons first, and the directions and the right stick below them.
+fn xbox() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
+    const GREY: [u8; 3] = [76, 86, 82];
+    let sized = |mut control: ControlPlacement, scale: f32| {
+        control.scale = scale;
+        control
+    };
+    let shoulders = |y: f32, outer: f32, inner: f32| {
+        [
+            c_sh("lt", "LT", PadButton::LeftTrigger2, GREY, outer, y),
+            c_sh("white", "WHT", PadButton::LeftTrigger, [190, 196, 204], inner, y),
+            c_sh("black", "BLK", PadButton::RightTrigger, [48, 52, 58], 1.0 - inner, y),
+            c_sh("rt", "RT", PadButton::RightTrigger2, GREY, 1.0 - outer, y),
+        ]
+    };
+    let face = |x: f32, y: f32, dx: f32, dy: f32, scale: f32| {
+        [
+            c_btn("y", "Y", PadButton::North, [228, 184, 44], x, y - dy, scale),
+            c_btn("x", "X", PadButton::West, [48, 118, 226], x - dx, y, scale),
+            c_btn("b", "B", PadButton::East, [216, 54, 54], x + dx, y, scale),
+            c_btn("a", "A", PadButton::South, [56, 178, 72], x, y + dy, scale),
+        ]
+    };
+    let press = |id, label, button, x, y| sized(c_btn(id, label, button, GREY, x, y, 1.0), 0.68);
+    let (left, right) = (PadButton::LeftThumb, PadButton::RightThumb);
+    let back = |x, y| c_pill("back", "BACK", PadButton::Select, GREY, x, y);
+    let start = |x, y| c_pill("start", "START", PadButton::Start, GREY, x, y);
+    let mut portrait: Vec<_> = shoulders(0.585, 0.115, 0.32).into();
+    portrait.extend(face(0.79, 0.712, 0.125, 0.059, 0.93));
+    portrait.extend([
+        c_menu(0.50, 0.585),
+        c_stick("stick_l", StickId::Left, false, 0.21, 0.715),
+        sized(c_dpad(0.21, 0.89), 0.78),
+        sized(c_stick("stick_r", StickId::Right, false, 0.79, 0.89), 0.85),
+        press("l3", "L3", left, 0.375, 0.79),
+        press("r3", "R3", right, 0.625, 0.79),
+        back(0.50, 0.855),
+        start(0.50, 0.91),
+    ]);
+    let mut landscape = shoulders(0.09, 0.055, 0.163).map(|control| sized(control, 0.89)).to_vec();
+    landscape.extend(face(0.895, 0.43, 0.054, 0.12, 0.90));
+    landscape.extend([
+        c_menu(0.105, 0.225),
+        c_stick("stick_l", StickId::Left, false, 0.105, 0.46),
+        sized(c_dpad(0.105, 0.79), 0.72),
+        sized(c_stick("stick_r", StickId::Right, false, 0.895, 0.79), 0.78),
+        press("l3", "L3", left, 0.185, 0.64),
+        press("r3", "R3", right, 0.815, 0.64),
+        back(0.05, 0.955),
         start(0.95, 0.955),
     ]);
     (portrait, landscape)
@@ -1274,9 +1329,9 @@ impl PadMap {
                     c_btn("x", "X", PadButton::LeftTrigger, [74, 82, 98], 0.83, 0.43, 0.74),
                     c_btn("y", "Y", PadButton::North, [74, 82, 98], 0.895, 0.37, 0.74),
                     c_btn("z", "Z", PadButton::RightTrigger, [74, 82, 98], 0.955, 0.33, 0.74),
-                    c_btn("a", "A", PadButton::West, [58, 128, 224], 0.83, 0.65, 0.88),
-                    c_btn("b", "B", PadButton::South, [58, 128, 224], 0.895, 0.59, 0.88),
-                    c_btn("c", "C", PadButton::East, [58, 128, 224], 0.955, 0.54, 0.88),
+                    c_btn("a", "A", PadButton::West, [58, 128, 224], 0.827, 0.65, 0.88),
+                    c_btn("b", "B", PadButton::South, [58, 128, 224], 0.892, 0.59, 0.88),
+                    c_btn("c", "C", PadButton::East, [58, 128, 224], 0.957, 0.53, 0.88),
                     c_pill("mode", "MODE", PadButton::Select, [82, 86, 98], 0.10, 0.88),
                     c_pill("start", "START", PadButton::Start, [82, 86, 98], 0.90, 0.88),
                     c_menu(0.08, 0.14),
@@ -1340,7 +1395,7 @@ impl PadMap {
                     c_sh("l", "L", PadButton::LeftTrigger, [110, 114, 126], 0.08, 0.14),
                     c_sh("z", "Z", PadButton::LeftTrigger2, [96, 102, 118], 0.08, 0.30),
                     c_sh("r", "R", PadButton::RightTrigger, [110, 114, 126], 0.92, 0.14),
-                    c_stick("stick_l", StickId::Left, true, 0.105, 0.62),
+                    c_stick("stick_l", StickId::Left, true, 0.105, 0.59),
                     c_dpad(0.105, 0.86),
                     c_stick_btn(
                         "c_up",
@@ -1388,40 +1443,7 @@ impl PadMap {
                     c_menu(0.50, 0.07),
                 ],
             ),
-            "xbox" => (
-                vec![
-                    c_sh("lt", "LT", PadButton::LeftTrigger2, [76, 86, 82], 0.14, 0.58),
-                    c_sh("rt", "RT", PadButton::RightTrigger2, [76, 86, 82], 0.86, 0.58),
-                    c_stick("stick_l", StickId::Left, false, 0.19, 0.72),
-                    c_dpad(0.28, 0.88),
-                    c_stick("stick_r", StickId::Right, false, 0.68, 0.88),
-                    c_btn("x", "X", PadButton::West, [48, 118, 226], 0.69, 0.73, 0.86),
-                    c_btn("y", "Y", PadButton::North, [228, 184, 44], 0.80, 0.66, 0.86),
-                    c_btn("a", "A", PadButton::South, [56, 178, 72], 0.80, 0.80, 0.86),
-                    c_btn("b", "B", PadButton::East, [216, 54, 54], 0.91, 0.73, 0.86),
-                    c_pill("white", "WHT", PadButton::LeftTrigger, [196, 202, 208], 0.36, 0.58),
-                    c_pill("black", "BLK", PadButton::RightTrigger, [48, 52, 58], 0.64, 0.58),
-                    c_pill("back", "BACK", PadButton::Select, [76, 86, 82], 0.44, 0.95),
-                    c_pill("start", "START", PadButton::Start, [76, 86, 82], 0.56, 0.95),
-                    c_menu(0.50, 0.58),
-                ],
-                vec![
-                    c_sh("lt", "LT", PadButton::LeftTrigger2, [76, 86, 82], 0.08, 0.13),
-                    c_sh("white", "W", PadButton::LeftTrigger, [190, 196, 204], 0.08, 0.27),
-                    c_sh("rt", "RT", PadButton::RightTrigger2, [76, 86, 82], 0.92, 0.13),
-                    c_sh("black", "B", PadButton::RightTrigger, [52, 56, 62], 0.92, 0.27),
-                    c_stick("stick_l", StickId::Left, false, 0.10, 0.52),
-                    c_dpad(0.11, 0.80),
-                    c_btn("x", "X", PadButton::West, [48, 118, 226], 0.84, 0.52, 0.82),
-                    c_btn("y", "Y", PadButton::North, [228, 184, 44], 0.895, 0.40, 0.82),
-                    c_btn("a", "A", PadButton::South, [56, 178, 72], 0.895, 0.64, 0.82),
-                    c_btn("b", "B", PadButton::East, [216, 54, 54], 0.95, 0.52, 0.82),
-                    c_stick("stick_r", StickId::Right, false, 0.88, 0.82),
-                    c_pill("back", "BACK", PadButton::Select, [76, 86, 82], 0.17, 0.93),
-                    c_pill("start", "START", PadButton::Start, [76, 86, 82], 0.83, 0.93),
-                    c_menu(0.50, 0.07),
-                ],
-            ),
+            "xbox" => xbox(),
             "gb" | "ngp" | "pcengine" => {
                 let (b_lbl, a_lbl, col) = match system {
                     "gb" => ("B", "A", [168, 42, 92]),
@@ -1436,7 +1458,7 @@ impl PadMap {
                         c_btn("a", a_lbl, PadButton::East, col, 0.86, 0.71, 1.05),
                         c_pill("select", "SEL", PadButton::Select, [96, 98, 106], 0.39, 0.91),
                         c_pill("start", start_lbl, PadButton::Start, [96, 98, 106], 0.61, 0.91),
-                        c_menu(0.50, 0.60),
+                        c_menu(0.50, 0.63),
                     ],
                     vec![
                         c_dpad(0.11, 0.58),
@@ -3654,22 +3676,54 @@ mod tests {
         assert_eq!(old.portrait, TouchLayout::default_for("psx").portrait);
     }
 
+    /// The systems with one controller, and the shape of their picture.
+    const ONE_PAD: [(&str, f32); 20] = [
+        ("nes", 4.0 / 3.0),
+        ("snes", 4.0 / 3.0),
+        ("md", 4.0 / 3.0),
+        ("n64", 4.0 / 3.0),
+        ("xbox", 4.0 / 3.0),
+        ("gb", 10.0 / 9.0),
+        ("gba", 1.5),
+        ("ngp", 160.0 / 152.0),
+        ("pcengine", 4.0 / 3.0),
+        ("sms", 4.0 / 3.0),
+        ("sg1000", 4.0 / 3.0),
+        ("neogeo", 4.0 / 3.0),
+        ("wonderswan", 224.0 / 144.0),
+        ("lynx", 160.0 / 102.0),
+        ("nds", 256.0 / 384.0),
+        ("atari2600", 4.0 / 3.0),
+        ("colecovision", 4.0 / 3.0),
+        ("intellivision", 4.0 / 3.0),
+        ("odyssey2", 4.0 / 3.0),
+        ("vectrex", 0.8),
+    ];
+
     #[test]
     fn the_controls_of_each_controller_are_apart_and_on_the_screen() {
         let mut wrong = Vec::new();
-        let screens = [(1080, 2400), (1080, 1920), (1344, 2992), (750, 1334)];
+        let bars = ([0.0, 80.0, 0.0, 60.0], [80.0, 0.0, 60.0, 0.0]);
+        // The last is a phone with a room's bar open.
+        let screens = [
+            ((1080, 2400), bars),
+            ((1080, 1920), bars),
+            ((1344, 2992), bars),
+            ((750, 1334), bars),
+            ((1344, 2992), ([0.0, 152.0, 0.0, 684.0], [152.0, 0.0, 145.0, 331.0])),
+        ];
         let playstation = pads("psx").iter().map(|pad| ("psx", pad, 4.0 / 3.0));
         let wide = pads("arcade").iter().map(|pad| ("arcade", pad, 4.0 / 3.0));
         let tall = pads("arcade").iter().map(|pad| ("arcade", pad, 3.0 / 4.0));
-        for (system, pad, shape) in playstation.chain(wide).chain(tall) {
+        let one = |system: &'static str, shape| (system, TouchPad { id: "", label: "" }, shape);
+        let several = playstation.chain(wide).chain(tall).map(|(s, pad, shape)| (s, *pad, shape));
+        let single = ONE_PAD.iter().map(|(system, shape)| one(system, *shape));
+        for (system, pad, shape) in several.chain(single) {
             let mut layout = TouchLayout::default_for(system);
             layout.fit(shape);
-            layout.choose(Some(pad.id));
-            for (short, long) in screens {
-                for (window, insets) in [
-                    ((short, long), [0.0, 80.0, 0.0, 60.0]),
-                    ((long, short), [80.0, 0.0, 60.0, 0.0]),
-                ] {
+            layout.choose(Some(pad.id).filter(|id| !id.is_empty()));
+            for ((short, long), (upright, side)) in screens {
+                for (window, insets) in [((short, long), upright), ((long, short), side)] {
                     let vp = compute_viewport_for(window, insets, shape, &layout);
                     let picture = vp.game_rect[1] + vp.game_rect[3];
                     let round = |kind| {
@@ -3684,7 +3738,10 @@ mod tests {
                         .collect();
                     for (i, (a, (ax, ay, aw, ah))) in all.iter().enumerate() {
                         let what = format!("{system} {} {} in {window:?}, {shape}", pad.id, a.id);
-                        if vp.orientation == TouchOrientation::Portrait && ay - ah < picture - 1.0 {
+                        // These two have upright pictures, and their controls are over them.
+                        let below = !matches!(system, "nds" | "vectrex");
+                        let upright = vp.orientation == TouchOrientation::Portrait;
+                        if below && upright && ay - ah < picture - 1.0 {
                             wrong.push(format!("{what} is on the picture"));
                         }
                         let [x, y, w, h] = vp.safe;
@@ -3925,6 +3982,17 @@ mod tests {
             let mut whole = vec![0; 540 * 1200 * 4];
             render_rgba(&mut whole, &layout, &vp, Some(&pad), None);
             assert!(shown == whole, "at {at:?}");
+        }
+    }
+
+    #[test]
+    fn the_xbox_controller_has_all_that_the_real_one_has() {
+        let layout = TouchLayout::default_for("xbox");
+        for side in [TouchOrientation::Portrait, TouchOrientation::Landscape] {
+            let mut ids: Vec<_> = layout.controls(side).iter().map(|c| c.id.as_str()).collect();
+            ids.sort_unstable();
+            let all = "a b back black dpad l3 lt menu r3 rt start stick_l stick_r white x y";
+            assert_eq!(ids.join(" "), all);
         }
     }
 

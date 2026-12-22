@@ -441,6 +441,8 @@ mod tests {
     use crate::video::{pass, texture_with_copies};
 
     const SIDE: u32 = 64;
+    /// Where the kept frame is drawn, if there is one.
+    const KEPT: [i32; 4] = [32, 16, 32, 32];
 
     fn rect(rect: [f32; 4], color: [u8; 4]) -> UiCmd {
         UiCmd::Rect {
@@ -476,6 +478,7 @@ mod tests {
         let commands = ui.queue.commandBuffer().expect("commands");
         let encoder = pass(&commands, &target, frame.clear).expect("pass");
         ui.encode(&commands, &encoder, size);
+        ui.encode_kept(&commands, &encoder, KEPT, size);
         encoder.endEncoding();
         let (side, row) = (SIDE as usize, SIDE as usize * 4);
         let buffer = ui
@@ -566,6 +569,47 @@ mod tests {
         for y in 2..28 {
             assert!(dot(15, y)[0].abs_diff(128) <= 2, "line {y}: {:?}", dot(15, y));
         }
+    }
+
+    #[test]
+    fn a_kept_frame_is_drawn_in_its_place_and_its_pictures_change_alone() {
+        let Some(mut ui) = ui() else { return };
+        let camera = |shade| UiTextureUpload::Full {
+            id: 9,
+            width: 8,
+            height: 8,
+            format: UiTextureFormat::Rgba8,
+            pixels: [shade, shade, shade, 255].repeat(64),
+        };
+        let mut bar = UiFrame::default();
+        bar.begin((32, 32), 1);
+        bar.uploads.push(camera(50));
+        bar.commands.extend([
+            image([0.0, 0.0, 8.0, 8.0], 9, false),
+            UiCmd::Clip([16, 16, 8, 8]),
+            rect([0.0, 0.0, 32.0, 32.0], [255, 0, 0, 255]),
+        ]);
+        ui.keep(&bar);
+        let mut frame = UiFrame::default();
+        frame.begin((SIDE, SIDE), 1);
+        frame.commands.push(rect([0.0, 0.0, 64.0, 64.0], [0, 0, 200, 255]));
+        // Other frames come and go under it, more often than there are buffers.
+        for _ in 0..FRAMES * 2 {
+            let dot = drawn(&mut ui, &frame);
+            assert_eq!((dot(36, 20), dot(41, 20)), ([50; 3], [0, 0, 200]));
+            assert_eq!(
+                (dot(47, 40), dot(52, 36), dot(56, 36)),
+                ([0, 0, 200], [255, 0, 0], [0, 0, 200])
+            );
+        }
+        for shade in [90, 130] {
+            bar.begin((32, 32), 1);
+            bar.uploads.push(camera(shade));
+            ui.take_textures(&bar);
+            let dot = drawn(&mut ui, &frame);
+            assert_eq!((dot(36, 20), dot(52, 36)), ([shade; 3], [255, 0, 0]));
+        }
+        assert_eq!(ui.textures.len(), 1);
     }
 
     #[test]

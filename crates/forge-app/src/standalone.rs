@@ -1686,6 +1686,7 @@ impl App {
                 self.host_chrome = true;
                 if let Some(video) = &mut self.video {
                     video.set_overlay_whole(true);
+                    video.set_overlay_top(true);
                     video.set_overlay(Some((rgba, size)));
                 }
                 self.host_changed();
@@ -1694,6 +1695,7 @@ impl App {
                 if std::mem::take(&mut self.host_chrome) {
                     if let Some(video) = &mut self.video {
                         video.set_overlay_whole(false);
+                        video.set_overlay_top(false);
                         video.set_overlay(None);
                     }
                     self.overlay = Overlay::default();

@@ -220,6 +220,7 @@ pub struct Video {
     /// Whether the image over the picture covers the whole window, at its pixels: a front end's
     /// own menu.
     overlay_whole: bool,
+    overlay_top: bool,
     /// The picture's width for its height, or the window's shape.
     shape: Option<f64>,
     /// Integer scaling ([`place_integer`]).
@@ -364,6 +365,7 @@ impl Video {
             size,
             overlay_is_on: false,
             overlay_whole: false,
+            overlay_top: false,
             shape: None,
             integer: false,
             picture_bounds: None,
@@ -617,6 +619,12 @@ impl Video {
     /// ([`Video::window_pixels`]), for a front end's own menu, or back over the picture.
     pub fn set_overlay_whole(&mut self, whole: bool) {
         self.overlay_whole = whole;
+    }
+
+    /// **Puts the image over the picture over a view's list too** ([`Video::set_ui_over`]) and its
+    /// layer: a window's title bar is, and the controls for fingers are under them.
+    pub fn set_overlay_top(&mut self, top: bool) {
+        self.overlay_top = top;
     }
 
     /// Which dot of the image over the picture ([`Video::overlay_size`]) is at this point of
@@ -1004,18 +1012,19 @@ impl Video {
         }
         if overlay {
             let over = self.ui_over.zip(self.ui.as_ref());
-            if let Some((place, ui)) = over {
-                ui.encode_kept(commands, &encoder, place, size);
-            } else {
+            let top = over.is_some() && self.overlay_top;
+            if !top {
                 self.encode_overlay(commands, &encoder, size);
             }
-            if let Some(layer) = &self.ui_layer {
+            if let Some((place, ui)) = over {
+                ui.encode_kept(commands, &encoder, place, size);
                 whole_target(&encoder, size);
+            }
+            if let Some(layer) = &self.ui_layer {
                 encoder.setRenderPipelineState(&self.layer_pipeline);
                 image_in(&encoder, &layer.texture, &self.nearest, layer.place);
             }
-            if over.is_some() {
-                whole_target(&encoder, size);
+            if top {
                 self.encode_overlay(commands, &encoder, size);
             }
         }

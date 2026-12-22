@@ -213,6 +213,7 @@ pub struct Video {
     /// Whether the image over the picture covers the whole window, at its pixels: a front end's
     /// own menu.
     overlay_whole: bool,
+    overlay_top: bool,
     /// The picture's width for its height, or the window's shape.
     shape: Option<f64>,
     /// Integer scaling ([`place_integer`]).
@@ -322,6 +323,7 @@ impl Video {
             spare: vec![0; bytes(size)],
             overlay_is_on: false,
             overlay_whole: false,
+            overlay_top: false,
             shape: None,
             integer: false,
             picture_bounds: None,
@@ -461,6 +463,7 @@ impl Video {
                 spare: Vec::new(),
                 overlay_is_on: false,
                 overlay_whole: false,
+                overlay_top: false,
                 shape: None,
                 integer: false,
                 picture_bounds: None,
@@ -937,6 +940,12 @@ impl Video {
     /// ([`Video::window_pixels`]), for a front end's own menu, or back over the picture.
     pub fn set_overlay_whole(&mut self, whole: bool) {
         self.overlay_whole = whole;
+    }
+
+    /// **Puts the image over the picture over a view's list too** ([`Video::set_ui_over`]) and its
+    /// layer: a window's title bar is, and the controls for fingers are under them.
+    pub fn set_overlay_top(&mut self, top: bool) {
+        self.overlay_top = top;
     }
 
     /// Which dot of the image over the picture ([`Video::overlay_size`]) is at this point of
@@ -1541,13 +1550,14 @@ impl Video {
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             self.draw_picture_gl(gl_state, self.picture_place(window.width, window.height));
-            // The image over the picture is over a view's list and its layer too, where there is a
-            // list. It has the view's bar itself where there is none, and then the layer is over it.
+            // Without a list the image can have the view's bar itself, and the layer is over it.
             let over = gl_state.ui_over.zip(gl_state.ui_gl.as_ref());
+            let top = over.is_some() && self.overlay_top;
+            if !top {
+                self.draw_overlay_gl(gl_state, (window.width, window.height));
+            }
             if let Some((place, ui)) = over {
                 ui.draw_kept(gl, place, window.height);
-            } else {
-                self.draw_overlay_gl(gl_state, (window.width, window.height));
             }
             if let Some(layer) = &gl_state.ui_layer {
                 let [x, y, w, h] = layer.place;
@@ -1557,7 +1567,7 @@ impl Video {
                 gl.bind_texture(glow::TEXTURE_2D, Some(layer.texture));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
-            if over.is_some() {
+            if top {
                 self.draw_overlay_gl(gl_state, (window.width, window.height));
             }
         }

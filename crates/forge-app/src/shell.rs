@@ -1394,10 +1394,12 @@ mod desktop {
         frame: crate::ui_gpu::UiFrame,
         listed: bool,
         /// The display list of the bar's layer on the GPU, whether the window shows one, and whether
-        /// the GPU could not draw it.
+        /// the GPU could not draw one of the two lists: all of the bar is a picture from then on.
         layer_frame: crate::ui_gpu::UiFrame,
         layered: bool,
-        layer_failed: bool,
+        gpu_failed: bool,
+        /// What the GPU had when the list was made ([`App::gpu_epoch`]).
+        epoch: u64,
         shown: bool,
         size: (u32, u32),
         pixels: Vec<u8>,
@@ -2195,17 +2197,25 @@ mod desktop {
             if size.0 == 0 || size.1 == 0 {
                 return;
             }
-            let gpu = app.is_gpu_accelerated() && !self.bar.layer_failed;
-            let redraw = bar.changed() || size != self.bar.size || !self.bar.shown;
+            let mut gpu = app.is_gpu_accelerated() && !self.bar.gpu_failed;
+            let epoch = app.gpu_epoch();
+            let lost = self.bar.listed && epoch != self.bar.epoch;
+            let redraw = bar.changed() || size != self.bar.size || !self.bar.shown || lost;
             if redraw {
                 bar.set_scale(app.scale_factor() as f32);
                 bar.set_gpu(gpu);
-                self.bar.frame.begin(size, app.gpu_epoch());
+                self.bar.epoch = epoch;
+                self.bar.frame.begin(size, epoch);
                 let whole = [0, 0, size.0 as i32, size.1 as i32];
                 let listed = gpu
                     && bar.draw_gpu(&mut self.bar.frame)
                     && app.set_host_bar(Some(&self.bar.frame), whole);
                 if !listed {
+                    if std::mem::take(&mut gpu) {
+                        self.bar.gpu_failed = true;
+                        bar.set_gpu(false);
+                    }
+                    self.bar.take_off_gpu(app);
                     let len = size.0 as usize * size.1 as usize * 4;
                     self.bar.pixels.clear();
                     self.bar.pixels.resize(len, 0);
@@ -2213,11 +2223,12 @@ mod desktop {
                 }
                 app.set_host_inset(bar.inset());
                 self.bar.size = size;
-                self.bar.shown = true;
-                if std::mem::replace(&mut self.bar.listed, listed) && !listed {
-                    app.set_host_bar(None, whole);
-                }
-                if listed {
+                let pictured = std::mem::replace(&mut self.bar.shown, true) && !self.bar.listed;
+                self.bar.listed = listed;
+                if listed && pictured {
+                    self.chrome.visible = false;
+                    app.set_host_chrome(None);
+                } else if listed {
                     // The title bar's picture, if it shows, is over the bar's list as it is.
                 } else if self.chrome.visible && self.chrome.pixels.len() == self.bar.pixels.len() {
                     over_bar(&self.bar.pixels, &self.chrome.pixels, size.0, &mut self.chrome.both);
@@ -2228,7 +2239,7 @@ mod desktop {
                 }
             }
             if !redraw && self.bar.listed {
-                self.bar.frame.begin(size, app.gpu_epoch());
+                self.bar.frame.begin(size, epoch);
                 if bar.pictures(&mut self.bar.frame) {
                     app.set_host_pictures(&self.bar.frame);
                 }
@@ -2238,7 +2249,7 @@ mod desktop {
             if gpu && (redraw || bar.layer_changed()) {
                 match bar.layer() {
                     Some([x, y, w, h]) if w >= 1.0 && h >= 1.0 => {
-                        self.bar.layer_frame.begin((w as u32, h as u32), app.gpu_epoch());
+                        self.bar.layer_frame.begin((w as u32, h as u32), epoch);
                         let drawn = bar.draw_layer(&mut self.bar.layer_frame)
                             && app.set_host_layer(
                                 Some(&self.bar.layer_frame),
@@ -2246,7 +2257,7 @@ mod desktop {
                             );
                         self.bar.layered = drawn;
                         if !drawn {
-                            self.bar.layer_failed = true;
+                            self.bar.gpu_failed = true;
                             bar.set_gpu(false);
                             self.bar.shown = false;
                         }
@@ -2410,10 +2421,10 @@ mod desktop {
         fn game_ended(&mut self) {
             self.menu.open = false;
             self.bar.shown = false;
-            self.bar.layered = false;
             self.chrome.visible = false;
             self.chrome.hovered = None;
-            let Some(app) = self.playing.take() else { return };
+            let Some(mut app) = self.playing.take() else { return };
+            self.bar.take_off_gpu(&mut app);
             let (video, stopped) = app.give_back();
             if let Some(video) = video {
                 video.set_title(&self.title);

@@ -256,7 +256,7 @@ impl UiGl {
                     f32::from(frame.clear[0]) / 255.0,
                     f32::from(frame.clear[1]) / 255.0,
                     f32::from(frame.clear[2]) / 255.0,
-                    1.0,
+                    f32::from(frame.clear[3]) / 255.0,
                 );
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
@@ -280,12 +280,14 @@ impl UiGl {
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
 
             gl.enable(glow::BLEND);
-            gl.blend_func_separate(
-                glow::SRC_ALPHA,
-                glow::ONE_MINUS_SRC_ALPHA,
-                glow::ZERO,
-                glow::ONE,
-            );
+            // What is seen through keeps how much it covers, with colours multiplied by it. The
+            // window's own alpha stays as it is.
+            let (keeps, covers) = if clear && frame.clear[3] < 255 {
+                (glow::ONE_MINUS_SRC_ALPHA, glow::ONE)
+            } else {
+                (glow::ONE, glow::ZERO)
+            };
+            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, covers, keeps);
             gl.use_program(Some(self.program));
             gl.uniform_2_f32(self.viewport_loc.as_ref(), vp.0 as f32, vp.1 as f32);
             gl.uniform_1_i32(self.tex_loc.as_ref(), 0);

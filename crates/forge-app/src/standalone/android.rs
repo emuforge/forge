@@ -52,6 +52,7 @@ use crate::{basics, logger};
 mod bar;
 pub mod documents;
 mod keyboard;
+pub mod room_camera;
 #[cfg(feature = "scan")]
 mod scan;
 
@@ -331,6 +332,9 @@ impl Activity {
                 }
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     state.window_came(&app);
+                    if let Some(bar) = over.bar() {
+                        bar.away(false);
+                    }
                     metrics = query_display_metrics(&app);
                     touch.set_scale(metrics.scale);
                     if let Some(menu) = over.menu() {
@@ -345,6 +349,9 @@ impl Activity {
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                     state.window_went();
+                    if let Some(bar) = over.bar() {
+                        bar.away(true);
+                    }
                     touch_vp = None;
                     touch_renderer.invalidate();
                 }

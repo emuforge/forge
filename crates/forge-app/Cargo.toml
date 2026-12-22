@@ -80,7 +80,8 @@ forge-pulse = { path = "../forge-pulse" }
 # winit's event loop there gives no gamepad sticks or triggers. MIT OR Apache-2.0, each.
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }
-ndk = { version = "0.9.0", features = ["rwh_06"] }
+# `audio` is the microphone (mic.rs).
+ndk = { version = "0.9.0", features = ["rwh_06", "audio", "api-level-28"] }
 jni = "0.21.1"
 # MIT OR Apache-2.0: finds and reads QR codes.
 rqrr = { version = "0.10", default-features = false, optional = true }

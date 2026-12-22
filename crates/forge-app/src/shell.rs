@@ -498,6 +498,11 @@ pub trait GameBar {
             self.toggle();
         }
     }
+    /// The app's window went, behind another app or with the screen off, or it is back. Nothing of
+    /// the bar is asked for meanwhile. Android says it.
+    fn away(&mut self, away: bool) {
+        let _ = away;
+    }
     /// Whether the person chose to leave the game from it.
     fn leaves(&mut self) -> bool {
         false

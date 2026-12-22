@@ -29,6 +29,8 @@ pub mod library;
 pub mod libretro;
 #[cfg(not(target_family = "wasm"))]
 pub mod logger;
+#[cfg(not(target_family = "wasm"))]
+pub mod mic;
 pub mod mirror;
 pub mod names;
 #[cfg(not(target_family = "wasm"))]

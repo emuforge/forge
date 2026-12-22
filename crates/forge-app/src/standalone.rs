@@ -857,6 +857,8 @@ pub(crate) struct App {
     host_menu: bool,
     /// Whether the desktop shell is currently showing its hover titlebar overlay.
     host_chrome: bool,
+    /// Whether the GPU draws a view's bar over the game ([`App::set_host_bar`]).
+    host_bar_on_gpu: bool,
     /// Since when something of the host's over the game waits to be seen, and when the window was
     /// drawn last ([`App::host_changed`]).
     host_waits: Option<Instant>,
@@ -1264,7 +1266,7 @@ impl App {
     /// Brings what is over the picture up to date, and says whether it changed. The host's own
     /// menu is the host's to draw.
     fn update_overlay(&mut self) -> bool {
-        if self.host_menu || self.host_chrome || self.touch_overlay {
+        if self.host_menu || self.host_chrome || self.host_bar_on_gpu || self.touch_overlay {
             return false;
         }
         let Some(video) = &mut self.video else { return false };
@@ -1627,6 +1629,36 @@ impl App {
         let drawn = video.set_ui_layer(frame, place);
         self.host_changed();
         drawn
+    }
+
+    /// **A view's bar, which the GPU draws over every picture of the game** from now on, in a part
+    /// of the window, or none ([`crate::video::Video::set_ui_over`]). Whether the GPU draws it.
+    pub(crate) fn set_host_bar(
+        &mut self,
+        frame: Option<&crate::ui_gpu::UiFrame>,
+        place: [i32; 4],
+    ) -> bool {
+        let Some(video) = &mut self.video else { return false };
+        let on = frame.is_some();
+        let drawn = video.set_ui_over(frame, place) && on;
+        // The app's own line has the image over the picture, and does not show with a bar.
+        if self.host_bar_on_gpu != drawn
+            && !(self.host_menu || self.host_chrome || self.touch_overlay)
+        {
+            video.set_overlay(None);
+            self.overlay = Overlay::default();
+        }
+        self.host_bar_on_gpu = drawn;
+        self.host_changed();
+        drawn || !on
+    }
+
+    /// New pictures in the bar of [`App::set_host_bar`]: the frame's uploads alone.
+    pub(crate) fn set_host_pictures(&mut self, frame: &crate::ui_gpu::UiFrame) {
+        if let Some(video) = &mut self.video {
+            video.update_ui_textures(frame);
+        }
+        self.host_changed();
     }
 
     /// The pixels at the window's bottom that a view's bar takes: the game is fitted above them.
@@ -2776,6 +2808,7 @@ pub(crate) fn open(
         menu_by,
         host_menu: false,
         host_chrome: false,
+        host_bar_on_gpu: false,
         host_waits: None,
         drawn_at: None,
         touch_overlay: false,

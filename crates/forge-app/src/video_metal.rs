@@ -39,8 +39,8 @@ use objc2_metal::{
     MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLSamplerMipFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 #[cfg(target_os = "ios")]
@@ -196,6 +196,8 @@ pub struct Video {
     /// Draws a view's display list. None where the CPU draws the interface.
     ui: Option<UiMetal>,
     ui_layer: Option<UiLayer>,
+    /// Where a view's display list is over every picture ([`Video::set_ui_over`]).
+    ui_over: Option<[i32; 4]>,
     last_scale: Cell<f64>,
     gpu_epoch: u64,
     sampler: Retained<Sampler>,
@@ -348,6 +350,7 @@ impl Video {
             layer_pipeline,
             ui,
             ui_layer: None,
+            ui_over: None,
             last_scale: Cell::new(0.0),
             gpu_epoch,
             sampler,
@@ -759,6 +762,27 @@ impl Video {
         Err(format!("buffer {} was never shared", picture.id))
     }
 
+    /// **Keeps a view's display list, which every picture of the game has over it** from now on, in
+    /// the part of the window at `place` (`x`, `y` from the top left, width and height), whose size
+    /// is the frame's; `None` takes it away. Its instances and textures are uploaded here, once.
+    /// Returns `false` where the GPU does not draw the interface.
+    pub fn set_ui_over(&mut self, frame: Option<&UiFrame>, place: [i32; 4]) -> bool {
+        self.ui_over = None;
+        let Some(frame) = frame else { return true };
+        let Some(ui) = &mut self.ui else { return false };
+        autoreleasepool(|_| ui.keep(frame));
+        self.ui_over = Some(place);
+        true
+    }
+
+    /// Uploads a frame's textures and draws nothing: what [`Video::set_ui_over`] keeps shows them
+    /// from the next picture on. Returns `false` where the GPU does not draw the interface.
+    pub fn update_ui_textures(&mut self, frame: &UiFrame) -> bool {
+        let Some(ui) = &mut self.ui else { return false };
+        autoreleasepool(|_| ui.take_textures(frame));
+        true
+    }
+
     /// Returns `true` when Metal GPU acceleration is enabled for 2D UI rendering.
     #[must_use]
     pub fn is_gpu_accelerated(&self) -> bool {
@@ -876,7 +900,9 @@ impl Video {
             return None;
         }
         let size = (window.width, window.height);
-        let place = if self.overlay_is_on {
+        let place = if self.ui_over.is_some() {
+            [0, 0, size.0 as i32, size.1 as i32]
+        } else if self.overlay_is_on {
             self.overlay_place(size.0, size.1)
         } else {
             self.picture_place(size.0, size.1)
@@ -961,7 +987,9 @@ impl Video {
     }
 
     /// Draws into `target`, of this size: black, the picture in its place if there is one, and
-    /// if `overlay` the image over it and a view's layer, where there are any.
+    /// if `overlay` a view's list, the image over the picture and a view's layer, where there are
+    /// any. The image is over the layer too where there is a list. It has the view's bar itself
+    /// where there is none, and then the layer is over it.
     fn encode(
         &self,
         commands: &Commands,
@@ -974,22 +1002,35 @@ impl Video {
         if let Some(place) = picture {
             self.encode_picture(commands, &encoder, place, size);
         }
-        let slot = &self.overlays[self.overlay_at];
-        if overlay
-            && self.overlay_is_on
-            && let Some(image) = &slot.item
-        {
-            let place = self.overlay_place(size.0, size.1);
-            let [x, _, w, h] = place;
-            encoder.setRenderPipelineState(&self.overlay_pipeline);
-            image_in(&encoder, image, &self.sampler, [x, top(place, size.1), w, h]);
-            slot.read_by.replace(Some(commands.retain()));
-        }
-        if overlay && let Some(layer) = &self.ui_layer {
-            encoder.setRenderPipelineState(&self.layer_pipeline);
-            image_in(&encoder, &layer.texture, &self.nearest, layer.place);
+        if overlay {
+            let over = self.ui_over.zip(self.ui.as_ref());
+            if let Some((place, ui)) = over {
+                ui.encode_kept(commands, &encoder, place, size);
+            } else {
+                self.encode_overlay(commands, &encoder, size);
+            }
+            if let Some(layer) = &self.ui_layer {
+                whole_target(&encoder, size);
+                encoder.setRenderPipelineState(&self.layer_pipeline);
+                image_in(&encoder, &layer.texture, &self.nearest, layer.place);
+            }
+            if over.is_some() {
+                whole_target(&encoder, size);
+                self.encode_overlay(commands, &encoder, size);
+            }
         }
         encoder.endEncoding();
+    }
+
+    /// Draws the image over the picture, if there is one.
+    fn encode_overlay(&self, commands: &Commands, encoder: &RenderEncoder, size: (u32, u32)) {
+        let slot = &self.overlays[self.overlay_at];
+        let Some(image) = slot.item.as_ref().filter(|_| self.overlay_is_on) else { return };
+        let place = self.overlay_place(size.0, size.1);
+        let [x, _, w, h] = place;
+        encoder.setRenderPipelineState(&self.overlay_pipeline);
+        image_in(encoder, image, &self.sampler, [x, top(place, size.1), w, h]);
+        slot.read_by.replace(Some(commands.retain()));
     }
 
     /// Draws the console's picture into this place of a target of this size.
@@ -1066,6 +1107,16 @@ pub(crate) fn pass(
     let [red, green, blue, _] = clear.map(|c| f64::from(c) / 255.0);
     colour.setClearColor(MTLClearColor { red, green, blue, alpha: 1.0 });
     commands.renderCommandEncoderWithDescriptor(&pass)
+}
+
+/// Takes away the clip that a view's list has left.
+fn whole_target(encoder: &RenderEncoder, (width, height): (u32, u32)) {
+    encoder.setScissorRect(MTLScissorRect {
+        x: 0,
+        y: 0,
+        width: width as usize,
+        height: height as usize,
+    });
 }
 
 /// Draws all of a texture into this place, whose second number is its top edge, with the pipeline

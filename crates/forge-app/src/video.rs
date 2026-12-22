@@ -157,6 +157,8 @@ struct GlState {
     /// A view's display list in a part of the window, over the game ([`Video::set_ui_layer`]).
     ui_layer: Option<UiLayer>,
     layer_program: glow::Program,
+    /// Where a view's display list is over every picture ([`Video::set_ui_over`]).
+    ui_over: Option<[i32; 4]>,
     gpu_accelerated: bool,
     gpu_epoch: u64,
     surface: Surface<WindowSurface>,
@@ -482,6 +484,7 @@ impl Video {
                     holding: None,
                     vertices: gl.create_vertex_array()?,
                     ui_layer: None,
+                    ui_over: None,
                     layer_program: program(&gl, LAYER)?,
                     ui_gl,
                     gpu_accelerated,
@@ -573,6 +576,35 @@ impl Video {
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
+        true
+    }
+
+    /// **Keeps a view's display list, which every picture of the game has over it** from now on, in
+    /// the part of the window at `place` (`x`, `y` from the top left, width and height), whose size
+    /// is the frame's; `None` takes it away. Its instances and textures are uploaded here, once.
+    /// Returns `false` where the GPU does not draw the interface.
+    pub fn set_ui_over(&mut self, frame: Option<&UiFrame>, place: [i32; 4]) -> bool {
+        let Backend::Gl(gl_state) = &mut self.backend else { return false };
+        gl_state.ui_over = None;
+        let Some(frame) = frame else { return true };
+        let Some(ui) = gl_state.ui_gl.as_mut().filter(|_| gl_state.gpu_accelerated) else {
+            return false;
+        };
+        // SAFETY: the context is current.
+        unsafe { ui.keep(&gl_state.gl, frame) };
+        gl_state.ui_over = Some(place);
+        true
+    }
+
+    /// Uploads a frame's textures and draws nothing: what [`Video::set_ui_over`] keeps shows them
+    /// from the next picture on. Returns `false` where the GPU does not draw the interface.
+    pub fn update_ui_textures(&mut self, frame: &UiFrame) -> bool {
+        let Backend::Gl(gl_state) = &mut self.backend else { return false };
+        let Some(ui) = gl_state.ui_gl.as_mut().filter(|_| gl_state.gpu_accelerated) else {
+            return false;
+        };
+        // SAFETY: the context is current.
+        unsafe { ui.take_textures(&gl_state.gl, frame) };
         true
     }
 
@@ -1419,7 +1451,9 @@ impl Video {
             return None;
         }
         let window = self.window_size();
-        let [x, y, w, h] = if self.overlay_is_on {
+        let [x, y, w, h] = if gl_state.ui_over.is_some() {
+            [0, 0, window.width as i32, window.height as i32]
+        } else if self.overlay_is_on {
             self.overlay_place(window.width, window.height)
         } else {
             self.picture_place(window.width, window.height)
@@ -1507,15 +1541,13 @@ impl Video {
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             self.draw_picture_gl(gl_state, self.picture_place(window.width, window.height));
-            if self.overlay_is_on {
-                let [x, y, w, h] = self.overlay_place(window.width, window.height);
-                gl.viewport(x, y, w, h);
-                gl.enable(glow::BLEND);
-                gl.use_program(Some(gl_state.overlay_program));
-                gl.bind_vertex_array(Some(gl_state.vertices));
-                gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.overlay));
-                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                gl.disable(glow::BLEND);
+            // The image over the picture is over a view's list and its layer too, where there is a
+            // list. It has the view's bar itself where there is none, and then the layer is over it.
+            let over = gl_state.ui_over.zip(gl_state.ui_gl.as_ref());
+            if let Some((place, ui)) = over {
+                ui.draw_kept(gl, place, window.height);
+            } else {
+                self.draw_overlay_gl(gl_state, (window.width, window.height));
             }
             if let Some(layer) = &gl_state.ui_layer {
                 let [x, y, w, h] = layer.place;
@@ -1525,8 +1557,33 @@ impl Video {
                 gl.bind_texture(glow::TEXTURE_2D, Some(layer.texture));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
+            if over.is_some() {
+                self.draw_overlay_gl(gl_state, (window.width, window.height));
+            }
         }
         true
+    }
+
+    /// Draws the image over the picture, if there is one.
+    ///
+    /// # Safety
+    /// The context has to be current.
+    unsafe fn draw_overlay_gl(&self, gl_state: &GlState, (width, height): (u32, u32)) {
+        if !self.overlay_is_on {
+            return;
+        }
+        let gl = &gl_state.gl;
+        let [x, y, w, h] = self.overlay_place(width, height);
+        // SAFETY: the caller sees to it, and everything used was made with this context.
+        unsafe {
+            gl.viewport(x, y, w, h);
+            gl.enable(glow::BLEND);
+            gl.use_program(Some(gl_state.overlay_program));
+            gl.bind_vertex_array(Some(gl_state.vertices));
+            gl.bind_texture(glow::TEXTURE_2D, Some(gl_state.overlay));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.disable(glow::BLEND);
+        }
     }
 
     /// Draws the picture into this place of the framebuffer that is bound.

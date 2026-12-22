@@ -351,6 +351,14 @@ pub(crate) fn pack_cmd(cmd: UiCmd) -> Option<(GpuInstance, Option<u64>)> {
     }
 }
 
+/// Whether all of a quad is inside of a clip.
+fn inside([x, y, w, h]: [f32; 4], [cx, cy, cw, ch]: [i32; 4]) -> bool {
+    x >= cx as f32
+        && y >= cy as f32
+        && x + w <= cx.saturating_add(cw) as f32
+        && y + h <= cy.saturating_add(ch) as f32
+}
+
 /// One draw call: a run of instances with the same clip and texture.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DrawBatch {
@@ -370,7 +378,8 @@ pub struct UiBatches {
 
 impl UiBatches {
     /// Batches a frame's commands by clip and texture. Shapes without a texture never sample one, so
-    /// they join the batch before them, whatever its texture is.
+    /// they join the batch before them, whatever its texture is. A clip that a shape is all inside of
+    /// cuts nothing off it, so it needs no batch for itself.
     pub(crate) fn fill(&mut self, frame: &UiFrame) {
         self.instances.clear();
         self.batches.clear();
@@ -383,8 +392,11 @@ impl UiBatches {
                     let Some((inst, tex_id)) = pack_cmd(other) else { continue };
                     let start = self.instances.len() as i32;
                     self.instances.push(inst);
+                    let clip = clip.filter(|&clip| !inside(inst.rect, clip));
                     if let Some(last) = self.batches.last_mut()
-                        && last.clip == clip
+                        && (last.clip == clip
+                            || clip.is_none()
+                                && last.clip.is_some_and(|clip| inside(inst.rect, clip)))
                         && (tex_id.is_none() || last.tex_id.is_none() || last.tex_id == tex_id)
                     {
                         if last.tex_id.is_none() {
@@ -640,6 +652,36 @@ mod tests {
         .expect("glyph");
         assert_eq!(gtex, Some(1));
         assert_eq!(g.params[3], KIND_GLYPH);
+    }
+
+    #[test]
+    fn a_clip_that_cuts_nothing_off_is_no_draw_call() {
+        let rect = |x, w| UiCmd::Rect {
+            rect: [x, 0.0, w, 5.0],
+            radius: 0.0,
+            chamfer: 0.0,
+            stroke: 0.0,
+            color0: [255; 4],
+            color1: [255; 4],
+            grad: UiGrad::Solid,
+        };
+        let mut frame = UiFrame::default();
+        frame.begin((64, 64), 1);
+        frame.commands.extend([
+            rect(0.0, 64.0),
+            UiCmd::Clip([10, 0, 20, 10]),
+            rect(10.0, 20.0),
+            // This one is cut, and the next ones are inside of its clip too, but for the last.
+            rect(5.0, 20.0),
+            rect(12.0, 3.0),
+            UiCmd::Unclip,
+            rect(12.0, 4.0),
+            rect(0.0, 4.0),
+        ]);
+        let mut batches = UiBatches::default();
+        batches.fill(&frame);
+        let calls: Vec<_> = batches.batches.iter().map(|b| (b.start, b.count, b.clip)).collect();
+        assert_eq!(calls, [(0, 2, None), (2, 3, Some([10, 0, 20, 10])), (5, 1, None)]);
     }
 
     #[test]

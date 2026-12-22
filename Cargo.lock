@@ -705,6 +705,7 @@ dependencies = [
  "forge-menu",
  "forge-pulse",
  "forge-state",
+ "forge-stream",
  "forge-zip",
  "gilrs",
  "glow",
@@ -713,6 +714,7 @@ dependencies = [
  "jiff",
  "jni 0.21.1",
  "jpeg-encoder",
+ "libc",
  "log",
  "ndk",
  "objc2 0.6.5",
@@ -1276,6 +1278,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
+ "ndk",
  "openh264",
  "opus",
  "serde",

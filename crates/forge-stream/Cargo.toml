@@ -21,7 +21,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 # The app's side: sockets on threads, the decoders that run on the CPU, and the GPU's through the
 # system's FFmpeg where it has one.
-native = ["dep:tungstenite", "dep:openh264", "dep:opus", "dep:yuv", "dep:libloading"]
+native = ["dep:tungstenite", "dep:openh264", "dep:opus", "dep:yuv", "dep:libloading", "dep:ndk"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -39,12 +39,20 @@ yuv = { version = "0.8", optional = true, features = ["fast_mode"] }
 # GPU's decoder (VAAPI, NVDEC, D3D11VA, VideoToolbox); never linked, built in or shipped.
 libloading = { version = "0.8", optional = true }
 
+# MIT OR Apache-2.0: a reference to a picture's buffer in the GPU's memory.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9.0", optional = true, features = ["api-level-26"] }
+
 [[example]]
 name = "probe"
 required-features = ["native"]
 
 [[example]]
 name = "decoders"
+required-features = ["native"]
+
+[[example]]
+name = "cameras"
 required-features = ["native"]
 
 # MIT OR Apache-2.0: the processor time that the decoders take, in the example that compares them.

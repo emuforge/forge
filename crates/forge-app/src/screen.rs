@@ -77,6 +77,58 @@ pub struct DmabufPicture {
     pub modifier: u64,
 }
 
+/// **One picture in Android's shared graphics memory** (an `AHardwareBuffer`), such as a hardware
+/// video decoder makes: the GPU draws it from where it is. It is BT.709 in the layout of whoever
+/// made it.
+#[cfg(target_os = "android")]
+pub struct HardwarePicture {
+    /// The buffer, whose memory the GPU may sample. It is not written until the picture is given
+    /// back.
+    pub buffer: ndk::hardware_buffer::HardwareBufferRef,
+    /// The shown part's dots in a row, and its rows.
+    pub size: (u32, u32),
+    /// The column and the row of the buffer where the shown part starts.
+    pub corner: (u32, u32),
+    /// Whether luma takes the whole byte, and not 16 to 235.
+    pub full_range: bool,
+    /// The fence (a sync file) that the GPU waits for before it reads the buffer.
+    pub ready: Option<OwnedFd>,
+    /// Gives the picture back when another is shown, with the fence after which the app does not
+    /// read it any more. A picture that is not shown is dropped with this.
+    pub give_back: Box<dyn FnOnce(Option<OwnedFd>) + Send>,
+}
+
+/// **One picture in dma-bufs**, such as a hardware video decoder makes: the GPU draws it from where it
+/// is. It is NV12 and BT.709, in the layout of whoever made it, who is done with it.
+#[cfg(target_os = "linux")]
+pub struct HardwarePicture {
+    /// Its luma (`R8`) and its chroma (`GR88`).
+    pub planes: [HardwarePlane; 2],
+    /// Its dots in a row, and its rows.
+    pub size: (u32, u32),
+    /// Whether luma takes the whole byte, and not 16 to 235.
+    pub full_range: bool,
+    /// Keeps the memory as it is, and the fds open. It is dropped once the app does not read the
+    /// picture any more.
+    pub holds: Box<dyn std::any::Any + Send>,
+}
+
+/// One plane of a [`HardwarePicture`], as `EGL_EXT_image_dma_buf_import` takes it.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub struct HardwarePlane {
+    /// The dma-buf, open for as long as the picture is held.
+    pub fd: std::os::fd::RawFd,
+    /// Its pixel format and the layout of its memory, as DRM names them.
+    pub format: u32,
+    /// See `format`.
+    pub modifier: u64,
+    /// Where it starts, in bytes.
+    pub offset: u32,
+    /// From one row to the next, in bytes.
+    pub pitch: u32,
+}
+
 /// A picture in a [`SharedBuffer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedPicture {
@@ -118,6 +170,9 @@ pub(crate) enum Shown {
     /// A zero-copy Linux DMA-BUF picture.
     #[cfg(all(unix, not(target_family = "wasm")))]
     Dmabuf(DmabufPicture),
+    /// A picture of this size in Android's shared graphics memory.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    Hardware((u32, u32)),
 }
 
 impl Shown {
@@ -128,6 +183,8 @@ impl Shown {
             Shown::Shared(picture) => picture.size,
             #[cfg(all(unix, not(target_family = "wasm")))]
             Shown::Dmabuf(picture) => picture.size,
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            Shown::Hardware(size) => size,
         }
     }
 }
@@ -197,8 +254,10 @@ pub struct Screen<'a> {
 }
 
 impl<'a> Screen<'a> {
+    /// A screen in a window, or without one, for whatever runs a console by itself.
+    /// [`Screen::done`] ends it, and [`Video::show`] draws what was put there.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn new(
+    pub fn new(
         video: Option<&'a mut Video>,
         memory: &'a mut Vec<u8>,
         scratch: &'a mut Vec<u8>,
@@ -333,6 +392,22 @@ impl<'a> Screen<'a> {
         Err("there is no window to share buffers with".into())
     }
 
+    /// Shows a picture that a decoder left in the GPU's memory, which is drawn from where it is until
+    /// another is shown.
+    ///
+    /// # Errors
+    /// There is no window, or its OpenGL cannot draw such pictures: they have to be pixels.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn hardware(&mut self, picture: HardwarePicture) -> Result<(), String> {
+        let Some(video) = &mut self.video else {
+            return Err("there is no window to draw the picture in".into());
+        };
+        let size = picture.size;
+        video.show_hardware(picture)?;
+        self.shown = Some(Shown::Hardware(size));
+        Ok(())
+    }
+
     /// Whether the active host accepts zero-copy Linux DMA-BUF pictures via [`Self::dmabuf`].
     #[cfg(unix)]
     #[must_use]
@@ -371,6 +446,11 @@ impl<'a> Screen<'a> {
             Some(Shown::Pixels(size)) => Some(size),
             _ => None,
         }
+    }
+
+    /// Ends the picture, and gives the size of a new one.
+    pub fn done(self) -> Option<(u32, u32)> {
+        self.finish().map(Shown::size)
     }
 
     /// What was put there, after the console is done.

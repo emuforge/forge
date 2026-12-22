@@ -446,6 +446,19 @@ pub enum WindowCommand {
     Close,
 }
 
+/// What came of a game's stream so far ([`GameBar::stream`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StreamFigures {
+    /// The frames that came for the decoder.
+    pub came: u64,
+    /// The pictures that it gave.
+    pub pictures: u64,
+    /// What decodes, such as `VAAPI`.
+    pub decoder: &'static str,
+    /// The last picture's decode, in milliseconds.
+    pub decode_ms: f64,
+}
+
 /// **A view's bar over a game that goes on**: drawn over the picture while the game runs, unlike
 /// its menu, which holds the game. A point on it, the keys while it is open, the text typed into it
 /// and the controllers' buttons while it is open are its; everything else is the game's. Its hotkey
@@ -503,10 +516,9 @@ pub trait GameBar {
     fn away(&mut self, away: bool) {
         let _ = away;
     }
-    /// **The stream that the game's pictures come from**, for a check that drives the app: how many
-    /// were decoded, with what, and how long one took in milliseconds. `None` for a game that runs
-    /// here.
-    fn stream(&self) -> Option<(u64, &'static str, f64)> {
+    /// **The stream that the game's pictures come from**, for a check that drives the app. `None`
+    /// for a game that runs here.
+    fn stream(&self) -> Option<StreamFigures> {
         None
     }
     /// Whether the person chose to leave the game from it.

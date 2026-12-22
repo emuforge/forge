@@ -1174,8 +1174,8 @@ impl<'a> AgentHost<'a> {
             "shows": bar.shows(),
             "open": bar.is_open(),
             "typing": bar.typing(),
-            "stream": bar.stream().map(|(pictures, decoder, ms)| json!({
-                "pictures": pictures, "decoder": decoder, "decode_ms": ms,
+            "stream": bar.stream().map(|s| json!({
+                "came": s.came, "pictures": s.pictures, "decoder": s.decoder, "decode_ms": s.decode_ms,
             })),
             "hits": bar.targets().into_iter().map(|(r, name)| json!({ "name": name, "rect": r })).collect::<Vec<_>>(),
         })

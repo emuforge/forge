@@ -5,6 +5,7 @@ package org.emuforge.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -26,13 +27,16 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -87,6 +91,7 @@ public class ScanActivity extends Activity implements SurfaceHolder.Callback {
         buttons.addView(button("Cancel", view -> finish()));
         buttons.addView(button("From Image", view -> pickImage()));
         buttons.addView(button("Paste", view -> answer(clipboard())));
+        buttons.addView(button("Type", view -> type()));
         FrameLayout over = new FrameLayout(this);
         over.addView(hint, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
         over.addView(buttons, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
@@ -370,12 +375,31 @@ public class ScanActivity extends Activity implements SurfaceHolder.Callback {
         return text == null ? "" : text.toString();
     }
 
+    /** Asks for the text itself, for a key that is only on another screen. */
+    private void type() {
+        EditText field = new EditText(this);
+        field.setSingleLine(true);
+        field.setHint("key@address");
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        AlertDialog asked = new AlertDialog.Builder(this)
+                .setTitle("Pairing key")
+                .setView(field)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Pair", (dialog, which) -> answer(field.getText().toString()))
+                .create();
+        asked.getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        asked.show();
+        field.requestFocus();
+    }
+
     private void answer(String text) {
         if (answered) {
             return;
         }
         if (text.trim().isEmpty()) {
-            hint.setText("There is no text to paste.");
+            hint.setText("There is no text.");
             return;
         }
         answered = true;

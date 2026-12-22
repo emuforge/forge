@@ -1437,6 +1437,10 @@ impl App {
                 return InputStatus::Handled;
             }
             match activity_input(&mut self.gamepads, event) {
+                Heard::Back if menu && self.menu_by == MenuBy::Host => {
+                    touches.push(MenuTouch::Back);
+                    InputStatus::Handled
+                }
                 Heard::Back => {
                     self.toggle_menu();
                     InputStatus::Handled
@@ -1611,6 +1615,7 @@ impl App {
                         }
                         MenuFlow::Stay
                     }
+                    MenuTouch::Back => menu.back(self),
                 };
                 if host.flow(self, flow) {
                     return;
@@ -1628,6 +1633,8 @@ enum MenuTouch {
     Move((f64, f64)),
     Up((f64, f64)),
     Cancel,
+    /// Android's Back: out of a page, and then out of the menu.
+    Back,
 }
 
 /// What an input event of the activity was, besides a gamepad's.

@@ -592,6 +592,11 @@ pub trait GameMenu {
     /// A button was pressed, or repeats.
     fn press(&mut self, button: Button, game: &mut dyn Control) -> MenuFlow;
 
+    /// A device's own Back, as on Android: out of a page, and then out of the menu.
+    fn back(&mut self, game: &mut dyn Control) -> MenuFlow {
+        self.press(Button::East, game)
+    }
+
     /// A point of the window, in its pixels, was chosen.
     fn point(&mut self, at: (f64, f64), how: Point, game: &mut dyn Control) -> MenuFlow {
         let _ = (at, how, game);

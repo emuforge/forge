@@ -129,9 +129,12 @@ impl CompanionFiles {
             return Some(Box::new(io::Cursor::new(Arc::clone(bytes))));
         }
         let dir = self.dir.as_ref()?;
-        let file = forge_disc::opened::open(&dir.join(name))
-            .ok()
-            .or_else(|| forge_disc::opened::open(&find_ignoring_case(dir, &norm)?).ok())?;
+        // On Unix a folder opens too, and is no companion.
+        let file = |path: &Path| {
+            let file = forge_disc::opened::open(path).ok()?;
+            file.metadata().is_ok_and(|of| !of.is_dir()).then_some(file)
+        };
+        let file = file(&dir.join(name)).or_else(|| file(&find_ignoring_case(dir, &norm)?))?;
         Some(Box::new(io::BufReader::new(file)))
     }
 
@@ -575,6 +578,7 @@ mod tests {
         assert!(comp.open("disk.chd").is_none());
         assert!(comp.open("kinst/missing.chd").is_none());
         assert!(comp.open("kinst").is_none());
+        assert!(comp.open("Kinst").is_none());
         assert!(comp.open("../companion-open/Kinst/KINST.chd").is_none());
         assert!(comp.open(&dir.join("Kinst/KINST.chd").to_string_lossy()).is_none());
     }

@@ -39,6 +39,11 @@ behavior from here, keep these performance invariants intact across all changes.
   `GameMenu::draw_gpu` wired through `Video::draw_ui_over(&UiFrame)` so pause
   menus composite over the paused game texture in VRAM without CPU-rasterizing
   and re-uploading the full framebuffer.
+- **A bar over a running game is a display list that the GPU keeps.** `GameBar::draw_gpu`
+  records it when it changed, `Video::set_ui_over` uploads its instances once, and every
+  picture of the game is drawn with it. New pictures in it, such as cameras, are uploads
+  alone (`GameBar::pictures`, `Video::update_ui_textures`): they record nothing. The painter
+  (`GameBar::draw`) is for windows without a GPU.
 - **Let the game's next picture show what the host changed.** `Video::show()` waits
   for the screen, so a bar or a layer over a running game goes through
   `App::host_changed()`: a drawing of its own for each change takes the game's turns.

@@ -128,6 +128,7 @@ pub use crate::screen::ScreenHost;
 pub use android::{
     Activity, AndroidApp, Ended, Opened, documents, main as android_main,
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
+    room_camera,
 };
 pub use controls::{Axis, Button, DEAD_ZONE, without_dead_zone, without_dead_zone_and_range};
 pub use controls::{Controls, Source};
@@ -757,6 +758,11 @@ const NO_GAMEPAD: Duration = Duration::from_millis(100);
 #[cfg(not(target_family = "wasm"))]
 const HOST_WAIT: Duration = Duration::from_millis(30);
 
+/// The least time between two drawings of the window for the host's pictures alone: cameras that
+/// are not in step share one.
+#[cfg(not(target_family = "wasm"))]
+const PICTURES_EVERY: Duration = Duration::from_millis(50);
+
 /// How often a save that changed is written, in frames.
 #[cfg(not(target_family = "wasm"))]
 const KEEP_EVERY: u64 = 120;
@@ -857,9 +863,11 @@ pub(crate) struct App {
     host_menu: bool,
     /// Whether the desktop shell is currently showing its hover titlebar overlay.
     host_chrome: bool,
-    /// Since when something of the host's over the game waits to be seen, and when the window was
-    /// drawn last ([`App::host_changed`]).
-    host_waits: Option<Instant>,
+    /// Whether the GPU draws a view's bar over the game ([`App::set_host_bar`]).
+    host_bar_on_gpu: bool,
+    /// Until when something of the host's over the game waits for the game's next picture, and when
+    /// the window was drawn last ([`App::host_changed`]).
+    host_due: Option<Instant>,
     drawn_at: Option<Instant>,
     /// Whether the mobile touch controller overlay owns the video overlay texture.
     pub(crate) touch_overlay: bool,
@@ -1264,7 +1272,7 @@ impl App {
     /// Brings what is over the picture up to date, and says whether it changed. The host's own
     /// menu is the host's to draw.
     fn update_overlay(&mut self) -> bool {
-        if self.host_menu || self.host_chrome || self.touch_overlay {
+        if self.host_menu || self.host_chrome || self.host_bar_on_gpu || self.touch_overlay {
             return false;
         }
         let Some(video) = &mut self.video else { return false };
@@ -1329,7 +1337,7 @@ impl App {
         if let Some(video) = &self.video {
             video.show();
         }
-        self.host_waits = None;
+        self.host_due = None;
         self.drawn_at = Some(Instant::now());
     }
 
@@ -1341,8 +1349,12 @@ impl App {
         if self.halted() || !draws {
             self.redraw();
         } else {
-            self.host_waits.get_or_insert(now);
+            self.host_waits(now + HOST_WAIT);
         }
+    }
+
+    fn host_waits(&mut self, until: Instant) {
+        self.host_due = Some(self.host_due.map_or(until, |due| due.min(until)));
     }
 
     fn say(&mut self, what: impl Into<String>) {
@@ -1629,6 +1641,39 @@ impl App {
         drawn
     }
 
+    /// **A view's bar, which the GPU draws over every picture of the game** from now on, in a part
+    /// of the window, or none ([`crate::video::Video::set_ui_over`]). Whether the GPU draws it.
+    pub(crate) fn set_host_bar(
+        &mut self,
+        frame: Option<&crate::ui_gpu::UiFrame>,
+        place: [i32; 4],
+    ) -> bool {
+        let Some(video) = &mut self.video else { return false };
+        let on = frame.is_some();
+        let drawn = video.set_ui_over(frame, place) && on;
+        // The app's own line has the image over the picture, and does not show with a bar.
+        if self.host_bar_on_gpu != drawn
+            && !(self.host_menu || self.host_chrome || self.touch_overlay)
+        {
+            video.set_overlay(None);
+            self.overlay = Overlay::default();
+        }
+        self.host_bar_on_gpu = drawn;
+        self.host_changed();
+        drawn || !on
+    }
+
+    /// New pictures in the bar of [`App::set_host_bar`]: the frame's uploads alone.
+    pub(crate) fn set_host_pictures(&mut self, frame: &crate::ui_gpu::UiFrame) {
+        if let Some(video) = &mut self.video {
+            video.update_ui_textures(frame);
+        }
+        match self.drawn_at.map(|at| at + PICTURES_EVERY) {
+            Some(until) if !self.halted() && Instant::now() < until => self.host_waits(until),
+            _ => self.redraw(),
+        }
+    }
+
     /// The pixels at the window's bottom that a view's bar takes: the game is fitted above them.
     pub(crate) fn set_host_inset(&mut self, bottom: u32) {
         let Some(video) = &mut self.video else { return };
@@ -1654,6 +1699,7 @@ impl App {
                 self.host_chrome = true;
                 if let Some(video) = &mut self.video {
                     video.set_overlay_whole(true);
+                    video.set_overlay_top(true);
                     video.set_overlay(Some((rgba, size)));
                 }
                 self.host_changed();
@@ -1662,6 +1708,7 @@ impl App {
                 if std::mem::take(&mut self.host_chrome) {
                     if let Some(video) = &mut self.video {
                         video.set_overlay_whole(false);
+                        video.set_overlay_top(false);
                         video.set_overlay(None);
                     }
                     self.overlay = Overlay::default();
@@ -2287,7 +2334,7 @@ impl App {
         if !self.tick() {
             return Turn::End;
         }
-        let Some(shown) = self.host_waits.map(|since| since + HOST_WAIT) else {
+        let Some(shown) = self.host_due else {
             return Turn::Until(self.next);
         };
         if Instant::now() >= shown {
@@ -2779,7 +2826,8 @@ pub(crate) fn open(
         menu_by,
         host_menu: false,
         host_chrome: false,
-        host_waits: None,
+        host_bar_on_gpu: false,
+        host_due: None,
         drawn_at: None,
         touch_overlay: false,
         paused: false,

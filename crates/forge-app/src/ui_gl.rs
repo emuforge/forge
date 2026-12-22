@@ -16,15 +16,31 @@ struct UiTex {
     format: UiTextureFormat,
 }
 
+/// Where the parts of an instance are, for the shader's attributes.
+const ATTRIBS: [(u32, usize); 5] = [
+    (0, offset_of!(GpuInstance, rect)),
+    (1, offset_of!(GpuInstance, uv)),
+    (2, offset_of!(GpuInstance, color0)),
+    (3, offset_of!(GpuInstance, color1)),
+    (4, offset_of!(GpuInstance, params)),
+];
+
 /// GPU 2D UI pipeline and VRAM texture cache bound to an active OpenGL / GLES context.
 pub(crate) struct UiGl {
     program: glow::Program,
     viewport_loc: Option<glow::UniformLocation>,
     tex_loc: Option<glow::UniformLocation>,
     vao: glow::VertexArray,
+    textures: HashMap<u64, UiTex>,
+    /// The frame that is drawn once, and the one that is kept ([`UiGl::keep`]).
+    once: List,
+    kept: List,
+}
+
+/// A frame's instances on the GPU, and its draw calls.
+struct List {
     vbo: glow::Buffer,
     vbo_cap: usize,
-    textures: HashMap<u64, UiTex>,
     batches: UiBatches,
 }
 
@@ -59,33 +75,24 @@ impl UiGl {
             let viewport_loc = gl.get_uniform_location(program, "u_viewport");
             let tex_loc = gl.get_uniform_location(program, "u_tex");
             let vao = gl.create_vertex_array()?;
-            let vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            let stride = size_of::<GpuInstance>() as i32;
-            let attribs = [
-                (0u32, offset_of!(GpuInstance, rect)),
-                (1u32, offset_of!(GpuInstance, uv)),
-                (2u32, offset_of!(GpuInstance, color0)),
-                (3u32, offset_of!(GpuInstance, color1)),
-                (4u32, offset_of!(GpuInstance, params)),
-            ];
-            for (loc, off) in attribs {
+            for (loc, _) in ATTRIBS {
                 gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, 4, glow::FLOAT, false, stride, off as i32);
                 gl.vertex_attrib_divisor(loc, 1);
             }
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.bind_vertex_array(None);
+            let list = || {
+                let vbo = gl.create_buffer()?;
+                Ok::<_, String>(List { vbo, vbo_cap: 0, batches: UiBatches::default() })
+            };
             Ok(Self {
                 program,
                 viewport_loc,
                 tex_loc,
                 vao,
-                vbo,
-                vbo_cap: 0,
                 textures: HashMap::new(),
-                batches: UiBatches::default(),
+                once: list()?,
+                kept: list()?,
             })
         }
     }
@@ -106,6 +113,52 @@ impl UiGl {
         if vp.0 == 0 || vp.1 == 0 {
             return;
         }
+        // SAFETY: caller guarantees `gl` is current.
+        unsafe {
+            self.take_textures(gl, frame);
+            self.once.fill(gl, frame);
+            gl.viewport(0, 0, vp.0 as i32, vp.1 as i32);
+            gl.disable(glow::SCISSOR_TEST);
+            if clear {
+                gl.clear_color(
+                    f32::from(frame.clear[0]) / 255.0,
+                    f32::from(frame.clear[1]) / 255.0,
+                    f32::from(frame.clear[2]) / 255.0,
+                    1.0,
+                );
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            self.run(gl, &self.once, [0, 0, vp.0 as i32, vp.1 as i32], vp.1);
+        }
+    }
+
+    /// Takes a frame that [`UiGl::draw_kept`] draws from now on, as often as it is wanted.
+    ///
+    /// # Safety
+    /// The OpenGL context `gl` must be current on the calling thread.
+    pub(crate) unsafe fn keep(&mut self, gl: &glow::Context, frame: &UiFrame) {
+        // SAFETY: caller guarantees `gl` is current.
+        unsafe {
+            self.take_textures(gl, frame);
+            self.kept.fill(gl, frame);
+        }
+    }
+
+    /// Draws the frame of [`UiGl::keep`] into a part of a target of this height: `x`, `y` from the
+    /// top left, width and height.
+    ///
+    /// # Safety
+    /// The OpenGL context `gl` must be current on the calling thread.
+    pub(crate) unsafe fn draw_kept(&self, gl: &glow::Context, place: [i32; 4], height: u32) {
+        // SAFETY: caller guarantees `gl` is current.
+        unsafe { self.run(gl, &self.kept, place, height) };
+    }
+
+    /// Applies a frame's texture releases and uploads.
+    ///
+    /// # Safety
+    /// The OpenGL context `gl` must be current on the calling thread.
+    pub(crate) unsafe fn take_textures(&mut self, gl: &glow::Context, frame: &UiFrame) {
         // SAFETY: caller guarantees `gl` is current.
         unsafe {
             // 1. Free evicted textures from VRAM.
@@ -244,71 +297,44 @@ impl UiGl {
                     }
                 }
             }
+        }
+    }
 
-            // 3. Batch the commands.
-            self.batches.fill(frame);
-
-            // 4. Upload instance buffer once and render all batches.
-            gl.viewport(0, 0, vp.0 as i32, vp.1 as i32);
-            gl.disable(glow::SCISSOR_TEST);
-            if clear {
-                gl.clear_color(
-                    f32::from(frame.clear[0]) / 255.0,
-                    f32::from(frame.clear[1]) / 255.0,
-                    f32::from(frame.clear[2]) / 255.0,
-                    f32::from(frame.clear[3]) / 255.0,
-                );
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
-            if self.batches.instances.is_empty() {
-                return;
-            }
-
-            let instances = self.batches.instances.as_slice();
-            let byte_len = std::mem::size_of_val(instances);
-            let bytes = std::slice::from_raw_parts(instances.as_ptr().cast::<u8>(), byte_len);
+    /// Draws a list into a part of the target.
+    ///
+    /// # Safety
+    /// The OpenGL context `gl` must be current on the calling thread.
+    unsafe fn run(&self, gl: &glow::Context, list: &List, place: [i32; 4], height: u32) {
+        let [left, top, width, tall] = place;
+        if list.batches.batches.is_empty() || width <= 0 || tall <= 0 {
+            return;
+        }
+        // SAFETY: caller guarantees `gl` is current.
+        unsafe {
+            gl.viewport(left, height as i32 - top - tall, width, tall);
             gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            if byte_len > self.vbo_cap {
-                let next_cap = byte_len.next_power_of_two().max(16 * 1024);
-                gl.buffer_data_size(glow::ARRAY_BUFFER, next_cap as i32, glow::STREAM_DRAW);
-                self.vbo_cap = next_cap;
-            } else {
-                // Orphan the buffer so the driver never stalls waiting on the previous frame.
-                gl.buffer_data_size(glow::ARRAY_BUFFER, self.vbo_cap as i32, glow::STREAM_DRAW);
-            }
-            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
-
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(list.vbo));
             gl.enable(glow::BLEND);
-            // What is seen through keeps how much it covers, with colours multiplied by it. The
-            // window's own alpha stays as it is.
-            let (keeps, covers) = if clear && frame.clear[3] < 255 {
-                (glow::ONE_MINUS_SRC_ALPHA, glow::ONE)
-            } else {
-                (glow::ONE, glow::ZERO)
-            };
-            gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, covers, keeps);
+            gl.blend_func_separate(
+                glow::SRC_ALPHA,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ZERO,
+                glow::ONE,
+            );
             gl.use_program(Some(self.program));
-            gl.uniform_2_f32(self.viewport_loc.as_ref(), vp.0 as f32, vp.1 as f32);
+            gl.uniform_2_f32(self.viewport_loc.as_ref(), width as f32, tall as f32);
             gl.uniform_1_i32(self.tex_loc.as_ref(), 0);
 
             let stride = size_of::<GpuInstance>() as i32;
-            let attribs = [
-                (0u32, offset_of!(GpuInstance, rect)),
-                (1u32, offset_of!(GpuInstance, uv)),
-                (2u32, offset_of!(GpuInstance, color0)),
-                (3u32, offset_of!(GpuInstance, color1)),
-                (4u32, offset_of!(GpuInstance, params)),
-            ];
             let mut active_clip: Option<[i32; 4]> = None;
             let mut active_tex: Option<u64> = None;
-            for batch in &self.batches.batches {
+            for batch in &list.batches.batches {
                 if batch.clip != active_clip {
                     active_clip = batch.clip;
                     if let Some([cx, cy, cw, ch]) = active_clip {
-                        let gl_y = vp.1 as i32 - (cy + ch);
+                        let gl_y = height as i32 - (top + cy + ch);
                         gl.enable(glow::SCISSOR_TEST);
-                        gl.scissor(cx, gl_y, cw.max(0), ch.max(0));
+                        gl.scissor(left + cx, gl_y, cw.max(0), ch.max(0));
                     } else {
                         gl.disable(glow::SCISSOR_TEST);
                     }
@@ -324,7 +350,7 @@ impl UiGl {
                     }
                 }
                 let base_byte = batch.start as usize * size_of::<GpuInstance>();
-                for (loc, off) in attribs {
+                for (loc, off) in ATTRIBS {
                     gl.vertex_attrib_pointer_f32(
                         loc,
                         4,
@@ -355,9 +381,38 @@ impl UiGl {
             for (_, tex) in self.textures.drain() {
                 gl.delete_texture(tex.handle);
             }
-            gl.delete_buffer(self.vbo);
+            gl.delete_buffer(self.once.vbo);
+            gl.delete_buffer(self.kept.vbo);
             gl.delete_vertex_array(self.vao);
             gl.delete_program(self.program);
+        }
+    }
+}
+
+impl List {
+    /// Batches a frame's commands, and gives the GPU their instances.
+    ///
+    /// # Safety
+    /// The OpenGL context `gl` must be current on the calling thread.
+    unsafe fn fill(&mut self, gl: &glow::Context, frame: &UiFrame) {
+        self.batches.fill(frame);
+        let instances = self.batches.instances.as_slice();
+        let byte_len = size_of_val(instances);
+        if byte_len == 0 {
+            return;
+        }
+        // SAFETY: caller guarantees `gl` is current. The instances are plain numbers, `byte_len`
+        // bytes of them.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(instances.as_ptr().cast::<u8>(), byte_len);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            if byte_len > self.vbo_cap {
+                self.vbo_cap = byte_len.next_power_of_two().max(16 * 1024);
+            }
+            // A new buffer each time, so that the driver never waits for the frame before.
+            gl.buffer_data_size(glow::ARRAY_BUFFER, self.vbo_cap as i32, glow::STREAM_DRAW);
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
     }
 }

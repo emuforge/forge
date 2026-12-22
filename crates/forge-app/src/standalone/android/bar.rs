@@ -8,7 +8,7 @@ use android_activity::input::{MotionAction, MotionEvent};
 
 use crate::shell::{Button, DisplayMetrics, GameBar, PAD_TURN, Pointer};
 use crate::standalone::App;
-use crate::ui_gpu::{UiCmd, UiFrame, UiGrad};
+use crate::ui_gpu::UiFrame;
 
 /// How far a finger moves before it scrolls, in the window's points.
 const SLOP: f64 = 10.0;
@@ -56,7 +56,9 @@ pub(super) struct Bar {
     /// How often it was tapped while it took text: the keyboard comes back then.
     taps: u32,
     frame: UiFrame,
+    /// Its part that is drawn without the rest ([`GameBar::layer`]), and whether that shows.
     layer: UiFrame,
+    layered: bool,
 }
 
 impl Bar {
@@ -194,6 +196,9 @@ impl Bar {
         self.finger = None;
         self.coast = None;
         if std::mem::take(&mut self.shown) {
+            app.set_host_bar(None, [0; 4]);
+        }
+        if std::mem::take(&mut self.layered) {
             app.set_host_layer(None, [0; 4]);
         }
     }
@@ -255,25 +260,25 @@ impl Bar {
             window.1.saturating_sub(top + bottom.max(keyboard)).max(1),
         ];
         let moved = !self.shown || place != self.place || app.gpu_epoch() != self.epoch;
-        if !(bar.changed() | bar.layer_changed() | moved) {
+        let changed = bar.changed() | moved;
+        self.frame.begin((place[2], place[3]), app.gpu_epoch());
+        if !changed {
+            if bar.pictures(&mut self.frame) {
+                app.set_host_pictures(&self.frame);
+            }
+            if bar.layer_changed() && !self.draw_layer(app, bar) {
+                self.fail(app);
+            }
             return;
         }
         (self.place, self.epoch) = (place, app.gpu_epoch());
-        self.frame.begin((place[2], place[3]), self.epoch);
-        self.frame.clear = [0; 4];
         bar.set_scale(metrics.scale);
         bar.set_gpu(true);
-        let mut drawn = app.is_gpu_accelerated() && bar.draw_gpu(&mut self.frame);
-        if drawn && let Some([x, y, w, h]) = bar.layer().filter(|part| part[2].min(part[3]) >= 1.0)
-        {
-            self.layer.begin((w as u32, h as u32), self.epoch);
-            drawn = bar.draw_layer(&mut self.layer);
-            put(&mut self.frame, &mut self.layer, (x.floor(), y.floor()));
-        }
-        self.shown = drawn && app.set_host_layer(Some(&self.frame), place.map(|v| v as i32));
-        if !self.shown {
-            log::warn!(target: "app", "the GPU does not draw the bar over the game");
-            self.failed = true;
+        self.shown = app.is_gpu_accelerated()
+            && bar.draw_gpu(&mut self.frame)
+            && app.set_host_bar(Some(&self.frame), place.map(|v| v as i32));
+        if !self.shown || !self.draw_layer(app, bar) {
+            return self.fail(app);
         }
         // The game stays where it is while somebody types.
         if keyboard <= bottom {
@@ -283,46 +288,27 @@ impl Bar {
             };
         }
     }
-}
-
-/// Puts what was recorded in `part` into `frame`, at a point of it.
-fn put(frame: &mut UiFrame, part: &mut UiFrame, (x, y): (f32, f32)) {
-    frame.uploads.append(&mut part.uploads);
-    frame.releases.append(&mut part.releases);
-    let (w, h) = (part.size.0 as i32, part.size.1 as i32);
-    let all = UiCmd::Clip([x as i32, y as i32, w, h]);
-    frame.commands.push(all);
-    frame.commands.push(UiCmd::Rect {
-        rect: [x, y, w as f32, h as f32],
-        radius: 0.0,
-        chamfer: 0.0,
-        stroke: 0.0,
-        color0: part.clear,
-        color1: part.clear,
-        grad: UiGrad::Solid,
-    });
-    for mut command in part.commands.drain(..) {
-        match &mut command {
-            UiCmd::Clip([cx, cy, cw, ch]) => {
-                let (right, below) = ((*cx + *cw).min(w), (*cy + *ch).min(h));
-                (*cx, *cy) = ((*cx).max(0), (*cy).max(0));
-                (*cw, *ch) = ((right - *cx).max(0), (below - *cy).max(0));
-                (*cx, *cy) = (*cx + x as i32, *cy + y as i32);
+    /// Draws the part of the bar that has a layer of its own, or takes that away. Whether the GPU
+    /// did.
+    fn draw_layer(&mut self, app: &mut App, bar: &mut dyn GameBar) -> bool {
+        let Some([x, y, w, h]) = bar.layer().filter(|part| part[2].min(part[3]) >= 1.0) else {
+            if std::mem::take(&mut self.layered) {
+                app.set_host_layer(None, [0; 4]);
             }
-            UiCmd::Unclip => command = all,
-            UiCmd::Rect { rect, .. }
-            | UiCmd::Shadow { rect, .. }
-            | UiCmd::DotGrid { rect, .. }
-            | UiCmd::Image { rect, .. } => {
-                rect[0] += x;
-                rect[1] += y;
-            }
-            UiCmd::RadialGlow { center, .. } => {
-                center[0] += x;
-                center[1] += y;
-            }
-        }
-        frame.commands.push(command);
+            return true;
+        };
+        self.layer.begin((w as u32, h as u32), self.epoch);
+        let place =
+            [self.place[0] as i32 + x as i32, self.place[1] as i32 + y as i32, w as i32, h as i32];
+        self.layered =
+            bar.draw_layer(&mut self.layer) && app.set_host_layer(Some(&self.layer), place);
+        self.layered
     }
-    frame.commands.push(UiCmd::Unclip);
+
+    fn fail(&mut self, app: &mut App) {
+        log::warn!(target: "app", "the GPU does not draw the bar over the game");
+        self.failed = true;
+        self.shown = true;
+        self.hide(app);
+    }
 }

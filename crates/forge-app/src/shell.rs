@@ -498,6 +498,11 @@ pub trait GameBar {
             self.toggle();
         }
     }
+    /// The app's window went, behind another app or with the screen off, or it is back. Nothing of
+    /// the bar is asked for meanwhile. Android says it.
+    fn away(&mut self, away: bool) {
+        let _ = away;
+    }
     /// Whether the person chose to leave the game from it.
     fn leaves(&mut self) -> bool {
         false
@@ -548,6 +553,13 @@ pub trait GameBar {
     /// Whether the view's own work is to go on while the game plays, as it does while no game
     /// does: a bar that shows the view's library, whose pictures and lists keep coming.
     fn keeps_view_awake(&self) -> bool {
+        false
+    }
+    /// **New pictures in what [`GameBar::draw_gpu`] recorded last**, such as someone's camera: only
+    /// their uploads, to the textures that they had there. The bar is not recorded again for them.
+    /// Whether there are any.
+    fn pictures(&mut self, frame: &mut crate::ui_gpu::UiFrame) -> bool {
+        let _ = frame;
         false
     }
     /// What can be chosen on it as it was drawn last, for checks and inspectors: each place
@@ -1408,17 +1420,35 @@ mod desktop {
     /// The view's bar as the window has it.
     #[derive(Default)]
     struct BarDrawn {
+        /// The bar's display list, and whether the GPU draws the bar from it: `pixels` has the bar
+        /// where it does not.
+        frame: crate::ui_gpu::UiFrame,
+        listed: bool,
         /// The display list of the bar's layer on the GPU, whether the window shows one, and whether
-        /// the GPU could not draw it.
+        /// the GPU could not draw one of the two lists: all of the bar is a picture from then on.
         layer_frame: crate::ui_gpu::UiFrame,
         layered: bool,
-        layer_failed: bool,
+        gpu_failed: bool,
+        /// What the GPU had when the list was made ([`App::gpu_epoch`]).
+        epoch: u64,
         shown: bool,
         size: (u32, u32),
         pixels: Vec<u8>,
         pointer: Option<(f64, f64)>,
         /// The finger that is on it.
         finger: Option<u64>,
+    }
+
+    impl BarDrawn {
+        /// Takes the bar's list and its layer from the window, if the GPU draws them.
+        fn take_off_gpu(&mut self, app: &mut App) {
+            if std::mem::take(&mut self.listed) {
+                app.set_host_bar(None, [0; 4]);
+            }
+            if std::mem::take(&mut self.layered) {
+                app.set_host_layer(None, [0; 4]);
+            }
+        }
     }
 
     #[derive(Default)]
@@ -2149,9 +2179,7 @@ mod desktop {
                     let _ = bar.changed();
                 }
                 self.bar.shown = false;
-                if std::mem::take(&mut self.bar.layered) {
-                    app.set_host_layer(None, [0; 4]);
-                }
+                self.bar.take_off_gpu(app);
                 return;
             }
             let hotkeys = app.take_host_hotkeys();
@@ -2168,12 +2196,12 @@ mod desktop {
             let Some(bar) = bar else {
                 app.set_host_bar_open(false);
                 if std::mem::take(&mut self.bar.shown) {
-                    app.set_host_chrome(None);
+                    if !self.bar.listed {
+                        app.set_host_chrome(None);
+                    }
                     app.set_host_inset(0);
                 }
-                if std::mem::take(&mut self.bar.layered) {
-                    app.set_host_layer(None, [0; 4]);
-                }
+                self.bar.take_off_gpu(app);
                 return;
             };
             for press in presses {
@@ -2204,19 +2232,40 @@ mod desktop {
             if size.0 == 0 || size.1 == 0 {
                 return;
             }
-            let gpu = app.is_gpu_accelerated() && !self.bar.layer_failed;
-            let redraw = bar.changed() || size != self.bar.size || !self.bar.shown;
+            let mut gpu = app.is_gpu_accelerated() && !self.bar.gpu_failed;
+            let epoch = app.gpu_epoch();
+            let lost = self.bar.listed && epoch != self.bar.epoch;
+            let redraw = bar.changed() || size != self.bar.size || !self.bar.shown || lost;
             if redraw {
-                let len = size.0 as usize * size.1 as usize * 4;
-                self.bar.pixels.clear();
-                self.bar.pixels.resize(len, 0);
                 bar.set_scale(app.scale_factor() as f32);
                 bar.set_gpu(gpu);
-                bar.draw(&mut self.bar.pixels, size);
+                self.bar.epoch = epoch;
+                self.bar.frame.begin(size, epoch);
+                let whole = [0, 0, size.0 as i32, size.1 as i32];
+                let listed = gpu
+                    && bar.draw_gpu(&mut self.bar.frame)
+                    && app.set_host_bar(Some(&self.bar.frame), whole);
+                if !listed {
+                    if std::mem::take(&mut gpu) {
+                        self.bar.gpu_failed = true;
+                        bar.set_gpu(false);
+                    }
+                    self.bar.take_off_gpu(app);
+                    let len = size.0 as usize * size.1 as usize * 4;
+                    self.bar.pixels.clear();
+                    self.bar.pixels.resize(len, 0);
+                    bar.draw(&mut self.bar.pixels, size);
+                }
                 app.set_host_inset(bar.inset());
                 self.bar.size = size;
-                self.bar.shown = true;
-                if self.chrome.visible && self.chrome.pixels.len() == self.bar.pixels.len() {
+                let pictured = std::mem::replace(&mut self.bar.shown, true) && !self.bar.listed;
+                self.bar.listed = listed;
+                if listed && pictured {
+                    self.chrome.visible = false;
+                    app.set_host_chrome(None);
+                } else if listed {
+                    // The title bar's picture, if it shows, is over the bar's list as it is.
+                } else if self.chrome.visible && self.chrome.pixels.len() == self.bar.pixels.len() {
                     over_bar(&self.bar.pixels, &self.chrome.pixels, size.0, &mut self.chrome.both);
                     app.set_host_chrome(Some((&self.chrome.both, size)));
                 } else {
@@ -2224,12 +2273,18 @@ mod desktop {
                     app.set_host_chrome(Some((&self.bar.pixels, size)));
                 }
             }
+            if !redraw && self.bar.listed {
+                self.bar.frame.begin(size, epoch);
+                if bar.pictures(&mut self.bar.frame) {
+                    app.set_host_pictures(&self.bar.frame);
+                }
+            }
             // The bar's layer on the GPU, which the game's pictures then show in its place. Where
             // the GPU cannot draw it, the bar draws it in its own picture from now on.
             if gpu && (redraw || bar.layer_changed()) {
                 match bar.layer() {
                     Some([x, y, w, h]) if w >= 1.0 && h >= 1.0 => {
-                        self.bar.layer_frame.begin((w as u32, h as u32), app.gpu_epoch());
+                        self.bar.layer_frame.begin((w as u32, h as u32), epoch);
                         let drawn = bar.draw_layer(&mut self.bar.layer_frame)
                             && app.set_host_layer(
                                 Some(&self.bar.layer_frame),
@@ -2237,7 +2292,7 @@ mod desktop {
                             );
                         self.bar.layered = drawn;
                         if !drawn {
-                            self.bar.layer_failed = true;
+                            self.bar.gpu_failed = true;
                             bar.set_gpu(false);
                             self.bar.shown = false;
                         }
@@ -2345,8 +2400,9 @@ mod desktop {
         /// Updates or hides the desktop floating hover titlebar overlay over a running game.
         fn sync_game_chrome(&mut self) {
             let Some(app) = &mut self.playing else { return };
-            // While the view's bar shows, the title bar is drawn over its top and taken off it again.
-            let bar_shown = self.bar.shown;
+            // While the view's bar shows as a picture, the title bar is drawn over its top and taken
+            // off it again.
+            let bar_shown = self.bar.shown && !self.bar.listed;
             let hide = |app: &mut App, bar: &BarDrawn| {
                 if bar_shown {
                     app.set_host_chrome(Some((&bar.pixels, bar.size)));
@@ -2400,10 +2456,10 @@ mod desktop {
         fn game_ended(&mut self) {
             self.menu.open = false;
             self.bar.shown = false;
-            self.bar.layered = false;
             self.chrome.visible = false;
             self.chrome.hovered = None;
-            let Some(app) = self.playing.take() else { return };
+            let Some(mut app) = self.playing.take() else { return };
+            self.bar.take_off_gpu(&mut app);
             let (video, stopped) = app.give_back();
             if let Some(video) = video {
                 video.set_title(&self.title);

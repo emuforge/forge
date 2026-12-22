@@ -165,6 +165,13 @@ pub(crate) struct UiMetal {
     /// What shapes without a texture have bound.
     nothing: Retained<Texture>,
     textures: HashMap<u64, Retained<Texture>>,
+    /// The frame that is drawn once, and the one that is kept ([`UiMetal::keep`]).
+    once: List,
+    kept: List,
+}
+
+/// A frame's draw calls, and its instances on the GPU.
+struct List {
     batches: UiBatches,
     /// The instances of the frames on their way, and which of them the last frame taken has.
     instances: [Slot<Buffer>; FRAMES],
@@ -197,16 +204,26 @@ impl UiMetal {
             )
             .ok_or("Metal gave no texture")?,
             textures: HashMap::new(),
-            batches: UiBatches::default(),
-            instances: std::array::from_fn(|_| Slot::empty()),
-            at: 0,
+            once: List::new(),
+            kept: List::new(),
         })
     }
 
-    /// Takes a frame, which [`UiMetal::encode`] draws: lets go of the textures that it no longer
-    /// needs, makes those that it brings, and gives the GPU its instances. A texture that the GPU
-    /// still draws an older frame with stays until it is done.
+    /// Takes a frame, which [`UiMetal::encode`] draws.
     pub(crate) fn take(&mut self, frame: &UiFrame) {
+        self.take_textures(frame);
+        self.once.fill(&self.device, frame);
+    }
+
+    /// Takes a frame that [`UiMetal::encode_kept`] draws from now on, as often as it is wanted.
+    pub(crate) fn keep(&mut self, frame: &UiFrame) {
+        self.take_textures(frame);
+        self.kept.fill(&self.device, frame);
+    }
+
+    /// Lets go of the textures that a frame no longer needs, and makes those that it brings. One
+    /// that the GPU still draws an older frame with stays until it is done.
+    pub(crate) fn take_textures(&mut self, frame: &UiFrame) {
         for id in &frame.releases {
             self.textures.remove(id);
         }
@@ -229,35 +246,6 @@ impl UiMetal {
         if let Some((commands, blit)) = copies {
             blit.endEncoding();
             commands.commit();
-        }
-        self.batches.fill(frame);
-        self.at = (self.at + 1) % FRAMES;
-        let slot = &mut self.instances[self.at];
-        slot.wait();
-        let instances = self.batches.instances.as_slice();
-        let length = size_of_val(instances);
-        if length == 0 {
-            return;
-        }
-        if slot.item.as_ref().is_none_or(|buffer| buffer.length() < length) {
-            let room = length.next_power_of_two().max(16 * 1024);
-            slot.item = self
-                .device
-                .newBufferWithLength_options(room, MTLResourceOptions::StorageModeShared);
-        }
-        let Some(buffer) = &slot.item else {
-            log::warn!(target: "video", "Metal gave no memory for the interface");
-            self.batches.batches.clear();
-            return;
-        };
-        // SAFETY: the buffer has at least `length` bytes in memory that the CPU shares, and no
-        // commands read it now.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                instances.as_ptr().cast::<u8>(),
-                buffer.contents().as_ptr().cast::<u8>(),
-                length,
-            );
         }
     }
 
@@ -315,15 +303,40 @@ impl UiMetal {
 
     /// Draws the frame that was taken last over all of a target of this size.
     pub(crate) fn encode(&self, commands: &Commands, encoder: &RenderEncoder, size: (u32, u32)) {
-        let slot = &self.instances[self.at];
+        let place = [0, 0, size.0 as i32, size.1 as i32];
+        self.run(&self.once, commands, encoder, place, size);
+    }
+
+    /// Draws the frame of [`UiMetal::keep`] into a part of a target of this size: `x`, `y` from the
+    /// top left, width and height.
+    pub(crate) fn encode_kept(
+        &self,
+        commands: &Commands,
+        encoder: &RenderEncoder,
+        place: [i32; 4],
+        size: (u32, u32),
+    ) {
+        self.run(&self.kept, commands, encoder, place, size);
+    }
+
+    fn run(
+        &self,
+        list: &List,
+        commands: &Commands,
+        encoder: &RenderEncoder,
+        place: [i32; 4],
+        size: (u32, u32),
+    ) {
+        let slot = &list.instances[list.at];
         let Some(instances) = &slot.item else { return };
-        if self.batches.batches.is_empty() {
+        let [from_left, from_top, w, h] = place;
+        if list.batches.batches.is_empty() || w <= 0 || h <= 0 {
             return;
         }
         let (width, height) = (size.0 as i32, size.1 as i32);
-        encoder.setViewport(viewport([0, 0, width, height]));
+        encoder.setViewport(viewport(place));
         encoder.setRenderPipelineState(&self.pipeline);
-        let whole = [size.0 as f32, size.1 as f32];
+        let whole = [w as f32, h as f32];
         // SAFETY: Metal copies the two numbers now, and they are the shader's `viewport`.
         unsafe {
             encoder.setVertexBytes_length_atIndex(
@@ -335,8 +348,9 @@ impl UiMetal {
             encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
             encoder.setFragmentTexture_atIndex(Some(&self.nothing), 0);
         }
-        for &DrawBatch { start, count, tex_id, clip } in &self.batches.batches {
-            let [x, y, w, h] = clip.unwrap_or([0, 0, width, height]);
+        for &DrawBatch { start, count, tex_id, clip } in &list.batches.batches {
+            let [x, y, w, h] = clip.unwrap_or([0, 0, w, h]);
+            let (x, y) = (from_left.saturating_add(x), from_top.saturating_add(y));
             // Metal takes no clip that leaves the target.
             let (left, upper) = (x.clamp(0, width), y.clamp(0, height));
             let (right, lower) = (x.saturating_add(w).min(width), y.saturating_add(h).min(height));
@@ -376,6 +390,48 @@ impl UiMetal {
     }
 }
 
+impl List {
+    fn new() -> Self {
+        Self {
+            batches: UiBatches::default(),
+            instances: std::array::from_fn(|_| Slot::empty()),
+            at: 0,
+        }
+    }
+
+    /// Batches a frame's commands, and gives the GPU their instances.
+    fn fill(&mut self, device: &Device, frame: &UiFrame) {
+        self.batches.fill(frame);
+        self.at = (self.at + 1) % FRAMES;
+        let slot = &mut self.instances[self.at];
+        slot.wait();
+        let instances = self.batches.instances.as_slice();
+        let length = size_of_val(instances);
+        if length == 0 {
+            return;
+        }
+        if slot.item.as_ref().is_none_or(|buffer| buffer.length() < length) {
+            let room = length.next_power_of_two().max(16 * 1024);
+            slot.item =
+                device.newBufferWithLength_options(room, MTLResourceOptions::StorageModeShared);
+        }
+        let Some(buffer) = &slot.item else {
+            log::warn!(target: "video", "Metal gave no memory for the interface");
+            self.batches.batches.clear();
+            return;
+        };
+        // SAFETY: the buffer has at least `length` bytes in memory that the CPU shares, and no
+        // commands read it now.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                instances.as_ptr().cast::<u8>(),
+                buffer.contents().as_ptr().cast::<u8>(),
+                length,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLOrigin, MTLSize};
@@ -385,6 +441,8 @@ mod tests {
     use crate::video::{pass, texture_with_copies};
 
     const SIDE: u32 = 64;
+    /// Where the kept frame is drawn, if there is one.
+    const KEPT: [i32; 4] = [32, 16, 32, 32];
 
     fn rect(rect: [f32; 4], color: [u8; 4]) -> UiCmd {
         UiCmd::Rect {
@@ -420,6 +478,7 @@ mod tests {
         let commands = ui.queue.commandBuffer().expect("commands");
         let encoder = pass(&commands, &target, frame.clear).expect("pass");
         ui.encode(&commands, &encoder, size);
+        ui.encode_kept(&commands, &encoder, KEPT, size);
         encoder.endEncoding();
         let (side, row) = (SIDE as usize, SIDE as usize * 4);
         let buffer = ui
@@ -510,6 +569,47 @@ mod tests {
         for y in 2..28 {
             assert!(dot(15, y)[0].abs_diff(128) <= 2, "line {y}: {:?}", dot(15, y));
         }
+    }
+
+    #[test]
+    fn a_kept_frame_is_drawn_in_its_place_and_its_pictures_change_alone() {
+        let Some(mut ui) = ui() else { return };
+        let camera = |shade| UiTextureUpload::Full {
+            id: 9,
+            width: 8,
+            height: 8,
+            format: UiTextureFormat::Rgba8,
+            pixels: [shade, shade, shade, 255].repeat(64),
+        };
+        let mut bar = UiFrame::default();
+        bar.begin((32, 32), 1);
+        bar.uploads.push(camera(50));
+        bar.commands.extend([
+            image([0.0, 0.0, 8.0, 8.0], 9, false),
+            UiCmd::Clip([16, 16, 8, 8]),
+            rect([0.0, 0.0, 32.0, 32.0], [255, 0, 0, 255]),
+        ]);
+        ui.keep(&bar);
+        let mut frame = UiFrame::default();
+        frame.begin((SIDE, SIDE), 1);
+        frame.commands.push(rect([0.0, 0.0, 64.0, 64.0], [0, 0, 200, 255]));
+        // Other frames come and go under it, more often than there are buffers.
+        for _ in 0..FRAMES * 2 {
+            let dot = drawn(&mut ui, &frame);
+            assert_eq!((dot(36, 20), dot(41, 20)), ([50; 3], [0, 0, 200]));
+            assert_eq!(
+                (dot(47, 40), dot(52, 36), dot(56, 36)),
+                ([0, 0, 200], [255, 0, 0], [0, 0, 200])
+            );
+        }
+        for shade in [90, 130] {
+            bar.begin((32, 32), 1);
+            bar.uploads.push(camera(shade));
+            ui.take_textures(&bar);
+            let dot = drawn(&mut ui, &frame);
+            assert_eq!((dot(36, 20), dot(52, 36)), ([shade; 3], [255, 0, 0]));
+        }
+        assert_eq!(ui.textures.len(), 1);
     }
 
     #[test]

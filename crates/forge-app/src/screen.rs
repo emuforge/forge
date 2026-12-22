@@ -392,6 +392,14 @@ impl<'a> Screen<'a> {
         Err("there is no window to share buffers with".into())
     }
 
+    /// Whether there is a window for [`Self::hardware`] now. The system gives it some time after the
+    /// start, and takes it while the app is behind another: a picture in the GPU's memory waits.
+    #[cfg(target_os = "android")]
+    #[must_use]
+    pub const fn has_window(&self) -> bool {
+        self.video.is_some()
+    }
+
     /// Shows a picture that a decoder left in the GPU's memory, which is drawn from where it is until
     /// another is shown.
     ///

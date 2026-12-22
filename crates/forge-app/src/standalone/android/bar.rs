@@ -141,7 +141,7 @@ impl Bar {
         if self.finger.is_some() || !inside {
             return false;
         }
-        bar.pointer(at, Pointer::Move);
+        // Without a move before it: a press where no pointer was is a finger's.
         let scrolls = bar.scrolls_at(at);
         if !scrolls && !bar.pointer(at, Pointer::Down) {
             return false;
@@ -187,8 +187,6 @@ impl Bar {
             self.coast =
                 Some(Coast { at: finger.down, speed: finger.speed, since: Instant::now() });
         }
-        // No finger is over it now.
-        bar.pointer((-1.0, -1.0), Pointer::Move);
     }
 
     fn hide(&mut self, app: &mut App) {

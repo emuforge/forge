@@ -7,7 +7,9 @@
 //! the GPU still reads another. Each pixel of the window is the average of the dots under it,
 //! weighed by how much of it each covers, as with OpenGL, so dots stay sharp and even at any
 //! size. The menu and messages are one image with straight alpha that is blended over the
-//! picture, from a texture that is uploaded only when it changes. Colours are sRGB, which macOS
+//! picture, from a texture that is uploaded only when it changes. An interface that comes as a
+//! display list is drawn by the GPU (`ui_metal.rs`): alone, over the picture, or in a part of the
+//! window ([`Video::set_ui_layer`]). Colours are sRGB, which macOS
 //! turns into the screen's own.
 //!
 //! **Buffers that a core on the GPU shares are not taken yet:** [`Video::sharing`] is `None`, so
@@ -16,7 +18,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -38,7 +39,7 @@ use objc2_metal::{
     MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
@@ -55,15 +56,14 @@ use crate::place::{
     Place, bytes, dot_at, place, place_in_bounds, place_integer, place_overlay, top,
 };
 use crate::screen::{SharedBuffer, SharedPicture, Sharing};
-use crate::ui_gpu::{
-    GpuInstance, UiCmd, UiFrame, UiTextureFormat, UiTextureUpload, env_forces_software_ui, pack_cmd,
-};
+use crate::ui_gpu::{UiFrame, env_forces_software_ui};
+use crate::ui_metal::UiMetal;
 
 static NEXT_GPU_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// How many pictures can be on their way at once: one that the console writes, one that the GPU
 /// draws, and one that waits to be shown.
-const FRAMES: usize = 3;
+pub(crate) const FRAMES: usize = 3;
 
 /// What the window has: four bytes for each pixel, blue first.
 const FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
@@ -115,6 +115,10 @@ fragment float4 picture(Covered in [[stage_in]], constant Picture &picture [[buf
     float2 high = centre + 0.5 * per_pixel;
     int2 first = int2(floor(low));
     int2 last = min(int2(floor(high)), first + (MOST - 1));
+    if (all(first == last)) {
+        int2 at = clamp(first, int2(0), picture.size - 1);
+        return float4(float3(dots[at.y * picture.stride + at.x].rgb) / 255.0, 1.0);
+    }
     float3 sum = float3(0.0);
     float total = 0.0;
     for (int y = first.y; y <= last.y; y++) {
@@ -130,134 +134,6 @@ fragment float4 picture(Covered in [[stage_in]], constant Picture &picture [[buf
     }
     return float4(sum / max(total, 1e-6), 1.0);
 }
-
-struct UiInstanceIn {
-    float4 rect;
-    float4 uv;
-    float4 color0;
-    float4 color1;
-    float4 params;
-};
-
-struct UiOut {
-    float4 position [[position]];
-    float2 pos;
-    float2 local;
-    float2 t;
-    float4 rect [[flat]];
-    float4 uv [[flat]];
-    float4 color0 [[flat]];
-    float4 color1 [[flat]];
-    float4 params [[flat]];
-};
-
-static float ui_rounded_sdf(float2 p, float2 half_sz, float radius) {
-    float r = min(radius, min(half_sz.x, half_sz.y));
-    float2 q = abs(p) - (half_sz - float2(r));
-    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-}
-
-vertex UiOut ui_vert(uint vid [[vertex_id]], uint iid [[instance_id]],
-                     constant float2 &viewport [[buffer(0)]],
-                     device const UiInstanceIn *instances [[buffer(1)]]) {
-    UiInstanceIn inst = instances[iid];
-    float2 corner = float2(float(vid & 1u), float(vid >> 1u));
-    float2 local = corner * inst.rect.zw;
-    float2 pos = inst.rect.xy + local;
-    float2 ndc = float2(pos.x / viewport.x * 2.0 - 1.0, 1.0 - pos.y / viewport.y * 2.0);
-    UiOut out;
-    out.position = float4(ndc, 0.0, 1.0);
-    out.pos = pos;
-    out.local = local;
-    out.t = corner;
-    out.rect = inst.rect;
-    out.uv = inst.uv;
-    out.color0 = inst.color0;
-    out.color1 = inst.color1;
-    out.params = inst.params;
-    return out;
-}
-
-fragment float4 ui_frag(UiOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
-                        sampler smooth [[sampler(0)]]) {
-    int kind = int(in.params.w + 0.5);
-    if (kind == 0) {
-        float2 half_sz = in.rect.zw * 0.5;
-        float2 p = in.local - half_sz;
-        float radius = in.params.x;
-        float stroke = in.params.y;
-        float chamfer = in.params.z;
-        float d;
-        if (chamfer > 0.5) {
-            float c = min(chamfer, min(half_sz.x, half_sz.y) * 0.9);
-            float d_box = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
-            float d_diag = (abs(p.x) + abs(p.y) - (half_sz.x + half_sz.y - c)) * 0.70710678;
-            d = max(d_box, d_diag);
-        } else if (radius > 0.5) {
-            d = ui_rounded_sdf(p, half_sz, radius);
-        } else {
-            d = max(abs(p.x) - half_sz.x, abs(p.y) - half_sz.y);
-        }
-        float cov = clamp(0.5 - d, 0.0, 1.0);
-        if (stroke > 0.0) {
-            float inner = clamp(0.5 - (d + stroke), 0.0, 1.0);
-            cov = max(cov - inner, 0.0);
-        }
-        if (cov <= 0.001) discard_fragment();
-        int grad = int(in.uv.x + 0.5);
-        float4 col = in.color0;
-        if (grad == 1) {
-            col = mix(in.color0, in.color1, clamp(in.t.y, 0.0, 1.0));
-        } else if (grad == 2) {
-            col = mix(in.color0, in.color1, clamp(in.t.x, 0.0, 1.0));
-        } else if (grad == 3) {
-            col = mix(in.color0, in.color1, smoothstep(0.0, 1.0, clamp(in.t.y, 0.0, 1.0)));
-        } else if (grad == 4) {
-            col = mix(in.color0, in.color1, smoothstep(0.0, 1.0, clamp(in.t.x, 0.0, 1.0)));
-        }
-        return float4(col.rgb, col.a * cov);
-    } else if (kind == 1) {
-        float2 n = in.t * 2.0 - 1.0;
-        float d2 = dot(n, n);
-        if (d2 >= 1.0) discard_fragment();
-        float inv = 1.0 - d2;
-        return float4(in.color0.rgb, in.color0.a * inv * inv);
-    } else if (kind == 2) {
-        float2 p = in.pos - in.uv.xy;
-        float2 half_sz = in.uv.zw;
-        float d = ui_rounded_sdf(p, half_sz, in.params.x);
-        float spread = max(in.params.y, 1.0);
-        float t = clamp(1.0 - max(d, 0.0) / spread, 0.0, 1.0);
-        float a = in.color0.a * t * t * 0.68;
-        if (a <= 0.002) discard_fragment();
-        return float4(in.color0.rgb, a);
-    } else if (kind == 3) {
-        float sp = max(in.params.x, 4.0);
-        float2 m = fmod(floor(in.pos), sp);
-        if (m.x >= 1.0 || m.y >= 1.0) discard_fragment();
-        return in.color0;
-    } else if (kind == 4) {
-        float2 uv = mix(in.uv.xy, in.uv.zw, in.t);
-        float4 s = tex.sample(smooth, uv);
-        float cov = 1.0;
-        if (in.params.x > 0.5) {
-            float2 half_sz = in.rect.zw * 0.5;
-            float d = ui_rounded_sdf(in.local - half_sz, half_sz, in.params.x);
-            cov = clamp(0.5 - d, 0.0, 1.0);
-        }
-        if (in.color1.x > 0.001) cov *= smoothstep(0.0, in.color1.x, in.t.x);
-        if (in.color1.y > 0.001) cov *= smoothstep(0.0, in.color1.y, 1.0 - in.t.x);
-        if (in.color1.z > 0.001) cov *= smoothstep(0.0, in.color1.z, in.t.y);
-        if (in.color1.w > 0.001) cov *= smoothstep(0.0, in.color1.w, 1.0 - in.t.y);
-        if (cov <= 0.001) discard_fragment();
-        return float4(s.rgb * in.color0.rgb, s.a * in.color0.a * cov);
-    } else {
-        float2 uv = mix(in.uv.xy, in.uv.zw, in.t);
-        float mask = tex.sample(smooth, uv).r;
-        if (mask <= 0.002) discard_fragment();
-        return float4(in.color0.rgb, in.color0.a * mask);
-    }
-}
 ";
 
 /// [`SHADERS`]' `Picture`.
@@ -271,40 +147,42 @@ struct PictureUniforms {
     place: [f32; 4],
 }
 
-type Device = ProtocolObject<dyn MTLDevice>;
-type Queue = ProtocolObject<dyn MTLCommandQueue>;
-type Commands = ProtocolObject<dyn MTLCommandBuffer>;
-type Buffer = ProtocolObject<dyn MTLBuffer>;
-type Texture = ProtocolObject<dyn MTLTexture>;
-type Pipeline = ProtocolObject<dyn MTLRenderPipelineState>;
-type Sampler = ProtocolObject<dyn MTLSamplerState>;
+pub(crate) type Device = ProtocolObject<dyn MTLDevice>;
+pub(crate) type Queue = ProtocolObject<dyn MTLCommandQueue>;
+pub(crate) type Commands = ProtocolObject<dyn MTLCommandBuffer>;
+pub(crate) type Buffer = ProtocolObject<dyn MTLBuffer>;
+pub(crate) type Texture = ProtocolObject<dyn MTLTexture>;
+pub(crate) type Pipeline = ProtocolObject<dyn MTLRenderPipelineState>;
+pub(crate) type Sampler = ProtocolObject<dyn MTLSamplerState>;
+pub(crate) type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
 
 /// Something that the GPU reads, with the last commands that read it: it is written again only
 /// when they are done.
-struct Slot<T: ?Sized> {
-    item: Option<Retained<T>>,
-    read_by: RefCell<Option<Retained<Commands>>>,
+pub(crate) struct Slot<T: ?Sized> {
+    pub(crate) item: Option<Retained<T>>,
+    pub(crate) read_by: RefCell<Option<Retained<Commands>>>,
 }
 
 impl<T: ?Sized> Slot<T> {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self { item: None, read_by: RefCell::new(None) }
     }
 
     /// Waits until the GPU is done with it.
-    fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         if let Some(commands) = self.read_by.get_mut().take() {
             commands.waitUntilCompleted();
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct UiDrawBatch {
-    start: usize,
-    count: usize,
-    tex_id: Option<u64>,
-    clip: Option<[i32; 4]>,
+/// **A part of the window that shows a view's display list** ([`Video::set_ui_layer`]): drawn into a
+/// texture of its own when it changes, which every picture of the game then shows in its place.
+struct UiLayer {
+    texture: Retained<Texture>,
+    size: (u32, u32),
+    /// Where it is in the window: `x`, `y` from the top left, width and height.
+    place: [i32; 4],
 }
 
 /// A window with a picture, and perhaps something over it.
@@ -314,18 +192,15 @@ pub struct Video {
     layer: Retained<CAMetalLayer>,
     picture_pipeline: Retained<Pipeline>,
     overlay_pipeline: Retained<Pipeline>,
-    ui_pipeline: Retained<Pipeline>,
-    ui_textures: HashMap<u64, Retained<Texture>>,
-    ui_dummy_tex: Retained<Texture>,
-    ui_instances: Vec<GpuInstance>,
-    ui_batches: Vec<UiDrawBatch>,
-    ui_vbo: [Slot<Buffer>; FRAMES],
-    ui_vbo_cap: [usize; FRAMES],
-    ui_vbo_at: usize,
+    layer_pipeline: Retained<Pipeline>,
+    /// Draws a view's display list. None where the CPU draws the interface.
+    ui: Option<UiMetal>,
+    ui_layer: Option<UiLayer>,
     last_scale: Cell<f64>,
-    gpu_accelerated: bool,
     gpu_epoch: u64,
     sampler: Retained<Sampler>,
+    /// Takes the nearest dot, for what is shown dot for dot.
+    nearest: Retained<Sampler>,
     /// The buffers of pixels, and the size of the picture in each.
     pixels: [(Slot<Buffer>, (u32, u32)); FRAMES],
     /// The buffer that is shown.
@@ -409,29 +284,26 @@ impl Video {
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| format!("the shaders have no {name}"))
         };
-        let (cover, picture, overlay, ui_vert, ui_frag) = (
-            function("cover")?,
-            function("picture")?,
-            function("overlay")?,
-            function("ui_vert")?,
-            function("ui_frag")?,
-        );
+        let (cover, picture, overlay) =
+            (function("cover")?, function("picture")?, function("overlay")?);
         let picture_pipeline = pipeline(&device, &cover, &picture, false)?;
         let overlay_pipeline = pipeline(&device, &cover, &overlay, true)?;
-        let ui_pipeline = pipeline(&device, &ui_vert, &ui_frag, true)?;
-        let ui_dummy_tex =
-            texture(&device, (1, 1), MTLPixelFormat::RGBA8Unorm, MTLTextureUsage::ShaderRead)
-                .ok_or("Metal gave no dummy UI texture")?;
-        let gpu_accelerated = !env_forces_software_ui();
-        let gpu_epoch = NEXT_GPU_EPOCH.fetch_add(1, Ordering::Relaxed);
-        let sampler = {
-            let descriptor = MTLSamplerDescriptor::new();
-            descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
-            descriptor.setMagFilter(MTLSamplerMinMagFilter::Linear);
-            descriptor.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
-            descriptor.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-            device.newSamplerStateWithDescriptor(&descriptor).ok_or("Metal gave no sampler")?
+        let layer_pipeline = pipeline(&device, &cover, &overlay, false)?;
+        let ui = if env_forces_software_ui() {
+            log::info!(target: "video", "the CPU draws the interface");
+            None
+        } else {
+            match UiMetal::new(&device, &queue) {
+                Ok(ui) => Some(ui),
+                Err(e) => {
+                    log::warn!(target: "video", "the CPU draws the interface: {e}");
+                    None
+                }
+            }
         };
+        let gpu_epoch = NEXT_GPU_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let sampler = sampler(&device, MTLSamplerMinMagFilter::Linear)?;
+        let nearest = self::sampler(&device, MTLSamplerMinMagFilter::Nearest)?;
 
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
@@ -473,18 +345,13 @@ impl Video {
             layer,
             picture_pipeline,
             overlay_pipeline,
-            ui_pipeline,
-            ui_textures: HashMap::new(),
-            ui_dummy_tex,
-            ui_instances: Vec::with_capacity(512),
-            ui_batches: Vec::with_capacity(64),
-            ui_vbo: std::array::from_fn(|_| Slot::empty()),
-            ui_vbo_cap: [0; FRAMES],
-            ui_vbo_at: 0,
+            layer_pipeline,
+            ui,
+            ui_layer: None,
             last_scale: Cell::new(0.0),
-            gpu_accelerated,
             gpu_epoch,
             sampler,
+            nearest,
             pixels: std::array::from_fn(|_| (Slot::empty(), (0, 0))),
             shown: 0,
             writing: None,
@@ -867,7 +734,7 @@ impl Video {
     /// Returns `true` when Metal GPU acceleration is enabled for 2D UI rendering.
     #[must_use]
     pub fn is_gpu_accelerated(&self) -> bool {
-        self.gpu_accelerated
+        self.ui.is_some()
     }
 
     /// Monotonic GPU context epoch for texture upload invalidation.
@@ -882,276 +749,68 @@ impl Video {
     }
 
     /// Renders the paused game picture and composites a GPU 2D UI display list directly on top.
-    /// A view's display list in a part of the window, on the GPU: not drawn here yet, so its
-    /// view draws it on the CPU.
-    pub fn set_ui_layer(&mut self, frame: Option<&UiFrame>, place: [i32; 4]) -> bool {
-        let _ = (frame, place);
-        false
-    }
-
-    /// See the OpenGL video's `draw_ui_over`.
     pub fn draw_ui_over(&mut self, frame: &UiFrame) -> bool {
         self.draw_ui_inner(frame, true)
     }
 
-    fn draw_ui_inner(&mut self, frame: &UiFrame, over_picture: bool) -> bool {
-        if !self.gpu_accelerated {
+    /// **Draws a view's display list into a part of the window on the GPU**, where it shows over
+    /// every picture of the game from now on, above the image over the picture; `None` takes it
+    /// away. It is drawn here, once, when the list changed: the game's pictures only show it.
+    /// `place` is `x`, `y` from the top left, width and height, in the window's pixels, and the
+    /// frame's size is the place's. Returns `false` where the GPU does not draw the interface.
+    pub fn set_ui_layer(&mut self, frame: Option<&UiFrame>, place: [i32; 4]) -> bool {
+        let Some(frame) = frame else {
+            self.ui_layer = None;
+            return true;
+        };
+        let Some(ui) = &mut self.ui else { return false };
+        let size = frame.size;
+        if size.0 == 0 || size.1 == 0 {
             return false;
         }
-        for id in &frame.releases {
-            self.ui_textures.remove(id);
-        }
-        for upload in &frame.uploads {
-            match upload {
-                UiTextureUpload::Full { id, width, height, format, pixels } => {
-                    if *width == 0 || *height == 0 {
-                        continue;
-                    }
-                    let (mtl_fmt, bpp) = match format {
-                        UiTextureFormat::Rgba8 => (MTLPixelFormat::RGBA8Unorm, 4usize),
-                        UiTextureFormat::Alpha8 => (MTLPixelFormat::R8Unorm, 1usize),
-                    };
-                    let Some(tex) = texture(
-                        &self.device,
-                        (*width, *height),
-                        mtl_fmt,
-                        MTLTextureUsage::ShaderRead,
-                    ) else {
-                        continue;
-                    };
-                    let region = MTLRegion {
-                        origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                        size: MTLSize {
-                            width: *width as usize,
-                            height: *height as usize,
-                            depth: 1,
-                        },
-                    };
-                    let Some(expected) = (*width as usize)
-                        .checked_mul(*height as usize)
-                        .and_then(|n| n.checked_mul(bpp))
-                    else {
-                        continue;
-                    };
-                    if pixels.len() < expected {
-                        continue;
-                    }
-                    if let Some(ptr) = NonNull::new(pixels.as_ptr().cast_mut().cast::<c_void>()) {
-                        // SAFETY: `pixels` holds at least `width * height * bpp` bytes for `region`.
-                        unsafe {
-                            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                                region,
-                                0,
-                                ptr,
-                                *width as usize * bpp,
-                            );
-                        }
-                    }
-                    self.ui_textures.insert(*id, tex);
-                }
-                UiTextureUpload::SubRect { id, x, y, width, height, format, pixels } => {
-                    if *width == 0 || *height == 0 {
-                        continue;
-                    }
-                    let Some(tex) = self.ui_textures.get(id) else { continue };
-                    let bpp = match format {
-                        UiTextureFormat::Rgba8 => 4usize,
-                        UiTextureFormat::Alpha8 => 1usize,
-                    };
-                    if (*x as usize).saturating_add(*width as usize) > tex.width()
-                        || (*y as usize).saturating_add(*height as usize) > tex.height()
-                    {
-                        continue;
-                    }
-                    let Some(expected) = (*width as usize)
-                        .checked_mul(*height as usize)
-                        .and_then(|n| n.checked_mul(bpp))
-                    else {
-                        continue;
-                    };
-                    if pixels.len() < expected {
-                        continue;
-                    }
-                    let region = MTLRegion {
-                        origin: MTLOrigin { x: *x as usize, y: *y as usize, z: 0 },
-                        size: MTLSize {
-                            width: *width as usize,
-                            height: *height as usize,
-                            depth: 1,
-                        },
-                    };
-                    if let Some(ptr) = NonNull::new(pixels.as_ptr().cast_mut().cast::<c_void>()) {
-                        // SAFETY: `region` fits inside `tex` and `pixels` holds at least
-                        // `width * height * bpp` bytes.
-                        unsafe {
-                            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                                region,
-                                0,
-                                ptr,
-                                *width as usize * bpp,
-                            );
-                        }
-                    }
-                }
+        autoreleasepool(|_| {
+            if self.ui_layer.as_ref().is_none_or(|layer| layer.size != size) {
+                let usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+                self.ui_layer = texture(&self.device, size, FORMAT, usage).map(|texture| UiLayer {
+                    texture,
+                    size,
+                    place,
+                });
             }
-        }
-        self.ui_instances.clear();
-        self.ui_batches.clear();
-        let mut cur_clip: Option<[i32; 4]> = None;
-        for &cmd in &frame.commands {
-            match cmd {
-                UiCmd::Clip(c) => cur_clip = Some(c),
-                UiCmd::Unclip => cur_clip = None,
-                other => {
-                    let Some((inst, tex_id)) = pack_cmd(other) else { continue };
-                    let idx = self.ui_instances.len();
-                    self.ui_instances.push(inst);
-                    if let Some(last) = self.ui_batches.last_mut()
-                        && last.clip == cur_clip
-                        && (tex_id.is_none() || last.tex_id.is_none() || last.tex_id == tex_id)
-                    {
-                        if last.tex_id.is_none() {
-                            last.tex_id = tex_id;
-                        }
-                        last.count += 1;
-                    } else {
-                        self.ui_batches.push(UiDrawBatch {
-                            start: idx,
-                            count: 1,
-                            tex_id,
-                            clip: cur_clip,
-                        });
-                    }
-                }
-            }
-        }
+            let Some(layer) = &mut self.ui_layer else { return false };
+            layer.place = place;
+            ui.take(frame);
+            let Some(commands) = self.queue.commandBuffer() else { return false };
+            let Some(encoder) = pass(&commands, &layer.texture, frame.clear) else { return false };
+            ui.encode(&commands, &encoder, size);
+            encoder.endEncoding();
+            commands.commit();
+            self.last.replace(Some(commands));
+            true
+        })
+    }
+
+    fn draw_ui_inner(&mut self, frame: &UiFrame, over_picture: bool) -> bool {
+        let Some(ui) = &mut self.ui else { return false };
+        // Its textures are kept even where there is no window to draw in now: they come only once.
+        autoreleasepool(|_| ui.take(frame));
         let window = self.window_size();
         if window.width == 0 || window.height == 0 {
             return true;
         }
         self.resize(window.width, window.height);
-        let slot_idx = self.ui_vbo_at;
-        self.ui_vbo_at = (self.ui_vbo_at + 1) % FRAMES;
-        if !self.ui_instances.is_empty() {
-            let byte_len = std::mem::size_of_val(self.ui_instances.as_slice());
-            self.ui_vbo[slot_idx].wait();
-            if self.ui_vbo_cap[slot_idx] < byte_len || self.ui_vbo[slot_idx].item.is_none() {
-                let next_cap = byte_len.next_power_of_two().max(16 * 1024);
-                self.ui_vbo[slot_idx].item = self
-                    .device
-                    .newBufferWithLength_options(next_cap, MTLResourceOptions::StorageModeShared);
-                self.ui_vbo_cap[slot_idx] = next_cap;
-            }
-            if let Some(inst_buf) = &self.ui_vbo[slot_idx].item {
-                // SAFETY: shared Metal buffer has at least `byte_len` bytes and is idle.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.ui_instances.as_ptr().cast::<u8>(),
-                        inst_buf.contents().as_ptr().cast::<u8>(),
-                        byte_len,
-                    );
-                }
-            }
-        }
         autoreleasepool(|_| {
+            let Some(ui) = &self.ui else { return };
             let Some(drawable) = self.layer.nextDrawable() else { return };
             let Some(commands) = self.queue.commandBuffer() else { return };
             let target = drawable.texture();
-            let (tw, th) = (target.width(), target.height());
-            if tw == 0 || th == 0 {
-                return;
-            }
+            let size = (target.width() as u32, target.height() as u32);
+            let clear = if over_picture { [0, 0, 0, 255] } else { frame.clear };
+            let Some(encoder) = pass(&commands, &target, clear) else { return };
             if over_picture {
-                let size = (tw as u32, th as u32);
-                self.encode(
-                    &commands,
-                    &target,
-                    size,
-                    Some(self.picture_place(size.0, size.1)),
-                    false,
-                );
+                self.encode_picture(&commands, &encoder, self.picture_place(size.0, size.1), size);
             }
-            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-            // SAFETY: color attachment 0 always exists on a newly created descriptor.
-            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            color.setTexture(Some(&target));
-            if over_picture {
-                color.setLoadAction(MTLLoadAction::Load);
-            } else {
-                color.setLoadAction(MTLLoadAction::Clear);
-                color.setClearColor(MTLClearColor {
-                    red: f64::from(frame.clear[0]) / 255.0,
-                    green: f64::from(frame.clear[1]) / 255.0,
-                    blue: f64::from(frame.clear[2]) / 255.0,
-                    alpha: 1.0,
-                });
-            }
-            color.setStoreAction(MTLStoreAction::Store);
-            let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else { return };
-            encoder.setViewport(MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: tw as f64,
-                height: th as f64,
-                znear: 0.0,
-                zfar: 1.0,
-            });
-            if !self.ui_instances.is_empty()
-                && let Some(inst_buf) = &self.ui_vbo[slot_idx].item
-            {
-                let vp = [tw as f32, th as f32];
-                encoder.setRenderPipelineState(&self.ui_pipeline);
-                // SAFETY: `vp` is valid for the duration of `setVertexBytes`.
-                unsafe {
-                    encoder.setVertexBytes_length_atIndex(
-                        NonNull::from(&vp).cast(),
-                        std::mem::size_of_val(&vp),
-                        0,
-                    );
-                    encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
-                    encoder.setFragmentTexture_atIndex(Some(&self.ui_dummy_tex), 0);
-                }
-                let full_scissor = MTLScissorRect { x: 0, y: 0, width: tw, height: th };
-                for &UiDrawBatch { start, count, tex_id, clip } in &self.ui_batches {
-                    let sc = if let Some([cx, cy, cw, ch]) = clip {
-                        let x0 = cx.max(0);
-                        let y0 = cy.max(0);
-                        let x1 = cx.saturating_add(cw).min(tw.min(i32::MAX as usize) as i32);
-                        let y1 = cy.saturating_add(ch).min(th.min(i32::MAX as usize) as i32);
-                        if x1 <= x0 || y1 <= y0 {
-                            continue;
-                        }
-                        MTLScissorRect {
-                            x: x0 as usize,
-                            y: y0 as usize,
-                            width: (x1 - x0) as usize,
-                            height: (y1 - y0) as usize,
-                        }
-                    } else {
-                        full_scissor
-                    };
-                    encoder.setScissorRect(sc);
-                    // SAFETY: offset is aligned and within `inst_buf`.
-                    unsafe {
-                        if let Some(tid) = tex_id {
-                            let Some(tex) = self.ui_textures.get(&tid) else { continue };
-                            encoder.setFragmentTexture_atIndex(Some(tex), 0);
-                        }
-                        encoder.setVertexBuffer_offset_atIndex(
-                            Some(inst_buf),
-                            start * std::mem::size_of::<GpuInstance>(),
-                            1,
-                        );
-                        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                            MTLPrimitiveType::TriangleStrip,
-                            0,
-                            4,
-                            count,
-                        );
-                    }
-                }
-                self.ui_vbo[slot_idx].read_by.replace(Some(commands.retain()));
-            }
+            ui.encode(&commands, &encoder, size);
             encoder.endEncoding();
             self.window.pre_present_notify();
             commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
@@ -1274,7 +933,7 @@ impl Video {
     }
 
     /// Draws into `target`, of this size: black, the picture in its place if there is one, and
-    /// what is over it if `overlay` and there is something.
+    /// if `overlay` the image over it and a view's layer, where there are any.
     fn encode(
         &self,
         commands: &Commands,
@@ -1283,48 +942,9 @@ impl Video {
         picture: Option<Place>,
         overlay: bool,
     ) {
-        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-        // SAFETY: a render pass has colour attachment 0.
-        let colour = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-        colour.setTexture(Some(target));
-        colour.setLoadAction(MTLLoadAction::Clear);
-        colour.setStoreAction(MTLStoreAction::Store);
-        colour.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
-        let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else { return };
-        let (pixels, (width, height)) = &self.pixels[self.shown];
-        if let (Some(place), Some(dots)) = (picture, &pixels.item)
-            && *width > 0
-            && *height > 0
-            && place[2] > 0
-            && place[3] > 0
-        {
-            let [x, _, w, h] = place;
-            let y = top(place, size.1);
-            let uniforms = PictureUniforms {
-                size: [*width as i32, *height as i32],
-                stride: *width as i32,
-                _pad: 0,
-                place: [x as f32, y as f32, w as f32, h as f32],
-            };
-            encoder.setRenderPipelineState(&self.picture_pipeline);
-            encoder.setViewport(viewport([x, y, w, h]));
-            // SAFETY: the uniforms are `Picture` of the shader, which Metal copies now. The
-            // buffer has a picture of `width` by `height` dots, which is all that the shader
-            // reads, and it is not written until these commands are done (`read_by`).
-            unsafe {
-                encoder.setFragmentBytes_length_atIndex(
-                    NonNull::from(&uniforms).cast::<c_void>(),
-                    size_of::<PictureUniforms>(),
-                    0,
-                );
-                encoder.setFragmentBuffer_offset_atIndex(Some(dots), 0, 1);
-                encoder.drawPrimitives_vertexStart_vertexCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                );
-            }
-            pixels.read_by.replace(Some(commands.retain()));
+        let Some(encoder) = pass(commands, target, [0, 0, 0, 255]) else { return };
+        if let Some(place) = picture {
+            self.encode_picture(commands, &encoder, place, size);
         }
         let slot = &self.overlays[self.overlay_at];
         if overlay
@@ -1334,21 +954,52 @@ impl Video {
             let place = self.overlay_place(size.0, size.1);
             let [x, _, w, h] = place;
             encoder.setRenderPipelineState(&self.overlay_pipeline);
-            encoder.setViewport(viewport([x, top(place, size.1), w, h]));
-            // SAFETY: the texture and sampler are the shader's, and the texture is not written
-            // until these commands are done (`read_by`).
-            unsafe {
-                encoder.setFragmentTexture_atIndex(Some(image), 0);
-                encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
-                encoder.drawPrimitives_vertexStart_vertexCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                );
-            }
+            image_in(&encoder, image, &self.sampler, [x, top(place, size.1), w, h]);
             slot.read_by.replace(Some(commands.retain()));
         }
+        if overlay && let Some(layer) = &self.ui_layer {
+            encoder.setRenderPipelineState(&self.layer_pipeline);
+            image_in(&encoder, &layer.texture, &self.nearest, layer.place);
+        }
         encoder.endEncoding();
+    }
+
+    /// Draws the console's picture into this place of a target of this size.
+    fn encode_picture(
+        &self,
+        commands: &Commands,
+        encoder: &RenderEncoder,
+        place: Place,
+        size: (u32, u32),
+    ) {
+        let (pixels, (width, height)) = &self.pixels[self.shown];
+        let [x, _, w, h] = place;
+        let Some(dots) = &pixels.item else { return };
+        if *width == 0 || *height == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let y = top(place, size.1);
+        let uniforms = PictureUniforms {
+            size: [*width as i32, *height as i32],
+            stride: *width as i32,
+            _pad: 0,
+            place: [x as f32, y as f32, w as f32, h as f32],
+        };
+        encoder.setRenderPipelineState(&self.picture_pipeline);
+        encoder.setViewport(viewport([x, y, w, h]));
+        // SAFETY: the uniforms are `Picture` of the shader, which Metal copies now. The buffer has
+        // a picture of `width` by `height` dots, which is all that the shader reads, and it is not
+        // written until these commands are done (`read_by`).
+        unsafe {
+            encoder.setFragmentBytes_length_atIndex(
+                NonNull::from(&uniforms).cast::<c_void>(),
+                size_of::<PictureUniforms>(),
+                0,
+            );
+            encoder.setFragmentBuffer_offset_atIndex(Some(dots), 0, 1);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+        }
+        pixels.read_by.replace(Some(commands.retain()));
     }
 
     /// Whether Metal has had an error, for checks: the code of the last commands' error.
@@ -1366,15 +1017,61 @@ impl Video {
 const RGBA: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
 
 /// The language of [`SHADERS`]: 2.3, which macOS 11 and later have.
-fn options() -> Retained<MTLCompileOptions> {
+pub(crate) fn options() -> Retained<MTLCompileOptions> {
     let options = MTLCompileOptions::new();
     options.setLanguageVersion(MTLLanguageVersion::Version2_3);
     options
 }
 
+/// Begins to draw into all of `target`, which is this colour first.
+pub(crate) fn pass(
+    commands: &Commands,
+    target: &Texture,
+    clear: [u8; 4],
+) -> Option<Retained<RenderEncoder>> {
+    let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+    // SAFETY: a render pass has colour attachment 0.
+    let colour = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    colour.setTexture(Some(target));
+    colour.setLoadAction(MTLLoadAction::Clear);
+    colour.setStoreAction(MTLStoreAction::Store);
+    let [red, green, blue, _] = clear.map(|c| f64::from(c) / 255.0);
+    colour.setClearColor(MTLClearColor { red, green, blue, alpha: 1.0 });
+    commands.renderCommandEncoderWithDescriptor(&pass)
+}
+
+/// Draws all of a texture into this place, whose second number is its top edge, with the pipeline
+/// that is set ([`Video::overlay_pipeline`] or [`Video::layer_pipeline`]).
+fn image_in(encoder: &RenderEncoder, image: &Texture, sampler: &Sampler, place: Place) {
+    encoder.setViewport(viewport(place));
+    // SAFETY: the texture and sampler are the shader's. Metal keeps both until the commands are
+    // done.
+    unsafe {
+        encoder.setFragmentTexture_atIndex(Some(image), 0);
+        encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
+        encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+    }
+}
+
+/// Reads a texture between its edges, and between its smaller copies where it has them.
+pub(crate) fn sampler(
+    device: &Device,
+    filter: MTLSamplerMinMagFilter,
+) -> Result<Retained<Sampler>, String> {
+    let descriptor = MTLSamplerDescriptor::new();
+    descriptor.setMinFilter(filter);
+    descriptor.setMagFilter(filter);
+    descriptor.setMipFilter(MTLSamplerMipFilter::Linear);
+    descriptor.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+    descriptor.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+    device
+        .newSamplerStateWithDescriptor(&descriptor)
+        .ok_or_else(|| "Metal gave no sampler".to_owned())
+}
+
 /// A pipeline that draws into the window's format, blending with straight alpha if `blend`. The
 /// window's own alpha stays as it is.
-fn pipeline(
+pub(crate) fn pipeline(
     device: &Device,
     vertex: &ProtocolObject<dyn MTLFunction>,
     fragment: &ProtocolObject<dyn MTLFunction>,
@@ -1402,17 +1099,28 @@ fn pipeline(
 /// sees to it that the GPU has it, on every Mac.
 fn texture(
     device: &Device,
-    (width, height): (u32, u32),
+    size: (u32, u32),
     format: MTLPixelFormat,
     usage: MTLTextureUsage,
 ) -> Option<Retained<Texture>> {
-    // SAFETY: a 2D texture of a size that is not 0, without mipmaps.
+    texture_with_copies(device, size, format, usage, false)
+}
+
+/// As [`texture`], and with room for its smaller copies (mipmaps) if `copies`.
+pub(crate) fn texture_with_copies(
+    device: &Device,
+    (width, height): (u32, u32),
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+    copies: bool,
+) -> Option<Retained<Texture>> {
+    // SAFETY: a 2D texture of a size that is not 0.
     let descriptor = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
             format,
             width.max(1) as usize,
             height.max(1) as usize,
-            false,
+            copies,
         )
     };
     descriptor.setUsage(usage);
@@ -1428,7 +1136,7 @@ fn texture(
 }
 
 /// A place with its top left corner at `origin`, of this size.
-fn region(origin: (u32, u32), (width, height): (u32, u32)) -> MTLRegion {
+pub(crate) fn region(origin: (u32, u32), (width, height): (u32, u32)) -> MTLRegion {
     MTLRegion {
         origin: MTLOrigin { x: origin.0 as usize, y: origin.1 as usize, z: 0 },
         size: MTLSize { width: width as usize, height: height as usize, depth: 1 },
@@ -1436,7 +1144,7 @@ fn region(origin: (u32, u32), (width, height): (u32, u32)) -> MTLRegion {
 }
 
 /// The viewport of a place whose second number is its top edge.
-fn viewport([x, y, w, h]: Place) -> MTLViewport {
+pub(crate) fn viewport([x, y, w, h]: Place) -> MTLViewport {
     MTLViewport {
         originX: f64::from(x),
         originY: f64::from(y),
@@ -1467,7 +1175,7 @@ mod tests {
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&options()))
             .expect("the shaders compile");
-        for name in ["cover", "picture", "overlay", "ui_vert", "ui_frag"] {
+        for name in ["cover", "picture", "overlay"] {
             assert!(library.newFunctionWithName(&NSString::from_str(name)).is_some(), "{name}");
         }
     }

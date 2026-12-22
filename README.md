@@ -208,7 +208,7 @@ by default and in no published or measured build.
   them. The packs in releases stay, so the pictures can be made again.
 - No game data, savestates or logs, anywhere.
 - `unsafe` is used only in `forge-bench`'s `retro.rs` and in `forge-libretro`, for libretro's C interface,
-  in `forge-app`'s `video.rs`, for OpenGL, and `video_metal.rs`, for Metal on macOS, and in a test of `forge-app` that counts what a frame
+  in `forge-app`'s `video.rs`, for OpenGL, and `video_metal.rs` and `ui_metal.rs`, for Metal on macOS, and in a test of `forge-app` that counts what a frame
   allocates.
 
 ## License

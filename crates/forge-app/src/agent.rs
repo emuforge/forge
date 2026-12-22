@@ -1353,16 +1353,23 @@ impl<'a> AgentHost<'a> {
 
         if let Some(app) = &self.playing {
             let ((gw, gh), game_px) = app.picture();
-            blit_letterbox(&mut rgba, (w, h), &game_px, (gw, gh));
+            let bar = self.view.game_bar().filter(|bar| !self.game_menu_open && bar.shows());
+            let bar = bar.map(|bar| {
+                let mut overlay = vec![0u8; rgba.len()];
+                bar.draw(&mut overlay, (w, h));
+                (overlay, bar.inset())
+            });
+            // As in the app's window, the game is fitted above the bar.
+            let above = h.saturating_sub(bar.as_ref().map_or(0, |(_, inset)| *inset)).max(1);
+            let rows = (w as usize) * (above as usize) * 4;
+            blit_letterbox(&mut rgba[..rows], (w, above), &game_px, (gw, gh));
             if self.game_menu_open
                 && let Some(menu) = self.view.game_menu()
             {
                 let mut overlay = vec![0u8; (w as usize) * (h as usize) * 4];
                 menu.draw(&mut overlay, (w, h), app);
                 alpha_composite(&mut rgba, &overlay);
-            } else if let Some(bar) = self.view.game_bar().filter(|bar| bar.shows()) {
-                let mut overlay = vec![0u8; rgba.len()];
-                bar.draw(&mut overlay, (w, h));
+            } else if let Some((overlay, _)) = bar {
                 alpha_composite(&mut rgba, &overlay);
             }
         } else {

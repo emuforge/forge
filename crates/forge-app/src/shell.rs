@@ -538,6 +538,12 @@ pub trait GameBar {
         let _ = frame;
         false
     }
+    /// Whether a finger that moves here scrolls as the wheel does ([`GameBar::wheel`]), and only a
+    /// tap is a press. Elsewhere it is the pointer.
+    fn scrolls_at(&self, at: (f64, f64)) -> bool {
+        let _ = at;
+        false
+    }
     /// Whether the view's own work is to go on while the game plays, as it does while no game
     /// does: a bar that shows the view's library, whose pictures and lists keep coming.
     fn keeps_view_awake(&self) -> bool {
@@ -608,6 +614,11 @@ pub trait GameMenu {
 
     /// A button was pressed, or repeats.
     fn press(&mut self, button: Button, game: &mut dyn Control) -> MenuFlow;
+
+    /// A device's own Back, as on Android: out of a page, and then out of the menu.
+    fn back(&mut self, game: &mut dyn Control) -> MenuFlow {
+        self.press(Button::East, game)
+    }
 
     /// A point of the window, in its pixels, was chosen.
     fn point(&mut self, at: (f64, f64), how: Point, game: &mut dyn Control) -> MenuFlow {
@@ -801,6 +812,14 @@ pub trait View {
     /// Escape and Tab are still buttons.
     fn typing(&self) -> bool {
         false
+    }
+
+    /// **The device's own keyboard on the screen**, for a view that takes text now, where a
+    /// device has one: the number changes when it is asked for again, as by a tap on the field
+    /// after the person closed it. `None` leaves it closed. What it covers is told as the
+    /// window's bottom edge ([`View::display_metrics`]).
+    fn keyboard(&self) -> Option<u32> {
+        self.typing().then_some(0)
     }
 
     /// Text that was typed on a keyboard, while it takes text.

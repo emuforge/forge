@@ -991,7 +991,7 @@ fn arcade(pad: &str, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement
     let start = |x, y| c_pill("start", "START", PadButton::Start, GREY, x, y);
     let pills = if tall { 0.724 } else { 0.60 };
     portrait.extend([coin(0.14, pills), c_menu(0.50, pills), start(0.86, pills)]);
-    landscape.extend([coin(0.06, 0.08), c_menu(0.165, 0.08), start(0.94, 0.08)]);
+    landscape.extend([coin(0.06, 0.08), c_menu(0.142, 0.08), start(0.94, 0.08)]);
     (portrait, landscape)
 }
 
@@ -1086,7 +1086,7 @@ fn panel(buttons: u8, tall: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacemen
     landscape.extend([
         stick(0.11, 0.63, 1.1),
         coin(0.06, 0.08),
-        c_menu(0.165, 0.08),
+        c_menu(0.142, 0.08),
         start(0.94, 0.08),
     ]);
     (portrait, landscape)
@@ -1307,7 +1307,7 @@ impl PadMap {
                     c_btn("a", "A", PadButton::East, [112, 82, 198], 0.955, 0.58, 0.92),
                     c_pill("select", "SEL", PadButton::Select, [94, 92, 112], 0.10, 0.88),
                     c_pill("start", "START", PadButton::Start, [94, 92, 112], 0.90, 0.88),
-                    c_menu(0.50, 0.08),
+                    c_menu(0.10, 0.335),
                 ],
             ),
             "md" => (
@@ -1392,9 +1392,9 @@ impl PadMap {
                     c_menu(0.56, 0.58),
                 ],
                 vec![
-                    c_sh("l", "L", PadButton::LeftTrigger, [110, 114, 126], 0.08, 0.14),
-                    c_sh("z", "Z", PadButton::LeftTrigger2, [96, 102, 118], 0.08, 0.30),
-                    c_sh("r", "R", PadButton::RightTrigger, [110, 114, 126], 0.92, 0.14),
+                    c_sh("l", "L", PadButton::LeftTrigger, [110, 114, 126], 0.08, 0.10),
+                    c_sh("z", "Z", PadButton::LeftTrigger2, [96, 102, 118], 0.08, 0.225),
+                    c_sh("r", "R", PadButton::RightTrigger, [110, 114, 126], 0.92, 0.10),
                     c_stick("stick_l", StickId::Left, true, 0.105, 0.59),
                     c_dpad(0.105, 0.86),
                     c_stick_btn(
@@ -1440,7 +1440,7 @@ impl PadMap {
                     c_btn("b", "B", PadButton::West, [48, 168, 88], 0.835, 0.68, 0.90),
                     c_btn("a", "A", PadButton::South, [46, 120, 224], 0.92, 0.76, 0.96),
                     c_pill("start", "START", PadButton::Start, [214, 52, 56], 0.88, 0.92),
-                    c_menu(0.50, 0.07),
+                    c_menu(0.08, 0.365),
                 ],
             ),
             "xbox" => xbox(),
@@ -1489,7 +1489,7 @@ impl PadMap {
                     c_btn("a", "A", PadButton::East, [132, 128, 214], 0.93, 0.52, 1.02),
                     c_pill("select", "SEL", PadButton::Select, [98, 96, 134], 0.09, 0.88),
                     c_pill("start", "START", PadButton::Start, [98, 96, 134], 0.91, 0.88),
-                    c_menu(0.50, 0.08),
+                    c_menu(0.10, 0.335),
                 ],
             ),
             "nds" => (
@@ -3743,6 +3743,13 @@ mod tests {
                         let upright = vp.orientation == TouchOrientation::Portrait;
                         if below && upright && ay - ah < picture - 1.0 {
                             wrong.push(format!("{what} is on the picture"));
+                        }
+                        // Beside the picture on a phone's screen, where a thumb does not need it.
+                        let beside = system != "nds" && long > 2 * short && !upright;
+                        let over = ax + aw > vp.game_rect[0] + 1.0
+                            && ax - aw < vp.game_rect[0] + vp.game_rect[2] - 1.0;
+                        if beside && a.kind == ControlKind::Menu && over {
+                            wrong.push(format!("{what} is over the picture"));
                         }
                         let [x, y, w, h] = vp.safe;
                         let across = ax - aw >= x - 1.0 && ax + aw <= x + w + 1.0;

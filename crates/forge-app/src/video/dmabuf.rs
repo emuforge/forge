@@ -61,7 +61,6 @@ struct Shown {
 pub(super) struct Hardware {
     egl: Functions,
     display: Display,
-    modifiers: bool,
     program: PictureProgram,
     full: Option<glow::UniformLocation>,
     shown: Option<Shown>,
@@ -104,7 +103,11 @@ impl Hardware {
             (display, CStr::from_ptr(has).to_string_lossy())
         };
         let has = |name: &str| has.split(' ').any(|n| n == name);
-        for name in ["EGL_KHR_image_base", "EGL_EXT_image_dma_buf_import"] {
+        for name in [
+            "EGL_KHR_image_base",
+            "EGL_EXT_image_dma_buf_import",
+            "EGL_EXT_image_dma_buf_import_modifiers",
+        ] {
             if !has(name) {
                 return Err(format!("no {name}"));
             }
@@ -128,16 +131,7 @@ impl Hardware {
             (program, full)
         };
         log::info!(target: "video", "pictures on the GPU, from dma-bufs");
-        Ok(Self {
-            egl,
-            display,
-            modifiers: has("EGL_EXT_image_dma_buf_import_modifiers"),
-            program,
-            full,
-            shown: None,
-            behind: Vec::new(),
-            spare: Vec::new(),
-        })
+        Ok(Self { egl, display, program, full, shown: None, behind: Vec::new(), spare: Vec::new() })
     }
 
     /// Draws this picture from now on, and gives back the one before once the GPU is done with it.
@@ -209,7 +203,11 @@ impl Hardware {
         plane: &HardwarePlane,
         (width, height): (u32, u32),
     ) -> Result<(), String> {
-        let mut attributes = vec![
+        // Another GPU than the one that made it would read the dots in the wrong order.
+        if plane.modifier == UNSAID {
+            return Err("the picture's maker does not say how its dots lie".into());
+        }
+        let attributes = [
             WIDTH,
             width as i32,
             HEIGHT,
@@ -222,12 +220,12 @@ impl Hardware {
             plane.offset as i32,
             PITCH,
             plane.pitch as i32,
+            MODIFIER_LO,
+            plane.modifier as u32 as i32,
+            MODIFIER_HI,
+            (plane.modifier >> 32) as i32,
+            NONE,
         ];
-        if self.modifiers && plane.modifier != UNSAID {
-            let (lo, hi) = (plane.modifier as u32, (plane.modifier >> 32) as u32);
-            attributes.extend([MODIFIER_LO, lo as i32, MODIFIER_HI, hi as i32]);
-        }
-        attributes.push(NONE);
         // SAFETY: the caller sees to it. The texture keeps the memory once the image is gone.
         unsafe {
             let image = (self.egl.create_image)(

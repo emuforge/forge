@@ -1246,7 +1246,7 @@ impl App {
     }
 
     /// The picture's current display aspect ratio for the active console and app settings.
-    fn current_shape(&self) -> Option<f64> {
+    pub(crate) fn current_shape(&self) -> Option<f64> {
         self.session
             .settings
             .shape_for(self.session.console.square(), self.session.console.preferred_shape())
@@ -2351,6 +2351,7 @@ impl App {
         video.set_pixels(self.size, &self.memory);
         self.video = Some(video);
         self.apply(SHAPE);
+        self.apply(INTEGER);
         self.apply(VSYNC);
         self.next = Instant::now();
         // The press that chose the game in the front end is not the game's.

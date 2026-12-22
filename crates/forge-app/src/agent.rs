@@ -1365,7 +1365,10 @@ impl<'a> AgentHost<'a> {
             // As in the app's window, the game is fitted above the bar.
             let above = h.saturating_sub(bar.as_ref().map_or(0, |(_, inset)| *inset)).max(1);
             let rows = (w as usize) * (above as usize) * 4;
-            blit_letterbox(&mut rgba[..rows], (w, above), &game_px, (gw, gh));
+            let integer = app.session().settings.is_on(crate::standalone::settings::INTEGER);
+            let place =
+                crate::picture::place_of((w, above), (gw, gh), app.current_shape(), integer);
+            blit(&mut rgba[..rows], (w, above), &game_px, (gw, gh), place);
             if self.game_menu_open
                 && let Some(menu) = self.view.game_menu()
             {
@@ -1559,29 +1562,29 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn blit_letterbox(dst: &mut [u8], dst_size: (u32, u32), src: &[u8], src_size: (u32, u32)) {
-    let (dw, dh) = (dst_size.0 as usize, dst_size.1 as usize);
+fn blit(
+    dst: &mut [u8],
+    dst_size: (u32, u32),
+    src: &[u8],
+    src_size: (u32, u32),
+    [left, bottom, rw, rh]: [i32; 4],
+) {
+    let (dw, dh) = (dst_size.0 as i32, dst_size.1 as i32);
     let (sw, sh) = (src_size.0 as usize, src_size.1 as usize);
-    // Opaque black letterbox background.
     for px in dst.as_chunks_mut::<4>().0 {
         *px = [0, 0, 0, 255];
     }
-    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 || dw == 0 || dh == 0 {
+    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 || rw <= 0 || rh <= 0 {
         return;
     }
-    let scale = (dw as f64 / sw as f64).min(dh as f64 / sh as f64);
-    let rw = ((sw as f64 * scale).round() as usize).clamp(1, dw);
-    let rh = ((sh as f64 * scale).round() as usize).clamp(1, dh);
-    let ox = (dw - rw) / 2;
-    let oy = (dh - rh) / 2;
-    for y in 0..rh {
-        let sy = (y * sh / rh).min(sh - 1);
-        for x in 0..rw {
-            let sx = (x * sw / rw).min(sw - 1);
-            let s_idx = (sy * sw + sx) * 4;
-            let d_idx = ((oy + y) * dw + (ox + x)) * 4;
-            dst[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
-            dst[d_idx + 3] = 255;
+    let top = dh - bottom - rh;
+    for y in top.max(0)..(top + rh).min(dh) {
+        let sy = (y - top) as usize * sh / rh as usize;
+        for x in left.max(0)..(left + rw).min(dw) {
+            let sx = (x - left) as usize * sw / rw as usize;
+            let from = (sy * sw + sx) * 4;
+            let to = (y * dw + x) as usize * 4;
+            dst[to..to + 3].copy_from_slice(&src[from..from + 3]);
         }
     }
 }

@@ -225,7 +225,12 @@ pub enum FromRoom {
         /// Everyone currently waiting for approval, oldest first.
         knocks: Vec<Knock>,
     },
-    /// The room ended.
+    /// The room's links are new ones, sent to its host: the last ones let no one in any more.
+    Links {
+        /// The new ones.
+        links: Links,
+    },
+    /// The room ended, or let someone in no longer.
     Ended {
         /// Why, in words for everyone.
         reason: String,

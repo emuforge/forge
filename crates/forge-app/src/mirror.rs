@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 use crate::control::value_of;
 use crate::session::{Owner, Session};
-use crate::standalone::{Axis, Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting};
+use crate::standalone::{
+    ANALOG, Axis, Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting,
+};
 
 fn leak(text: &str) -> &'static str {
     Box::leak(text.to_owned().into_boxed_str())
@@ -40,6 +42,24 @@ pub fn axes(info: &Value) -> Option<&'static [Axis]> {
     let axes: &'static [Axis] = Box::leak(told.iter().filter_map(axis).collect());
     known.push(axes);
     Some(axes)
+}
+
+/// The buttons of a running game that say how far they are pressed ([`Console::analog`]), from its
+/// core's `hello` and its `info`.
+#[must_use]
+pub fn analog(hello: &Value, info: &Value) -> &'static [usize] {
+    static KNOWN: Mutex<Vec<&'static [usize]>> = Mutex::new(Vec::new());
+    let told = info["analog"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+    let buttons = hello["buttons"].as_array().map_or(0, Vec::len);
+    let told = told.filter_map(|at| at.try_into().ok()).filter(|&at: &usize| at < buttons);
+    let told: Vec<usize> = told.take(ANALOG).collect();
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(list) = known.iter().find(|list| **list == told) {
+        return list;
+    }
+    let list: &'static [usize] = Box::leak(told.into_boxed_slice());
+    known.push(list);
+    list
 }
 
 fn names(list: &Value) -> &'static [&'static str] {
@@ -241,6 +261,16 @@ mod tests {
         assert!(std::ptr::eq(is, axes(&info).expect("it says so")), "the same ones are kept once");
         assert_eq!(axes(&json!({ "axes": [] })).map(<[Axis]>::len), Some(0), "it reads none");
         assert!(axes(&json!({})).is_none(), "an older core does not say");
+    }
+
+    #[test]
+    fn a_running_game_says_which_buttons_it_reads_in_steps() {
+        let hello = json!({"buttons": [{"name": "a"}, {"name": "gas"}]});
+        let of = |list: Value| analog(&hello, &json!({ "analog": list }));
+        assert_eq!(of(json!([1])), [1]);
+        assert!(std::ptr::eq(of(json!([1])), of(json!([1]))), "the same ones are kept once");
+        assert_eq!(of(json!([0, 2, -1, "a", 1])), [0, 1], "only its own buttons");
+        assert!(analog(&hello, &json!({})).is_empty(), "an older core does not say");
     }
 
     #[test]

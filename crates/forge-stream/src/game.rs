@@ -30,9 +30,13 @@ pub enum ToGame {
         /// The sticks.
         #[serde(default)]
         axes: [i16; AXES],
-        /// How far the analog buttons are pressed, from 0 to 255.
+        /// How far the core's analog buttons are pressed, in the order of its list, from 0 to 255.
         #[serde(default)]
         pressure: Vec<u8>,
+        /// How far the gamepad's triggers are pressed, left and right, from 0 to 255: from a player
+        /// that does not know the core's list. The session puts them in their places.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        triggers: Option<[u8; 2]>,
     },
     /// The mouse, or a finger on the picture.
     Pointer {
@@ -117,27 +121,11 @@ fn one() -> f64 {
 }
 
 impl ToGame {
-    /// What a controller holds, with the pressure of its analog buttons: the first eight buttons
-    /// are fully pressed or not at all, and the triggers (`[left, right]`, from 0 to 1) go into
-    /// places 6 and 7 where they are pressed at all, as an Xbox pad's are.
+    /// What a controller holds, with its triggers (`[left, right]`, from 0 to 1).
     #[must_use]
     pub fn input(player: usize, buttons: u32, axes: [i16; AXES], triggers: [f32; 2]) -> Self {
-        let full = |bit: u32| if buttons & (1 << bit) != 0 { 255 } else { 0 };
-        let trigger = |at: usize, bit: u32| {
-            let byte = (triggers[at].clamp(0.0, 1.0) * 255.0).round() as u8;
-            if byte > 0 { byte } else { full(bit) }
-        };
-        let pressure = vec![
-            full(0),
-            full(1),
-            full(2),
-            full(3),
-            full(4),
-            full(5),
-            trigger(0, 6),
-            trigger(1, 7),
-        ];
-        Self::Input { player, buttons, axes, pressure }
+        let triggers = triggers.map(|far| (far.clamp(0.0, 1.0) * 255.0).round() as u8);
+        Self::Input { player, buttons, axes, pressure: Vec::new(), triggers: Some(triggers) }
     }
 
     /// The message as it is sent.
@@ -282,22 +270,22 @@ mod tests {
     #[test]
     fn input_reads_as_the_session_always_read_it() {
         let text = r#"{"type":"input","player":1,"buttons":5,"axes":[1,2,3,4],"pressure":[255]}"#;
-        let ToGame::Input { player, buttons, axes, pressure } = serde_json::from_str(text).unwrap()
-        else {
-            panic!("an input");
-        };
-        assert_eq!((player, buttons, axes, pressure), (1, 5, [1, 2, 3, 4], vec![255]));
+        let read: ToGame = serde_json::from_str(text).unwrap();
+        let (axes, pressure) = ([1, 2, 3, 4], vec![255]);
+        let same = ToGame::Input { player: 1, buttons: 5, axes, pressure, triggers: None };
+        assert_eq!(read, same);
+        assert_eq!(read.to_text(), text);
         let bare: ToGame = serde_json::from_str(r#"{"type":"input"}"#).unwrap();
         assert!(matches!(bare, ToGame::Input { player: 0, buttons: 0, .. }));
     }
 
     #[test]
     fn a_trigger_pressed_part_way_says_how_far() {
-        let ToGame::Input { pressure, .. } = ToGame::input(0, 0b1000_0001, [0; AXES], [0.5, 0.0])
+        let ToGame::Input { pressure, triggers, .. } = ToGame::input(0, 1, [0; AXES], [0.5, 2.0])
         else {
             panic!("an input");
         };
-        assert_eq!(pressure, [255, 0, 0, 0, 0, 0, 128, 255]);
+        assert_eq!((pressure, triggers), (Vec::new(), Some([128, 255])));
     }
 
     #[test]

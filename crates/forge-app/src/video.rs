@@ -72,6 +72,17 @@ out vec4 color;
 uniform sampler2D image;
 void main() { color = texture(image, at); }";
 
+/// Blends colours that are not multiplied by their alpha, and leaves the window's own alpha.
+///
+/// # Safety
+/// The context has to be current.
+unsafe fn straight_alpha(gl: &glow::Context) {
+    // SAFETY: the caller sees to it.
+    unsafe {
+        gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
+    }
+}
+
 /// Draws a texture that OpenGL drew itself (its first row at the bottom) over the whole viewport.
 const LAYER: &str = "
 in vec2 at;
@@ -439,12 +450,7 @@ impl Video {
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             // Straight alpha. The window's own alpha stays as it is, or the desktop would be
             // seen through the menu where windows can be transparent.
-            gl.blend_func_separate(
-                glow::SRC_ALPHA,
-                glow::ONE_MINUS_SRC_ALPHA,
-                glow::ZERO,
-                glow::ONE,
-            );
+            straight_alpha(&gl);
             let software_gl = env_forces_software_ui() || is_software_renderer(&renderer);
             let ui_gl = if software_gl {
                 log::info!(
@@ -514,7 +520,8 @@ impl Video {
     /// every picture of the game from now on, above the image over the picture; `None` takes it
     /// away. It is drawn here, once, when the list changed: the game's pictures only show it.
     /// `place` is `x`, `y` from the top left, width and height, in the window's pixels, and the
-    /// frame's size is the place's. Returns `false` where the GPU does not draw the interface.
+    /// frame's size is the place's. A frame whose clear colour is transparent is seen through where
+    /// nothing is drawn. Returns `false` where the GPU does not draw the interface.
     pub fn set_ui_layer(&mut self, frame: Option<&UiFrame>, place: [i32; 4]) -> bool {
         let Backend::Gl(gl_state) = &mut self.backend else { return false };
         let gl = &gl_state.gl;
@@ -586,6 +593,7 @@ impl Video {
             if let Some(ui) = &mut gl_state.ui_gl {
                 ui.draw(gl, frame, size, true);
             }
+            straight_alpha(gl);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
         true
@@ -1570,10 +1578,14 @@ impl Video {
             if let Some(layer) = &gl_state.ui_layer {
                 let [x, y, w, h] = layer.place;
                 gl.viewport(x, window.height as i32 - y - h, w, h);
+                gl.enable(glow::BLEND);
+                gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
                 gl.use_program(Some(gl_state.layer_program));
                 gl.bind_vertex_array(Some(gl_state.vertices));
                 gl.bind_texture(glow::TEXTURE_2D, Some(layer.texture));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                gl.disable(glow::BLEND);
+                straight_alpha(gl);
             }
         }
         true

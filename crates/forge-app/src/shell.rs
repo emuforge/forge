@@ -505,6 +505,10 @@ pub trait GameBar {
     fn wants_fullscreen(&mut self) -> bool {
         false
     }
+    /// Whether the window has the whole screen, before each time it is asked whether it changed.
+    fn set_fullscreen(&mut self, on: bool) {
+        let _ = on;
+    }
     /// Whether the person asked for the game's own menu from it.
     fn wants_menu(&mut self) -> bool {
         false
@@ -526,6 +530,18 @@ pub trait GameBar {
     /// Records the layer into `frame`, whose size is the layer's. Whether it did.
     fn draw_layer(&mut self, frame: &mut crate::ui_gpu::UiFrame) -> bool {
         let _ = frame;
+        false
+    }
+    /// **Records the bar for the GPU** in place of [`GameBar::draw`], without its layer, into
+    /// `frame`, whose size is the bar's window. Whether it did.
+    fn draw_gpu(&mut self, frame: &mut crate::ui_gpu::UiFrame) -> bool {
+        let _ = frame;
+        false
+    }
+    /// Whether a finger that moves here scrolls as the wheel does ([`GameBar::wheel`]), and only a
+    /// tap is a press. Elsewhere it is the pointer.
+    fn scrolls_at(&self, at: (f64, f64)) -> bool {
+        let _ = at;
         false
     }
     /// Whether the view's own work is to go on while the game plays, as it does while no game
@@ -591,6 +607,11 @@ pub trait GameMenu {
 
     /// A button was pressed, or repeats.
     fn press(&mut self, button: Button, game: &mut dyn Control) -> MenuFlow;
+
+    /// A device's own Back, as on Android: out of a page, and then out of the menu.
+    fn back(&mut self, game: &mut dyn Control) -> MenuFlow {
+        self.press(Button::East, game)
+    }
 
     /// A point of the window, in its pixels, was chosen.
     fn point(&mut self, at: (f64, f64), how: Point, game: &mut dyn Control) -> MenuFlow {
@@ -784,6 +805,14 @@ pub trait View {
     /// Escape and Tab are still buttons.
     fn typing(&self) -> bool {
         false
+    }
+
+    /// **The device's own keyboard on the screen**, for a view that takes text now, where a
+    /// device has one: the number changes when it is asked for again, as by a tap on the field
+    /// after the person closed it. `None` leaves it closed. What it covers is told as the
+    /// window's bottom edge ([`View::display_metrics`]).
+    fn keyboard(&self) -> Option<u32> {
+        self.typing().then_some(0)
     }
 
     /// Text that was typed on a keyboard, while it takes text.
@@ -1381,6 +1410,8 @@ mod desktop {
         size: (u32, u32),
         pixels: Vec<u8>,
         pointer: Option<(f64, f64)>,
+        /// The finger that is on it.
+        finger: Option<u64>,
     }
 
     #[derive(Default)]
@@ -2152,6 +2183,7 @@ mod desktop {
             if bar.wants_fullscreen() {
                 app.toggle_fullscreen();
             }
+            bar.set_fullscreen(app.is_fullscreen());
             if bar.wants_menu() && !app.host_menu_open() {
                 app.toggle_menu();
                 return;
@@ -2211,6 +2243,7 @@ mod desktop {
         /// What the window says to the view's bar while a game goes on: `true` where it was the bar's.
         fn bar_event(&mut self, event: &WindowEvent) -> bool {
             if !self.bar.shown {
+                self.bar.finger = None;
                 if let WindowEvent::CursorMoved { position, .. } = event {
                     self.bar.pointer = Some((position.x, position.y));
                 }
@@ -2230,6 +2263,33 @@ mod desktop {
                         super::Pointer::Up
                     };
                     self.bar.pointer.is_some_and(|at| bar.pointer(at, what))
+                }
+                // Nothing of the bar is pointed at any more.
+                WindowEvent::CursorLeft { .. } => {
+                    bar.pointer((-1.0, -1.0), super::Pointer::Move);
+                    false
+                }
+                // The first finger on the bar is its pointer until it is lifted; the others are the
+                // game's.
+                WindowEvent::Touch(touch) => {
+                    let at = (touch.location.x, touch.location.y);
+                    let held = self.bar.finger == Some(touch.id);
+                    match touch.phase {
+                        TouchPhase::Started if self.bar.finger.is_none() => {
+                            let taken = bar.pointer(at, super::Pointer::Down);
+                            self.bar.finger = taken.then_some(touch.id);
+                            taken
+                        }
+                        TouchPhase::Moved if held => bar.pointer(at, super::Pointer::Move) || held,
+                        TouchPhase::Ended | TouchPhase::Cancelled if held => {
+                            self.bar.finger = None;
+                            // A touch that was taken away lets go of nothing.
+                            let ended = touch.phase == TouchPhase::Ended;
+                            let at = if ended { at } else { (-1.0, -1.0) };
+                            bar.pointer(at, super::Pointer::Up) || held
+                        }
+                        _ => false,
+                    }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let lines = match delta {

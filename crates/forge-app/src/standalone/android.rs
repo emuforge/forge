@@ -366,6 +366,10 @@ impl Activity {
                 PollEvent::Main(MainEvent::Destroy) => destroyed = true,
                 _ => {}
             });
+            // Not where the event is read: its lock is the one that the window's flags take.
+            if state.video.is_none() {
+                state.awake.set(false);
+            }
             let touches =
                 state.read_input(&app, &touch_layout, touch_vp.as_ref(), &mut using_touch);
             // Catch async Android WindowInsets updates on window resize or while insets are still
@@ -1345,7 +1349,6 @@ impl App {
         if let Some(audio) = &self.audio {
             audio.pause(true);
         }
-        self.awake.set(false);
     }
 
     /// Reads what the activity was given: the gamepads' buttons and axes, Back, multi-touch

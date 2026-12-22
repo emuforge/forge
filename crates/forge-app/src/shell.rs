@@ -498,6 +498,11 @@ pub trait GameBar {
             self.toggle();
         }
     }
+    /// The app's window went, behind another app or with the screen off, or it is back. Nothing of
+    /// the bar is asked for meanwhile. Android says it.
+    fn away(&mut self, away: bool) {
+        let _ = away;
+    }
     /// Whether the person chose to leave the game from it.
     fn leaves(&mut self) -> bool {
         false
@@ -812,6 +817,12 @@ pub trait View {
     /// the space among them, give [`View::text`] and are no buttons; arrows, Enter, Backspace,
     /// Escape and Tab are still buttons.
     fn typing(&self) -> bool {
+        false
+    }
+
+    /// Whether the view is light where the system's bars lie over it, so that their signs are
+    /// drawn dark.
+    fn light(&self) -> bool {
         false
     }
 

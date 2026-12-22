@@ -52,6 +52,7 @@ use crate::{basics, logger};
 mod bar;
 pub mod documents;
 mod keyboard;
+pub mod room_camera;
 #[cfg(feature = "scan")]
 mod scan;
 
@@ -331,6 +332,9 @@ impl Activity {
                 }
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     state.window_came(&app);
+                    if let Some(bar) = over.bar() {
+                        bar.away(false);
+                    }
                     metrics = query_display_metrics(&app);
                     touch.set_scale(metrics.scale);
                     if let Some(menu) = over.menu() {
@@ -345,6 +349,9 @@ impl Activity {
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                     state.window_went();
+                    if let Some(bar) = over.bar() {
+                        bar.away(true);
+                    }
                     touch_vp = None;
                     touch_renderer.invalidate();
                 }
@@ -820,6 +827,7 @@ impl Activity {
             now.insets[3] = now.insets[3].max(keyboard::covers() as f32);
             now
         };
+        let mut signs = LightBars::default();
         let mut keys = keyboard::Keyboard::new(&app);
         let mut covered = keyboard::covers();
         let mut last_metrics = metrics_now();
@@ -980,6 +988,7 @@ impl Activity {
                 keyboard::each(&typed, &mut say);
             }
             keys.want(view.keyboard(), false);
+            signs.want(view.light());
             if covered != keyboard::covers() {
                 covered = keyboard::covers();
                 metrics_refresh_until = Some(Instant::now() + Duration::from_millis(300));
@@ -1773,6 +1782,32 @@ enum Heard {
     Text(String),
     /// A gamepad's, which the pads were told; or nothing that the app reads.
     Pad(InputStatus),
+}
+
+/// Whether the system's bars have dark signs, for a light view. A game has light ones.
+#[derive(Default)]
+struct LightBars(bool);
+
+impl LightBars {
+    fn want(&mut self, on: bool) {
+        if self.0 == on {
+            return;
+        }
+        self.0 = on;
+        let asked = documents::call("the system's bars", |env, activity| {
+            let on = [jni::objects::JValue::Bool(on.into())];
+            env.call_method(activity, "lightBars", "(Z)V", &on).map(|_| ())
+        });
+        if let Err(e) = asked {
+            log::warn!(target: "app", "{e}");
+        }
+    }
+}
+
+impl Drop for LightBars {
+    fn drop(&mut self) {
+        self.want(false);
+    }
 }
 
 /// Translates an Android hardware/emulator key press into text for [`View::text`].

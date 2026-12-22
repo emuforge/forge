@@ -29,7 +29,7 @@ pub(super) fn set_activity(activity: &JObject<'_>) {
 }
 
 /// Calls the activity, on this thread.
-pub(super) fn call<T>(
+pub(crate) fn call<T>(
     what: &str,
     f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
 ) -> io::Result<T> {

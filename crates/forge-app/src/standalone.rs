@@ -128,6 +128,7 @@ pub use crate::screen::ScreenHost;
 pub use android::{
     Activity, AndroidApp, Ended, Opened, documents, main as android_main,
     main_with_discs as android_main_with_discs, main_with_paths as android_main_with_paths,
+    room_camera,
 };
 pub use controls::{Axis, Button, DEAD_ZONE, without_dead_zone, without_dead_zone_and_range};
 pub use controls::{Controls, Source};

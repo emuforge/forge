@@ -22,6 +22,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -32,6 +33,7 @@ public class ForgeActivity extends NativeActivity {
     private static final int PICK = 0x6f70;
     private static final int PICK_FOLDER = 0x6f71;
     private static final int SCAN = 0x6f72;
+    private static final int ALLOW = 0x6f73;
 
     /** What separates the parts of a document's line in listDocuments(): no name has it. */
     private static final String SEPARATOR = "\u001f";
@@ -150,10 +152,7 @@ public class ForgeActivity extends NativeActivity {
                         return;
                     }
                     try {
-                        Bundle about = getPackageManager().getActivityInfo(
-                                getComponentName(), PackageManager.GET_META_DATA).metaData;
-                        keyboard = new Keyboard(
-                                ForgeActivity.this, about.getString("android.app.lib_name"));
+                        keyboard = new Keyboard(ForgeActivity.this, library());
                     } catch (Exception e) {
                         return;
                     }
@@ -162,6 +161,21 @@ public class ForgeActivity extends NativeActivity {
                     keyboard.open(sends);
                 } else {
                     keyboard.close();
+                }
+            }
+        });
+    }
+
+    /** Draws the status and the navigation bar's own signs dark, for a light picture under them. */
+    public void lightBars(boolean on) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                WindowInsetsController bars = getWindow().getInsetsController();
+                if (bars != null) {
+                    int signs = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    bars.setSystemBarsAppearance(on ? signs : 0, signs);
                 }
             }
         });
@@ -316,11 +330,9 @@ public class ForgeActivity extends NativeActivity {
             @Override
             public void run() {
                 try {
-                    Bundle about = getPackageManager().getActivityInfo(
-                            getComponentName(), PackageManager.GET_META_DATA).metaData;
                     Intent intent = new Intent();
                     intent.setClassName(getPackageName(), "org.emuforge.app.ScanActivity");
-                    intent.putExtra("library", about.getString("android.app.lib_name"));
+                    intent.putExtra("library", library());
                     intent.putExtra("hint", hint);
                     startActivityForResult(intent, SCAN);
                 } catch (Exception e) {
@@ -337,6 +349,57 @@ public class ForgeActivity extends NativeActivity {
             scanned = "";
         }
         return answer;
+    }
+
+    /** The name of the app's library, or null. */
+    public String library() {
+        try {
+            return getPackageManager().getActivityInfo(getComponentName(), PackageManager.GET_META_DATA)
+                    .metaData.getString("android.app.lib_name");
+        } catch (PackageManager.NameNotFoundException e) {
+            return null;
+        }
+    }
+
+    /** The answer that is waited for in allowed(). */
+    private volatile CountDownLatch asking;
+
+    /** Whether the app may use what a permission is for. The system asks the player where they were
+     *  not asked yet, and this waits for the answer: not on the main thread. */
+    public boolean allowed(String permission) {
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
+        CountDownLatch answer = new CountDownLatch(1);
+        asking = answer;
+        runOnUiThread(() -> requestPermissions(new String[] {permission}, ALLOW));
+        try {
+            answer.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void answered() {
+        CountDownLatch answer = asking;
+        if (answer != null) {
+            answer.countDown();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] names, int[] results) {
+        super.onRequestPermissionsResult(request, names, results);
+        if (request == ALLOW) {
+            answered();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        answered();
+        super.onDestroy();
     }
 
     /** The files and folders in a folder of a tree: its top for "", or another folder by its id.

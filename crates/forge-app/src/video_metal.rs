@@ -28,7 +28,7 @@ use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 #[cfg(target_os = "macos")]
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSView, NSWindowStyleMask};
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::NSString;
@@ -453,12 +453,40 @@ impl Video {
     /// Whether the desktop window is currently maximized.
     #[must_use]
     pub fn is_maximized(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(filled) = self.fills_its_desktop() {
+            return filled;
+        }
         self.window.is_maximized()
+    }
+
+    /// Whether a window without the system's borders fills all that the menu bar and the Dock leave.
+    /// None for a window with borders, which AppKit answers for. To ask AppKit about one without,
+    /// winit gives it borders for a moment: each time the window is resized twice, and says so.
+    #[cfg(target_os = "macos")]
+    fn fills_its_desktop(&self) -> Option<bool> {
+        let RawWindowHandle::AppKit(handle) = self.window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        // SAFETY: it is the view of `window`, on the main thread, as winit's event loop is.
+        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+        let window = view.window()?;
+        if window.styleMask().contains(NSWindowStyleMask::Titled) {
+            return None;
+        }
+        let (has, all) = (window.frame(), window.screen()?.visibleFrame());
+        let near = |a: f64, b: f64| (a - b).abs() < 1.0;
+        Some(
+            near(has.origin.x, all.origin.x)
+                && near(has.origin.y, all.origin.y)
+                && near(has.size.width, all.size.width)
+                && near(has.size.height, all.size.height),
+        )
     }
 
     /// Toggles maximized state on the desktop window and returns the new state.
     pub fn toggle_maximize(&self) -> bool {
-        let next = !self.window.is_maximized();
+        let next = !self.is_maximized();
         self.window.set_maximized(next);
         next
     }

@@ -7,7 +7,8 @@
 //! - **Windows:** NVDEC, D3D11VA, then DXVA2, where FFmpeg's DLLs (`avcodec-61.dll` and so on) are
 //!   on the DLL search path. Windows' own decoder, on the CPU, is used only when it is named.
 //! - **macOS and iOS:** VideoToolbox, built in.
-//! - **Android:** none; its `MediaCodec` is used only when it is named.
+//! - **Android:** its `MediaCodec` ([`super::mediacodec`]), whose pictures stay on the GPU for an app
+//!   that draws them from there ([`Auto::for_gpu`]).
 //!
 //! `EMUFORGE_HWDEC` chooses: `off` (or `software`, `openh264`) for openh264 alone, or one of
 //! `nvdec`, `vaapi`, `d3d11va`, `dxva2`, `videotoolbox`, `mediafoundation`, `mediacodec` for that one
@@ -20,7 +21,7 @@
 
 use super::h264::{self, Sps};
 use super::hardware::Hardware;
-use super::{Decoder, OpenH264, Picture};
+use super::{Decoder, Later, OpenH264, Picture};
 use crate::selkies::VideoFrame;
 use crate::selkies::wire::Codec;
 
@@ -60,7 +61,7 @@ impl Kind {
     #[must_use]
     pub fn platform() -> &'static [Self] {
         if cfg!(target_os = "android") {
-            &[]
+            &[Self::MediaCodec]
         } else if cfg!(target_os = "windows") {
             &[Self::Nvdec, Self::D3d11va, Self::Dxva2]
         } else if cfg!(target_vendor = "apple") {
@@ -129,20 +130,26 @@ impl Kind {
 /// over.
 pub const PATIENCE: u32 = 3;
 
-/// Opens the decoder of one kind.
-fn open(kind: Kind) -> Result<Box<dyn Decoder>, String> {
+/// The times that a decoder may lose what it had, with fewer than [`STEADY`] frames between them,
+/// before openh264 takes over.
+pub const LOSSES: u32 = 3;
+/// The frames after which a loss is forgotten.
+pub const STEADY: u32 = 600;
+
+/// Opens the decoder of one kind, whose pictures may stay on the GPU with `gpu`.
+fn open(kind: Kind, gpu: bool) -> Result<Box<dyn Decoder>, String> {
     match kind {
         #[cfg(target_vendor = "apple")]
         Kind::VideoToolbox => Ok(Box::new(super::videotoolbox::VideoToolbox::new())),
         #[cfg(target_os = "windows")]
         Kind::MediaFoundation => Ok(Box::new(super::mediafoundation::MediaFoundation::new()?)),
         #[cfg(target_os = "android")]
-        Kind::MediaCodec => Ok(Box::new(super::mediacodec::MediaCodec::new()?)),
+        Kind::MediaCodec => Ok(Box::new(super::mediacodec::MediaCodec::new(gpu)?)),
         #[cfg(not(target_os = "windows"))]
         Kind::MediaFoundation => Err("MediaFoundation is not of this system".into()),
         #[cfg(not(target_os = "android"))]
         Kind::MediaCodec => Err("MediaCodec is not of this system".into()),
-        _ => Ok(Box::new(Hardware::open(kind)?)),
+        _ => Ok(Box::new(Hardware::open(kind, gpu)?)),
     }
 }
 
@@ -156,7 +163,12 @@ pub struct Auto {
     sps: Option<Sps>,
     /// The frames in a row that gave no picture.
     missed: u32,
+    /// How often the system's decoder lost what it had, and the frames since.
+    lost: (u32, u32),
     started_over: bool,
+    /// Whether pictures may stay on the GPU.
+    gpu: bool,
+    later: Option<Later>,
 }
 
 impl Auto {
@@ -167,6 +179,21 @@ impl Auto {
     /// Not even openh264 started.
     pub fn new() -> Result<Self, String> {
         Self::trying(&Kind::chosen(std::env::var("EMUFORGE_HWDEC").ok().as_deref()))
+    }
+
+    /// The same, for an app that draws a picture from the GPU's memory where the decoder leaves it
+    /// there (`Picture::image`, on Android and Linux). [`Decoder::in_memory`] takes that back.
+    ///
+    /// # Errors
+    /// Not even openh264 started.
+    pub fn for_gpu() -> Result<Self, String> {
+        Self::new().map(Self::on_gpu)
+    }
+
+    /// This one, whose pictures may stay on the GPU ([`Auto::for_gpu`]).
+    #[must_use]
+    pub fn on_gpu(self) -> Self {
+        Self { gpu: true, ..self }
     }
 
     /// The first of these that opens, else openh264.
@@ -180,7 +207,10 @@ impl Auto {
             software: OpenH264::new()?,
             sps: None,
             missed: 0,
+            lost: (0, 0),
             started_over: false,
+            gpu: false,
+            later: None,
         })
     }
 
@@ -199,8 +229,14 @@ impl Auto {
     }
 
     /// What is wrong with what a decoder answered to a frame, if anything is.
-    fn wrong(&self, answer: &Result<Option<Picture>, String>, name: &str) -> Option<String> {
+    fn wrong(
+        &self,
+        answer: &Result<Option<Picture>, String>,
+        name: &str,
+        pending: bool,
+    ) -> Option<String> {
         match answer {
+            Ok(None) if pending => None,
             Ok(Some(picture)) => {
                 let sps = self.sps?;
                 ((picture.width, picture.height) != (sps.width, sps.height)).then(|| {
@@ -237,8 +273,11 @@ impl Decoder for Auto {
         let kinds = std::mem::take(&mut self.kinds);
         let mut why = Vec::new();
         for kind in kinds {
-            match open(kind) {
+            match open(kind, self.gpu) {
                 Ok(mut decoder) => {
+                    if let Some(later) = &self.later {
+                        decoder.deliver(Later::clone(later));
+                    }
                     decoder.start();
                     eprintln!("[stream] decoding H.264 with {}", decoder.name());
                     self.system = Some(decoder);
@@ -267,10 +306,15 @@ impl Decoder for Auto {
         }
         let Some(system) = &mut self.system else { return self.software(frame) };
         let answer = system.decode(frame);
-        let name = system.name();
+        let (name, pending) = (system.name(), system.pending());
+        self.lost.1 += 1;
         // It lost what it had (an app that was in the background): it goes on from a key frame.
-        self.started_over |= system.started_over();
-        let Some(why) = self.wrong(&answer, name) else {
+        if system.started_over() {
+            let again = self.lost.1 < STEADY;
+            self.lost = (if again { self.lost.0 + 1 } else { 1 }, 0);
+            self.started_over = true;
+        }
+        let Some(why) = self.wrong(&answer, name, pending) else {
             self.missed = 0;
             return self.ranged(answer);
         };
@@ -285,7 +329,7 @@ impl Decoder for Auto {
             self.software.reset();
         }
         self.missed += 1;
-        if self.missed >= PATIENCE {
+        if self.missed >= PATIENCE || self.lost.0 >= LOSSES {
             eprintln!("[stream] {why}; openh264 decodes from the next key frame");
             self.system = None;
             self.started_over = true;
@@ -305,6 +349,24 @@ impl Decoder for Auto {
 
     fn started_over(&mut self) -> bool {
         std::mem::take(&mut self.started_over)
+    }
+
+    fn deliver(&mut self, to: Later) {
+        if let Some(system) = &mut self.system {
+            system.deliver(Later::clone(&to));
+        }
+        self.later = Some(to);
+    }
+
+    fn pending(&self) -> bool {
+        self.system.as_ref().is_some_and(|system| system.pending())
+    }
+
+    fn in_memory(&mut self) {
+        self.gpu = false;
+        if let Some(system) = &mut self.system {
+            system.in_memory();
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -407,7 +469,7 @@ mod tests {
         let (width, height) = (320, 184);
         let frames = coded(width, height, 12);
         for kind in Kind::ALL {
-            let mut hardware = match open(kind) {
+            let mut hardware = match open(kind, false) {
                 Ok(decoder) => decoder,
                 Err(why) => {
                     eprintln!("{}: not tried: {why}", kind.name());
@@ -539,6 +601,78 @@ mod tests {
         assert!(auto.decode(&frames[1]).is_err());
         assert!(auto.started_over());
         assert!(auto.on_system() && !auto.started_over());
+    }
+
+    /// One that is taken away over and over is given up, however well it starts again.
+    #[test]
+    fn a_decoder_that_keeps_losing_its_session_gives_way() {
+        /// Every third frame finds the session gone.
+        struct Taken(u32, bool);
+        impl Decoder for Taken {
+            fn decode(&mut self, _: &VideoFrame) -> Answer {
+                self.0 += 1;
+                self.1 = self.0.is_multiple_of(3);
+                if self.1 { Err("taken".into()) } else { Ok(Some(blank(160, 96))) }
+            }
+
+            fn started_over(&mut self) -> bool {
+                std::mem::take(&mut self.1)
+            }
+        }
+        let mut frame = coded(160, 96, 1).remove(0);
+        frame.header.key = false;
+        let mut auto = Auto::watching(Box::new(Taken(0, false))).unwrap();
+        let mut asked = 0;
+        for _ in 0..20 {
+            let _ = auto.decode(&frame);
+            asked += u32::from(auto.started_over());
+        }
+        assert!(!auto.on_system());
+        assert_eq!(asked, LOSSES, "a key frame for each time, the last one openh264's");
+    }
+
+    /// A decoder whose pictures come later is not at fault for a frame without one, and says itself
+    /// when it is.
+    #[test]
+    fn a_picture_that_is_still_to_come_is_no_fault() {
+        /// Gives pictures later, to a point.
+        struct Slow {
+            to: Option<Later>,
+            left: u32,
+        }
+        impl Decoder for Slow {
+            fn decode(&mut self, _: &VideoFrame) -> Answer {
+                self.left = self.left.checked_sub(1).ok_or("behind")?;
+                let to = self.to.as_ref().expect("where to put it");
+                to(blank(160, 96), Duration::from_millis(20));
+                Ok(None)
+            }
+
+            fn deliver(&mut self, to: Later) {
+                self.to = Some(to);
+            }
+
+            fn pending(&self) -> bool {
+                true
+            }
+        }
+        let mut later = coded(160, 96, 1).remove(0);
+        later.header.key = false;
+        let mut auto = Auto::watching(Box::new(Slow { to: None, left: 10 })).unwrap();
+        let came = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = std::sync::Arc::clone(&came);
+        auto.deliver(std::sync::Arc::new(move |_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        for _ in 0..10 {
+            assert!(auto.decode(&later).unwrap().is_none());
+        }
+        assert_eq!(came.load(std::sync::atomic::Ordering::Relaxed), 10);
+        assert!(auto.on_system());
+        for _ in 0..PATIENCE {
+            assert!(auto.decode(&later).is_err());
+        }
+        assert!(!auto.on_system() && auto.started_over());
     }
 
     /// A key frame that nothing can decode is the stream's fault, and not the decoder's.

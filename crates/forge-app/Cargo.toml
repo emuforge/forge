@@ -89,3 +89,11 @@ rqrr = { version = "0.10", default-features = false, optional = true }
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 chd = { version = "0.4", features = ["encode"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+# examples/stream_pictures.rs: a stream's pictures, drawn as the app draws them.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dev-dependencies]
+forge-stream = { path = "../forge-stream", features = ["native"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dev-dependencies]
+ndk = { version = "0.9.0", features = ["media"] }

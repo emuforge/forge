@@ -508,7 +508,7 @@ impl MediaFoundation {
                 y_stride: stride,
                 uv_stride: stride,
                 chroma: Chroma::Interleaved,
-                full_range: false,
+                ..Picture::default()
             }))
         };
         unsafe {

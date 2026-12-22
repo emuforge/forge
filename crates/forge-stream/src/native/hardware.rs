@@ -9,8 +9,9 @@
 //! just before `hwaccel_flags` in every FFmpeg from 4.0 to 8.0 (`libavcodec` 58 to 62). The starts
 //! of `AVFrame`, `AVPacket` and `AVOption` that are read here are the same in all of them too.
 //!
-//! The GPU decodes into its own memory; the picture comes back as NV12 (`av_hwframe_transfer_data`)
-//! and goes the same way as openh264's from there.
+//! The GPU decodes into its own memory. On Linux a VAAPI picture stays there for an app that draws it
+//! from there ([`super::images`]); any other comes back as NV12 (`av_hwframe_transfer_data`) and
+//! goes the same way as openh264's from there.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
@@ -96,6 +97,8 @@ struct Ffmpeg {
     hwdevice_ctx_create: unsafe extern "C" fn(*mut Ptr, c_int, *const c_char, Ptr, c_int) -> c_int,
     buffer_ref: unsafe extern "C" fn(Ptr) -> Ptr,
     buffer_unref: unsafe extern "C" fn(*mut Ptr),
+    #[cfg(target_os = "linux")]
+    hwframe_map: unsafe extern "C" fn(Ptr, Ptr, c_int) -> c_int,
     hwframe_transfer_data: unsafe extern "C" fn(Ptr, Ptr, c_int) -> c_int,
     get_pix_fmt: unsafe extern "C" fn(*const c_char) -> c_int,
     opt_set: unsafe extern "C" fn(Ptr, *const c_char, *const c_char, c_int) -> c_int,
@@ -103,6 +106,9 @@ struct Ffmpeg {
         unsafe extern "C" fn(Ptr, *const c_char, *const c_char, c_int, c_int) -> *const c_void,
     /// Which FFmpeg: `libavcodec`'s major version.
     major: u32,
+    /// Whether it waits for the GPU before it maps a surface: from 6.1 on (`libavcodec` 60.31).
+    #[cfg(target_os = "linux")]
+    waits_to_map: bool,
     // Last, so that they close after the calls above are gone.
     _avcodec: libloading::Library,
     _avutil: libloading::Library,
@@ -178,11 +184,19 @@ impl Ffmpeg {
             hwdevice_ctx_create: get!(avutil, "av_hwdevice_ctx_create"),
             buffer_ref: get!(avutil, "av_buffer_ref"),
             buffer_unref: get!(avutil, "av_buffer_unref"),
+            #[cfg(target_os = "linux")]
+            hwframe_map: get!(avutil, "av_hwframe_map"),
             hwframe_transfer_data: get!(avutil, "av_hwframe_transfer_data"),
             get_pix_fmt: get!(avutil, "av_get_pix_fmt"),
             opt_set: get!(avutil, "av_opt_set"),
             opt_find: get!(avutil, "av_opt_find"),
             major,
+            #[cfg(target_os = "linux")]
+            waits_to_map: {
+                let version: unsafe extern "C" fn() -> u32 = get!(avcodec, "avcodec_version");
+                // SAFETY: it gives a number.
+                (unsafe { version() }) >= (60 << 16 | 31 << 8)
+            },
             _avcodec: avcodec,
             _avutil: avutil,
         })
@@ -199,6 +213,67 @@ fn name(bytes: &[u8]) -> *const c_char {
     bytes.as_ptr().cast()
 }
 
+/// A decoded surface as FFmpeg gives it to others: the frame that holds its dma-bufs, and the surface
+/// with them.
+#[cfg(target_os = "linux")]
+pub(super) struct Mapped {
+    ff: &'static Ffmpeg,
+    frame: Ptr,
+}
+
+// SAFETY: FFmpeg counts what a frame holds with atomics, its pool of surfaces has a lock, and the
+// frame itself is only read until it is freed.
+#[cfg(target_os = "linux")]
+unsafe impl Send for Mapped {}
+// SAFETY: as above.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for Mapped {}
+
+#[cfg(target_os = "linux")]
+impl Mapped {
+    /// Maps a decoded frame, once the GPU is done with it.
+    ///
+    /// # Safety
+    /// `from` holds a frame that FFmpeg's VAAPI decoder gave.
+    unsafe fn new(ff: &'static Ffmpeg, from: Ptr, drm: c_int) -> Result<Self, String> {
+        /// `AV_HWFRAME_MAP_READ` and `AV_HWFRAME_MAP_DIRECT`.
+        const READ_IN_PLACE: c_int = 1 | 8;
+        // SAFETY: the calls are FFmpeg's, with its own frames; an AVFrame starts with `FrameHead`.
+        unsafe {
+            let this = Self { ff, frame: (ff.frame_alloc)() };
+            if this.frame.is_null() {
+                return Err("out of memory for FFmpeg's frames".into());
+            }
+            (*this.frame.cast::<FrameHead>()).format = drm;
+            let mapped = (ff.hwframe_map)(this.frame, from, READ_IN_PLACE);
+            if mapped < 0 || (*this.frame.cast::<FrameHead>()).data[0].is_null() {
+                return Err(format!("VAAPI does not give its surface ({mapped})"));
+            }
+            Ok(this)
+        }
+    }
+
+    pub(super) fn descriptor(&self) -> &super::images::Descriptor {
+        // SAFETY: a mapped frame's first pointer is to its `AVDRMFrameDescriptor`, which it keeps.
+        unsafe { &*(*self.frame.cast::<FrameHead>()).data[0].cast() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for Mapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mapped").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the frame is this one's own, and null is taken too.
+        unsafe { (self.ff.frame_free)(&raw mut self.frame) };
+    }
+}
+
 /// **H.264 on the GPU**, through FFmpeg's decoder with a hardware device.
 pub struct Hardware {
     ff: &'static Ffmpeg,
@@ -211,6 +286,9 @@ pub struct Hardware {
     gpu_format: c_int,
     nv12: c_int,
     yuv420p: [c_int; 2],
+    /// `AV_PIX_FMT_DRM_PRIME`, while pictures stay on the GPU.
+    #[cfg(target_os = "linux")]
+    drm: Option<c_int>,
 }
 
 // SAFETY: FFmpeg's decoder, its frames and its device are used from one thread at a time, which
@@ -218,11 +296,11 @@ pub struct Hardware {
 unsafe impl Send for Hardware {}
 
 impl Hardware {
-    /// A decoder on this kind of GPU.
+    /// A decoder on this kind of GPU. With `gpu`, its pictures stay there where the system can.
     ///
     /// # Errors
     /// The system has no FFmpeg, or FFmpeg cannot open this kind of device.
-    pub fn open(kind: Kind) -> Result<Self, String> {
+    pub fn open(kind: Kind, gpu: bool) -> Result<Self, String> {
         let ff = ffmpeg()?;
         let mut this = Self {
             ff,
@@ -235,7 +313,11 @@ impl Hardware {
             gpu_format: -1,
             nv12: -1,
             yuv420p: [-1; 2],
+            #[cfg(target_os = "linux")]
+            drm: None,
         };
+        #[cfg(not(target_os = "linux"))]
+        let _ = gpu;
         // SAFETY: each call is FFmpeg's public API with the arguments it documents; what it
         // allocates is freed in `Drop`, which takes null pointers too.
         unsafe {
@@ -268,6 +350,14 @@ impl Hardware {
             // A picture for every frame as it comes, as the stream is played: no frame threads.
             (ff.opt_set)(this.context, name(b"threads\0"), name(b"1\0"), 0);
             (ff.opt_set)(this.context, name(b"flags\0"), name(b"+low_delay\0"), 0);
+            #[cfg(target_os = "linux")]
+            if gpu && kind == Kind::Vaapi && ff.waits_to_map {
+                let format = (ff.get_pix_fmt)(name(b"drm_prime\0"));
+                this.drm = (format >= 0).then_some(format);
+                // Surfaces for the pictures that the app has: one that is drawn, one that waits to
+                // be, and those that the window's GPU is not done with.
+                (ff.opt_set)(this.context, name(b"extra_hw_frames\0"), name(b"6\0"), 0);
+            }
             let slot = this.device_slot()?;
             *slot = (ff.buffer_ref)(this.device);
             if (*slot).is_null() {
@@ -335,6 +425,26 @@ impl Hardware {
             return Err(format!("{} decoded on the CPU, not the GPU", self.kind.name()));
         }
         let (width, height) = (gpu.width, gpu.height);
+        #[cfg(target_os = "linux")]
+        if let Some(drm) = self.drm {
+            // SAFETY: the caller sees to it.
+            let image =
+                unsafe { Mapped::new(ff, self.frame, drm) }.and_then(super::images::Image::new);
+            match image {
+                Ok(image) => {
+                    return Ok(Picture {
+                        width: u32::try_from(width).unwrap_or(0),
+                        height: u32::try_from(height).unwrap_or(0),
+                        image: Some(std::sync::Arc::new(image)),
+                        ..Picture::default()
+                    });
+                }
+                Err(why) => {
+                    eprintln!("[stream] {why}: its pictures are copied");
+                    self.drm = None;
+                }
+            }
+        }
         // SAFETY: both are FFmpeg's frames; the transfer allocates the CPU's copy.
         let moved = unsafe {
             (ff.frame_unref)(self.transfer);
@@ -450,6 +560,13 @@ impl Decoder for Hardware {
         unsafe { (self.ff.flush_buffers)(self.context) };
     }
 
+    fn in_memory(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.drm = None;
+        }
+    }
+
     fn name(&self) -> &'static str {
         self.kind.name()
     }
@@ -492,7 +609,7 @@ mod tests {
     /// have does not open.
     #[test]
     fn a_kind_that_is_not_built_in_does_not_open() {
-        let why = Hardware::open(Kind::MediaCodec).err().expect("FFmpeg has no such device");
+        let why = Hardware::open(Kind::MediaCodec, false).err().expect("FFmpeg has no such device");
         assert!(why.contains("no FFmpeg") || why.contains("this FFmpeg has no"), "{why}");
     }
 }

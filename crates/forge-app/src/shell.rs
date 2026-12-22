@@ -499,7 +499,7 @@ pub trait GameBar {
         }
     }
     /// The app's window went, behind another app or with the screen off, or it is back. Nothing of
-    /// the bar is asked for meanwhile. Android says it.
+    /// the bar is asked for meanwhile. Android and iOS say it.
     fn away(&mut self, away: bool) {
         let _ = away;
     }
@@ -2812,6 +2812,13 @@ mod desktop {
         }
 
         fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+            // Not for what the system asks over the app, as for the camera: only behind another app.
+            #[cfg(target_os = "ios")]
+            if let WindowEvent::Occluded(away) = event
+                && let Some(bar) = self.view.game_bar()
+            {
+                bar.away(away);
+            }
             if self.playing.is_some() {
                 let csd = self.view.custom_decorations();
                 let menu_open = self.playing.as_ref().is_some_and(App::host_menu_open);

@@ -2,20 +2,30 @@
 //!
 //! `libmediandk.so` is opened at run time (`libloading`), so that the app needs no newer Android
 //! for it. The codec starts at the first key frame, with its parameter sets, and again when they
-//! change. It is asked for its lowest latency, and each frame waits for its own picture
-//! ([`ANSWER`]), as `MediaCodec` answers later, on threads of its own. The picture is read from the
-//! codec's buffer, whose layout differs from phone to phone: one in a color format that is not known
-//! here is an error, and not a guess.
+//! change. It is asked for its lowest latency.
+//!
+//! **Its pictures stay on the GPU** for an app that draws them from there ([`super::images`]). A
+//! thread waits for them in the codec, and each goes to the app at once ([`Decoder::deliver`]),
+//! while the next frames go in: a decoder's delay may be longer than a frame lasts. (The codec's own
+//! callbacks come on the thread that its calls are answered on, where none can be made.) A key frame waits for its picture, so that a decoder that cannot do the stream is known at
+//! once.
+//!
+//! **In memory**, for what needs the pixels, each frame waits for its own picture ([`ANSWER`]). It
+//! is copied from the codec's buffer, whose layout differs from phone to phone: one in a color
+//! format that is not known here is an error, and not a guess.
 
 #![cfg(target_os = "android")]
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::h264::{self, PPS, SPS, Sps};
-use super::{Chroma, Decoder, Picture};
+use super::images::{Image, Reader};
+use super::{Chroma, Decoder, Later, Picture, lock};
 use crate::selkies::VideoFrame;
 use crate::selkies::wire::Codec;
 
@@ -31,6 +41,12 @@ const COLOR_YUV420_SEMIPLANAR: i32 = 21;
 const ANSWER: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(100)];
 /// How long a frame waits for room to go in, in microseconds.
 const ROOM: i64 = 50_000;
+/// The pictures a second that the decoder's clock is set for: more than a stream has, as each
+/// comes sooner on a faster one (at 1080p on a Pixel 8 Pro 14 ms after its frame, and 17 ms at
+/// 120). A codec that does not take it has its own.
+const RATE: i32 = 240;
+/// How long a picture that is to come later may take.
+const LATE: Duration = Duration::from_millis(250);
 
 #[repr(C)]
 #[derive(Default)]
@@ -170,8 +186,147 @@ impl Layout {
             y_stride: l.width,
             uv_stride,
             chroma,
-            full_range: false,
+            ..Picture::default()
         })
+    }
+}
+
+/// What the stream's thread, the one that waits for pictures and the reader's share, for pictures
+/// on the GPU.
+struct Flow {
+    ndk: &'static MediaNdk,
+    /// What the parameter set says.
+    sps: Sps,
+    later: Option<Later>,
+    now: Mutex<Now>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Now {
+    /// The frames whose pictures did not come yet: their times, and when they went in.
+    sent: VecDeque<(i64, Instant)>,
+    /// The frame whose picture the stream's thread waits for, and the picture.
+    awaited: Option<i64>,
+    answer: Option<Picture>,
+    /// What is wrong with a picture.
+    wrong: Option<String>,
+    /// Why the codec stopped.
+    stopped: Option<String>,
+    /// It is about to be stopped.
+    closing: bool,
+}
+
+impl Flow {
+    /// Waits until `ready` gives something, or the codec stops.
+    fn wait<T>(
+        &self,
+        most: Duration,
+        mut ready: impl FnMut(&mut Now) -> Option<T>,
+    ) -> Result<Option<T>, String> {
+        let until = Instant::now() + most;
+        let mut now = lock(&self.now);
+        loop {
+            if let Some(why) = &now.stopped {
+                return Err(why.clone());
+            }
+            if let Some(got) = ready(&mut now) {
+                return Ok(Some(got));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            now = self.changed.wait_timeout(now, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Now)) {
+        change(&mut lock(&self.now));
+        self.changed.notify_all();
+    }
+
+    /// A picture came.
+    fn takes(&self, image: Result<Image, String>) {
+        let image = match image {
+            Ok(image) => image,
+            Err(why) => return self.change(|now| now.wrong = Some(why)),
+        };
+        let at = image.time_us();
+        let (width, height) = image.size();
+        let mut now = lock(&self.now);
+        let mut took = Duration::ZERO;
+        while let Some(&(time, went)) = now.sent.front()
+            && time <= at
+        {
+            took = went.elapsed();
+            now.sent.pop_front();
+        }
+        if (width, height) != (self.sps.width, self.sps.height) {
+            let Sps { width: w, height: h, .. } = self.sps;
+            now.wrong = Some(format!("MediaCodec gave {width}x{height} for {w}x{h}"));
+            now.awaited = None;
+            drop(now);
+            return self.changed.notify_all();
+        }
+        let picture = Picture {
+            width,
+            height,
+            full_range: self.sps.full_range,
+            image: Some(Arc::new(image)),
+            ..Picture::default()
+        };
+        match (now.awaited, &self.later) {
+            (Some(time), _) if time <= at => {
+                now.awaited = None;
+                now.answer = Some(picture);
+                drop(now);
+                self.changed.notify_all();
+            }
+            (None, Some(later)) => {
+                drop(now);
+                later(picture, took);
+            }
+            // An older one than the frame that is waited for.
+            _ => {}
+        }
+    }
+}
+
+/// The codec, for the thread that waits for its pictures.
+struct Handle(CodecPtr);
+
+// SAFETY: a codec's calls may be made from any thread, and the thread is joined before it is
+// deleted.
+unsafe impl Send for Handle {}
+
+/// Waits for the codec's pictures and has each drawn into the reader's window, until it stops.
+fn draw(codec: &Handle, flow: &Flow) {
+    loop {
+        let mut info = BufferInfo::default();
+        // SAFETY: the codec is started, and `info` is an `AMediaCodecBufferInfo`. Stopping it ends
+        // the wait. A buffer that was dequeued is given back once.
+        let (index, drawn) = unsafe {
+            let index = (flow.ndk.dequeue_output_buffer)(codec.0, &raw mut info, 1_000_000);
+            let drawn = usize::try_from(index)
+                .map_or(0, |index| (flow.ndk.release_output_buffer)(codec.0, index, true));
+            (index, drawn)
+        };
+        if lock(&flow.now).closing {
+            return;
+        }
+        match index {
+            INFO_OUTPUT_FORMAT_CHANGED | INFO_OUTPUT_BUFFERS_CHANGED | INFO_TRY_AGAIN_LATER => {}
+            index if index < 0 => {
+                let why = format!("MediaCodec stopped ({index})");
+                return flow.change(|now| now.stopped = Some(why));
+            }
+            _ if drawn != 0 => {
+                let why = format!("MediaCodec drew no picture ({drawn})");
+                flow.change(|now| now.wrong = Some(why));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -189,17 +344,26 @@ pub struct MediaCodec {
     pts_us: u64,
     /// Whether it gave a picture since it started.
     warm: bool,
+    /// Whether pictures stay on the GPU.
+    gpu: bool,
+    /// Where they arrive then, and how they go on. The codec is closed before both.
+    on_gpu: Option<(Arc<Reader>, Arc<Flow>)>,
+    draws: Option<JoinHandle<()>>,
+    later: Option<Later>,
+    pending: bool,
+    started_over: bool,
 }
 
 // SAFETY: `AMediaCodec` is used from one thread at a time via `&mut self`.
 unsafe impl Send for MediaCodec {}
 
 impl MediaCodec {
-    /// A decoder, whose codec starts with the first key frame.
+    /// A decoder, whose codec starts with the first key frame. With `gpu`, its pictures stay on
+    /// the GPU.
     ///
     /// # Errors
     /// `libmediandk.so` is not there, or without a call that is needed.
-    pub fn new() -> Result<Self, String> {
+    pub fn new(gpu: bool) -> Result<Self, String> {
         Ok(Self {
             ndk: ndk()?,
             codec: ptr::null_mut(),
@@ -209,28 +373,65 @@ impl MediaCodec {
             layout: Layout::default(),
             pts_us: 0,
             warm: false,
+            gpu,
+            on_gpu: None,
+            draws: None,
+            later: None,
+            pending: false,
+            started_over: false,
         })
     }
 
     fn close(&mut self) {
         if !self.codec.is_null() {
-            // SAFETY: the codec is this one's own.
+            if let Some((_, flow)) = &self.on_gpu {
+                lock(&flow.now).closing = true;
+            }
+            // SAFETY: the codec is this one's own, and the thread that waits in it ends when it
+            // stops.
             unsafe {
                 let _ = (self.ndk.stop)(self.codec);
+                if let Some(draws) = self.draws.take() {
+                    let _ = draws.join();
+                }
                 let _ = (self.ndk.delete)(self.codec);
             }
             self.codec = ptr::null_mut();
         }
+        self.on_gpu = None;
     }
 
     /// Starts the codec for the stream that these parameter sets describe.
     fn open(&mut self) -> Result<(), String> {
-        self.close();
-        self.warm = false;
         let sps = Sps::parse(&self.sps).ok_or("the stream's parameter set cannot be read")?;
         self.shown = (sps.width, sps.height);
+        self.begin(sps, Some(RATE)).or_else(|_| self.begin(sps, None))
+    }
+
+    /// Starts the codec for pictures like these, on a clock for so many a second.
+    fn begin(&mut self, sps: Sps, rate: Option<i32>) -> Result<(), String> {
+        self.close();
+        self.warm = false;
         let framed = |set: &[u8]| [&[0, 0, 0, 1], set].concat();
         let (csd_0, csd_1) = (framed(&self.sps), framed(&self.pps));
+        if self.gpu {
+            let flow = Arc::new(Flow {
+                ndk: self.ndk,
+                sps,
+                later: self.later.clone(),
+                now: Mutex::default(),
+                changed: Condvar::new(),
+            });
+            // Weak: a picture that waits for the app holds the reader, and must not hold the app.
+            let takes = Arc::downgrade(&flow);
+            let takes = move |image| {
+                if let Some(flow) = takes.upgrade() {
+                    flow.takes(image);
+                }
+            };
+            let reader = Reader::new(sps.width, sps.height, Box::new(takes))?;
+            self.on_gpu = Some((reader, flow));
+        }
         // SAFETY: the calls are the NDK's, with the arguments they document. The codec is closed by
         // `close` once it is `self.codec`; the format copies what it is given.
         unsafe {
@@ -248,10 +449,16 @@ impl MediaCodec {
             number(c"width", sps.width as i32);
             number(c"height", sps.height as i32);
             number(c"color-format", COLOR_YUV420_SEMIPLANAR);
-            // Each picture as soon as it is decoded, on a clock that is fast enough for it.
+            // Each picture as soon as it is decoded.
             number(c"low-latency", 1);
             number(c"priority", 0);
-            number(c"operating-rate", 120);
+            if let Some(rate) = rate {
+                number(c"operating-rate", rate);
+            }
+            // The colors that the stream has, for a GPU's driver that converts them itself.
+            number(c"color-standard", 1);
+            number(c"color-transfer", 3);
+            number(c"color-range", if sps.full_range { 1 } else { 2 });
             // A key frame may be as large as the picture is before it is coded.
             number(c"max-input-size", (sps.width * sps.height * 3 / 2).max(1 << 20) as i32);
             (self.ndk.format_set_buffer)(
@@ -266,7 +473,9 @@ impl MediaCodec {
                 csd_1.as_ptr().cast(),
                 csd_1.len(),
             );
-            let configured = (self.ndk.configure)(codec, fmt, ptr::null_mut(), ptr::null_mut(), 0);
+            let window =
+                self.on_gpu.as_ref().map_or(ptr::null_mut(), |(reader, _)| reader.window());
+            let configured = (self.ndk.configure)(codec, fmt, window, ptr::null_mut(), 0);
             let _ = (self.ndk.format_delete)(fmt);
             if configured != 0 {
                 return Err(format!("AMediaCodec_configure failed ({configured})"));
@@ -276,7 +485,17 @@ impl MediaCodec {
                 return Err(format!("AMediaCodec_start failed ({started})"));
             }
         }
-        self.read_format();
+        let Some((_, flow)) = &self.on_gpu else {
+            self.read_format();
+            return Ok(());
+        };
+        let (codec, flow) = (Handle(self.codec), Arc::clone(flow));
+        self.draws = Some(
+            std::thread::Builder::new()
+                .name("stream-pictures".into())
+                .spawn(move || draw(&codec, &flow))
+                .map_err(|e| format!("no thread for the pictures: {e}"))?,
+        );
         Ok(())
     }
 
@@ -339,14 +558,17 @@ impl MediaCodec {
 
     /// Gives the codec a frame.
     fn put(&mut self, data: &[u8]) -> Result<(), String> {
+        // SAFETY: the codec is started.
+        let index = unsafe { (self.ndk.dequeue_input_buffer)(self.codec, ROOM) };
+        let index = usize::try_from(index)
+            .map_err(|_| format!("MediaCodec has no room for the frame ({index})"))?;
         self.pts_us += 1000;
+        if let Some((_, flow)) = &self.on_gpu {
+            lock(&flow.now).sent.push_back((self.pts_us as i64, Instant::now()));
+        }
         // SAFETY: the codec is started. The buffer is this one's until it is queued, and it is
         // queued (empty, where the frame does not fit) in every case.
         unsafe {
-            let index = (self.ndk.dequeue_input_buffer)(self.codec, ROOM);
-            let Ok(index) = usize::try_from(index) else {
-                return Err(format!("MediaCodec has no room for the frame ({index})"));
-            };
             let mut room = 0;
             let buffer = (self.ndk.get_input_buffer)(self.codec, index, &raw mut room);
             let fits = !buffer.is_null() && room >= data.len();
@@ -401,6 +623,31 @@ impl MediaCodec {
         }
     }
 
+    /// The picture of the frame that went in last, on the GPU: now, where it is `awaited`, and
+    /// later otherwise.
+    fn take_later(&mut self, awaited: bool) -> Result<Option<Picture>, String> {
+        let Some((_, flow)) = &self.on_gpu else { return Ok(None) };
+        if awaited {
+            let wait = ANSWER[usize::from(self.warm)];
+            let picture =
+                flow.wait(wait, |now| now.answer.take().map(Ok).or(now.wrong.take().map(Err)));
+            lock(&flow.now).awaited = None;
+            self.warm = true;
+            return picture?.transpose();
+        }
+        let mut now = lock(&flow.now);
+        if let Some(why) = now.wrong.take() {
+            return Err(why);
+        }
+        if let Some((_, went)) = now.sent.front()
+            && went.elapsed() > LATE
+        {
+            return Err(format!("MediaCodec is {} frames behind", now.sent.len()));
+        }
+        self.pending = true;
+        Ok(None)
+    }
+
     fn copy(&self, index: usize, info: &BufferInfo) -> Result<Picture, String> {
         let mut size = 0;
         // SAFETY: the buffer was dequeued, and is not given back yet.
@@ -422,6 +669,9 @@ impl Decoder for MediaCodec {
         }
         let data = frame.data();
         if frame.header.key {
+            if self.on_gpu.as_ref().is_some_and(|(_, flow)| lock(&flow.now).stopped.is_some()) {
+                self.close();
+            }
             let find = |kind| h264::nals(data).find(|nal| h264::kind(nal) == kind);
             if let (Some(sps), Some(pps)) = (find(SPS), find(PPS))
                 && (self.codec.is_null() || sps != self.sps || pps != self.pps)
@@ -433,8 +683,43 @@ impl Decoder for MediaCodec {
         if self.codec.is_null() {
             return Ok(None);
         }
-        self.put(data)?;
-        self.take()
+        self.pending = false;
+        let Some((_, flow)) = &self.on_gpu else {
+            self.put(data)?;
+            return self.take();
+        };
+        let flow = Arc::clone(flow);
+        let awaited = frame.header.key || flow.later.is_none();
+        if awaited {
+            let mut now = lock(&flow.now);
+            (now.awaited, now.answer) = (Some(self.pts_us as i64 + 1000), None);
+        }
+        let answer = self.put(data).and_then(|()| self.take_later(awaited));
+        if answer.is_err() && lock(&flow.now).stopped.is_some() {
+            // The system took the codec, or it broke: it starts again with the next key frame.
+            self.close();
+            self.started_over = true;
+        }
+        answer
+    }
+
+    fn deliver(&mut self, to: Later) {
+        self.later = Some(to);
+    }
+
+    fn pending(&self) -> bool {
+        self.pending
+    }
+
+    fn in_memory(&mut self) {
+        if std::mem::take(&mut self.gpu) && !self.codec.is_null() {
+            self.close();
+            self.started_over = true;
+        }
+    }
+
+    fn started_over(&mut self) -> bool {
+        std::mem::take(&mut self.started_over)
     }
 
     fn reset(&mut self) {

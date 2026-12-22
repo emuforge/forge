@@ -51,6 +51,10 @@ required-features = ["native"]
 name = "decoders"
 required-features = ["native"]
 
+[[example]]
+name = "cameras"
+required-features = ["native"]
+
 # MIT OR Apache-2.0: the processor time that the decoders take, in the example that compares them.
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

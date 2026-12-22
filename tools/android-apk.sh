@@ -61,19 +61,30 @@ if [ "${ANDROID_INTERNET:-0}" = 1 ]; then
   <uses-permission android:name="android.permission.INTERNET" />'
 fi
 # **The camera:** ANDROID_SCAN=1 has the screen that reads a QR code (tools/android/ScanActivity.java),
-# for an app whose forge-app has the feature `scan`.
-camera=
+# for an app whose forge-app has the feature `scan`. ANDROID_ROOM=1 has the camera and the microphone
+# for a room with other people (tools/android/RoomCamera.java, forge-app's `standalone::room_camera`
+# and `mic`). The system asks the player for each when it is first used.
+permissions=
 scan=
-sources=("$(cd "$(dirname "$0")" && pwd)/android/"{ForgeActivity,Keyboard}.java)
-if [ "${ANDROID_SCAN:-0}" = 1 ]; then
-    camera='
+java=$(cd "$(dirname "$0")" && pwd)/android
+sources=("$java/"{ForgeActivity,Keyboard}.java)
+if [ "${ANDROID_SCAN:-0}" = 1 ] || [ "${ANDROID_ROOM:-0}" = 1 ]; then
+    permissions='
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-feature android:name="android.hardware.camera.any" android:required="false" />'
+fi
+if [ "${ANDROID_ROOM:-0}" = 1 ]; then
+    permissions+='
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-feature android:name="android.hardware.microphone" android:required="false" />'
+    sources+=("$java/RoomCamera.java")
+fi
+if [ "${ANDROID_SCAN:-0}" = 1 ]; then
     scan='
     <activity android:name="org.emuforge.app.ScanActivity" android:exported="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize" />'
-    sources+=("$(cd "$(dirname "$0")" && pwd)/android/ScanActivity.java")
+    sources+=("$java/ScanActivity.java")
 fi
 profileable=
 if [ "${ANDROID_PROFILEABLE:-0}" = 1 ]; then
@@ -177,7 +188,7 @@ cat > "$work/AndroidManifest.xml" <<EOF
   <uses-sdk android:minSdkVersion="$min_api" android:targetSdkVersion="${platform##*-}" />
   <uses-feature android:glEsVersion="0x00030000" android:required="true" />
   <!-- The gamepads' motors. -->
-  <uses-permission android:name="android.permission.VIBRATE" />$internet$camera
+  <uses-permission android:name="android.permission.VIBRATE" />$internet$permissions
   <uses-feature android:name="android.hardware.gamepad" android:required="false" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
   <application android:label="$label" android:hasCode="true" android:isGame="true"$icon_attr

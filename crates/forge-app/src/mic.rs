@@ -1,17 +1,20 @@
 //! **The microphone**: one channel at 48 kHz, through PulseAudio or PipeWire on Linux
-//! (`forge-pulse`), and through `cpal` elsewhere and where there is no server.
+//! (`forge-pulse`), AAudio on Android, and `cpal` elsewhere and where there is no server.
 //!
 //! Nothing is opened before [`Mic::open`], and the device is let go when the [`Mic`] is dropped.
 //! Its samples come on a thread of the sound system's, which must not be held up.
 //!
 //! **Echo.** What the speakers play comes back through a microphone beside them. Where the system
 //! has an echo canceller's source it is preferred to the default ([`Mic::echo_cancelled`]):
-//! PulseAudio's and PipeWire's `module-echo-cancel`. Elsewhere the sound is as the device gives it.
+//! PulseAudio's and PipeWire's `module-echo-cancel`. On Android the sound is asked for as a call's,
+//! which phones take the echo out of. Elsewhere it is as the device gives it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+#[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "android"))]
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
 /// The samples of each second that a [`Mic`] gives.
@@ -30,9 +33,17 @@ pub struct MicInfo {
 }
 
 /// The microphones there are. The system may take a moment to say, so it is not asked on the
-/// window's thread.
+/// window's thread. Android has none to choose: it takes a headset's when there is one.
 #[must_use]
 pub fn mics() -> Vec<MicInfo> {
+    #[cfg(target_os = "android")]
+    return Vec::new();
+    #[cfg(not(target_os = "android"))]
+    devices()
+}
+
+#[cfg(not(target_os = "android"))]
+fn devices() -> Vec<MicInfo> {
     #[cfg(target_os = "linux")]
     if let Ok(sources) = forge_pulse::record::sources() {
         return sources
@@ -54,10 +65,10 @@ pub fn mics() -> Vec<MicInfo> {
 enum Input {
     #[cfg(target_os = "linux")]
     Pulse(forge_pulse::record::Recording),
-    Cpal {
-        _stream: cpal::Stream,
-        gone: Arc<AtomicBool>,
-    },
+    #[cfg(not(target_os = "android"))]
+    Cpal { _stream: cpal::Stream, gone: Arc<AtomicBool> },
+    #[cfg(target_os = "android")]
+    AAudio(android::Recording),
 }
 
 /// An open microphone. It closes when this is dropped.
@@ -90,15 +101,24 @@ impl Mic {
                 echo_cancelled: chosen.is_some_and(|source| source.echo_cancelled),
             });
         }
-        let host = cpal::default_host();
-        let device = if id.is_empty() {
-            host.default_input_device().ok_or("no microphone was found")?
-        } else {
-            let id = id.parse().map_err(|_| "it is not connected")?;
-            host.device_by_id(&id).ok_or("it is not connected")?
-        };
-        let (stream, gone) = open_on(&device, take)?;
-        Ok(Self { input: Input::Cpal { _stream: stream, gone }, echo_cancelled: false })
+        #[cfg(target_os = "android")]
+        {
+            let _ = id;
+            let echo_cancelled = android::cancels_echo();
+            Ok(Self { input: Input::AAudio(android::Recording::open(take)?), echo_cancelled })
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let host = cpal::default_host();
+            let device = if id.is_empty() {
+                host.default_input_device().ok_or("no microphone was found")?
+            } else {
+                let id = id.parse().map_err(|_| "it is not connected")?;
+                host.device_by_id(&id).ok_or("it is not connected")?
+            };
+            let (stream, gone) = open_on(&device, take)?;
+            Ok(Self { input: Input::Cpal { _stream: stream, gone }, echo_cancelled: false })
+        }
     }
 
     /// Whether the system takes the speakers' sound out of it.
@@ -113,11 +133,92 @@ impl Mic {
         match &self.input {
             #[cfg(target_os = "linux")]
             Input::Pulse(recording) => recording.is_gone(),
+            #[cfg(not(target_os = "android"))]
             Input::Cpal { gone, .. } => gone.load(Relaxed),
+            #[cfg(target_os = "android")]
+            Input::AAudio(recording) => recording.is_gone(),
         }
     }
 }
 
+#[cfg(target_os = "android")]
+mod android {
+    //! AAudio, which `cpal` opens without saying what the sound is for.
+    #![allow(unsafe_code, reason = "AAudio lends its samples as a pointer")]
+
+    use super::{Arc, AtomicBool, RATE, Relaxed};
+    use ndk::audio::{
+        AudioCallbackResult, AudioDirection, AudioFormat, AudioInputPreset, AudioStream,
+        AudioStreamBuilder,
+    };
+
+    /// The microphone, as for a call.
+    pub(super) struct Recording {
+        stream: AudioStream,
+        gone: Arc<AtomicBool>,
+    }
+
+    // SAFETY: AAudio's functions can be called from any thread, one at a time, and this has the
+    // only handle.
+    unsafe impl Send for Recording {}
+
+    impl Recording {
+        pub(super) fn open(mut take: impl FnMut(&[i16]) + Send + 'static) -> Result<Self, String> {
+            let gone = Arc::<AtomicBool>::default();
+            let ended = gone.clone();
+            let stream = AudioStreamBuilder::new()
+                .map_err(|e| e.to_string())?
+                .direction(AudioDirection::Input)
+                .input_preset(AudioInputPreset::VoiceCommunication)
+                .format(AudioFormat::PCM_I16)
+                .channel_count(1)
+                .sample_rate(RATE as i32)
+                .data_callback(Box::new(move |_, data, frames| {
+                    let frames = usize::try_from(frames).unwrap_or(0);
+                    if !data.is_null() && frames > 0 {
+                        // SAFETY: AAudio lends this many frames of the asked format, which has
+                        // one channel, for the time of the call.
+                        take(unsafe { std::slice::from_raw_parts(data.cast(), frames) });
+                    }
+                    AudioCallbackResult::Continue
+                }))
+                .error_callback(Box::new(move |_, e| {
+                    log::warn!(target: "audio", "microphone: {e}");
+                    ended.store(true, Relaxed);
+                }))
+                .open_stream()
+                .map_err(|e| e.to_string())?;
+            let (format, rate) = (stream.format(), stream.sample_rate());
+            if format != AudioFormat::PCM_I16 || rate != RATE as i32 || stream.channel_count() != 1
+            {
+                return Err(format!("the system gives {format:?} at {rate}"));
+            }
+            stream.request_start().map_err(|e| e.to_string())?;
+            Ok(Self { stream, gone })
+        }
+
+        pub(super) fn is_gone(&self) -> bool {
+            self.gone.load(Relaxed)
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = self.stream.request_stop();
+        }
+    }
+
+    /// Whether the phone has an echo canceller, which it then uses for a call's sound.
+    pub(super) fn cancels_echo() -> bool {
+        crate::standalone::documents::call("the echo canceller", |env, _| {
+            let class = "android/media/audiofx/AcousticEchoCanceler";
+            env.call_static_method(class, "isAvailable", "()Z", &[])?.z()
+        })
+        .unwrap_or(false)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 fn open_on(
     device: &cpal::Device,
     take: impl FnMut(&[i16]) + Send + 'static,
@@ -143,6 +244,7 @@ fn open_on(
     Ok((stream, gone))
 }
 
+#[cfg(not(target_os = "android"))]
 fn build<T: SizedSample>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -175,6 +277,7 @@ where
 }
 
 /// A device's channels made one, at [`RATE`], in a straight line between each two samples.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 struct OneChannel {
     channels: usize,
     /// How many samples of the device's there are for one here.
@@ -185,6 +288,7 @@ struct OneChannel {
     at: f32,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 impl OneChannel {
     fn new(channels: u16, rate: u32) -> Self {
         let step = rate as f32 / RATE as f32;

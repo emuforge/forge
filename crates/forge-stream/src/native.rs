@@ -29,7 +29,8 @@ use crate::game::{FromGame, ToGame};
 pub mod auto;
 mod h264;
 pub mod hardware;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg_attr(target_os = "linux", path = "native/dmabuf.rs")]
 pub mod images;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
@@ -77,14 +78,14 @@ pub struct Picture {
     /// Whether luma takes the whole byte (0 to 255), and not 16 to 235.
     full_range: bool,
     /// The picture itself where it is on the GPU, and the planes are empty.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     image: Option<Arc<images::Image>>,
 }
 
 impl Picture {
     /// The picture in the GPU's memory, where a decoder left it there ([`Auto::for_gpu`]). Then it
     /// is not in memory, and [`Picture::to_rgba`] has only black to give.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     #[must_use]
     pub const fn image(&self) -> Option<&Arc<images::Image>> {
         self.image.as_ref()

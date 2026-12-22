@@ -52,7 +52,8 @@ use crate::screen::{SharedPicture, Sharing};
 use crate::ui_gl::UiGl;
 use crate::ui_gpu::{UiFrame, env_forces_software_ui, is_software_renderer};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg_attr(target_os = "linux", path = "video/dmabuf.rs")]
 mod hardware;
 
 static NEXT_GPU_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -118,8 +119,8 @@ enum Source {
     /// A shared buffer, by its place in the list, with its first texel and the texels in a row.
     #[cfg(unix)]
     Shared { at: usize, first: i32, stride: i32 },
-    /// The picture in Android's shared graphics memory that [`GlState::hardware`] has.
-    #[cfg(target_os = "android")]
+    /// The picture in a decoder's memory that [`GlState::hardware`] has.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     Hardware,
 }
 
@@ -156,7 +157,7 @@ struct GlState {
     /// The shared buffer that is shown now, which is released when anything else is.
     #[cfg(unix)]
     holding: Option<usize>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     hardware: Option<hardware::Hardware>,
     /// Nothing is in it, but OpenGL asks for one.
     vertices: glow::VertexArray,
@@ -186,7 +187,7 @@ impl Drop for GlState {
                 self.gl.delete_texture(layer.texture);
             }
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(hardware) = self.hardware.take() {
             // SAFETY: as above.
             unsafe { hardware.delete(&self.gl) };
@@ -498,7 +499,7 @@ impl Video {
                     imported: Vec::new(),
                     #[cfg(unix)]
                     holding: None,
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
                     hardware: None,
                     vertices: gl.create_vertex_array()?,
                     ui_layer: None,
@@ -724,7 +725,7 @@ impl Video {
                             None
                         }
                     }
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
                     Source::Hardware => gl_state.hardware.as_ref().and_then(|h| h.bind(gl)),
                 };
                 if let Some(program) = program {
@@ -1318,15 +1319,20 @@ impl Video {
         }
     }
 
-    /// Shows a picture in Android's shared graphics memory from the next drawing on. OpenGL waits
-    /// for whoever made it, without waiting here.
-    #[cfg(target_os = "android")]
+    /// Shows a picture that a decoder left in the GPU's memory from the next drawing on. OpenGL
+    /// waits for whoever made it, without waiting here.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     pub(crate) fn show_hardware(
         &mut self,
         picture: crate::screen::HardwarePicture,
     ) -> Result<(), String> {
         self.release();
+        #[cfg(target_os = "android")]
         let Backend::Gl(gl_state) = &mut self.backend;
+        #[cfg(target_os = "linux")]
+        let Backend::Gl(gl_state) = &mut self.backend else {
+            return Err("there is no OpenGL".into());
+        };
         let GlState { gl, hardware, context, .. } = &mut **gl_state;
         let size = picture.size;
         // SAFETY: the context is current, and so is its loader. The picture's buffer is what
@@ -1334,6 +1340,10 @@ impl Video {
         unsafe {
             if hardware.is_none() {
                 let display = context.display();
+                #[cfg(target_os = "linux")]
+                if !matches!(display, glutin::display::Display::Egl(_)) {
+                    return Err("the window's OpenGL is not EGL's".into());
+                }
                 *hardware =
                     Some(hardware::Hardware::load(gl, |name| display.get_proc_address(name))?);
             }
@@ -1350,7 +1360,7 @@ impl Video {
     #[cfg(unix)]
     fn release(&mut self) {
         let Backend::Gl(gl_state) = &mut self.backend else { return };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "linux"))]
         if let Some(hardware) = &mut gl_state.hardware {
             // SAFETY: the context is current.
             unsafe { hardware.give_back(&gl_state.gl) };
@@ -1674,7 +1684,7 @@ impl Video {
                     gl.uniform_1_i32(program.stride.as_ref(), stride);
                     program
                 }
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "linux"))]
                 Source::Hardware => {
                     let Some(program) = gl_state.hardware.as_ref().and_then(|h| h.bind(gl)) else {
                         return;

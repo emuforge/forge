@@ -1,7 +1,10 @@
-//! **A stream's pictures on an Android phone, decoded and drawn as the app does it**, without an app:
-//! a program on the command line, whose window is an image reader's.
+//! **A stream's pictures, decoded and drawn as the app does it**, without an app: a program on the
+//! command line. On an Android phone its window is an image reader's, and on Linux one of the
+//! desktop's.
 //!
 //! ```sh
+//! cargo run --release -p forge-app --example stream_pictures -- STREAM.h264 WAY
+//!
 //! cargo ndk -t arm64-v8a -P 30 build --release -p forge-app --example stream_pictures
 //! adb push target/aarch64-linux-android/release/examples/stream_pictures STREAM.h264 /data/local/tmp/
 //! adb shell /data/local/tmp/stream_pictures /data/local/tmp/STREAM.h264 WAY [--window 2992x1344] \
@@ -10,8 +13,8 @@
 //!
 //! The stream is H.264 as Annex B, with a frame for each picture. A way is one of
 //!
-//! - `gpu`: `MediaCodec`, whose pictures are drawn from the GPU's memory;
-//! - `memory`: `MediaCodec`, whose pictures are copied, converted and uploaded;
+//! - `gpu`: the system's decoder, whose pictures are drawn from the GPU's memory;
+//! - `memory`: the system's decoder, whose pictures are copied, converted and uploaded;
 //! - `software`: openh264, whose pictures are converted and uploaded.
 //!
 //! It plays the stream at its rate, over and over for `--seconds`, and says how much processor time
@@ -20,29 +23,32 @@
 //! openh264's. Halfway the window goes and comes back, as it does for an app in the background, and
 //! for the last quarter the pictures come in memory.
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
 fn main() {
-    eprintln!("this is for Android");
+    eprintln!("this is for Android and Linux");
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 fn main() {
-    android::main();
+    plays::main();
 }
 
-#[cfg(target_os = "android")]
-mod android {
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod plays {
     use std::collections::HashMap;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
+
+    #[cfg(target_os = "linux")]
+    use forge_app::screen::HardwarePlane;
     use forge_app::screen::{HardwarePicture, Screen};
     use forge_app::video::Video;
     use forge_stream::native::{Auto, Decoder, Picture, auto::Kind};
     use forge_stream::selkies::VideoFrame;
     use forge_stream::selkies::wire::{Codec, VIDEO_HEADER_LEN, VideoHeader};
-    use ndk::hardware_buffer::HardwareBufferUsage;
-    use ndk::media::image_reader::{AcquireResult, ImageFormat, ImageReader};
 
     /// The frames of an Annex B stream, each of which ends with its picture's only slice, or its
     /// last one.
@@ -90,8 +96,55 @@ mod android {
         frames
     }
 
+    /// Runs this with what opens the window, and opens it again.
+    #[cfg(target_os = "android")]
+    fn with_windows((width, height): (i32, i32), run: impl FnOnce(&dyn Fn() -> Video)) {
+        use ndk::hardware_buffer::HardwareBufferUsage;
+        use ndk::media::image_reader::{AcquireResult, ImageFormat, ImageReader};
+        start_binder();
+        let sampled = HardwareBufferUsage::GPU_SAMPLED_IMAGE;
+        let mut shown =
+            ImageReader::new_with_usage(width, height, ImageFormat::RGBA_8888, sampled, 3)
+                .expect("an image reader");
+        shown
+            .set_image_listener(Box::new(|reader| {
+                if let Ok(AcquireResult::Image(image)) = reader.acquire_latest_image() {
+                    drop(image);
+                }
+            }))
+            .expect("a listener");
+        let window = shown.window().expect("its window");
+        run(&|| Video::on_android(window.clone(), (1, 1)).expect("OpenGL"));
+    }
+
+    /// Runs this with what opens the window, and opens it again.
+    #[cfg(target_os = "linux")]
+    fn with_windows((width, height): (i32, i32), run: impl FnOnce(&dyn Fn() -> Video)) {
+        use winit::event_loop::{ActiveEventLoop, EventLoop};
+        struct App<F>(Option<F>);
+        impl<F: FnOnce(&dyn Fn() -> Video)> winit::application::ApplicationHandler for App<F> {
+            fn resumed(&mut self, events: &ActiveEventLoop) {
+                if let Some(run) = self.0.take() {
+                    run(&|| Video::new(events, "stream", (1, 1), false).expect("a window"));
+                }
+                events.exit();
+            }
+            fn window_event(
+                &mut self,
+                _: &ActiveEventLoop,
+                _: winit::window::WindowId,
+                _: winit::event::WindowEvent,
+            ) {
+            }
+        }
+        forge_app::shell::set_initial_window_size(Some((width as u32, height as u32)));
+        let events = EventLoop::new().expect("a desktop");
+        events.run_app(&mut App(Some(run))).expect("the windows");
+    }
+
     /// Lets the media service answer: every app has Binder's threads, and a program on the command
     /// line starts them itself.
+    #[cfg(target_os = "android")]
     fn start_binder() {
         // SAFETY: a system library, and a call without arguments that it has from Android 10 on.
         unsafe {
@@ -140,6 +193,20 @@ mod android {
         let mut screen = Screen::new(Some(video), &mut memory, &mut scratch);
         if let Some(image) = picture.image() {
             let image = Arc::clone(image);
+            #[cfg(target_os = "linux")]
+            let shown = HardwarePicture {
+                planes: image.planes().map(|p| HardwarePlane {
+                    fd: p.fd.as_raw_fd(),
+                    format: p.format,
+                    modifier: p.modifier,
+                    offset: p.offset,
+                    pitch: p.pitch,
+                }),
+                size: (picture.width, picture.height),
+                full_range: picture.full_range(),
+                holds: Box::new(image),
+            };
+            #[cfg(target_os = "android")]
             let shown = HardwarePicture {
                 buffer: image.buffer(),
                 size: (picture.width, picture.height),
@@ -155,16 +222,11 @@ mod android {
         let _ = screen.done();
     }
 
-    fn compare(
-        window: &ndk::native_window::NativeWindow,
-        decoder: &mut dyn Decoder,
-        frames: &[VideoFrame],
-    ) {
-        let open = || Video::on_android(window.clone(), (1, 1)).expect("OpenGL");
+    fn compare(open: &dyn Fn() -> Video, decoder: &mut dyn Decoder, frames: &[VideoFrame]) {
         let mut video = open();
         let mut software = Auto::trying(&[]).expect("openh264");
         let (mut most, mut lowest, mut squares, mut count) = (0, f64::MAX, 0.0, 0);
-        let mut far = 0u64;
+        let (mut far, mut on_gpu) = (0u64, 0);
         for (at, frame) in frames.iter().enumerate() {
             if at == frames.len() / 2 {
                 let (_, last) = video.picture().expect("the last picture");
@@ -185,6 +247,7 @@ mod android {
             let ours = ours.ok().flatten().or_else(|| decoder.decode(frame).ok().flatten());
             let ours = ours.expect("a picture");
             let theirs = software.decode(frame).expect("openh264").expect("a picture");
+            on_gpu += u32::from(ours.image().is_some());
             put(&mut video, &ours);
             video.show();
             let (size, a) = video.picture().expect("read back");
@@ -205,14 +268,13 @@ mod android {
             assert_eq!(video.error(), None);
         }
         println!(
-            "{count} pictures read back: largest difference {most}, {far} bytes off by more than 2, \
+            "{count} pictures read back, {on_gpu} of them from the GPU's memory: largest difference {most}, {far} bytes off by more than 2, \
              mean square {:.4}, lowest PSNR {lowest:.1} dB",
             squares / f64::from(count),
         );
     }
 
     pub fn main() {
-        start_binder();
         let (mut file, mut way, mut window) = (None, None, (2992, 1344));
         let (mut fps, mut seconds, mut comparing, mut most) = (60.0, 20.0, false, usize::MAX);
         let mut args = std::env::args().skip(1);
@@ -236,33 +298,31 @@ mod android {
         let way = way.unwrap_or_else(|| "gpu".into());
         let mut frames = frames(&std::fs::read(&file).expect("read the stream"));
         frames.truncate(most);
-        let kinds: &[Kind] = if way == "software" { &[] } else { &[Kind::MediaCodec] };
+        let kinds: &[Kind] = if way == "software" { &[] } else { Kind::platform() };
         let mut decoder = Auto::trying(kinds).expect("openh264");
         if way == "gpu" {
             decoder = decoder.on_gpu();
         }
 
-        let mut shown = ImageReader::new_with_usage(
-            window.0,
-            window.1,
-            ImageFormat::RGBA_8888,
-            HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-            3,
-        )
-        .expect("an image reader");
-        shown
-            .set_image_listener(Box::new(|reader| {
-                if let Ok(AcquireResult::Image(image)) = reader.acquire_latest_image() {
-                    drop(image);
-                }
-            }))
-            .expect("a listener");
-        let window = shown.window().expect("its window");
-        if comparing {
-            decoder.start();
-            return compare(&window, &mut decoder, &frames);
-        }
-        let mut video = Video::on_android(window, (1, 1)).expect("OpenGL");
+        with_windows(window, |open| {
+            if comparing {
+                decoder.start();
+                compare(open, &mut decoder, &frames);
+            } else {
+                play(open, decoder, frames, &way, fps, seconds);
+            }
+        });
+    }
+
+    fn play(
+        open: &dyn Fn() -> Video,
+        mut decoder: Auto,
+        frames: Vec<VideoFrame>,
+        way: &str,
+        fps: f64,
+        seconds: f64,
+    ) {
+        let mut video = open();
         video.set_vsync(false);
 
         type Mail = (Mutex<(Option<(Picture, Instant)>, Vec<Duration>, bool)>, Condvar);

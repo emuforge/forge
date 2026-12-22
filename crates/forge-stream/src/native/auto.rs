@@ -137,7 +137,6 @@ pub const LOSSES: u32 = 3;
 pub const STEADY: u32 = 600;
 
 /// Opens the decoder of one kind, whose pictures may stay on the GPU with `gpu`.
-#[cfg_attr(not(target_os = "android"), expect(unused_variables, reason = "MediaCodec's alone"))]
 fn open(kind: Kind, gpu: bool) -> Result<Box<dyn Decoder>, String> {
     match kind {
         #[cfg(target_vendor = "apple")]
@@ -150,7 +149,7 @@ fn open(kind: Kind, gpu: bool) -> Result<Box<dyn Decoder>, String> {
         Kind::MediaFoundation => Err("MediaFoundation is not of this system".into()),
         #[cfg(not(target_os = "android"))]
         Kind::MediaCodec => Err("MediaCodec is not of this system".into()),
-        _ => Ok(Box::new(Hardware::open(kind)?)),
+        _ => Ok(Box::new(Hardware::open(kind, gpu)?)),
     }
 }
 
@@ -183,7 +182,7 @@ impl Auto {
     }
 
     /// The same, for an app that draws a picture from the GPU's memory where the decoder leaves it
-    /// there (`Picture::image`, on Android). [`Decoder::in_memory`] takes that back.
+    /// there (`Picture::image`, on Android and Linux). [`Decoder::in_memory`] takes that back.
     ///
     /// # Errors
     /// Not even openh264 started.

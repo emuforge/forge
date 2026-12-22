@@ -2373,7 +2373,7 @@ impl App {
             video.set_overlay(None);
             video.set_shape(None);
             // A picture on the GPU is somebody else's memory, which the game's end is to free.
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "linux"))]
             video.set_pixels((1, 1), &[0, 0, 0, 255]);
         }
         // The console stops before the sound device that it pushes to.

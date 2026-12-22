@@ -102,3 +102,11 @@ cargo test -p forge-app -p forge-c
 
 See also [crates/forge-c/AGENTS.md](crates/forge-c/AGENTS.md) for C API and core
 integration details.
+
+## 6. Android's events and fingers (`standalone/android.rs`, `standalone/android/`)
+
+- **Set no window flag inside `poll_events`.** android-activity holds its lock for reading while
+  it tells an event, and `set_window_flags` wants it for writing: the app stands still for good.
+  `App::awake` changes after the events are read.
+- **Tell a finger as the desktop does.** A `Down` comes without a `Move` before it: a view knows a
+  finger from a mouse by that, and shows on the first tap what a mouse shows by hovering.

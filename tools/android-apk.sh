@@ -28,7 +28,8 @@
 # tools/android-icon.sh makes from the logo; without them, Android's default.
 #
 # The activity is forge's (tools/android/ForgeActivity.java): NativeActivity, with the system's
-# file picker, which forge-app opens when it is started without a game.
+# file picker, which forge-app opens when it is started without a game, and the system's keyboard
+# for a front end's text fields (Keyboard.java).
 #
 # **The network:** ANDROID_INTERNET=1 lets the app use it (a front end's lookups of games). An
 # emulator's own app sends nothing, and has no need of it.
@@ -63,7 +64,7 @@ fi
 # for an app whose forge-app has the feature `scan`.
 camera=
 scan=
-sources=("$(cd "$(dirname "$0")" && pwd)/android/ForgeActivity.java")
+sources=("$(cd "$(dirname "$0")" && pwd)/android/"{ForgeActivity,Keyboard}.java)
 if [ "${ANDROID_SCAN:-0}" = 1 ]; then
     camera='
   <uses-permission android:name="android.permission.CAMERA" />

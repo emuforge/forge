@@ -1,4 +1,4 @@
-//! **H.264 on the GPU through the FFmpeg that the system has**, opened when a stream starts.
+//! **The stream on the GPU through the FFmpeg that the system has**, opened when a stream starts.
 //!
 //! FFmpeg's `libavcodec` and `libavutil` are opened at run time (`libloading`), as Firefox and
 //! Chromium open them on Linux, so the app neither links them nor ships them: where the system has
@@ -274,10 +274,11 @@ impl Drop for Mapped {
     }
 }
 
-/// **H.264 on the GPU**, through FFmpeg's decoder with a hardware device.
+/// **The stream on the GPU**, through FFmpeg's decoder with a hardware device.
 pub struct Hardware {
     ff: &'static Ffmpeg,
     kind: Kind,
+    codec: Codec,
     context: Ptr,
     packet: Ptr,
     frame: Ptr,
@@ -296,15 +297,16 @@ pub struct Hardware {
 unsafe impl Send for Hardware {}
 
 impl Hardware {
-    /// A decoder on this kind of GPU. With `gpu`, its pictures stay there where the system can.
+    /// A decoder of this codec on this kind of GPU. With `gpu`, its pictures stay there where the system can.
     ///
     /// # Errors
     /// The system has no FFmpeg, or FFmpeg cannot open this kind of device.
-    pub fn open(kind: Kind, gpu: bool) -> Result<Self, String> {
+    pub fn open(kind: Kind, codec: Codec, gpu: bool) -> Result<Self, String> {
         let ff = ffmpeg()?;
         let mut this = Self {
             ff,
             kind,
+            codec,
             context: ptr::null_mut(),
             packet: ptr::null_mut(),
             frame: ptr::null_mut(),
@@ -339,9 +341,16 @@ impl Hardware {
             if made < 0 || this.device.is_null() {
                 return Err(format!("no {} device ({made})", kind.name()));
             }
-            let codec = (ff.find_decoder_by_name)(name(b"h264\0"));
+            // FFmpeg's own ones, which decode on the device they are given.
+            let codec = (ff.find_decoder_by_name)(name(match codec {
+                Codec::H264 => b"h264\0",
+                Codec::H265 => b"hevc\0",
+                Codec::Av1 => b"av1\0",
+                Codec::Vp9 => b"vp9\0",
+                Codec::Vp8 => b"vp8\0",
+            }));
             if codec.is_null() {
-                return Err("this FFmpeg has no H.264 decoder".into());
+                return Err(format!("this FFmpeg has no {} decoder", this.codec.name()));
             }
             this.context = (ff.alloc_context3)(codec);
             if this.context.is_null() {
@@ -535,7 +544,7 @@ impl Hardware {
 
 impl Decoder for Hardware {
     fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
-        if frame.header.codec != Codec::H264 {
+        if frame.header.codec != self.codec {
             return Err(format!("{} is not decoded here", frame.header.codec.name()));
         }
         let mut last = None;
@@ -609,7 +618,9 @@ mod tests {
     /// have does not open.
     #[test]
     fn a_kind_that_is_not_built_in_does_not_open() {
-        let why = Hardware::open(Kind::MediaCodec, false).err().expect("FFmpeg has no such device");
+        let why = Hardware::open(Kind::MediaCodec, Codec::H264, false)
+            .err()
+            .expect("FFmpeg has no such device");
         assert!(why.contains("no FFmpeg") || why.contains("this FFmpeg has no"), "{why}");
     }
 }

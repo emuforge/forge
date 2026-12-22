@@ -1,12 +1,14 @@
-//! Compares this machine's H.264 decoders with openh264, on a stream in a file:
+//! Compares this machine's decoders with openh264 or with pictures in a file, on a stream in a file:
 //!
 //! ```sh
 //! cargo run --release -p forge-stream --features native --example decoders -- \
-//!   STREAM.h264 [KIND,KIND...] [--fps 60] [--frames 300] [--no-compare]
+//!   STREAM [KIND,KIND...] [--fps 60] [--frames 300] [--no-compare] [--reference PICTURES.yuv]
 //! ```
 //!
-//! The stream is H.264 as Annex B: what `emuserver-session --dump-h264` writes, or
-//! `ffmpeg ... -c:v libx264 -tune zerolatency STREAM.h264`. A kind is a name that `EMUFORGE_HWDEC`
+//! The stream is H.264 (`.h264`) or H.265 (`.h265`) as Annex B, or AV1 or VP9 in an IVF file (`.ivf`):
+//! what `emuserver-session --dump-h264` writes, or
+//! `ffmpeg ... -c:v libx264 -tune zerolatency STREAM.h264`. Nothing here decodes the others on the
+//! processor, and they are compared with `ffmpeg -i STREAM -pix_fmt yuv420p PICTURES.yuv`. A kind is a name that `EMUFORGE_HWDEC`
 //! takes (`vaapi`, `nvdec`, `videotoolbox`, `mediacodec`, `mediafoundation`...); without one, every
 //! kind that opens here is run. Each decoder first plays the stream at its frame rate (`--fps 0`: as
 //! fast as it goes), as the app does, and the table says for each:
@@ -16,18 +18,58 @@
 //! - **delay**: from a frame going in to its picture coming out: the mean, and what 99 of 100 keep.
 //! - **none**, **failed**: frames that gave no picture, and that gave an error.
 //!
-//! Then each decodes the stream beside openh264, and the pictures are compared as they are shown
-//! (RGBA): the largest difference of any byte, and the lowest PSNR of a picture.
+//! Then each decodes the stream beside openh264 or the file, and the pictures are compared as they are shown
+//! (RGBA): the largest difference of any byte, and the lowest PSNR of a picture. With no
+//! arguments at all, it says which codecs this machine decodes.
 
 use std::time::{Duration, Instant};
 
-use forge_stream::native::{Auto, Decoder, auto::Kind};
+use forge_stream::native::{Auto, Decoder, Picture, auto::Kind};
 use forge_stream::selkies::VideoFrame;
 use forge_stream::selkies::wire::{Codec, VIDEO_HEADER_LEN, VideoHeader};
 
+/// The frames of a stream in a file, whose name says what it is.
+fn read(file: &str) -> Vec<VideoFrame> {
+    let data = std::fs::read(file).expect("read the stream");
+    if !file.ends_with(".ivf") {
+        return annex_b(&data, if file.ends_with(".h265") { Codec::H265 } else { Codec::H264 });
+    }
+    let codec = match &data[8..12] {
+        b"AV01" => Codec::Av1,
+        b"VP90" => Codec::Vp9,
+        other => panic!("an IVF file of {}", String::from_utf8_lossy(other)),
+    };
+    let (mut at, mut frames) = (32, Vec::new());
+    while let Some(size) = data.get(at..at + 4) {
+        let from = at + 12;
+        at = from + u32::from_le_bytes(size.try_into().unwrap()) as usize;
+        let key = frames.is_empty();
+        frames.push(frame(codec, key, frames.len(), &data[from..at]));
+    }
+    frames
+}
+
+fn frame(codec: Codec, key: bool, id: usize, data: &[u8]) -> VideoFrame {
+    let mut message = vec![0; VIDEO_HEADER_LEN];
+    message.extend_from_slice(data);
+    let id = id as u16;
+    VideoFrame {
+        header: VideoHeader {
+            codec,
+            key,
+            id,
+            stripe_y: 0,
+            width: 0,
+            height: 0,
+            reference: id.wrapping_sub(1),
+        },
+        message,
+    }
+}
+
 /// The frames of an Annex B stream: each starts at the first parameter set, delimiter or message
 /// after a slice, or at a slice that starts a picture.
-fn frames(data: &[u8]) -> Vec<VideoFrame> {
+fn annex_b(data: &[u8], codec: Codec) -> Vec<VideoFrame> {
     let mut starts = Vec::new();
     let mut at = 0;
     while let Some(found) = data[at..].windows(3).position(|w| w == [0, 0, 1]) {
@@ -38,34 +80,28 @@ fn frames(data: &[u8]) -> Vec<VideoFrame> {
     let mut frames = Vec::new();
     let (mut from, mut sliced, mut key) = (0, false, false);
     let mut end = |from: usize, to: usize, key: bool| {
-        let mut message = vec![0; VIDEO_HEADER_LEN];
-        message.extend_from_slice(&data[from..to]);
-        let id = frames.len() as u16;
-        frames.push(VideoFrame {
-            header: VideoHeader {
-                codec: Codec::H264,
-                key,
-                id,
-                stripe_y: 0,
-                width: 0,
-                height: 0,
-                reference: id.wrapping_sub(1),
-            },
-            message,
-        });
+        let id = frames.len();
+        frames.push(frame(codec, key, id, &data[from..to]));
     };
     for &start in &starts {
         let nal = start + data[start..].iter().position(|&b| b == 1).unwrap_or(0) + 1;
-        let kind = data.get(nal).map_or(0, |b| b & 0x1f);
-        let slice = matches!(kind, 1..=5);
-        // first_mb_in_slice is 0 where the first bit after the NAL's header is set.
-        let first = slice && data.get(nal + 1).is_some_and(|b| b & 0x80 != 0);
-        if sliced && (first || matches!(kind, 6..=9)) {
+        let head = data.get(nal).copied().unwrap_or(0);
+        // The kinds that are parts of a picture, a key frame's among them, and the kinds that may
+        // stand ahead of the next one; and where the bit is that a picture's first part has set.
+        let (slice, start_kind, idr, first_at) = if codec == Codec::H265 {
+            let kind = head >> 1 & 0x3f;
+            (kind < 32, matches!(kind, 32..=39), matches!(kind, 16..=21), nal + 2)
+        } else {
+            let kind = head & 0x1f;
+            (matches!(kind, 1..=5), matches!(kind, 6..=9), kind == 5, nal + 1)
+        };
+        let first = slice && data.get(first_at).is_some_and(|b| b & 0x80 != 0);
+        if sliced && (first || start_kind) {
             end(from, start, key);
             (from, sliced, key) = (start, false, false);
         }
         sliced |= slice;
-        key |= kind == 5;
+        key |= idr;
     }
     if sliced {
         end(from, data.len(), key);
@@ -157,25 +193,56 @@ fn play(decoder: &mut dyn Decoder, frames: &[VideoFrame], fps: f64) {
     );
 }
 
-/// Decodes the stream beside openh264 and says how far the pictures are apart.
-fn compare(kind: Kind, decoder: &mut dyn Decoder, frames: &[VideoFrame]) {
-    let mut software = Auto::trying(&[]).expect("openh264");
+/// Where the pictures come from that a decoder's are compared with.
+enum Reference {
+    OpenH264(Box<Auto>),
+    /// Planar 4:2:0 pictures one after another.
+    File(Vec<u8>),
+}
+
+impl Reference {
+    /// The picture of a frame, as RGBA in `out`, of the size that the decoder's has.
+    fn picture(&mut self, frame: &VideoFrame, (w, h): (u32, u32), out: &mut Vec<u8>) -> bool {
+        out.resize(w as usize * h as usize * 4, 0);
+        match self {
+            Self::OpenH264(software) => match software.decode(frame) {
+                Ok(Some(picture)) if (picture.width, picture.height) == (w, h) => {
+                    picture.to_rgba(out);
+                    true
+                }
+                _ => false,
+            },
+            Self::File(pictures) => {
+                let size = w as usize * h as usize;
+                let quarter = (w as usize).div_ceil(2) * (h as usize).div_ceil(2);
+                let at = usize::from(frame.header.id) * (size + 2 * quarter);
+                let Some(yuv) = pictures.get(at..at + size + 2 * quarter) else { return false };
+                let (y, uv) = yuv.split_at(size);
+                Picture::planar(w, h, y, &uv[..quarter], &uv[quarter..]).to_rgba(out);
+                true
+            }
+        }
+    }
+}
+
+/// Decodes the stream beside the reference and says how far the pictures are apart.
+fn compare(
+    kind: Kind,
+    decoder: &mut dyn Decoder,
+    frames: &[VideoFrame],
+    reference: &mut Reference,
+) {
     let (mut most, mut lowest, mut same, mut compared, mut sizes) = (0u8, f64::MAX, 0, 0, 0);
     let (mut a, mut b) = (Vec::new(), Vec::new());
     for frame in frames {
-        let (Ok(Some(ours)), Ok(Some(theirs))) = (decoder.decode(frame), software.decode(frame))
-        else {
-            continue;
-        };
-        if (ours.width, ours.height) != (theirs.width, theirs.height) {
+        let Ok(Some(ours)) = decoder.decode(frame) else { continue };
+        if !reference.picture(frame, (ours.width, ours.height), &mut b) {
             sizes += 1;
             continue;
         }
-        let bytes = ours.width as usize * ours.height as usize * 4;
+        let bytes = b.len();
         a.resize(bytes, 0);
-        b.resize(bytes, 0);
         ours.to_rgba(&mut a);
-        theirs.to_rgba(&mut b);
         let (mut worst, mut squares) = (0, 0u64);
         for (x, y) in a.iter().zip(&b) {
             let off = x.abs_diff(*y);
@@ -196,7 +263,7 @@ fn compare(kind: Kind, decoder: &mut dyn Decoder, frames: &[VideoFrame]) {
         decoder.name(),
         frames.len(),
         if most > 0 { format!(", lowest PSNR {lowest:.1} dB") } else { String::new() },
-        if sizes > 0 { format!(", {sizes} OF ANOTHER SIZE") } else { String::new() },
+        if sizes > 0 { format!(", {sizes} WITH NONE TO COMPARE") } else { String::new() },
         if decoder.name() == kind.name() { "" } else { " (IT GAVE WAY)" },
     );
 }
@@ -221,6 +288,13 @@ fn start_binder() {
 fn main() {
     #[cfg(target_os = "android")]
     start_binder();
+    if std::env::args().len() == 1 {
+        let started = Instant::now();
+        let decodes = forge_stream::native::auto::decodes();
+        println!("decodes {:?}, found in {:.0} ms", decodes.encoders(), ms(started.elapsed()));
+        return;
+    }
+    let mut reference = None;
     let (mut file, mut kinds, mut fps, mut count, mut comparing) =
         (None, None, 60.0, usize::MAX, true);
     let mut args = std::env::args().skip(1);
@@ -229,12 +303,13 @@ fn main() {
             "--fps" => fps = args.next().and_then(|a| a.parse().ok()).expect("--fps RATE"),
             "--frames" => count = args.next().and_then(|a| a.parse().ok()).expect("--frames COUNT"),
             "--no-compare" => comparing = false,
+            "--reference" => reference = args.next(),
             _ if file.is_none() => file = Some(arg),
             _ => kinds = Some(arg),
         }
     }
-    let file = file.expect("decoders STREAM.h264 [KIND,KIND...] [--fps 60] [--frames N]");
-    let mut frames = frames(&std::fs::read(&file).expect("read the stream"));
+    let file = file.expect("decoders STREAM [KIND,KIND...] [--fps 60] [--frames N]");
+    let mut frames = read(&file);
     frames.truncate(count);
     let kinds: Vec<Kind> = match kinds {
         Some(names) => names.split(',').flat_map(|name| Kind::chosen(Some(name))).collect(),
@@ -248,17 +323,31 @@ fn main() {
         bytes / frames.len().max(1) / 1000
     );
     println!("decoder           CPU ms  RGBA ms  delay mean     99 of 100   none failed");
-    play(&mut Auto::trying(&[]).expect("openh264"), &frames, fps);
+    let codec = frames[0].header.codec;
+    if codec == Codec::H264 {
+        play(&mut Auto::trying(&[]).expect("openh264"), &frames, fps);
+    }
+    // It opens with the stream's first frame.
     let opens = |kind: Kind| {
         let mut auto = Auto::trying(&[kind]).ok()?;
-        auto.start();
-        auto.on_system().then_some(auto)
+        let _ = auto.decode(&frames[0]);
+        auto.on_system().then(|| {
+            auto.reset();
+            auto
+        })
     };
     let here: Vec<Kind> = kinds.into_iter().filter(|&kind| opens(kind).is_some()).collect();
     for &kind in &here {
         play(&mut opens(kind).expect("it opened before"), &frames, fps);
     }
     for kind in here.into_iter().filter(|_| comparing) {
-        compare(kind, &mut opens(kind).expect("it opened before"), &frames);
+        let mut reference = match &reference {
+            Some(file) => Reference::File(std::fs::read(file).expect("read the pictures")),
+            None if codec == Codec::H264 => {
+                Reference::OpenH264(Box::new(Auto::trying(&[]).expect("openh264")))
+            }
+            None => return,
+        };
+        compare(kind, &mut opens(kind).expect("it opened before"), &frames, &mut reference);
     }
 }

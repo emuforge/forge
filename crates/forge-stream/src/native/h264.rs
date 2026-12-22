@@ -60,6 +60,8 @@ pub(crate) struct Sps {
     pub height: u32,
     /// Whether luma takes the whole byte, and not 16 to 235.
     pub full_range: bool,
+    /// Whether it is 4:4:4.
+    pub full_color: bool,
 }
 
 impl Sps {
@@ -140,12 +142,13 @@ impl Sps {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return None;
         }
-        Some(Self { width, height, full_range: r.full_range().unwrap_or(false) })
+        let full_range = r.full_range().unwrap_or(false);
+        Some(Self { width, height, full_range, full_color: chroma == 3 })
     }
 }
 
 /// A NAL unit's bytes without the ones that keep a start code out of it.
-fn unescaped(nal: &[u8]) -> Vec<u8> {
+pub(super) fn unescaped(nal: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nal.len());
     let mut zeros = 0;
     for &byte in nal {
@@ -160,13 +163,13 @@ fn unescaped(nal: &[u8]) -> Vec<u8> {
 }
 
 /// Reads bits, the highest first.
-struct Bits<'a> {
-    bytes: &'a [u8],
-    at: usize,
+pub(super) struct Bits<'a> {
+    pub bytes: &'a [u8],
+    pub at: usize,
 }
 
 impl Bits<'_> {
-    fn bits(&mut self, count: usize) -> Option<u32> {
+    pub fn bits(&mut self, count: usize) -> Option<u32> {
         let mut out = 0;
         for _ in 0..count {
             let byte = *self.bytes.get(self.at / 8)?;
@@ -177,7 +180,7 @@ impl Bits<'_> {
     }
 
     /// An unsigned number in Exp-Golomb code.
-    fn ue(&mut self) -> Option<u32> {
+    pub fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while self.bits(1)? == 0 {
             zeros += 1;
@@ -254,7 +257,12 @@ mod tests {
         for (text, width, height, full_range) in SETS {
             assert_eq!(
                 Sps::parse(&hex(text)),
-                Some(Sps { width: *width, height: *height, full_range: *full_range })
+                Some(Sps {
+                    width: *width,
+                    height: *height,
+                    full_range: *full_range,
+                    full_color: false
+                })
             );
         }
         assert_eq!(Sps::parse(&hex(&SETS[0].0[..8])), None, "it ends early");

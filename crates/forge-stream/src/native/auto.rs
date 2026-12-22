@@ -14,16 +14,23 @@
 //! `nvdec`, `vaapi`, `d3d11va`, `dxva2`, `videotoolbox`, `mediafoundation`, `mediacodec` for that one
 //! alone; unset or `auto` for the list above.
 //!
-//! **A player always gets a picture.** openh264 takes over, for the rest of the stream, from a
+//! **H.265, AV1 and VP9** are decoded by the same ones, where the system's has them. [`decodes`] says
+//! which, by decoding a small key frame of each ([`sample`]). A stream that changes its codec gets
+//! another decoder with the first key frame of the new one.
+//!
+//! **A player of an H.264 stream always gets a picture.** openh264 takes over, for the rest of the stream, from a
 //! decoder that does not open, that gives no picture or one of another size for a key frame, or that
 //! gives none for [`PATIENCE`] frames in a row. At a key frame it decodes that same frame, so that
-//! nothing is missed; otherwise the stream asks for a key frame ([`Decoder::started_over`]).
+//! nothing is missed; otherwise the stream asks for a key frame ([`Decoder::started_over`]). Nothing
+//! takes over for the other codecs: the decoder says so ([`Decoder::refused`]), and somebody has to
+//! choose another encoder. 4:4:4 is refused in every codec, as none of these decoders has it.
 
-use super::h264::{self, Sps};
+use super::h264;
 use super::hardware::Hardware;
-use super::{Decoder, Later, OpenH264, Picture};
+use super::{Decoder, Later, OpenH264, Picture, Shape};
+use crate::caps::{Decodes, encoder_named};
 use crate::selkies::VideoFrame;
-use crate::selkies::wire::Codec;
+use crate::selkies::wire::{Codec, VIDEO_HEADER_LEN, VideoHeader};
 
 /// A decoder of the system's that [`Auto`] can try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,20 +143,68 @@ pub const LOSSES: u32 = 3;
 /// The frames after which a loss is forgotten.
 pub const STEADY: u32 = 600;
 
-/// Opens the decoder of one kind, whose pictures may stay on the GPU with `gpu`.
-fn open(kind: Kind, gpu: bool) -> Result<Box<dyn Decoder>, String> {
+/// A key frame of a codec, 320x192 and all gray, by which [`decodes`] tries a decoder. FFmpeg made
+/// them, with x265, SVT-AV1 and libvpx. H.264, which always decodes, has none.
+pub(crate) const fn sample(codec: Codec) -> &'static [u8] {
+    match codec {
+        Codec::H265 => include_bytes!("samples/key.h265"),
+        Codec::Av1 => include_bytes!("samples/key.av1"),
+        Codec::Vp9 => include_bytes!("samples/key.vp9"),
+        Codec::H264 | Codec::Vp8 => &[],
+    }
+}
+
+/// **What this device decodes** with the decoders that `EMUFORGE_HWDEC` chooses: each opens and
+/// decodes a small picture of each codec, which takes a fraction of a second and is not for an
+/// app's own thread. H.264 always decodes, and 4:4:4 never.
+#[must_use]
+pub fn decodes() -> Decodes {
+    let kinds = Kind::chosen(std::env::var("EMUFORGE_HWDEC").ok().as_deref());
+    [Codec::H265, Codec::Av1, Codec::Vp9]
+        .into_iter()
+        .filter(|&codec| !kinds.iter().any(|&kind| tried(kind, codec)))
+        .fold(Decodes { full_color: [false; 4], ..Decodes::default() }, |all, codec| {
+            all.without(encoder_named(codec.name()))
+        })
+}
+
+/// Whether this kind decodes this codec's [`sample`].
+fn tried(kind: Kind, codec: Codec) -> bool {
+    let data = sample(codec);
+    let Some(shape) = Shape::find(codec, data) else { return false };
+    let mut message = vec![0; VIDEO_HEADER_LEN];
+    message.extend_from_slice(data);
+    let header = VideoHeader {
+        codec,
+        key: true,
+        id: 0,
+        stripe_y: 0,
+        width: shape.width as u16,
+        height: shape.height as u16,
+        reference: 0,
+    };
+    let picture = open(kind, codec, true).and_then(|mut decoder| {
+        decoder.start();
+        decoder.decode(&VideoFrame { header, message })
+    });
+    matches!(picture, Ok(Some(p)) if (p.width, p.height) == (shape.width, shape.height))
+}
+
+/// Opens the decoder of one kind for a codec, whose pictures may stay on the GPU with `gpu`.
+fn open(kind: Kind, codec: Codec, gpu: bool) -> Result<Box<dyn Decoder>, String> {
     match kind {
         #[cfg(target_vendor = "apple")]
-        Kind::VideoToolbox => Ok(Box::new(super::videotoolbox::VideoToolbox::new())),
+        Kind::VideoToolbox => Ok(Box::new(super::videotoolbox::VideoToolbox::new(codec)?)),
         #[cfg(target_os = "windows")]
-        Kind::MediaFoundation => Ok(Box::new(super::mediafoundation::MediaFoundation::new()?)),
+        Kind::MediaFoundation if codec == Codec::H264 => {
+            Ok(Box::new(super::mediafoundation::MediaFoundation::new()?))
+        }
         #[cfg(target_os = "android")]
-        Kind::MediaCodec => Ok(Box::new(super::mediacodec::MediaCodec::new(gpu)?)),
-        #[cfg(not(target_os = "windows"))]
-        Kind::MediaFoundation => Err("MediaFoundation is not of this system".into()),
+        Kind::MediaCodec => Ok(Box::new(super::mediacodec::MediaCodec::new(codec, gpu)?)),
+        Kind::MediaFoundation => Err(format!("no MediaFoundation for {} here", codec.name())),
         #[cfg(not(target_os = "android"))]
         Kind::MediaCodec => Err("MediaCodec is not of this system".into()),
-        _ => Ok(Box::new(Hardware::open(kind, gpu)?)),
+        _ => Ok(Box::new(Hardware::open(kind, codec, gpu)?)),
     }
 }
 
@@ -157,10 +212,15 @@ fn open(kind: Kind, gpu: bool) -> Result<Box<dyn Decoder>, String> {
 /// over from it ([module docs](self)).
 pub struct Auto {
     kinds: Vec<Kind>,
+    /// The stream's codec, which `system` is for, and whether one was opened for it already.
+    codec: Codec,
+    opened: bool,
+    /// Whether nothing here decodes it, until a key frame says another shape.
+    refused: bool,
     system: Option<Box<dyn Decoder>>,
     software: OpenH264,
-    /// What the last parameter set said, which each picture has to be like.
-    sps: Option<Sps>,
+    /// What the last key frame said, which each picture has to be like.
+    shape: Option<Shape>,
     /// The frames in a row that gave no picture.
     missed: u32,
     /// How often the system's decoder lost what it had, and the frames since.
@@ -203,9 +263,12 @@ impl Auto {
     pub fn trying(kinds: &[Kind]) -> Result<Self, String> {
         Ok(Self {
             kinds: kinds.to_vec(),
+            codec: Codec::H264,
+            opened: false,
+            refused: false,
             system: None,
             software: OpenH264::new()?,
-            sps: None,
+            shape: None,
             missed: 0,
             lost: (0, 0),
             started_over: false,
@@ -219,7 +282,7 @@ impl Auto {
     /// # Errors
     /// openh264 did not start.
     pub fn watching(decoder: Box<dyn Decoder>) -> Result<Self, String> {
-        Ok(Self { system: Some(decoder), ..Self::trying(&[])? })
+        Ok(Self { system: Some(decoder), opened: true, ..Self::trying(&[])? })
     }
 
     /// Whether it decodes with one of the system's decoders, and not with openh264.
@@ -238,11 +301,11 @@ impl Auto {
         match answer {
             Ok(None) if pending => None,
             Ok(Some(picture)) => {
-                let sps = self.sps?;
-                ((picture.width, picture.height) != (sps.width, sps.height)).then(|| {
+                let shape = self.shape?;
+                ((picture.width, picture.height) != (shape.width, shape.height)).then(|| {
                     format!(
                         "{name} gave {}x{} for {}x{}",
-                        picture.width, picture.height, sps.width, sps.height
+                        picture.width, picture.height, shape.width, shape.height
                     )
                 })
             }
@@ -261,8 +324,8 @@ impl Auto {
         &self,
         mut answer: Result<Option<Picture>, String>,
     ) -> Result<Option<Picture>, String> {
-        if let (Ok(Some(picture)), Some(sps)) = (&mut answer, self.sps) {
-            picture.full_range = sps.full_range;
+        if let (Ok(Some(picture)), Some(shape)) = (&mut answer, self.shape) {
+            picture.full_range = shape.full_range;
         }
         answer
     }
@@ -270,38 +333,63 @@ impl Auto {
 
 impl Decoder for Auto {
     fn start(&mut self) {
-        let kinds = std::mem::take(&mut self.kinds);
+        self.opened = true;
+        let codec = encoder_named(self.codec.name());
         let mut why = Vec::new();
-        for kind in kinds {
-            match open(kind, self.gpu) {
+        for &kind in &self.kinds {
+            match open(kind, self.codec, self.gpu) {
                 Ok(mut decoder) => {
                     if let Some(later) = &self.later {
                         decoder.deliver(Later::clone(later));
                     }
                     decoder.start();
-                    eprintln!("[stream] decoding H.264 with {}", decoder.name());
+                    eprintln!("[stream] decoding {codec} with {}", decoder.name());
                     self.system = Some(decoder);
                     return;
                 }
                 Err(e) => why.push(e),
             }
         }
-        if !why.is_empty() {
+        if self.codec != Codec::H264 {
+            self.refused = true;
+            eprintln!("[stream] nothing decodes {codec} here: {}", why.join("; "));
+        } else if !why.is_empty() {
             eprintln!("[stream] decoding H.264 with openh264: {}", why.join("; "));
         }
     }
 
     fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
-        if frame.header.codec != Codec::H264 {
-            return Err(format!("{} is not decoded here", frame.header.codec.name()));
+        let codec = frame.header.codec;
+        if codec != self.codec {
+            if !frame.header.key {
+                self.started_over = true;
+                return Err(format!("{} starts with a key frame", codec.name()));
+            }
+            (self.codec, self.opened, self.refused) = (codec, false, false);
+            (self.system, self.shape, self.missed, self.lost) = (None, None, 0, (0, 0));
         }
-        if !self.kinds.is_empty() {
+        if frame.header.key
+            && let Some(shape) = Shape::find(codec, frame.data())
+            && self.shape.replace(shape) != Some(shape)
+        {
+            if self.refused {
+                // What it refused was another picture.
+                (self.opened, self.missed, self.lost) = (false, 0, (0, 0));
+            }
+            self.refused = shape.full_color;
+            if self.refused {
+                eprintln!("[stream] nothing decodes {} at 4:4:4 here", encoder_named(codec.name()));
+                (self.system, self.opened) = (None, false);
+            }
+        }
+        if !self.opened && !self.refused {
             self.start();
         }
-        if frame.header.key {
-            self.sps = Sps::find(frame.data()).or(self.sps);
+        // Asking for key frames would bring nothing.
+        if self.refused {
+            return Ok(None);
         }
-        if !h264::nals(frame.data()).any(h264::is_slice) {
+        if codec == Codec::H264 && !h264::nals(frame.data()).any(h264::is_slice) {
             return Ok(None);
         }
         let Some(system) = &mut self.system else { return self.software(frame) };
@@ -318,7 +406,7 @@ impl Decoder for Auto {
             self.missed = 0;
             return self.ranged(answer);
         };
-        if frame.header.key {
+        if frame.header.key && codec == Codec::H264 {
             // Where openh264 cannot decode it either, it is the frame that is damaged.
             if let Ok(Some(picture)) = self.software(frame) {
                 eprintln!("[stream] {why}; openh264 decodes from this key frame");
@@ -329,7 +417,11 @@ impl Decoder for Auto {
             self.software.reset();
         }
         self.missed += 1;
-        if self.missed >= PATIENCE || self.lost.0 >= LOSSES {
+        let gives_way = self.missed >= PATIENCE || self.lost.0 >= LOSSES;
+        if gives_way && codec != Codec::H264 {
+            eprintln!("[stream] {why}; nothing else decodes {} here", encoder_named(codec.name()));
+            (self.system, self.refused, self.started_over) = (None, true, false);
+        } else if gives_way {
             eprintln!("[stream] {why}; openh264 decodes from the next key frame");
             self.system = None;
             self.started_over = true;
@@ -340,7 +432,7 @@ impl Decoder for Auto {
     fn reset(&mut self) {
         self.missed = 0;
         self.started_over = false;
-        self.sps = None;
+        self.shape = None;
         match &mut self.system {
             Some(system) => system.reset(),
             None => self.software.reset(),
@@ -369,15 +461,22 @@ impl Decoder for Auto {
         }
     }
 
+    fn refused(&self) -> Option<(Codec, bool)> {
+        self.refused.then(|| (self.codec, self.shape.is_some_and(|shape| shape.full_color)))
+    }
+
     fn name(&self) -> &'static str {
-        self.system.as_ref().map_or("openh264", |system| system.name())
+        match &self.system {
+            Some(system) => system.name(),
+            None if self.refused => "none",
+            None => "openh264",
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selkies::wire::{VIDEO_HEADER_LEN, VideoHeader};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -462,6 +561,73 @@ mod tests {
         assert!(auto.decode(&frames[0]).unwrap().is_some(), "{} after a reset", auto.name());
     }
 
+    fn key(codec: Codec, id: u16) -> VideoFrame {
+        let mut message = vec![0; VIDEO_HEADER_LEN];
+        message.extend_from_slice(sample(codec));
+        let (width, height) = (320, 192);
+        VideoFrame {
+            header: VideoHeader { codec, key: true, id, stripe_y: 0, width, height, reference: id },
+            message,
+        }
+    }
+
+    /// The stream goes from codec to codec, as a host changes its encoder: each that this machine
+    /// decodes has its picture at the first key frame, and the others are refused, with no key
+    /// frame asked for. H.264 is there again after each.
+    #[test]
+    fn a_stream_changes_its_codec() {
+        let there = decodes();
+        let h264 = coded(160, 96, 1);
+        let mut auto = Auto::trying(&Kind::chosen(None)).unwrap();
+        for (at, codec) in [Codec::H265, Codec::Av1, Codec::Vp9].into_iter().enumerate() {
+            let encoder = encoder_named(codec.name());
+            let mut late = key(codec, at as u16);
+            late.header.key = false;
+            assert!(auto.decode(&late).is_err() && auto.started_over(), "it needs a key frame");
+            let picture = auto.decode(&key(codec, at as u16)).unwrap();
+            assert_eq!(picture.is_some(), there.plays(encoder), "{encoder}");
+            assert_eq!(
+                auto.refused(),
+                (!there.plays(encoder)).then_some((codec, false)),
+                "{encoder}"
+            );
+            assert!(!auto.started_over());
+            assert!(auto.decode(&h264[0]).unwrap().is_some(), "H.264 after {encoder}");
+            assert_eq!(auto.refused(), None);
+        }
+        eprintln!("this machine decodes {:?}", there.encoders());
+    }
+
+    /// A decoder of a codec that nothing else decodes stops: that is said, and no key frames are
+    /// asked for over and over.
+    #[test]
+    fn a_codec_that_stops_decoding_is_refused() {
+        let mut auto = watching(|_| Err("the driver is gone".into()));
+        auto.codec = Codec::H265;
+        for _ in 0..PATIENCE {
+            assert_eq!(auto.refused(), None);
+            assert!(auto.decode(&key(Codec::H265, 0)).is_err());
+        }
+        assert_eq!((auto.refused(), auto.name()), (Some((Codec::H265, false)), "none"));
+        assert!(auto.decode(&key(Codec::H265, 1)).unwrap().is_none() && !auto.started_over());
+    }
+
+    /// A stream at 4:4:4 is refused as that, and the codec is there again at 4:2:0.
+    #[test]
+    fn full_color_is_refused_until_it_is_off() {
+        // A VP9 key frame of profile 1, 320x192, up to its size.
+        let full = [0xa0, 0x49, 0x83, 0x42, 0x20, 0x04, 0xfc, 0x0b, 0xf0];
+        let mut frame = key(Codec::Vp9, 0);
+        frame.message.truncate(VIDEO_HEADER_LEN);
+        frame.message.extend_from_slice(&full);
+        let mut auto = Auto::trying(&Kind::chosen(None)).unwrap();
+        assert!(auto.decode(&frame).unwrap().is_none() && !auto.started_over());
+        assert_eq!(auto.refused(), Some((Codec::Vp9, true)));
+        let there = decodes().plays("VP9");
+        assert_eq!(auto.decode(&key(Codec::Vp9, 1)).unwrap().is_some(), there);
+        assert_eq!(auto.refused(), (!there).then_some((Codec::Vp9, false)));
+    }
+
     /// Each GPU decoder this machine has gives the pictures openh264 gives. One that does not
     /// open here (no FFmpeg, no such GPU) is passed over, and says so.
     #[test]
@@ -469,7 +635,7 @@ mod tests {
         let (width, height) = (320, 184);
         let frames = coded(width, height, 12);
         for kind in Kind::ALL {
-            let mut hardware = match open(kind, false) {
+            let mut hardware = match open(kind, Codec::H264, false) {
                 Ok(decoder) => decoder,
                 Err(why) => {
                     eprintln!("{}: not tried: {why}", kind.name());
@@ -746,8 +912,8 @@ mod tests {
         }
     }
 
-    /// A stream of no size, of a codec that is not decoded here, or of nothing is an answer and no
-    /// more.
+    /// A stream of no size, of a codec that is not decoded here, or of nothing gives no picture, and
+    /// nothing breaks.
     #[test]
     fn frames_of_nothing_are_answered() {
         let mut auto = Auto::trying(Kind::platform()).unwrap();
@@ -756,7 +922,7 @@ mod tests {
             header: VideoHeader { codec, ..header },
             message: [&[0; VIDEO_HEADER_LEN], data].concat(),
         };
-        assert!(auto.decode(&frame(Codec::Av1, &[1, 2, 3])).is_err());
+        assert!(!matches!(auto.decode(&frame(Codec::Av1, &[1, 2, 3])), Ok(Some(_))));
         assert!(!matches!(auto.decode(&frame(Codec::H264, &[])), Ok(Some(_))));
         assert!(!matches!(auto.decode(&frame(Codec::H264, &[0, 0, 1])), Ok(Some(_))));
         assert!(!matches!(

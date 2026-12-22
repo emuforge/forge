@@ -61,6 +61,31 @@ fn hevc(bytes: &[u8]) -> Option<String> {
 /// `av01.P.LLT.DD` from the sequence header of an AV1 temporal unit: the profile, the first
 /// operating point's level and tier, and the bit depth of its color configuration.
 fn av1(bytes: &[u8]) -> Option<String> {
+    let Av1 { profile, level, tier, depth, .. } = av1_header(bytes)?;
+    Some(format!("av01.{profile}.{level:02}{}.{depth:02}", if tier == 1 { 'H' } else { 'M' }))
+}
+
+/// The pictures that the sequence header of an AV1 temporal unit describes.
+#[cfg(feature = "native")]
+pub(crate) fn av1_shape(bytes: &[u8]) -> Option<crate::native::Shape> {
+    let Av1 { profile, width, height, full_range, .. } = av1_header(bytes)?;
+    Some(crate::native::Shape { width, height, full_range, full_color: profile == 1 })
+}
+
+/// What is read of an AV1 sequence header.
+#[cfg_attr(not(feature = "native"), allow(dead_code, reason = "a page has no use for its shape"))]
+struct Av1 {
+    profile: u32,
+    level: u32,
+    tier: u32,
+    depth: u32,
+    width: u32,
+    height: u32,
+    full_range: bool,
+}
+
+/// The sequence header of an AV1 temporal unit.
+fn av1_header(bytes: &[u8]) -> Option<Av1> {
     let mut pos = 0;
     while pos < bytes.len() {
         let header = bytes[pos];
@@ -85,14 +110,17 @@ fn av1(bytes: &[u8]) -> Option<String> {
         }
         if obu_type == 1 {
             let end = (i + size).min(bytes.len());
-            return Some(av1_sequence(&mut Bits::raw(&bytes[i..end])));
+            let mut bits = Bits::raw(bytes.get(i..end)?);
+            let header = av1_sequence(&mut bits);
+            // Past its end, zeros were read.
+            return (bits.pos as usize <= (end - i) * 8).then_some(header);
         }
         pos = i + size;
     }
     None
 }
 
-fn av1_sequence(r: &mut Bits) -> String {
+fn av1_sequence(r: &mut Bits) -> Av1 {
     let profile = r.u(3);
     r.skip(1);
     let reduced = r.u(1) == 1;
@@ -136,7 +164,7 @@ fn av1_sequence(r: &mut Bits) -> String {
     }
     let width_bits = r.u(4) + 1;
     let height_bits = r.u(4) + 1;
-    r.skip(width_bits + height_bits);
+    let (width, height) = (r.u(width_bits) + 1, r.u(height_bits) + 1);
     if reduced {
         r.skip(3);
     } else {
@@ -158,7 +186,11 @@ fn av1_sequence(r: &mut Bits) -> String {
     }
     r.skip(3);
     let depth = if r.u(1) == 1 { if profile == 2 && r.u(1) == 1 { 12 } else { 10 } } else { 8 };
-    format!("av01.{profile}.{level:02}{}.{depth:02}", if tier == 1 { 'H' } else { 'M' })
+    let gray = profile != 1 && r.u(1) == 1;
+    // The colors' primaries, transfer and matrix; these three are RGB's, at the whole range.
+    let colors = if r.u(1) == 1 { [r.u(8), r.u(8), r.u(8)] } else { [2; 3] };
+    let full_range = (!gray && colors == [1, 13, 0]) || r.u(1) == 1;
+    Av1 { profile, level, tier, depth, width, height, full_range }
 }
 
 /// The VP9 profile a frame's uncompressed header declares.

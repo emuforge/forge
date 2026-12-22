@@ -1,4 +1,5 @@
-//! **Android's `MediaCodec`**, through the NDK, for H.264.
+//! **Android's `MediaCodec`**, through the NDK, for H.264, H.265, AV1 and VP9. Each phone has decoders of its
+//! own for them, and Android's own ones on the processor for the others.
 //!
 //! `libmediandk.so` is opened at run time (`libloading`), so that the app needs no newer Android
 //! for it. The codec starts at the first key frame, with its parameter sets, and again when they
@@ -23,9 +24,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::h264::{self, PPS, SPS, Sps};
+use super::h264::{self, PPS, SPS};
 use super::images::{Image, Reader};
-use super::{Chroma, Decoder, Later, Picture, lock};
+use super::shape::{HEVC_PPS, HEVC_SPS, HEVC_VPS, hevc_kind};
+use super::{Chroma, Decoder, Later, Picture, Shape, lock};
 use crate::selkies::VideoFrame;
 use crate::selkies::wire::Codec;
 
@@ -37,8 +39,9 @@ const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const COLOR_YUV420_PLANAR: i32 = 19;
 const COLOR_YUV420_SEMIPLANAR: i32 = 21;
-/// How long a frame waits for its picture: the first after a start, and the others.
-const ANSWER: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(100)];
+/// How long a frame waits for its picture: the first after a start, which takes over half a second
+/// where the phone did not use the decoder for a while, and the others.
+const ANSWER: [Duration; 2] = [Duration::from_secs(2), Duration::from_millis(100)];
 /// How long a frame waits for room to go in, in microseconds.
 const ROOM: i64 = 50_000;
 /// The pictures a second that the decoder's clock is set for: more than a stream has, as each
@@ -195,8 +198,8 @@ impl Layout {
 /// on the GPU.
 struct Flow {
     ndk: &'static MediaNdk,
-    /// What the parameter set says.
-    sps: Sps,
+    /// What the key frame says.
+    shape: Shape,
     later: Option<Later>,
     now: Mutex<Now>,
     changed: Condvar,
@@ -262,8 +265,8 @@ impl Flow {
             took = went.elapsed();
             now.sent.pop_front();
         }
-        if (width, height) != (self.sps.width, self.sps.height) {
-            let Sps { width: w, height: h, .. } = self.sps;
+        if (width, height) != (self.shape.width, self.shape.height) {
+            let Shape { width: w, height: h, .. } = self.shape;
             now.wrong = Some(format!("MediaCodec gave {width}x{height} for {w}x{h}"));
             now.awaited = None;
             drop(now);
@@ -272,7 +275,7 @@ impl Flow {
         let picture = Picture {
             width,
             height,
-            full_range: self.sps.full_range,
+            full_range: self.shape.full_range,
             image: Some(Arc::new(image)),
             ..Picture::default()
         };
@@ -330,15 +333,17 @@ fn draw(codec: &Handle, flow: &Flow) {
     }
 }
 
-/// `MediaCodec`'s H.264 decoder.
+/// `MediaCodec`'s decoder of one codec.
 pub struct MediaCodec {
     ndk: &'static MediaNdk,
     /// Null until the first key frame.
     codec: CodecPtr,
-    sps: Vec<u8>,
-    pps: Vec<u8>,
-    /// The size that the parameter set says.
-    shown: (u32, u32),
+    stream: Codec,
+    /// The parameter sets it started with, as `MediaCodec` takes them: for H.264 the sequence's and
+    /// the picture's, for H.265 all of them together. The others' are in their frames.
+    sets: Vec<Vec<u8>>,
+    /// What the key frame that it started with says.
+    shape: Shape,
     layout: Layout,
     /// The last frame's time, by which its picture is known.
     pts_us: u64,
@@ -358,18 +363,18 @@ pub struct MediaCodec {
 unsafe impl Send for MediaCodec {}
 
 impl MediaCodec {
-    /// A decoder, whose codec starts with the first key frame. With `gpu`, its pictures stay on
+    /// A decoder of this codec, which starts with the first key frame. With `gpu`, its pictures stay on
     /// the GPU.
     ///
     /// # Errors
     /// `libmediandk.so` is not there, or without a call that is needed.
-    pub fn new(gpu: bool) -> Result<Self, String> {
+    pub fn new(stream: Codec, gpu: bool) -> Result<Self, String> {
         Ok(Self {
             ndk: ndk()?,
             codec: ptr::null_mut(),
-            sps: Vec::new(),
-            pps: Vec::new(),
-            shown: (0, 0),
+            stream,
+            sets: Vec::new(),
+            shape: Shape::default(),
             layout: Layout::default(),
             pts_us: 0,
             warm: false,
@@ -401,23 +406,42 @@ impl MediaCodec {
         self.on_gpu = None;
     }
 
-    /// Starts the codec for the stream that these parameter sets describe.
+    /// Starts the codec for the stream that its parameter sets describe.
     fn open(&mut self) -> Result<(), String> {
-        let sps = Sps::parse(&self.sps).ok_or("the stream's parameter set cannot be read")?;
-        self.shown = (sps.width, sps.height);
-        self.begin(sps, Some(RATE)).or_else(|_| self.begin(sps, None))
+        self.begin(Some(RATE)).or_else(|_| self.begin(None))
     }
 
-    /// Starts the codec for pictures like these, on a clock for so many a second.
-    fn begin(&mut self, sps: Sps, rate: Option<i32>) -> Result<(), String> {
+    /// The parameter sets that a key frame has.
+    fn sets(stream: Codec, key: &[u8]) -> Vec<Vec<u8>> {
+        let framed = |kind: u8, of: fn(&[u8]) -> u8| {
+            let set = h264::nals(key).find(|nal| of(nal) == kind).unwrap_or_default();
+            [&[0, 0, 0, 1], set].concat()
+        };
+        match stream {
+            Codec::H264 => [SPS, PPS].map(|kind| framed(kind, h264::kind)).to_vec(),
+            Codec::H265 => {
+                vec![[HEVC_VPS, HEVC_SPS, HEVC_PPS].map(|kind| framed(kind, hevc_kind)).concat()]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Starts the codec, on a clock for so many pictures a second.
+    fn begin(&mut self, rate: Option<i32>) -> Result<(), String> {
         self.close();
         self.warm = false;
-        let framed = |set: &[u8]| [&[0, 0, 0, 1], set].concat();
-        let (csd_0, csd_1) = (framed(&self.sps), framed(&self.pps));
+        let shape = self.shape;
+        let mime = match self.stream {
+            Codec::H264 => c"video/avc",
+            Codec::H265 => c"video/hevc",
+            Codec::Av1 => c"video/av01",
+            Codec::Vp9 => c"video/x-vnd.on2.vp9",
+            Codec::Vp8 => c"video/x-vnd.on2.vp8",
+        };
         if self.gpu {
             let flow = Arc::new(Flow {
                 ndk: self.ndk,
-                sps,
+                shape,
                 later: self.later.clone(),
                 now: Mutex::default(),
                 changed: Condvar::new(),
@@ -429,25 +453,25 @@ impl MediaCodec {
                     flow.takes(image);
                 }
             };
-            let reader = Reader::new(sps.width, sps.height, Box::new(takes))?;
+            let reader = Reader::new(shape.width, shape.height, Box::new(takes))?;
             self.on_gpu = Some((reader, flow));
         }
         // SAFETY: the calls are the NDK's, with the arguments they document. The codec is closed by
         // `close` once it is `self.codec`; the format copies what it is given.
         unsafe {
-            let codec = (self.ndk.create_decoder_by_type)(c"video/avc".as_ptr());
+            let codec = (self.ndk.create_decoder_by_type)(mime.as_ptr());
             if codec.is_null() {
-                return Err("this Android has no H.264 decoder".into());
+                return Err(format!("this Android has no {} decoder", self.stream.name()));
             }
             self.codec = codec;
             let fmt = (self.ndk.format_new)();
             if fmt.is_null() {
                 return Err("AMediaFormat_new failed".into());
             }
-            (self.ndk.format_set_string)(fmt, c"mime".as_ptr(), c"video/avc".as_ptr());
+            (self.ndk.format_set_string)(fmt, c"mime".as_ptr(), mime.as_ptr());
             let number = |key: &CStr, value| (self.ndk.format_set_int32)(fmt, key.as_ptr(), value);
-            number(c"width", sps.width as i32);
-            number(c"height", sps.height as i32);
+            number(c"width", shape.width as i32);
+            number(c"height", shape.height as i32);
             number(c"color-format", COLOR_YUV420_SEMIPLANAR);
             // Each picture as soon as it is decoded.
             number(c"low-latency", 1);
@@ -458,21 +482,13 @@ impl MediaCodec {
             // The colors that the stream has, for a GPU's driver that converts them itself.
             number(c"color-standard", 1);
             number(c"color-transfer", 3);
-            number(c"color-range", if sps.full_range { 1 } else { 2 });
+            number(c"color-range", if shape.full_range { 1 } else { 2 });
             // A key frame may be as large as the picture is before it is coded.
-            number(c"max-input-size", (sps.width * sps.height * 3 / 2).max(1 << 20) as i32);
-            (self.ndk.format_set_buffer)(
-                fmt,
-                c"csd-0".as_ptr(),
-                csd_0.as_ptr().cast(),
-                csd_0.len(),
-            );
-            (self.ndk.format_set_buffer)(
-                fmt,
-                c"csd-1".as_ptr(),
-                csd_1.as_ptr().cast(),
-                csd_1.len(),
-            );
+            number(c"max-input-size", (shape.width * shape.height * 3 / 2).max(1 << 20) as i32);
+            for (key, set) in [c"csd-0", c"csd-1"].into_iter().zip(&self.sets) {
+                let (key, bytes) = (key.as_ptr(), set.as_ptr().cast());
+                (self.ndk.format_set_buffer)(fmt, key, bytes, set.len());
+            }
             let window =
                 self.on_gpu.as_ref().map_or(ptr::null_mut(), |(reader, _)| reader.window());
             let configured = (self.ndk.configure)(codec, fmt, window, ptr::null_mut(), 0);
@@ -532,7 +548,7 @@ impl MediaCodec {
                 ])
             })()
         };
-        let shown = (self.shown.0 as usize, self.shown.1 as usize);
+        let shown = (self.shape.width as usize, self.shape.height as usize);
         let (wide, high) = (get(c"width").unwrap_or(shown.0), get(c"height").unwrap_or(shown.1));
         let [left, top, right, bottom] = crop.filter(|c| c[2] >= c[0] && c[3] >= c[1]).unwrap_or([
             0,
@@ -664,7 +680,7 @@ impl MediaCodec {
 
 impl Decoder for MediaCodec {
     fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
-        if frame.header.codec != Codec::H264 {
+        if frame.header.codec != self.stream {
             return Err(format!("{} is not decoded here", frame.header.codec.name()));
         }
         let data = frame.data();
@@ -672,12 +688,12 @@ impl Decoder for MediaCodec {
             if self.on_gpu.as_ref().is_some_and(|(_, flow)| lock(&flow.now).stopped.is_some()) {
                 self.close();
             }
-            let find = |kind| h264::nals(data).find(|nal| h264::kind(nal) == kind);
-            if let (Some(sps), Some(pps)) = (find(SPS), find(PPS))
-                && (self.codec.is_null() || sps != self.sps || pps != self.pps)
-            {
-                (self.sps, self.pps) = (sps.to_vec(), pps.to_vec());
-                self.open().inspect_err(|_| self.close())?;
+            if let Some(shape) = Shape::find(self.stream, data) {
+                let sets = Self::sets(self.stream, data);
+                if self.codec.is_null() || (shape, &sets) != (self.shape, &self.sets) {
+                    (self.shape, self.sets) = (shape, sets);
+                    self.open().inspect_err(|_| self.close())?;
+                }
             }
         }
         if self.codec.is_null() {

@@ -1,9 +1,10 @@
 //! **Apple's VideoToolbox**, for macOS and iOS.
 //!
 //! It links only the system's frameworks (`CoreFoundation`, `CoreMedia`, `CoreVideo`,
-//! `VideoToolbox`), which are on every Mac, iPhone and iPad. The stream's parameter sets make a
-//! `CMVideoFormatDescription` and with it a `VTDecompressionSession`, and new ones make new ones.
-//! Each frame's slices go in with their lengths ahead of them, as Apple's containers have them, and
+//! `VideoToolbox`), which are on every Mac, iPhone and iPad. The stream's parameter sets (for VP9, its
+//! key frame's header) make a `CMVideoFormatDescription` and with it a `VTDecompressionSession`, and
+//! new ones make new ones. A frame of H.264 or H.265 goes in as its slices with their lengths ahead of
+//! them, as Apple's containers have them, a VP9 frame goes in as it is, and
 //! the call returns once the picture is there, as NV12 at the range the stream was coded in, so that
 //! nothing converts it. A session that the system took away (an app that was in the background) is
 //! made again at the next key frame.
@@ -13,8 +14,9 @@
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
-use super::h264::{self, PPS, SPS, Sps};
-use super::{Chroma, Decoder, Picture};
+use super::h264::{self, PPS, SPS};
+use super::shape::{HEVC_PPS, HEVC_SPS, HEVC_VPS, hevc_kind};
+use super::{Chroma, Decoder, Picture, Shape};
 use crate::selkies::VideoFrame;
 use crate::selkies::wire::Codec;
 
@@ -35,6 +37,9 @@ type FourCc = u32;
 const K_CF_NUMBER_SINT32_TYPE: CfIndex = 3;
 const K_CV_PIXEL_FORMAT_NV12_VIDEO: u32 = 0x3432_3076; // '420v'
 const K_CV_PIXEL_FORMAT_NV12_FULL: u32 = 0x3432_3066; // '420f'
+const K_CM_VIDEO_CODEC_VP9: FourCc = 0x7670_3039; // 'vp09'
+const K_CM_VIDEO_CODEC_HEVC: FourCc = 0x6876_6331; // 'hvc1'
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 const K_CM_TIME_FLAGS_VALID: u32 = 1;
 /// The session is gone: `kVTInvalidSessionErr`, `kVTVideoDecoderMalfunctionErr`,
@@ -86,6 +91,12 @@ unsafe extern "C" {
         the_type: CfIndex,
         value_ptr: *const c_void,
     ) -> CfNumberRef;
+    fn CFDataCreate(allocator: CfAllocatorRef, bytes: *const u8, length: CfIndex) -> CfTypeRef;
+    fn CFStringCreateWithCString(
+        allocator: CfAllocatorRef,
+        text: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> CfTypeRef;
     fn CFDictionaryCreate(
         allocator: CfAllocatorRef,
         keys: *const *const c_void,
@@ -106,6 +117,24 @@ unsafe extern "C" {
         nal_unit_header_length: c_int,
         format_description_out: *mut CmFormatDescRef,
     ) -> OsStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CfAllocatorRef,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: c_int,
+        extensions: CfDictionaryRef,
+        format_description_out: *mut CmFormatDescRef,
+    ) -> OsStatus;
+    fn CMVideoFormatDescriptionCreate(
+        allocator: CfAllocatorRef,
+        codec_type: FourCc,
+        width: i32,
+        height: i32,
+        extensions: CfDictionaryRef,
+        format_description_out: *mut CmFormatDescRef,
+    ) -> OsStatus;
+    static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CfTypeRef;
     fn CMBlockBufferCreateWithMemoryBlock(
         structure_allocator: CfAllocatorRef,
         memory_block: *mut c_void,
@@ -151,6 +180,7 @@ unsafe extern "C" {
 
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
+    fn VTIsHardwareDecodeSupported(codec_type: FourCc) -> u8;
     fn VTDecompressionSessionCreate(
         allocator: CfAllocatorRef,
         video_format_description: CmFormatDescRef,
@@ -265,13 +295,95 @@ unsafe fn copy_pixel_buffer(buffer: CvPixelBufferRef) -> Result<Picture, String>
     result
 }
 
-/// VideoToolbox's H.264 decoder.
+/// A dictionary of one entry, which holds the value from then on; the caller releases it.
+///
+/// # Safety
+/// `key` and `value` are Core Foundation's objects, and the caller gives up its value.
+unsafe fn one_entry(key: CfTypeRef, value: CfTypeRef) -> CfDictionaryRef {
+    // SAFETY: the caller sees to the objects; the dictionary keeps references of its own.
+    unsafe {
+        let dict = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            &raw const key,
+            &raw const value,
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        if !value.is_null() {
+            CFRelease(value);
+        }
+        dict
+    }
+}
+
+/// Whether the system decodes VP9 on its hardware, which an app has to ask for once. The call is
+/// macOS' from 11 on, and is looked for as iOS had it only later.
+fn vp9_there() -> bool {
+    static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THERE.get_or_init(|| {
+        const TOOLBOX: &str = "/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox";
+        type Register = unsafe extern "C" fn(FourCc);
+        // SAFETY: a library of the system's that this links already, and its call, which takes a
+        // number.
+        unsafe {
+            let Ok(toolbox) = libloading::Library::new(TOOLBOX) else { return false };
+            let Ok(register) =
+                toolbox.get::<Register>(b"VTRegisterSupplementalVideoDecoderIfAvailable\0")
+            else {
+                return false;
+            };
+            register(K_CM_VIDEO_CODEC_VP9);
+            VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_VP9) != 0
+        }
+    })
+}
+
+/// A format description for VP9 of 4:2:0 and eight bits, with the box (`vpcC`) that an MP4 file has.
+///
+/// # Safety
+/// `out` has room for a reference.
+unsafe fn vp9_format(shape: Shape, profile: u8, out: *mut CmFormatDescRef) -> OsStatus {
+    // Version 1; the profile and the highest level; 8 bits, 4:2:0, the range; BT.709 three times;
+    // and nothing to begin a decoder with.
+    let depth = 8 << 4 | 1 << 1 | u8::from(shape.full_range);
+    let vpcc = [1, 0, 0, 0, profile, 62, depth, 1, 1, 1, 0, 0];
+    // SAFETY: Core Foundation's calls with their arguments; what they make is released once.
+    unsafe {
+        let data = CFDataCreate(kCFAllocatorDefault, vpcc.as_ptr(), vpcc.len() as CfIndex);
+        let name = CFStringCreateWithCString(
+            kCFAllocatorDefault,
+            c"vpcC".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let atoms = one_entry(name, data);
+        CFRelease(name);
+        let extensions =
+            one_entry(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, atoms);
+        let status = CMVideoFormatDescriptionCreate(
+            kCFAllocatorDefault,
+            K_CM_VIDEO_CODEC_VP9,
+            shape.width as i32,
+            shape.height as i32,
+            extensions,
+            out,
+        );
+        CFRelease(extensions);
+        status
+    }
+}
+
+/// VideoToolbox's decoder of H.264, H.265 or VP9.
 pub struct VideoToolbox {
+    codec: Codec,
     session: VtSessionRef,
     format: CmFormatDescRef,
-    sps: Option<Vec<u8>>,
-    /// The picture parameter sets, each by its id.
-    pps: Vec<(u32, Vec<u8>)>,
+    /// The parameter sets, each by its kind and id, in the order they are given to the system: for
+    /// VP9 its key frame's shape stands for them.
+    sets: Vec<((u8, u32), Vec<u8>)>,
+    shape: Option<Shape>,
+    /// VP9's profile.
+    profile: u8,
     pts: i64,
     started_over: bool,
 }
@@ -280,24 +392,32 @@ pub struct VideoToolbox {
 // and Apple permits moving a session across threads when serialized.
 unsafe impl Send for VideoToolbox {}
 
-impl Default for VideoToolbox {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl VideoToolbox {
-    /// A decoder. Its session starts with the parameter sets of the first key frame.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
+    /// A decoder of this codec. Its session starts with the parameter sets of the first key frame.
+    ///
+    /// # Errors
+    /// This system decodes no such codec, or not on its hardware.
+    pub fn new(codec: Codec) -> Result<Self, String> {
+        let there = match codec {
+            Codec::H264 => true,
+            // SAFETY: it takes a number and gives one.
+            Codec::H265 => unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_HEVC) != 0 },
+            Codec::Vp9 => vp9_there(),
+            Codec::Av1 | Codec::Vp8 => false,
+        };
+        if !there {
+            return Err(format!("VideoToolbox decodes no {} here", codec.name()));
+        }
+        Ok(Self {
+            codec,
             session: ptr::null_mut(),
             format: ptr::null(),
-            sps: None,
-            pps: Vec::new(),
+            sets: Vec::new(),
+            shape: None,
+            profile: 0,
             pts: 0,
             started_over: false,
-        }
+        })
     }
 
     fn destroy_session(&mut self) {
@@ -320,30 +440,48 @@ impl VideoToolbox {
         if !self.session.is_null() {
             return Ok(true);
         }
-        let Some(sps) = self.sps.as_ref().filter(|_| !self.pps.is_empty()) else {
-            return Ok(false);
+        let has = |kind| self.sets.iter().any(|((k, _), _)| *k == kind);
+        let whole = match self.codec {
+            Codec::H264 => has(SPS) && has(PPS),
+            Codec::H265 => has(HEVC_VPS) && has(HEVC_SPS) && has(HEVC_PPS),
+            _ => self.shape.is_some(),
         };
-        let sets = || std::iter::once(sps).chain(self.pps.iter().map(|(_, pps)| pps));
-        let ptrs: Vec<*const u8> = sets().map(|set| set.as_ptr()).collect();
-        let sizes: Vec<usize> = sets().map(Vec::len).collect();
+        if !whole {
+            return Ok(false);
+        }
+        let shape = self.shape.unwrap_or_default();
+        let ptrs: Vec<*const u8> = self.sets.iter().map(|(_, set)| set.as_ptr()).collect();
+        let sizes: Vec<usize> = self.sets.iter().map(|(_, set)| set.len()).collect();
         let mut format: CmFormatDescRef = ptr::null();
-        // SAFETY: valid parameter set pointers and sizes; 4-byte AVCC NAL length header.
+        // SAFETY: valid parameter set pointers and sizes; 4 bytes of length ahead of each NAL unit.
         let status = unsafe {
-            CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                kCFAllocatorDefault,
-                ptrs.len(),
-                ptrs.as_ptr(),
-                sizes.as_ptr(),
-                4,
-                &raw mut format,
-            )
+            match self.codec {
+                Codec::H264 => CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    kCFAllocatorDefault,
+                    ptrs.len(),
+                    ptrs.as_ptr(),
+                    sizes.as_ptr(),
+                    4,
+                    &raw mut format,
+                ),
+                Codec::H265 => CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    kCFAllocatorDefault,
+                    ptrs.len(),
+                    ptrs.as_ptr(),
+                    sizes.as_ptr(),
+                    4,
+                    ptr::null(),
+                    &raw mut format,
+                ),
+                _ => vp9_format(shape, self.profile, &raw mut format),
+            }
         };
         if status != 0 || format.is_null() {
-            return Err(format!("CMVideoFormatDescriptionCreateFromH264ParameterSets ({status})"));
+            return Err(format!("no format description for {} ({status})", self.codec.name()));
         }
 
         // The stream's own range: another one would be converted to.
-        let full_range = Sps::parse(sps).is_some_and(|sps| sps.full_range);
+        let full_range = shape.full_range;
         let pix_fmt =
             if full_range { K_CV_PIXEL_FORMAT_NV12_FULL } else { K_CV_PIXEL_FORMAT_NV12_VIDEO };
         let pix_fmt = pix_fmt as i32;
@@ -354,20 +492,7 @@ impl VideoToolbox {
                 K_CF_NUMBER_SINT32_TYPE,
                 (&raw const pix_fmt).cast(),
             );
-            let keys = [kCVPixelBufferPixelFormatTypeKey];
-            let vals = [num];
-            let dict = CFDictionaryCreate(
-                kCFAllocatorDefault,
-                keys.as_ptr(),
-                vals.as_ptr(),
-                1,
-                &raw const kCFTypeDictionaryKeyCallBacks,
-                &raw const kCFTypeDictionaryValueCallBacks,
-            );
-            if !num.is_null() {
-                CFRelease(num);
-            }
-            dict
+            one_entry(kCVPixelBufferPixelFormatTypeKey, num)
         };
         let callback =
             VtDecompressionOutputCallbackRecord { callback: on_frame, ref_con: ptr::null_mut() };
@@ -400,47 +525,61 @@ impl VideoToolbox {
 
 impl Decoder for VideoToolbox {
     fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
-        if frame.header.codec != Codec::H264 {
+        if frame.header.codec != self.codec {
             return Err(format!("{} is not decoded here", frame.header.codec.name()));
         }
         let mut params_changed = false;
-        let mut avcc = Vec::with_capacity(frame.data().len() + 16);
-        for nal in h264::nals(frame.data()) {
-            match h264::kind(nal) {
-                SPS => {
-                    if self.sps.as_deref() != Some(nal) {
-                        self.sps = Some(nal.to_vec());
-                        // The picture sets are of the old one; the frame has the new ones too.
-                        self.pps.clear();
-                        params_changed = true;
+        if frame.header.key
+            && let Some(shape) = Shape::find(self.codec, frame.data())
+            && self.shape != Some(shape)
+        {
+            self.shape = Some(shape);
+            params_changed = true;
+        }
+        let mut sample_data = Vec::with_capacity(frame.data().len() + 16);
+        if self.codec == Codec::Vp9 {
+            if frame.header.key {
+                let bits = frame.data().first().map_or(0, |b| b >> 4 & 3);
+                self.profile = bits >> 1 | (bits & 1) << 1;
+            }
+            sample_data.extend_from_slice(frame.data());
+        }
+        for nal in h264::nals(frame.data()).filter(|_| self.codec != Codec::Vp9) {
+            let (kind, set, slice, id) = if self.codec == Codec::H264 {
+                let kind = h264::kind(nal);
+                (kind, matches!(kind, SPS | PPS), h264::is_slice(nal), h264::pps_id(nal))
+            } else {
+                let kind = hevc_kind(nal);
+                let set = matches!(kind, HEVC_VPS | HEVC_SPS | HEVC_PPS);
+                // Its header has a byte more.
+                (kind, set, kind < 32, nal.get(1..).and_then(h264::pps_id))
+            };
+            if slice {
+                let len = u32::try_from(nal.len()).map_err(|_| "a slice of over 4 GB")?;
+                sample_data.extend_from_slice(&len.to_be_bytes());
+                sample_data.extend_from_slice(nal);
+            } else if set {
+                let picture = matches!((self.codec, kind), (Codec::H264, PPS) | (_, HEVC_PPS));
+                let key = (kind, if picture { id.unwrap_or(0) } else { 0 });
+                match self.sets.iter_mut().find(|(known, _)| *known == key) {
+                    Some((_, known)) if known == nal => continue,
+                    Some((_, known)) => *known = nal.to_vec(),
+                    None => {
+                        self.sets.push((key, nal.to_vec()));
+                        self.sets.sort_by_key(|(key, _)| *key);
                     }
                 }
-                PPS => {
-                    let id = h264::pps_id(nal).unwrap_or(0);
-                    match self.pps.iter_mut().find(|(known, _)| *known == id) {
-                        Some((_, pps)) if pps == nal => {}
-                        Some((_, pps)) => {
-                            *pps = nal.to_vec();
-                            params_changed = true;
-                        }
-                        None => {
-                            self.pps.push((id, nal.to_vec()));
-                            params_changed = true;
-                        }
-                    }
+                // The picture sets are of the old sequence; the frame has the new ones too.
+                if matches!((self.codec, kind), (Codec::H264, SPS) | (Codec::H265, HEVC_SPS)) {
+                    self.sets.retain(|((k, _), _)| *k <= kind);
                 }
-                _ if h264::is_slice(nal) => {
-                    let len = u32::try_from(nal.len()).map_err(|_| "a slice of over 4 GB")?;
-                    avcc.extend_from_slice(&len.to_be_bytes());
-                    avcc.extend_from_slice(nal);
-                }
-                _ => {}
+                params_changed = true;
             }
         }
         if params_changed {
             self.destroy_session();
         }
-        if avcc.is_empty() {
+        if sample_data.is_empty() {
             return Ok(None);
         }
         if !self.ensure_session()? {
@@ -448,16 +587,16 @@ impl Decoder for VideoToolbox {
         }
 
         let mut block: CmBlockBufferRef = ptr::null_mut();
-        // SAFETY: `avcc` outlives the block buffer and the synchronous decode call below.
+        // SAFETY: `sample_data` outlives the block buffer and the synchronous decode call below.
         let b_status = unsafe {
             CMBlockBufferCreateWithMemoryBlock(
                 kCFAllocatorDefault,
-                avcc.as_mut_ptr().cast(),
-                avcc.len(),
+                sample_data.as_mut_ptr().cast(),
+                sample_data.len(),
                 kCFAllocatorNull,
                 ptr::null(),
                 0,
-                avcc.len(),
+                sample_data.len(),
                 0,
                 &raw mut block,
             )
@@ -477,7 +616,7 @@ impl Decoder for VideoToolbox {
             decode_time_stamp: K_CM_TIME_INVALID,
         };
         self.pts += 1;
-        let sample_sizes = [avcc.len()];
+        let sample_sizes = [sample_data.len()];
         let mut sample: CmSampleBufferRef = ptr::null_mut();
         // SAFETY: valid block buffer, format description, timing info, and sample size.
         let s_status = unsafe {
@@ -529,8 +668,8 @@ impl Decoder for VideoToolbox {
 
     fn reset(&mut self) {
         self.destroy_session();
-        self.sps = None;
-        self.pps.clear();
+        self.sets.clear();
+        self.shape = None;
         self.pts = 0;
     }
 

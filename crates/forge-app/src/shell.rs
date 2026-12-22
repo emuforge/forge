@@ -503,6 +503,12 @@ pub trait GameBar {
     fn away(&mut self, away: bool) {
         let _ = away;
     }
+    /// **The stream that the game's pictures come from**, for a check that drives the app: how many
+    /// were decoded, with what, and how long one took in milliseconds. `None` for a game that runs
+    /// here.
+    fn stream(&self) -> Option<(u64, &'static str, f64)> {
+        None
+    }
     /// Whether the person chose to leave the game from it.
     fn leaves(&mut self) -> bool {
         false

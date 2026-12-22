@@ -45,6 +45,10 @@ pub struct Member {
     /// The encoders their decoder takes ([`crate::caps`]), once they said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plays: Option<Vec<String>>,
+    /// The format that the stream has now and that gives them no picture
+    /// ([`crate::caps::format_named`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck: Option<String>,
     /// Whether this member's camera is currently on.
     #[serde(default)]
     pub camera: bool,
@@ -105,12 +109,17 @@ pub struct RoomState {
 }
 
 impl RoomState {
-    /// **The stream's encoder, where someone said that their decoder does not take it**: they
-    /// see no picture until the host chooses another. Nothing is changed for them.
+    /// **The stream's format, where someone's decoder does not take it**: they see no picture until
+    /// the host chooses another. It is what they said of this stream, or else its encoder, which
+    /// they said they do not decode. Nothing is changed for them.
     #[must_use]
     pub fn cannot_play(&self, id: u32) -> Option<&str> {
+        let member = self.member(id)?;
+        if member.stuck.is_some() {
+            return member.stuck.as_deref();
+        }
         let encoder = self.encoder.as_deref()?;
-        let plays = self.member(id)?.plays.as_ref()?;
+        let plays = member.plays.as_ref()?;
         (!plays.iter().any(|p| p == encoder)).then_some(encoder)
     }
 
@@ -305,6 +314,9 @@ pub enum ToRoom {
     Decodes {
         /// Their names, as the stream's settings give them.
         plays: Vec<String>,
+        /// The format of the stream, while it gives them no picture ([`Member::stuck`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stuck: Option<String>,
     },
     /// The host starts another game in the room.
     ChangeGame {
@@ -430,6 +442,7 @@ mod tests {
             role,
             client: "web".into(),
             plays: None,
+            stuck: None,
             camera: false,
             mic: false,
         };
@@ -470,8 +483,11 @@ mod tests {
         assert_eq!(room.cannot_play(3), None);
         assert_eq!(
             ToRoom::parse(r#"{"type":"decodes","plays":["H.264"]}"#),
-            Some(ToRoom::Decodes { plays: vec!["H.264".into()] })
+            Some(ToRoom::Decodes { plays: vec!["H.264".into()], stuck: None })
         );
+        // Their decoder takes H.265, but not all of it.
+        room.members[2].stuck = Some("H.265 full color".into());
+        assert_eq!(room.cannot_play(3), Some("H.265 full color"));
     }
 
     #[test]

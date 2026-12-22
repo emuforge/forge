@@ -46,7 +46,8 @@ impl Default for Decodes {
 }
 
 impl Decodes {
-    /// Cisco's openh264, the app's decoder on the CPU: H.264 at 4:2:0 only.
+    /// Cisco's openh264, the app's decoder on the CPU: H.264 at 4:2:0 only. With a decoder of the
+    /// system's, the app decodes what `native::auto::decodes` found.
     #[must_use]
     pub const fn openh264() -> Self {
         Self { codecs: [true, false, false, false], full_color: [false; 4] }
@@ -65,6 +66,15 @@ impl Decodes {
                 decodes.codecs[at] && full_color[at] == Some(true) && PROBES[at].2.is_some();
         }
         decodes
+    }
+
+    /// These without an encoder that turned out not to decode.
+    #[must_use]
+    pub fn without(mut self, encoder: &str) -> Self {
+        if let Some(at) = Self::at(encoder) {
+            (self.codecs[at], self.full_color[at]) = (false, false);
+        }
+        self
     }
 
     fn at(encoder: &str) -> Option<usize> {
@@ -100,6 +110,25 @@ impl Decodes {
     }
 }
 
+/// What a format's name has after its encoder's for 4:4:4.
+const FULL_COLOR: &str = " full color";
+
+/// **A stream's format as people read it**: its encoder, and whether it is 4:4:4, such as
+/// `H.265 full color`.
+#[must_use]
+pub fn format_named(encoder: &str, full_color: bool) -> String {
+    format!("{encoder}{}", if full_color { FULL_COLOR } else { "" })
+}
+
+/// The encoder of a format and whether it is 4:4:4 ([`format_named`]), however it was written.
+#[must_use]
+pub fn format_of(format: &str) -> (&'static str, bool) {
+    match format.strip_suffix(FULL_COLOR) {
+        Some(encoder) => (encoder_named(encoder), true),
+        None => (encoder_named(format), false),
+    }
+}
+
 /// An encoder by the name the stream's settings give it, however a setting spells it (`h265`,
 /// `hevc`, `h265enc`).
 #[must_use]
@@ -125,6 +154,9 @@ mod tests {
         assert!(!app.full_color("H.264"));
         assert_eq!(app.encoder("VP9"), "H.264");
         assert_eq!(app.encoders(), ["H.264"]);
+        let all = Decodes::default();
+        assert_eq!(all.without("H.265").encoders(), ["H.264", "AV1", "VP9"]);
+        assert!(!all.without("H.265").full_color("H.265"));
     }
 
     #[test]
@@ -138,6 +170,14 @@ mod tests {
         assert!(!page.full_color("H.264") && !page.full_color("H.265") && page.full_color("VP9"));
         assert_eq!(page.encoder("AV1"), "H.264");
         assert_eq!(page.encoder("vp9"), "VP9");
+    }
+
+    #[test]
+    fn a_format_reads_back() {
+        for (encoder, full) in [("H.265", true), ("AV1", false)] {
+            assert_eq!(format_of(&format_named(encoder, full)), (encoder, full));
+        }
+        assert_eq!(format_named("VP9", true), "VP9 full color");
     }
 
     #[test]

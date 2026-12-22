@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::selkies::wire::Codec;
 use crate::selkies::{Client, Event, VideoFrame};
 use tungstenite::{Message, WebSocket};
 
@@ -36,10 +37,12 @@ pub mod images;
 pub mod mediacodec;
 #[cfg(target_os = "windows")]
 pub mod mediafoundation;
+mod shape;
 #[cfg(target_vendor = "apple")]
 pub mod videotoolbox;
 
 pub use auto::Auto;
+pub(crate) use shape::Shape;
 
 /// A connection that a socket runs on: TCP, or TLS over it. Its reads have to time out (a
 /// socket's read timeout), so that the thread that reads it also sends.
@@ -83,6 +86,22 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// A picture of planes without gaps between their rows, at the limited range.
+    #[must_use]
+    pub fn planar(width: u32, height: u32, y: &[u8], u: &[u8], v: &[u8]) -> Self {
+        Self {
+            width,
+            height,
+            y: y.to_vec(),
+            u: u.to_vec(),
+            v: v.to_vec(),
+            y_stride: width as usize,
+            uv_stride: width.div_ceil(2) as usize,
+            chroma: Chroma::Planar,
+            ..Self::default()
+        }
+    }
+
     /// The picture in the GPU's memory, where a decoder left it there ([`Auto::for_gpu`]). Then it
     /// is not in memory, and [`Picture::to_rgba`] has only black to give.
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -183,6 +202,12 @@ pub trait Decoder: Send {
         false
     }
 
+    /// The stream's codec and whether it is 4:4:4, while it does not decode here: nothing of it is
+    /// seen until its server sends another format.
+    fn refused(&self) -> Option<(Codec, bool)> {
+        None
+    }
+
     /// What decodes, for the stats: `openh264`, `VAAPI`, `NVDEC` and so on.
     fn name(&self) -> &'static str {
         "custom"
@@ -263,6 +288,11 @@ pub struct Measured {
     pub decode_ms: f64,
     /// What decodes ([`Decoder::name`]); empty before the first frame.
     pub decoder: &'static str,
+    /// The codec of the last picture that came.
+    pub codec: Option<Codec>,
+    /// The stream's codec and whether it is 4:4:4, while it does not decode here
+    /// ([`Decoder::refused`]).
+    pub refused: Option<(Codec, bool)>,
     /// What the client counted.
     pub client: crate::selkies::Stats,
     /// The last round trip to the game, in milliseconds: a [`ToGame::Ping`] sent with
@@ -429,7 +459,11 @@ fn run_media(mut socket: Socket, hooks: Hooks, shared: &Arc<Shared>) {
                 } else if decoded.is_err() {
                     client.lost_frame(frame.header.id);
                 }
-                lock(&shared.measured).decoder = decoder.name();
+                {
+                    let mut measured = lock(&shared.measured);
+                    (measured.decoder, measured.refused) = (decoder.name(), decoder.refused());
+                    measured.codec = Some(frame.header.codec);
+                }
                 if let Ok(Some(picture)) = decoded {
                     show(shared, &wake, picture, started.elapsed());
                 }

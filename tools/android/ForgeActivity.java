@@ -110,7 +110,8 @@ public class ForgeActivity extends NativeActivity {
         }
     }
 
-    /** Safe-area insets [left, top, right, bottom] in physical pixels (system bars + cutouts). */
+    /** Safe-area insets [left, top, right, bottom] in physical pixels: the camera's cutout, the
+     *  navigation bar, and the status bar while it is shown (the app's theme hides it). */
     public int[] safeInsets() {
         try {
             Window window = getWindow();
@@ -125,8 +126,10 @@ public class ForgeActivity extends NativeActivity {
             if (wi == null) {
                 return new int[] {0, 0, 0, 0};
             }
-            Insets insets = wi.getInsetsIgnoringVisibility(
-                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            Insets insets = Insets.max(
+                    wi.getInsetsIgnoringVisibility(
+                            WindowInsets.Type.navigationBars() | WindowInsets.Type.displayCutout()),
+                    wi.getInsets(WindowInsets.Type.statusBars()));
             return new int[] {insets.left, insets.top, insets.right, insets.bottom};
         } catch (Exception e) {
             return new int[] {0, 0, 0, 0};

@@ -71,13 +71,25 @@ struct Kept {
     at: u64,
 }
 
+/// Compiled `GL_EXT_YUV_target` program for BT.709 YUV buffers.
+struct YuvProgram {
+    program: PictureProgram,
+    corner: Option<glow::UniformLocation>,
+    full: Option<glow::UniformLocation>,
+}
+
+/// Compiled `GL_OES_EGL_image_external_essl3` program for RGBA8 or driver-converted buffers.
+struct DriverProgram {
+    program: PictureProgram,
+    corner: Option<glow::UniformLocation>,
+}
+
 /// What draws such pictures. It is made with the first of them.
 pub(super) struct Hardware {
     egl: Functions,
     display: Display,
-    program: PictureProgram,
-    corner: Option<glow::UniformLocation>,
-    full: Option<glow::UniformLocation>,
+    yuv: Option<YuvProgram>,
+    driver: Option<DriverProgram>,
     kept: Vec<Kept>,
     /// The pictures so far.
     count: u64,
@@ -139,24 +151,53 @@ impl Hardware {
             fence_of: load!(c"eglDupNativeFenceFDANDROID", _),
         };
         let extensions = gl.supported_extensions();
-        let mut program = Err("OpenGL has no textures of such pictures".to_owned());
-        for (name, source) in
-            [("GL_EXT_YUV_target", FROM_CODED), ("GL_OES_EGL_image_external_essl3", FROM_DRIVER)]
-        {
-            if program.is_err() && extensions.contains(name) {
-                // SAFETY: the context is current.
-                program = unsafe { picture_program(gl, source) };
-                match &program {
-                    Ok(_) => log::info!(target: "video", "pictures on the GPU, with {name}"),
-                    Err(e) => log::warn!(target: "video", "{name}: {e}"),
+        let yuv = if extensions.contains("GL_EXT_YUV_target") {
+            // SAFETY: the context is current.
+            match unsafe { picture_program(gl, FROM_CODED) } {
+                Ok(program) => {
+                    // SAFETY: as above.
+                    let (corner, full) = unsafe {
+                        (
+                            gl.get_uniform_location(program.program, "corner"),
+                            gl.get_uniform_location(program.program, "full"),
+                        )
+                    };
+                    Some(YuvProgram { program, corner, full })
+                }
+                Err(e) => {
+                    log::warn!(target: "video", "GL_EXT_YUV_target: {e}");
+                    None
                 }
             }
+        } else {
+            None
+        };
+        let driver = if extensions.contains("GL_OES_EGL_image_external_essl3") {
+            // SAFETY: the context is current.
+            match unsafe { picture_program(gl, FROM_DRIVER) } {
+                Ok(program) => {
+                    // SAFETY: as above.
+                    let corner = unsafe { gl.get_uniform_location(program.program, "corner") };
+                    Some(DriverProgram { program, corner })
+                }
+                Err(e) => {
+                    log::warn!(target: "video", "GL_OES_EGL_image_external_essl3: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if yuv.is_none() && driver.is_none() {
+            return Err("OpenGL has no textures of such pictures".to_owned());
         }
-        let program = program?;
-        // SAFETY: as above.
-        let at = |name| unsafe { gl.get_uniform_location(program.program, name) };
-        let (corner, full) = (at("corner"), at("full"));
-        Ok(Self { egl, display, program, corner, full, kept: Vec::new(), count: 0, shown: None })
+        log::info!(
+            target: "video",
+            "pictures on the GPU (yuv={}, rgba={})",
+            yuv.is_some(),
+            driver.is_some()
+        );
+        Ok(Self { egl, display, yuv, driver, kept: Vec::new(), count: 0, shown: None })
     }
 
     /// Draws this picture from now on, once the GPU of whoever made it is done with it, and gives
@@ -172,13 +213,28 @@ impl Hardware {
         gl: &glow::Context,
         mut picture: HardwarePicture,
     ) -> Result<(), String> {
+        if picture.rgba && self.driver.is_none() {
+            (picture.give_back)(None);
+            return Err(
+                "OpenGL has no GL_OES_EGL_image_external_essl3 for RGBA hardware pictures".into()
+            );
+        }
         // SAFETY: the caller sees to it.
         unsafe {
             self.give_back(gl);
             self.count += 1;
-            let texture = self.texture(gl, &picture.buffer)?;
-            if let Some(fence) = picture.ready.take() {
-                self.wait(fence)?;
+            let texture = match self.texture(gl, &picture.buffer) {
+                Ok(t) => t,
+                Err(e) => {
+                    (picture.give_back)(None);
+                    return Err(e);
+                }
+            };
+            if let Some(fence) = picture.ready.take()
+                && let Err(e) = self.wait(fence)
+            {
+                (picture.give_back)(None);
+                return Err(e);
             }
             self.shown = Some((picture, texture));
         }
@@ -298,14 +354,34 @@ impl Hardware {
     pub(super) unsafe fn bind(&self, gl: &glow::Context) -> Option<&PictureProgram> {
         let (picture, texture) = self.shown.as_ref()?;
         let (x, y) = picture.corner;
+        if picture.rgba {
+            let driver = self.driver.as_ref()?;
+            // SAFETY: the caller sees to it, and everything used was made with this context.
+            unsafe {
+                gl.bind_texture(TEXTURE_EXTERNAL, Some(*texture));
+                gl.use_program(Some(driver.program.program));
+                gl.uniform_2_i32(driver.corner.as_ref(), x as i32, y as i32);
+            }
+            return Some(&driver.program);
+        }
+        if let Some(yuv) = &self.yuv {
+            // SAFETY: the caller sees to it, and everything used was made with this context.
+            unsafe {
+                gl.bind_texture(TEXTURE_EXTERNAL, Some(*texture));
+                gl.use_program(Some(yuv.program.program));
+                gl.uniform_2_i32(yuv.corner.as_ref(), x as i32, y as i32);
+                gl.uniform_1_i32(yuv.full.as_ref(), picture.full_range.into());
+            }
+            return Some(&yuv.program);
+        }
+        let driver = self.driver.as_ref()?;
         // SAFETY: the caller sees to it, and everything used was made with this context.
         unsafe {
             gl.bind_texture(TEXTURE_EXTERNAL, Some(*texture));
-            gl.use_program(Some(self.program.program));
-            gl.uniform_2_i32(self.corner.as_ref(), x as i32, y as i32);
-            gl.uniform_1_i32(self.full.as_ref(), picture.full_range.into());
+            gl.use_program(Some(driver.program.program));
+            gl.uniform_2_i32(driver.corner.as_ref(), x as i32, y as i32);
         }
-        Some(&self.program)
+        Some(&driver.program)
     }
 
     /// Gives back and deletes all that it has.
@@ -320,7 +396,12 @@ impl Hardware {
                 gl.delete_texture(kept.texture);
                 (self.egl.destroy_image)(self.display, kept.image);
             }
-            gl.delete_program(self.program.program);
+            if let Some(yuv) = self.yuv.take() {
+                gl.delete_program(yuv.program.program);
+            }
+            if let Some(driver) = self.driver.take() {
+                gl.delete_program(driver.program.program);
+            }
         }
     }
 }

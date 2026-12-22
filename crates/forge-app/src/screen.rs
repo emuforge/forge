@@ -78,8 +78,8 @@ pub struct DmabufPicture {
 }
 
 /// **One picture in Android's shared graphics memory** (an `AHardwareBuffer`), such as a hardware
-/// video decoder makes: the GPU draws it from where it is. It is BT.709 in the layout of whoever
-/// made it.
+/// video decoder or Vulkan renderer makes: the GPU draws it from where it is. By default it is
+/// BT.709 YUV in the layout of whoever made it; set `rgba: true` for an RGBA8 buffer.
 #[cfg(target_os = "android")]
 pub struct HardwarePicture {
     /// The buffer, whose memory the GPU may sample. It is not written until the picture is given
@@ -89,13 +89,38 @@ pub struct HardwarePicture {
     pub size: (u32, u32),
     /// The column and the row of the buffer where the shown part starts.
     pub corner: (u32, u32),
-    /// Whether luma takes the whole byte, and not 16 to 235.
+    /// Whether luma takes the whole byte, and not 16 to 235 (ignored when `rgba` is true).
     pub full_range: bool,
+    /// Whether the buffer already holds RGBA8 pixels (drawn directly via `samplerExternalOES`
+    /// without YUV-to-RGB conversion).
+    pub rgba: bool,
     /// The fence (a sync file) that the GPU waits for before it reads the buffer.
     pub ready: Option<OwnedFd>,
     /// Gives the picture back when another is shown, with the fence after which the app does not
     /// read it any more. A picture that is not shown is dropped with this.
     pub give_back: Box<dyn FnOnce(Option<OwnedFd>) + Send>,
+}
+
+#[cfg(target_os = "android")]
+impl HardwarePicture {
+    /// Wraps a raw Android `AHardwareBuffer*` holding RGBA8 pixels, acquiring an additional
+    /// reference that lives until the picture is dropped.
+    ///
+    /// # Safety
+    /// `raw` must be a valid, live `AHardwareBuffer*` whose memory may be sampled by OpenGL ES
+    /// once `ready` (if any) has signaled, and stays valid until `give_back` is called.
+    #[expect(unsafe_code, reason = "acquires an NDK HardwareBufferRef from a raw AHardwareBuffer*")]
+    pub unsafe fn rgba_from_raw(
+        raw: std::ptr::NonNull<std::ffi::c_void>,
+        size: (u32, u32),
+        ready: Option<OwnedFd>,
+        give_back: Box<dyn FnOnce(Option<OwnedFd>) + Send>,
+    ) -> Self {
+        // SAFETY: the caller guarantees `raw` is a live `AHardwareBuffer*`.
+        let buffer =
+            unsafe { ndk::hardware_buffer::HardwareBuffer::from_ptr(raw.cast()) }.acquire();
+        Self { buffer, size, corner: (0, 0), full_range: true, rgba: true, ready, give_back }
+    }
 }
 
 /// **One picture in dma-bufs**, such as a hardware video decoder makes: the GPU draws it from where it

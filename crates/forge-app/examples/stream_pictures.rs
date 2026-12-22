@@ -212,6 +212,7 @@ mod plays {
                 size: (picture.width, picture.height),
                 corner: image.corner(),
                 full_range: picture.full_range(),
+                rgba: false,
                 ready: image.ready(),
                 give_back: Box::new(move |fence| image.drawn(fence)),
             };

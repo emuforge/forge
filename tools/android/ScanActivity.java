@@ -130,7 +130,7 @@ public class ScanActivity extends Activity implements SurfaceHolder.Callback {
         if (allowed()) {
             start();
         } else {
-            hint.setText("The camera is not allowed. Copy the key on the server, and paste it here.");
+            hint.setText("The camera is not allowed. Copy the key on the server and paste it here, or type it.");
         }
     }
 

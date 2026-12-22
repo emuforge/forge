@@ -162,9 +162,18 @@ pub struct Shape {
     /// The game's own height.
     #[serde(default)]
     pub base_height: u32,
-    /// The picture's width for its height.
+    /// The picture's width for its height, as the emulator shows it by default.
     #[serde(default)]
     pub shape: f64,
+    /// The same when the picture's dots are square, for the player's own choice of an aspect.
+    #[serde(default)]
+    pub square: f64,
+    /// The one that the game itself asks for, such as that of a monitor that stands upright.
+    #[serde(default)]
+    pub preferred: Option<f64>,
+    /// The controller that the game reads now, which the controls on a touch screen follow.
+    #[serde(default)]
+    pub controller: Option<String>,
     /// Whether frames reach the encoder without a copy.
     #[serde(default)]
     pub zero_copy: bool,

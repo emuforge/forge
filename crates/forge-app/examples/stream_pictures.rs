@@ -324,7 +324,7 @@ mod android {
         let ms = |time: Duration| time.as_secs_f64() * 1000.0;
         let each = |time: Duration| ms(time) / f64::from(count);
         let mut delays = std::mem::take(&mut mail.0.lock().expect("the mail").1);
-        let mut say = |what: &str, all: &mut Vec<Duration>| {
+        let say = |what: &str, all: &mut Vec<Duration>| {
             all.sort();
             let mean = ms(all.iter().sum()) / all.len().max(1) as f64;
             let most = all.get(all.len() * 99 / 100).copied().unwrap_or_default();

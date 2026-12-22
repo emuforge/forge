@@ -82,8 +82,8 @@ pub struct DmabufPicture {
 /// made it.
 #[cfg(target_os = "android")]
 pub struct HardwarePicture {
-    /// The buffer, whose memory the GPU may sample. It is not written until the picture
-    /// is given back.
+    /// The buffer, whose memory the GPU may sample. It is not written until the picture is given
+    /// back.
     pub buffer: ndk::hardware_buffer::HardwareBufferRef,
     /// The shown part's dots in a row, and its rows.
     pub size: (u32, u32),

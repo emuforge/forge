@@ -279,6 +279,7 @@ impl Decoder for Auto {
             if let Ok(Some(picture)) = self.software(frame) {
                 eprintln!("[stream] {why}; openh264 decodes from this key frame");
                 self.system = None;
+                self.started_over = false;
                 return Ok(Some(picture));
             }
             self.software.reset();

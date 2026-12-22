@@ -1,134 +1,25 @@
-//! **The GPU's H.264 decoder**, through the FFmpeg the system has, loaded when the stream starts.
+//! **H.264 on the GPU through the FFmpeg that the system has**, opened when a stream starts.
 //!
 //! FFmpeg's `libavcodec` and `libavutil` are opened at run time (`libloading`), as Firefox and
 //! Chromium open them on Linux, so the app neither links them nor ships them: where the system has
-//! no FFmpeg, or one whose GPU decoding does not start, the stream decodes on the CPU with openh264
-//! ([`Auto`]). Nothing of FFmpeg is built in. The few calls are declared here by hand, from its
-//! public API (`avcodec.h`, `hwcontext.h`), and the only field of `AVCodecContext` set directly,
+//! no FFmpeg, or one whose GPU decoding does not start, [`super::Auto`] decodes with openh264.
+//! Nothing of FFmpeg is built in. The few calls are declared here by hand, from its public API
+//! (`avcodec.h`, `hwcontext.h`), and the only field of `AVCodecContext` set directly,
 //! `hw_device_ctx`, is found through the option table FFmpeg itself publishes: it is the pointer
-//! just before `hwaccel_flags` in every FFmpeg from 4 (`libavcodec` 58) on.
+//! just before `hwaccel_flags` in every FFmpeg from 4.0 to 8.0 (`libavcodec` 58 to 62). The starts
+//! of `AVFrame`, `AVPacket` and `AVOption` that are read here are the same in all of them too.
 //!
 //! The GPU decodes into its own memory; the picture comes back as NV12 (`av_hwframe_transfer_data`)
-//! and goes the same way as openh264's from there. Which decoder is tried, in turn:
-//!
-//! - **Linux and the BSDs:** NVDEC (FFmpeg's `cuda` device), then VAAPI (Intel, AMD, and NVIDIA
-//!   through `nvidia-vaapi-driver`).
-//! - **Windows:** NVDEC, then D3D11VA, then DXVA2, where FFmpeg's DLLs (`avcodec-61.dll` and so
-//!   on) are on the DLL search path.
-//! - **macOS:** VideoToolbox, where FFmpeg is installed (Homebrew or MacPorts).
-//! - **Elsewhere** (Android): none; openh264.
-//!
-//! `EMUFORGE_HWDEC` chooses: `off` (or `software`, `openh264`) for openh264 alone, or one of
-//! `nvdec`, `vaapi`, `d3d11va`, `dxva2`, `videotoolbox` for that one alone; unset or `auto` for the
-//! list above.
+//! and goes the same way as openh264's from there.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
-use super::{Chroma, Decoder, OpenH264, Picture};
+use super::auto::Kind;
+use super::{Chroma, Decoder, Picture};
 use crate::selkies::VideoFrame;
 use crate::selkies::wire::Codec;
-
-/// A GPU's decoder (or built-in OS hardware decoder) that [`Auto`] can try.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// NVIDIA's NVDEC, through CUDA.
-    Nvdec,
-    /// VA-API: Intel, AMD, and NVIDIA through `nvidia-vaapi-driver`.
-    Vaapi,
-    /// Direct3D 11 Video on Windows.
-    D3d11va,
-    /// DirectX Video Acceleration 2 on older Windows.
-    Dxva2,
-    /// Apple's VideoToolbox (built-in frameworks on macOS and iOS; FFmpeg fallback on macOS).
-    VideoToolbox,
-    /// Windows Media Foundation H.264 decoder MFT (built-in `mfplat.dll`).
-    MediaFoundation,
-    /// Android NDK `MediaCodec` (`libmediandk.so`).
-    MediaCodec,
-}
-
-impl Kind {
-    /// Every kind, by the name `EMUFORGE_HWDEC` gives it.
-    pub const ALL: [Self; 7] = [
-        Self::Nvdec,
-        Self::Vaapi,
-        Self::D3d11va,
-        Self::Dxva2,
-        Self::VideoToolbox,
-        Self::MediaFoundation,
-        Self::MediaCodec,
-    ];
-
-    /// The ones this platform tries, in turn.
-    #[must_use]
-    pub fn platform() -> &'static [Self] {
-        if cfg!(target_os = "android") {
-            &[Self::MediaCodec]
-        } else if cfg!(target_os = "windows") {
-            &[Self::MediaFoundation, Self::Nvdec, Self::D3d11va, Self::Dxva2]
-        } else if cfg!(target_vendor = "apple") {
-            &[Self::VideoToolbox]
-        } else if cfg!(unix) {
-            &[Self::Nvdec, Self::Vaapi]
-        } else {
-            &[]
-        }
-    }
-
-    /// Its name, for the stats and for `EMUFORGE_HWDEC`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Nvdec => "NVDEC",
-            Self::Vaapi => "VAAPI",
-            Self::D3d11va => "D3D11VA",
-            Self::Dxva2 => "DXVA2",
-            Self::VideoToolbox => "VideoToolbox",
-            Self::MediaFoundation => "MediaFoundation",
-            Self::MediaCodec => "MediaCodec",
-        }
-    }
-
-    /// FFmpeg's name for its device type (`av_hwdevice_find_type_by_name`).
-    const fn device(self) -> &'static [u8] {
-        match self {
-            Self::Nvdec => b"cuda\0",
-            Self::Vaapi => b"vaapi\0",
-            Self::D3d11va => b"d3d11va\0",
-            Self::Dxva2 => b"dxva2\0",
-            Self::VideoToolbox => b"videotoolbox\0",
-            Self::MediaFoundation | Self::MediaCodec => b"\0",
-        }
-    }
-
-    /// FFmpeg's name for the pixel format its pictures come in (`av_get_pix_fmt`).
-    const fn format(self) -> &'static [u8] {
-        match self {
-            Self::Nvdec => b"cuda\0",
-            Self::Vaapi => b"vaapi\0",
-            Self::D3d11va => b"d3d11\0",
-            Self::Dxva2 => b"dxva2_vld\0",
-            Self::VideoToolbox => b"videotoolbox_vld\0",
-            Self::MediaFoundation | Self::MediaCodec => b"\0",
-        }
-    }
-
-    /// The kinds to try, from `EMUFORGE_HWDEC` as it is set (`None` when unset).
-    #[must_use]
-    pub fn chosen(setting: Option<&str>) -> Vec<Self> {
-        let setting = setting.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-        match setting.as_str() {
-            "" | "auto" | "on" | "1" | "yes" => Self::platform().to_vec(),
-            "cuda" => vec![Self::Nvdec],
-            "mft" | "mf" => vec![Self::MediaFoundation],
-            named => {
-                Self::ALL.into_iter().filter(|k| k.name().eq_ignore_ascii_case(named)).collect()
-            }
-        }
-    }
-}
 
 // FFmpeg's error codes: AVERROR(EAGAIN), whose errno differs on Apple's and the BSDs' systems, and
 // AVERROR_EOF (FFERRTAG('E', 'O', 'F', ' ')).
@@ -242,12 +133,16 @@ fn open_library(lib: &str, major: u32) -> Option<libloading::Library> {
 
 impl Ffmpeg {
     fn load() -> Result<Self, String> {
+        let mut why = String::from("no FFmpeg (libavcodec 58 to 62) on this system");
         for (codec_major, util_major) in MAJORS {
             let Some(avutil) = open_library("avutil", util_major) else { continue };
             let Some(avcodec) = open_library("avcodec", codec_major) else { continue };
-            return Self::bind(avcodec, avutil, codec_major);
+            match Self::bind(avcodec, avutil, codec_major) {
+                Ok(ffmpeg) => return Ok(ffmpeg),
+                Err(e) => why = e,
+            }
         }
-        Err("no FFmpeg (libavcodec 58 to 62) on this system".into())
+        Err(why)
     }
 
     fn bind(
@@ -316,9 +211,6 @@ pub struct Hardware {
     gpu_format: c_int,
     nv12: c_int,
     yuv420p: [c_int; 2],
-    /// It cannot decode on the GPU at all (its pictures came on the CPU, or would not come back
-    /// from the GPU): [`Auto`] gives way to openh264 at once.
-    broken: bool,
 }
 
 // SAFETY: FFmpeg's decoder, its frames and its device are used from one thread at a time, which
@@ -343,7 +235,6 @@ impl Hardware {
             gpu_format: -1,
             nv12: -1,
             yuv420p: [-1; 2],
-            broken: false,
         };
         // SAFETY: each call is FFmpeg's public API with the arguments it documents; what it
         // allocates is freed in `Drop`, which takes null pointers too.
@@ -396,21 +287,6 @@ impl Hardware {
         Ok(this)
     }
 
-    /// The first of these kinds that opens, with why each did not.
-    ///
-    /// # Errors
-    /// None of them opened.
-    pub fn first(kinds: &[Kind]) -> Result<Self, String> {
-        let mut why = Vec::new();
-        for &kind in kinds {
-            match Self::open(kind) {
-                Ok(hardware) => return Ok(hardware),
-                Err(e) => why.push(e),
-            }
-        }
-        Err(if why.is_empty() { "no GPU decoder to try".into() } else { why.join("; ") })
-    }
-
     /// The kind it decodes on.
     #[must_use]
     pub const fn kind(&self) -> Kind {
@@ -456,7 +332,6 @@ impl Hardware {
         // SAFETY: an AVFrame starts with `FrameHead`.
         let gpu = unsafe { &*self.frame.cast::<FrameHead>() };
         if gpu.format != self.gpu_format {
-            self.broken = true;
             return Err(format!("{} decoded on the CPU, not the GPU", self.kind.name()));
         }
         let (width, height) = (gpu.width, gpu.height);
@@ -466,7 +341,6 @@ impl Hardware {
             (ff.hwframe_transfer_data)(self.transfer, self.frame, 0)
         };
         if moved < 0 {
-            self.broken = true;
             return Err(format!(
                 "the picture did not come back from {} ({moved})",
                 self.kind.name()
@@ -479,7 +353,6 @@ impl Hardware {
         } else if self.yuv420p.contains(&cpu.format) {
             Chroma::Planar
         } else {
-            self.broken = true;
             return Err(format!("{} gave pixel format {}", self.kind.name(), cpu.format));
         };
         let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
@@ -595,295 +468,31 @@ impl Drop for Hardware {
         }
     }
 }
-
-/// Failures in a row after which the GPU's decoder gives way to openh264, where none was a sign
-/// that it cannot decode at all.
-const FAILURES: u32 = 3;
-
-enum Inner {
-    #[allow(dead_code)]
-    Native(Box<dyn Decoder>),
-    Hardware(Hardware),
-    Software(OpenH264),
-}
-
-fn open_any(kind: Kind) -> Result<Inner, String> {
-    match kind {
-        #[cfg(target_vendor = "apple")]
-        Kind::VideoToolbox => match super::videotoolbox::VideoToolbox::new() {
-            Ok(vt) => Ok(Inner::Native(Box::new(vt))),
-            #[cfg(target_os = "macos")]
-            Err(why) => {
-                Hardware::open(kind).map(Inner::Hardware).map_err(|ff| format!("{why}; {ff}"))
-            }
-            #[cfg(not(target_os = "macos"))]
-            Err(why) => Err(why),
-        },
-        #[cfg(target_os = "windows")]
-        Kind::MediaFoundation => {
-            super::mediafoundation::MediaFoundation::new().map(|mf| Inner::Native(Box::new(mf)))
-        }
-        #[cfg(target_os = "android")]
-        Kind::MediaCodec => {
-            super::mediacodec::MediaCodec::new().map(|mc| Inner::Native(Box::new(mc)))
-        }
-        #[cfg(not(target_os = "windows"))]
-        Kind::MediaFoundation => Err(format!("{} is not built on this platform", kind.name())),
-        #[cfg(not(target_os = "android"))]
-        Kind::MediaCodec => Err(format!("{} is not built on this platform", kind.name())),
-        _ => Hardware::open(kind).map(Inner::Hardware),
-    }
-}
-
-fn first_any(kinds: &[Kind]) -> Result<Inner, String> {
-    let mut why = Vec::new();
-    for &kind in kinds {
-        match open_any(kind) {
-            Ok(inner) => return Ok(inner),
-            Err(e) => why.push(e),
-        }
-    }
-    Err(if why.is_empty() { "no GPU decoder to try".into() } else { why.join("; ") })
-}
-
-/// **The decoder to use**: the platform's built-in hardware decoder or FFmpeg GPU decoder
-/// ([`Kind::platform`], or the one `EMUFORGE_HWDEC` names), else openh264 on the CPU. A hardware
-/// decoder that decodes on the CPU after all, or fails [`FAILURES`] frames in a row, gives way to
-/// openh264 for the rest of the stream, which then asks for a key frame
-/// ([`Decoder::started_over`]).
-pub struct Auto {
-    inner: Inner,
-    failures: u32,
-    started_over: bool,
-}
-
-impl Auto {
-    /// The GPU's decoder that `EMUFORGE_HWDEC` chooses (by default the platform's first that
-    /// opens), else openh264.
-    ///
-    /// # Errors
-    /// Not even openh264 started.
-    pub fn new() -> Result<Self, String> {
-        Self::trying(&Kind::chosen(std::env::var("EMUFORGE_HWDEC").ok().as_deref()))
-    }
-
-    /// The first of these GPU decoders that opens, else openh264.
-    ///
-    /// # Errors
-    /// Not even openh264 started.
-    pub fn trying(kinds: &[Kind]) -> Result<Self, String> {
-        let inner = if kinds.is_empty() {
-            Inner::Software(OpenH264::new()?)
-        } else {
-            match first_any(kinds) {
-                Ok(found) => {
-                    let label = match &found {
-                        Inner::Native(d) => d.name(),
-                        Inner::Hardware(h) => h.name(),
-                        Inner::Software(s) => s.name(),
-                    };
-                    eprintln!("[stream] decoding H.264 on the GPU: {label}");
-                    found
-                }
-                Err(why) => {
-                    eprintln!("[stream] decoding H.264 with openh264: {why}");
-                    Inner::Software(OpenH264::new()?)
-                }
-            }
-        };
-        Ok(Self { inner, failures: 0, started_over: false })
-    }
-
-    /// Whether it decodes on a GPU.
-    #[must_use]
-    pub const fn on_gpu(&self) -> bool {
-        !matches!(self.inner, Inner::Software(_))
-    }
-
-    fn give_way(&mut self, why: &str) {
-        match OpenH264::new() {
-            Ok(software) => {
-                eprintln!("[stream] {why}; decoding with openh264 from the next key frame");
-                self.inner = Inner::Software(software);
-                self.started_over = true;
-            }
-            Err(e) => eprintln!("[stream] {why}, and openh264 did not start: {e}"),
-        }
-    }
-}
-
-impl Decoder for Auto {
-    fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
-        let (result, broken) = match &mut self.inner {
-            Inner::Software(software) => return software.decode(frame),
-            Inner::Native(native) => (native.decode(frame), false),
-            Inner::Hardware(hardware) => (hardware.decode(frame), hardware.broken),
-        };
-        match result {
-            Ok(picture) => {
-                self.failures = 0;
-                Ok(picture)
-            }
-            Err(why) => {
-                self.failures += 1;
-                if broken || self.failures >= FAILURES {
-                    self.give_way(&why);
-                }
-                Err(why)
-            }
-        }
-    }
-
-    fn reset(&mut self) {
-        self.failures = 0;
-        match &mut self.inner {
-            Inner::Native(native) => native.reset(),
-            Inner::Hardware(hardware) => hardware.reset(),
-            Inner::Software(software) => software.reset(),
-        }
-    }
-
-    fn started_over(&mut self) -> bool {
-        std::mem::take(&mut self.started_over)
-    }
-
-    fn name(&self) -> &'static str {
-        match &self.inner {
-            Inner::Native(native) => native.name(),
-            Inner::Hardware(hardware) => hardware.name(),
-            Inner::Software(software) => software.name(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selkies::wire::{VIDEO_HEADER_LEN, VideoHeader};
-    use std::time::{Duration, Instant};
 
+    /// A library that is not there, or that is something else, is an error and no more.
     #[test]
-    fn the_setting_chooses_the_kinds() {
-        assert_eq!(Kind::chosen(None), Kind::platform());
-        assert_eq!(Kind::chosen(Some("auto")), Kind::platform());
-        assert!(Kind::chosen(Some("off")).is_empty());
-        assert!(Kind::chosen(Some("openh264")).is_empty());
-        assert_eq!(Kind::chosen(Some(" VAAPI ")), [Kind::Vaapi]);
-        assert_eq!(Kind::chosen(Some("cuda")), [Kind::Nvdec]);
-        assert_eq!(Kind::chosen(Some("videotoolbox")), [Kind::VideoToolbox]);
-        assert_eq!(Kind::chosen(Some("mft")), [Kind::MediaFoundation]);
-        assert_eq!(Kind::chosen(Some("mediafoundation")), [Kind::MediaFoundation]);
-        assert_eq!(Kind::chosen(Some("mediacodec")), [Kind::MediaCodec]);
-    }
-
-    #[test]
-    fn no_gpu_decoder_is_openh264() {
-        let auto = Auto::trying(&[]).unwrap();
-        assert!(!auto.on_gpu());
-        assert_eq!(auto.name(), "openh264");
-    }
-
-    /// Frames of a moving picture, coded by openh264 as a stream's server codes them (less the
-    /// ones its rate control skips, which a server does not send).
-    fn coded(width: usize, height: usize, count: usize) -> Vec<VideoFrame> {
-        use openh264::encoder::Encoder;
-        use openh264::formats::{RgbSliceU8, YUVBuffer};
-        let mut encoder = Encoder::new().unwrap();
-        (0..count)
-            .filter_map(|at| {
-                let rgb: Vec<u8> = (0..width * height)
-                    .flat_map(|i| {
-                        let (x, y) = (i % width, i / width);
-                        [
-                            ((x + at * 4) % 256) as u8,
-                            ((y * 2) % 256) as u8,
-                            if x < width / 2 { 220 } else { 30 },
-                        ]
-                    })
-                    .collect();
-                let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (width, height)));
-                let data = encoder.encode(&yuv).unwrap().to_vec();
-                if data.is_empty() {
-                    return None;
-                }
-                let mut message = vec![0; VIDEO_HEADER_LEN];
-                message.extend_from_slice(&data);
-                Some(VideoFrame {
-                    header: VideoHeader {
-                        codec: Codec::H264,
-                        key: at == 0,
-                        id: at as u16,
-                        stripe_y: 0,
-                        width: width as u16,
-                        height: height as u16,
-                        reference: at.saturating_sub(1) as u16,
-                    },
-                    message,
-                })
-            })
-            .collect()
-    }
-
-    fn rgba(picture: &Picture) -> Vec<u8> {
-        let mut out = vec![0; picture.width as usize * picture.height as usize * 4];
-        picture.to_rgba(&mut out);
-        out
-    }
-
-    /// Whatever this machine decodes on, every frame gives its picture, and nothing starts over.
-    #[test]
-    fn auto_decodes_every_frame_on_what_there_is() {
-        let frames = coded(160, 96, 4);
-        let mut auto = Auto::trying(Kind::platform()).unwrap();
-        for frame in &frames {
-            assert!(auto.decode(frame).unwrap().is_some(), "{}", auto.name());
-        }
-        assert!(!auto.started_over());
-        auto.reset();
-        assert!(auto.decode(&frames[0]).unwrap().is_some(), "{} after a reset", auto.name());
-    }
-
-    /// Each GPU decoder this machine has gives the pictures openh264 gives. One that does not
-    /// open here (no FFmpeg, no such GPU) is passed over, and says so.
-    #[test]
-    fn the_gpu_decodes_what_openh264_decodes() {
-        let (width, height) = (320, 184);
-        let frames = coded(width, height, 12);
-        for &kind in Kind::platform() {
-            let mut hardware = match open_any(kind) {
-                Ok(Inner::Native(d)) => d,
-                Ok(Inner::Hardware(h)) => Box::new(h),
-                Ok(Inner::Software(_)) => continue,
-                Err(why) => {
-                    eprintln!("{}: not tried: {why}", kind.name());
-                    continue;
-                }
-            };
-            let mut software = OpenH264::new().unwrap();
-            let mut compared = 0;
-            let (mut on_gpu, mut on_cpu) = (Duration::ZERO, Duration::ZERO);
-            for frame in &frames {
-                let started = Instant::now();
-                let gpu = hardware.decode(frame).unwrap();
-                on_gpu += started.elapsed();
-                let started = Instant::now();
-                let cpu = software.decode(frame).unwrap();
-                on_cpu += started.elapsed();
-                let (Some(gpu), Some(cpu)) = (gpu, cpu) else { continue };
-                assert_eq!((gpu.width, gpu.height), (width as u32, height as u32));
-                let (a, b) = (rgba(&gpu), rgba(&cpu));
-                let off = a.iter().zip(&b).map(|(x, y)| u64::from(x.abs_diff(*y))).sum::<u64>();
-                let mean = off as f64 / a.len() as f64;
-                assert!(mean < 2.0, "{} differs from openh264 by {mean} a byte", kind.name());
-                compared += 1;
+    fn a_missing_or_wrong_library_is_said() {
+        assert!(open_library("avcodec-that-nobody-has", 61).is_none());
+        // Two copies of something that is no FFmpeg, as a half installed one is.
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the C library is open already.
+            let other = || unsafe { libloading::Library::new("libc.so.6") };
+            if let (Ok(a), Ok(b)) = (other(), other()) {
+                let why = Ffmpeg::bind(a, b, 61).err().expect("it is no FFmpeg");
+                assert!(why.contains("FFmpeg has no av_log_set_level"), "{why}");
             }
-            assert_eq!(compared, frames.len(), "{} gave a picture for every frame", kind.name());
-            eprintln!(
-                "{}: {compared} pictures as openh264 decodes them, in {:?} against {:?}",
-                kind.name(),
-                on_gpu / compared as u32,
-                on_cpu / compared as u32
-            );
         }
+    }
+
+    /// FFmpeg's own answers for each kind's names, where there is an FFmpeg: a kind that it does not
+    /// have does not open.
+    #[test]
+    fn a_kind_that_is_not_built_in_does_not_open() {
+        let why = Hardware::open(Kind::MediaCodec).err().expect("FFmpeg has no such device");
+        assert!(why.contains("no FFmpeg") || why.contains("this FFmpeg has no"), "{why}");
     }
 }

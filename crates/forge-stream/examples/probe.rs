@@ -1,5 +1,7 @@
-//! Plays a session's stream for a few seconds on the CPU and says what came: `probe HOST:PORT
-//! SECONDS [OUT.ppm]`, against `emuserver-session --listen HOST:PORT`.
+//! Plays a session's stream for a few seconds, as the app decodes it, and says what came: `probe
+//! HOST:PORT SECONDS [OUT.ppm] [WIDTHxHEIGHT]`, against `emuserver-session --listen HOST:PORT`. The
+//! size is the game's rectangle on the player's screen, which the session sizes the stream to. With
+//! the session's `--dump-h264 FILE`, it makes a stream for the `decoders` example.
 
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -33,6 +35,10 @@ fn main() {
             decoder: Box::new(Auto::new().expect("a decoder")),
         },
     );
+    let view = args.get(4).and_then(|s| s.split_once('x'));
+    if let Some((Ok(width), Ok(height))) = view.map(|(w, h)| (w.parse(), h.parse())) {
+        stream.send(&forge_stream::game::ToGame::View { width, height, pixel_ratio: 1.0 });
+    }
     let started = Instant::now();
     let mut last = None;
     let mut decode_total = 0.0;

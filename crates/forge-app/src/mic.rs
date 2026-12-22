@@ -17,6 +17,7 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 /// The samples of each second that a [`Mic`] gives.
 pub const RATE: u32 = 48_000;
 /// How many samples are asked for at once: 10 ms.
+#[cfg(target_os = "linux")]
 const PIECE: u32 = RATE / 100;
 
 /// A microphone to choose from.

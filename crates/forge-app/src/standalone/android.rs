@@ -802,10 +802,13 @@ impl Activity {
             // Without a gamepad or anything that moves, it sleeps until an event comes — unless
             // a redraw is immediately needed (after startup, game exit, or folder picker) or a
             // background worker already signalled a wake.
-            let wait = if force_draw || pending.load(Ordering::Acquire) {
+            // Without a window (another app is in front), nothing is drawn or moves.
+            let here = video.is_some();
+            let moves = moves.map(|at| if here { at } else { at.max(AWAY_TURN) });
+            let wait = if (force_draw && here) || pending.load(Ordering::Acquire) {
                 Some(Duration::ZERO)
             } else {
-                let pad_poll = (pads.any() || view.wants_pads()).then_some(PAD_TURN);
+                let pad_poll = (here && (pads.any() || view.wants_pads())).then_some(PAD_TURN);
                 [pad_poll, moves, settle_poll].into_iter().flatten().min()
             };
             let mut woke_event = false;
@@ -1097,6 +1100,9 @@ impl Activity {
 
 /// How often the app looks whether the file picker has answered.
 const PICKER_TURN: Duration = Duration::from_millis(100);
+
+/// The least time between two turns of a view while the app has no window.
+const AWAY_TURN: Duration = Duration::from_millis(500);
 
 /// How often a list looks at the gamepads, for a direction that is held.
 const LIST_TURN: Duration = Duration::from_millis(16);

@@ -807,6 +807,12 @@ pub trait View {
         false
     }
 
+    /// Whether the view is light where the system's bars lie over it, so that their signs are
+    /// drawn dark.
+    fn light(&self) -> bool {
+        false
+    }
+
     /// **The device's own keyboard on the screen**, for a view that takes text now, where a
     /// device has one: the number changes when it is asked for again, as by a tap on the field
     /// after the person closed it. `None` leaves it closed. What it covers is told as the

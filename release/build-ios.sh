@@ -271,6 +271,9 @@ ICONEOF
 )
 fi
 
+# Keys of the app's own, such as what it asks the player's permission for.
+more_keys=
+[[ ! -f packaging/apple/Info-keys.plist ]] || more_keys=$(<packaging/apple/Info-keys.plist)
 cat >"$app/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -346,6 +349,7 @@ cat >"$app/Info.plist" <<EOF
     <string>UIInterfaceOrientationLandscapeRight</string>
   </array>
 $icon_plist
+$more_keys
 </dict>
 </plist>
 EOF

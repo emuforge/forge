@@ -52,6 +52,8 @@ pub mod touch_controls;
 mod ui_gl;
 pub mod ui_gpu;
 pub mod ui_inspect;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod ui_metal;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_family = "wasm")))]
 pub mod video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]

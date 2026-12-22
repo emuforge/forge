@@ -21,22 +21,27 @@ behavior from here, keep these performance invariants intact across all changes.
   and `Overlay::update()` allocation-free on steady frames (stack-format FPS
   strings and compare before cloning).
 
-## 2. GPU UI rendering (`ui_gl.rs`, `video.rs`, `video_metal.rs`, `android.rs`)
+## 2. GPU UI rendering (`ui_gl.rs`, `ui_metal.rs`, `video.rs`, `video_metal.rs`, `android.rs`)
 
 - **Merge solid/gradient UI batches.** Untextured UI primitives (`tex_id == None`)
   must stay merged into the active GPU draw batch whenever `clip` matches, rather
   than splitting a new draw call every time the previous command was textured.
 - **Mark constant per-instance varyings `flat`.** Per-instance rectangle, UV,
-  color, and parameter varyings in GLSL (`ui_gl.rs`) and Metal (`video_metal.rs`)
+  color, and parameter varyings in GLSL (`ui_gl.rs`) and Metal (`ui_metal.rs`)
   stay `flat` / `[[flat]]` to avoid wasted fragment interpolation.
 - **Reuse per-frame GPU buffers.** Reuse `UiFrame` across frames (including in
-  `standalone/android.rs`), reuse `ui_instances` / `ui_batches` vectors, and
-  cycle the 3-slot `ui_vbo` ring on Metal rather than allocating a new GPU buffer
-  per frame.
+  `standalone/android.rs`), reuse `UiBatches`, and cycle the ring of
+  instance buffers on Metal rather than allocating a new GPU buffer per frame.
+- **Draw the same on both.** A change to one shader of the interface, or to what
+  `UiBatches` hands over, is made in GLSL and in Metal. `ui_metal.rs` has tests that
+  draw on a Mac's GPU: `cargo test -p forge-app ui_metal` there.
 - **Prefer GPU pause overlays over full-screen CPU uploads.** Keep
   `GameMenu::draw_gpu` wired through `Video::draw_ui_over(&UiFrame)` so pause
   menus composite over the paused game texture in VRAM without CPU-rasterizing
   and re-uploading the full framebuffer.
+- **Let the game's next picture show what the host changed.** `Video::show()` waits
+  for the screen, so a bar or a layer over a running game goes through
+  `App::host_changed()`: a drawing of its own for each change takes the game's turns.
 - **Keep software blitting integer-fast.** In `video.rs` `show_soft()`, keep
   16.16 fixed-point horizontal stepping and shift-multiply `div255` (no per-pixel
   integer division), and keep the `if (first == last)` fast-path in the `PICTURE`

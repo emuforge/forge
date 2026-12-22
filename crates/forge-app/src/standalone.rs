@@ -751,6 +751,12 @@ fn missing(new: &str, old: &str) -> ! {
 /// How often the menu looks for new gamepads while there are none.
 #[cfg(not(target_family = "wasm"))]
 const NO_GAMEPAD: Duration = Duration::from_millis(100);
+
+/// How long something of the host's over the game waits for the game's next picture: longer than
+/// a frame of a console, and too short to be seen.
+#[cfg(not(target_family = "wasm"))]
+const HOST_WAIT: Duration = Duration::from_millis(30);
+
 /// How often a save that changed is written, in frames.
 #[cfg(not(target_family = "wasm"))]
 const KEEP_EVERY: u64 = 120;
@@ -851,6 +857,10 @@ pub(crate) struct App {
     host_menu: bool,
     /// Whether the desktop shell is currently showing its hover titlebar overlay.
     host_chrome: bool,
+    /// Since when something of the host's over the game waits to be seen, and when the window was
+    /// drawn last ([`App::host_changed`]).
+    host_waits: Option<Instant>,
+    drawn_at: Option<Instant>,
     /// Whether the mobile touch controller overlay owns the video overlay texture.
     pub(crate) touch_overlay: bool,
     /// Whether a call paused the game.
@@ -1064,9 +1074,7 @@ impl App {
             }
         }
         self.update_overlay();
-        if let Some(video) = &self.video {
-            video.show();
-        }
+        self.show();
         if self.options.screenshot_at == Some(self.frames) {
             self.screenshot();
         }
@@ -1313,8 +1321,27 @@ impl App {
             return;
         }
         self.update_overlay();
+        self.show();
+    }
+
+    /// Draws the window: the game's picture, and what is over it.
+    fn show(&mut self) {
         if let Some(video) = &self.video {
             video.show();
+        }
+        self.host_waits = None;
+        self.drawn_at = Some(Instant::now());
+    }
+
+    /// Something of the host's over the game changed. While the game draws, its next picture shows
+    /// it: a drawing waits for the screen, so one more for each change would take the game's turn.
+    fn host_changed(&mut self) {
+        let now = Instant::now();
+        let draws = self.drawn_at.is_some_and(|at| now.duration_since(at) < HOST_WAIT);
+        if self.halted() || !draws {
+            self.redraw();
+        } else {
+            self.host_waits.get_or_insert(now);
         }
     }
 
@@ -1598,7 +1625,7 @@ impl App {
     ) -> bool {
         let Some(video) = &mut self.video else { return false };
         let drawn = video.set_ui_layer(frame, place);
-        self.redraw();
+        self.host_changed();
         drawn
     }
 
@@ -1611,7 +1638,7 @@ impl App {
         } else {
             video.set_picture_bounds(Some([0, 0, w as i32, (h - bottom) as i32]));
         }
-        self.redraw();
+        self.host_changed();
     }
 
     /// The window's pixels for one of its points.
@@ -1628,8 +1655,8 @@ impl App {
                 if let Some(video) = &mut self.video {
                     video.set_overlay_whole(true);
                     video.set_overlay(Some((rgba, size)));
-                    video.show();
                 }
+                self.host_changed();
             }
             None => {
                 if std::mem::take(&mut self.host_chrome) {
@@ -1638,7 +1665,7 @@ impl App {
                         video.set_overlay(None);
                     }
                     self.overlay = Overlay::default();
-                    self.redraw();
+                    self.host_changed();
                 }
             }
         }
@@ -2260,7 +2287,14 @@ impl App {
         if !self.tick() {
             return Turn::End;
         }
-        Turn::Until(self.next)
+        let Some(shown) = self.host_waits.map(|since| since + HOST_WAIT) else {
+            return Turn::Until(self.next);
+        };
+        if Instant::now() >= shown {
+            self.redraw();
+            return Turn::Until(self.next);
+        }
+        Turn::Until(self.next.min(shown))
     }
 
     /// **Takes a window that is there already**, a front end's, for the game. It gives it back
@@ -2742,6 +2776,8 @@ pub(crate) fn open(
         menu_by,
         host_menu: false,
         host_chrome: false,
+        host_waits: None,
+        drawn_at: None,
         touch_overlay: false,
         paused: false,
         running: true,

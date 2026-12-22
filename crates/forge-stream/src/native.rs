@@ -2,17 +2,17 @@
 //!
 //! [`Stream::start`] takes the stream's socket and the game's, opened by the app (which knows the
 //! server, its certificate and its key), and runs each on a thread. The stream's thread reads
-//! every message into the [`crate::selkies::Client`], decodes the video with openh264 and the
-//! sound with libopus as they come, and hands the newest picture over ([`Stream::picture`]) and
+//! every message into the [`crate::selkies::Client`], decodes the video ([`Hooks::decoder`]) and the
+//! sound (libopus) as they come, and hands the newest picture over ([`Stream::picture`]) and
 //! the sound to the app's own feed ([`Hooks::sound`]), which only that thread pushes. The game's
 //! thread sends what the app queues ([`Stream::send`]) and passes on what the game says
 //! ([`Stream::events`]). Dropping a [`Stream`] leaves the game running, as a guest who leaves a
 //! room does: a game ends only by [`ToGame::Quit`], sent before.
 //!
-//! Decoding on the CPU is the path that works everywhere; a GPU's decoder plugs in at
-//! [`Decoder`], with the same frames in and pictures out. [`Auto`] is the one to use: the GPU's
-//! decoder through the system's FFmpeg where there is one ([`hardware`]: VAAPI or NVDEC on Linux),
-//! and openh264 where there is not, or where the GPU's stops decoding.
+//! The video is decoded by what plugs in at [`Decoder`]. [`Auto`] is the one to use: the system's
+//! decoder where there is a good one (VAAPI or NVDEC on Linux, VideoToolbox on macOS and iOS), and
+//! openh264 on the CPU, which works everywhere, where there is not, or where the system's does not do
+//! its work ([`auto`]).
 
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +26,8 @@ use tungstenite::{Message, WebSocket};
 
 use crate::game::{FromGame, ToGame};
 
+pub mod auto;
+mod h264;
 pub mod hardware;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
@@ -34,7 +36,7 @@ pub mod mediafoundation;
 #[cfg(target_vendor = "apple")]
 pub mod videotoolbox;
 
-pub use hardware::Auto;
+pub use auto::Auto;
 
 /// A connection that a socket runs on: TCP, or TLS over it. Its reads have to time out (a
 /// socket's read timeout), so that the thread that reads it also sends.
@@ -70,13 +72,16 @@ pub struct Picture {
     y_stride: usize,
     uv_stride: usize,
     chroma: Chroma,
+    /// Whether luma takes the whole byte (0 to 255), and not 16 to 235.
+    full_range: bool,
 }
 
 impl Picture {
     /// Writes it as RGBA, four bytes for each dot and no gaps, into `out`, which has room for
-    /// exactly that. Its colors are BT.709 at limited range, as the stream's 4:2:0 is coded; the
-    /// conversion runs on the processor's vector units (`yuv`).
+    /// exactly that. Its colors are BT.709, as the stream's 4:2:0 is coded, at the range that the
+    /// stream says; the conversion runs on the processor's vector units (`yuv`).
     pub fn to_rgba(&self, out: &mut [u8]) {
+        let range = if self.full_range { yuv::YuvRange::Full } else { yuv::YuvRange::Limited };
         if self.chroma == Chroma::Interleaved {
             let image = yuv::YuvBiPlanarImage {
                 y_plane: &self.y,
@@ -90,7 +95,7 @@ impl Picture {
                 &image,
                 out,
                 self.width * 4,
-                yuv::YuvRange::Limited,
+                range,
                 yuv::YuvStandardMatrix::Bt709,
                 yuv::YuvConversionMode::default(),
             );
@@ -106,19 +111,18 @@ impl Picture {
             width: self.width,
             height: self.height,
         };
-        let _ = yuv::yuv420_to_rgba(
-            &image,
-            out,
-            self.width * 4,
-            yuv::YuvRange::Limited,
-            yuv::YuvStandardMatrix::Bt709,
-        );
+        let _ =
+            yuv::yuv420_to_rgba(&image, out, self.width * 4, range, yuv::YuvStandardMatrix::Bt709);
     }
 }
 
 /// A video decoder: frames of the stream in, pictures out.
 pub trait Decoder: Send {
-    /// Decodes a frame. `Ok(None)` is a frame that gave no picture yet.
+    /// Gets ready on the thread that decodes, before the first frame: what takes time to open (a
+    /// GPU's driver) opens here, and not on the app's own thread.
+    fn start(&mut self) {}
+
+    /// Decodes a frame. `Ok(None)` is a frame that gave no picture.
     ///
     /// # Errors
     /// The frame could not be decoded: the stream predicts past it ([`Client::lost_frame`]).
@@ -128,9 +132,9 @@ pub trait Decoder: Send {
     /// and it decodes from the next key frame.
     fn reset(&mut self) {}
 
-    /// Whether it started over since it was last asked (a GPU's decoder that gave way to one on
-    /// the CPU), so that it needs a key frame: the stream asks for one rather than predicting past
-    /// the frame that failed.
+    /// Whether it started over since it was last asked (one that gave way to another, or that lost
+    /// what it had), so that it needs a key frame: the stream asks for one rather than predicting
+    /// past the frame that failed.
     fn started_over(&mut self) -> bool {
         false
     }
@@ -175,6 +179,7 @@ impl Decoder for OpenH264 {
             y_stride,
             uv_stride,
             chroma: Chroma::Planar,
+            full_range: false,
         }))
     }
 
@@ -330,6 +335,7 @@ fn run_media(mut socket: Socket, mut hooks: Hooks, shared: &Shared) {
         }
     };
     let mut pcm = vec![0i16; 5760 * 2];
+    hooks.decoder.start();
     for text in client.opened() {
         if socket.send(Message::text(text)).is_err() {
             return end(shared, "the stream did not open");
@@ -347,25 +353,20 @@ fn run_media(mut socket: Socket, mut hooks: Hooks, shared: &Shared) {
         match event {
             Some(Event::Video(frame)) => {
                 let started = Instant::now();
-                match hooks.decoder.decode(&frame) {
-                    Ok(Some(picture)) => {
-                        *lock(&shared.picture) = Some(picture);
-                        let mut measured = lock(&shared.measured);
-                        measured.pictures += 1;
-                        measured.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
-                        measured.decoder = hooks.decoder.name();
-                        drop(measured);
-                        (hooks.picture)();
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let started_over = hooks.decoder.started_over();
-                        if frame.header.key || started_over {
-                            client.need_keyframe(now_ms());
-                        } else {
-                            client.lost_frame(frame.header.id);
-                        }
-                    }
+                let decoded = hooks.decoder.decode(&frame);
+                if hooks.decoder.started_over() || (decoded.is_err() && frame.header.key) {
+                    client.need_keyframe(now_ms());
+                } else if decoded.is_err() {
+                    client.lost_frame(frame.header.id);
+                }
+                if let Ok(Some(picture)) = decoded {
+                    *lock(&shared.picture) = Some(picture);
+                    let mut measured = lock(&shared.measured);
+                    measured.pictures += 1;
+                    measured.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    measured.decoder = hooks.decoder.name();
+                    drop(measured);
+                    (hooks.picture)();
                 }
             }
             Some(Event::Audio(packets)) => {
@@ -440,6 +441,7 @@ mod tests {
             y_stride: 2,
             uv_stride: 1,
             chroma: Chroma::Planar,
+            full_range: false,
         };
         let mut rgba = vec![0; 16];
         picture.to_rgba(&mut rgba);
@@ -459,6 +461,7 @@ mod tests {
             y_stride: 2,
             uv_stride: 1,
             chroma: Chroma::Planar,
+            full_range: false,
         };
         let mut rgba = vec![0; 16];
         picture.to_rgba(&mut rgba);
@@ -478,6 +481,7 @@ mod tests {
             y_stride: 4,
             uv_stride: 2,
             chroma: Chroma::Planar,
+            full_range: false,
         };
         let interleaved = Picture {
             u: vec![102, 240, 128, 128],

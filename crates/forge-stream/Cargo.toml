@@ -42,3 +42,11 @@ libloading = { version = "0.8", optional = true }
 [[example]]
 name = "probe"
 required-features = ["native"]
+
+[[example]]
+name = "decoders"
+required-features = ["native"]
+
+# MIT OR Apache-2.0: the processor time that the decoders take, in the example that compares them.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

@@ -454,6 +454,7 @@ pub trait GameBar {
     /// Whether it shows now.
     fn shows(&self) -> bool;
     /// Whether it has to be drawn again.
+    /// Asked in each turn of the loop, also while the game's menu covers the bar.
     fn changed(&mut self) -> bool;
     /// When it changes by itself next.
     fn next(&self) -> Option<Instant> {
@@ -2112,6 +2113,10 @@ mod desktop {
             let Some(app) = &mut self.playing else { return };
             // The menu has the overlay while it is open; the bar is drawn again once it closes.
             if app.host_menu_open() {
+                // It still hears what comes, and rings.
+                if let Some(bar) = self.view.game_bar() {
+                    let _ = bar.changed();
+                }
                 self.bar.shown = false;
                 if std::mem::take(&mut self.bar.layered) {
                     app.set_host_layer(None, [0; 4]);

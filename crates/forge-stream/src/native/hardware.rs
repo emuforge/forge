@@ -30,7 +30,7 @@ use super::{Chroma, Decoder, OpenH264, Picture};
 use crate::selkies::VideoFrame;
 use crate::selkies::wire::Codec;
 
-/// A GPU's decoder that FFmpeg drives.
+/// A GPU's decoder (or built-in OS hardware decoder) that [`Auto`] can try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// NVIDIA's NVDEC, through CUDA.
@@ -41,22 +41,33 @@ pub enum Kind {
     D3d11va,
     /// DirectX Video Acceleration 2 on older Windows.
     Dxva2,
-    /// Apple's VideoToolbox.
+    /// Apple's VideoToolbox (built-in frameworks on macOS and iOS; FFmpeg fallback on macOS).
     VideoToolbox,
+    /// Windows Media Foundation H.264 decoder MFT (built-in `mfplat.dll`).
+    MediaFoundation,
+    /// Android NDK `MediaCodec` (`libmediandk.so`).
+    MediaCodec,
 }
 
 impl Kind {
     /// Every kind, by the name `EMUFORGE_HWDEC` gives it.
-    pub const ALL: [Self; 5] =
-        [Self::Nvdec, Self::Vaapi, Self::D3d11va, Self::Dxva2, Self::VideoToolbox];
+    pub const ALL: [Self; 7] = [
+        Self::Nvdec,
+        Self::Vaapi,
+        Self::D3d11va,
+        Self::Dxva2,
+        Self::VideoToolbox,
+        Self::MediaFoundation,
+        Self::MediaCodec,
+    ];
 
     /// The ones this platform tries, in turn.
     #[must_use]
     pub fn platform() -> &'static [Self] {
         if cfg!(target_os = "android") {
-            &[]
+            &[Self::MediaCodec]
         } else if cfg!(target_os = "windows") {
-            &[Self::Nvdec, Self::D3d11va, Self::Dxva2]
+            &[Self::MediaFoundation, Self::Nvdec, Self::D3d11va, Self::Dxva2]
         } else if cfg!(target_vendor = "apple") {
             &[Self::VideoToolbox]
         } else if cfg!(unix) {
@@ -75,6 +86,8 @@ impl Kind {
             Self::D3d11va => "D3D11VA",
             Self::Dxva2 => "DXVA2",
             Self::VideoToolbox => "VideoToolbox",
+            Self::MediaFoundation => "MediaFoundation",
+            Self::MediaCodec => "MediaCodec",
         }
     }
 
@@ -86,6 +99,7 @@ impl Kind {
             Self::D3d11va => b"d3d11va\0",
             Self::Dxva2 => b"dxva2\0",
             Self::VideoToolbox => b"videotoolbox\0",
+            Self::MediaFoundation | Self::MediaCodec => b"\0",
         }
     }
 
@@ -97,6 +111,7 @@ impl Kind {
             Self::D3d11va => b"d3d11\0",
             Self::Dxva2 => b"dxva2_vld\0",
             Self::VideoToolbox => b"videotoolbox_vld\0",
+            Self::MediaFoundation | Self::MediaCodec => b"\0",
         }
     }
 
@@ -107,6 +122,7 @@ impl Kind {
         match setting.as_str() {
             "" | "auto" | "on" | "1" | "yes" => Self::platform().to_vec(),
             "cuda" => vec![Self::Nvdec],
+            "mft" | "mf" => vec![Self::MediaFoundation],
             named => {
                 Self::ALL.into_iter().filter(|k| k.name().eq_ignore_ascii_case(named)).collect()
             }
@@ -585,14 +601,56 @@ impl Drop for Hardware {
 const FAILURES: u32 = 3;
 
 enum Inner {
+    #[allow(dead_code)]
+    Native(Box<dyn Decoder>),
     Hardware(Hardware),
     Software(OpenH264),
 }
 
-/// **The decoder to use**: the GPU's where FFmpeg opens one ([`Kind::platform`], or the one
-/// `EMUFORGE_HWDEC` names), else openh264 on the CPU. A GPU's decoder that decodes on the CPU after
-/// all, or fails [`FAILURES`] frames in a row, gives way to openh264 for the rest of the stream,
-/// which then asks for a key frame ([`Decoder::started_over`]).
+fn open_any(kind: Kind) -> Result<Inner, String> {
+    match kind {
+        #[cfg(target_vendor = "apple")]
+        Kind::VideoToolbox => match super::videotoolbox::VideoToolbox::new() {
+            Ok(vt) => Ok(Inner::Native(Box::new(vt))),
+            #[cfg(target_os = "macos")]
+            Err(why) => {
+                Hardware::open(kind).map(Inner::Hardware).map_err(|ff| format!("{why}; {ff}"))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Err(why) => Err(why),
+        },
+        #[cfg(target_os = "windows")]
+        Kind::MediaFoundation => {
+            super::mediafoundation::MediaFoundation::new().map(|mf| Inner::Native(Box::new(mf)))
+        }
+        #[cfg(target_os = "android")]
+        Kind::MediaCodec => {
+            super::mediacodec::MediaCodec::new().map(|mc| Inner::Native(Box::new(mc)))
+        }
+        #[cfg(not(target_os = "windows"))]
+        Kind::MediaFoundation => Err(format!("{} is not built on this platform", kind.name())),
+        #[cfg(not(target_os = "android"))]
+        Kind::MediaCodec => Err(format!("{} is not built on this platform", kind.name())),
+        _ => Hardware::open(kind).map(Inner::Hardware),
+    }
+}
+
+fn first_any(kinds: &[Kind]) -> Result<Inner, String> {
+    let mut why = Vec::new();
+    for &kind in kinds {
+        match open_any(kind) {
+            Ok(inner) => return Ok(inner),
+            Err(e) => why.push(e),
+        }
+    }
+    Err(if why.is_empty() { "no GPU decoder to try".into() } else { why.join("; ") })
+}
+
+/// **The decoder to use**: the platform's built-in hardware decoder or FFmpeg GPU decoder
+/// ([`Kind::platform`], or the one `EMUFORGE_HWDEC` names), else openh264 on the CPU. A hardware
+/// decoder that decodes on the CPU after all, or fails [`FAILURES`] frames in a row, gives way to
+/// openh264 for the rest of the stream, which then asks for a key frame
+/// ([`Decoder::started_over`]).
 pub struct Auto {
     inner: Inner,
     failures: u32,
@@ -617,10 +675,15 @@ impl Auto {
         let inner = if kinds.is_empty() {
             Inner::Software(OpenH264::new()?)
         } else {
-            match Hardware::first(kinds) {
-                Ok(hardware) => {
-                    eprintln!("[stream] decoding H.264 on the GPU: {}", hardware.kind().name());
-                    Inner::Hardware(hardware)
+            match first_any(kinds) {
+                Ok(found) => {
+                    let label = match &found {
+                        Inner::Native(d) => d.name(),
+                        Inner::Hardware(h) => h.name(),
+                        Inner::Software(s) => s.name(),
+                    };
+                    eprintln!("[stream] decoding H.264 on the GPU: {label}");
+                    found
                 }
                 Err(why) => {
                     eprintln!("[stream] decoding H.264 with openh264: {why}");
@@ -634,7 +697,7 @@ impl Auto {
     /// Whether it decodes on a GPU.
     #[must_use]
     pub const fn on_gpu(&self) -> bool {
-        matches!(self.inner, Inner::Hardware(_))
+        !matches!(self.inner, Inner::Software(_))
     }
 
     fn give_way(&mut self, why: &str) {
@@ -653,6 +716,7 @@ impl Decoder for Auto {
     fn decode(&mut self, frame: &VideoFrame) -> Result<Option<Picture>, String> {
         let (result, broken) = match &mut self.inner {
             Inner::Software(software) => return software.decode(frame),
+            Inner::Native(native) => (native.decode(frame), false),
             Inner::Hardware(hardware) => (hardware.decode(frame), hardware.broken),
         };
         match result {
@@ -673,6 +737,7 @@ impl Decoder for Auto {
     fn reset(&mut self) {
         self.failures = 0;
         match &mut self.inner {
+            Inner::Native(native) => native.reset(),
             Inner::Hardware(hardware) => hardware.reset(),
             Inner::Software(software) => software.reset(),
         }
@@ -684,6 +749,7 @@ impl Decoder for Auto {
 
     fn name(&self) -> &'static str {
         match &self.inner {
+            Inner::Native(native) => native.name(),
             Inner::Hardware(hardware) => hardware.name(),
             Inner::Software(software) => software.name(),
         }
@@ -705,6 +771,9 @@ mod tests {
         assert_eq!(Kind::chosen(Some(" VAAPI ")), [Kind::Vaapi]);
         assert_eq!(Kind::chosen(Some("cuda")), [Kind::Nvdec]);
         assert_eq!(Kind::chosen(Some("videotoolbox")), [Kind::VideoToolbox]);
+        assert_eq!(Kind::chosen(Some("mft")), [Kind::MediaFoundation]);
+        assert_eq!(Kind::chosen(Some("mediafoundation")), [Kind::MediaFoundation]);
+        assert_eq!(Kind::chosen(Some("mediacodec")), [Kind::MediaCodec]);
     }
 
     #[test]
@@ -781,8 +850,10 @@ mod tests {
         let (width, height) = (320, 184);
         let frames = coded(width, height, 12);
         for &kind in Kind::platform() {
-            let mut hardware = match Hardware::open(kind) {
-                Ok(hardware) => hardware,
+            let mut hardware = match open_any(kind) {
+                Ok(Inner::Native(d)) => d,
+                Ok(Inner::Hardware(h)) => Box::new(h),
+                Ok(Inner::Software(_)) => continue,
                 Err(why) => {
                     eprintln!("{}: not tried: {why}", kind.name());
                     continue;

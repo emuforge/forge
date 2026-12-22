@@ -27,6 +27,12 @@ use tungstenite::{Message, WebSocket};
 use crate::game::{FromGame, ToGame};
 
 pub mod hardware;
+#[cfg(target_os = "android")]
+pub mod mediacodec;
+#[cfg(target_os = "windows")]
+pub mod mediafoundation;
+#[cfg(target_vendor = "apple")]
+pub mod videotoolbox;
 
 pub use hardware::Auto;
 

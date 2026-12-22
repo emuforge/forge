@@ -141,6 +141,9 @@ if [[ -n $moltenvk ]]; then
 fi
 
 version=$("$app/Contents/MacOS/$id" --version | awk '{ print $2 }')
+# Keys of the app's own, such as what it asks the player's permission for.
+more_keys=
+[[ ! -f packaging/apple/Info-keys.plist ]] || more_keys=$(<packaging/apple/Info-keys.plist)
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -159,6 +162,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>$minimum</string>
   <key>LSSupportsGameMode</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+$more_keys
 </dict>
 </plist>
 EOF

@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use pulseaudio::protocol::{self, ChannelPosition, Command, CommandReply, TagStructReader};
 
+pub mod record;
+
 /// How long the server has to answer at first.
 const WAIT: Duration = Duration::from_secs(2);
 /// More than any message of the server has. No more is read for one.
@@ -45,7 +47,7 @@ impl<R: Read> Messages<R> {
     }
 
     /// Waits for a whole message, and keeps its data. It is a command when this is true, and
-    /// otherwise sound, which a server does not send to who only plays.
+    /// otherwise sound, which a server sends only to who records.
     fn wait(&mut self) -> Result<bool, String> {
         let gone = |e: &dyn std::fmt::Display| format!("the server is gone: {e}");
         let head = protocol::read_descriptor(&mut self.from).map_err(|e| gone(&e))?;
@@ -72,7 +74,27 @@ struct Server {
     next: u32,
 }
 
+/// Where the server of this session is, what this program says it is called, and its cookie.
+fn session() -> Result<(std::path::PathBuf, String, Vec<u8>), String> {
+    let path = pulseaudio::socket_path_from_env().ok_or("no server")?;
+    let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
+    let program = std::env::current_exe().ok();
+    let name = program.as_deref().and_then(Path::file_stem).map(|name| name.to_string_lossy());
+    let name = name.unwrap_or("emuforge".into()).into_owned();
+    Ok((path, name, cookie.unwrap_or_default()))
+}
+
 impl Server {
+    /// Opens it on a thread of its own, as neither connecting nor the first answers have a limit
+    /// of their own. When there is none in time, the thread is left behind, and closes the
+    /// connection if it ever gets one.
+    fn open_in_time(path: &Path, name: &str, cookie: Vec<u8>) -> Result<Self, String> {
+        let (done, opened) = mpsc::channel();
+        let (path, name) = (path.to_owned(), name.to_owned());
+        thread::spawn(move || done.send(Self::open(&path, &name, cookie)));
+        opened.recv_timeout(WAIT).map_err(|_| "no answer")?
+    }
+
     fn open(path: &Path, name: &str, cookie: Vec<u8>) -> Result<Self, String> {
         let out = UnixStream::connect(path).map_err(|e| e.to_string())?;
         let messages = Messages::new(out.try_clone().map_err(|e| e.to_string())?);
@@ -186,12 +208,8 @@ impl Stream {
     /// it is asked to take at once, and `fill` makes them. Without one, the server decides, and
     /// what it keeps can be up to seconds of sound.
     pub fn open(rate: u32, period: Option<u32>, fill: impl Fill) -> Result<Self, String> {
-        let path = pulseaudio::socket_path_from_env().ok_or("no server")?;
-        let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
-        let program = std::env::current_exe().ok();
-        let name = program.as_deref().and_then(Path::file_stem).map(|name| name.to_string_lossy());
-        let name = name.unwrap_or("emuforge".into()).into_owned();
-        Self::open_at(&path, &name, cookie.unwrap_or_default(), (rate, period), fill)
+        let (path, name, cookie) = session()?;
+        Self::open_at(&path, &name, cookie, (rate, period), fill)
     }
 
     fn open_at(
@@ -220,12 +238,7 @@ impl Stream {
             None => Default::default(),
         };
 
-        // Neither connecting nor the first answers have a limit of their own. When there is none
-        // in time, the thread is left behind, and closes the connection if it ever gets one.
-        let (done, opened) = mpsc::channel();
-        let (path, name) = (path.to_owned(), name.to_owned());
-        thread::spawn(move || done.send(Server::open(&path, &name, cookie)));
-        let mut server = opened.recv_timeout(WAIT).map_err(|_| "no answer")??;
+        let mut server = Server::open_in_time(path, name, cookie)?;
 
         let sink: protocol::SinkInfo =
             server.ask(&Command::GetSinkInfo(protocol::GetSinkInfo {

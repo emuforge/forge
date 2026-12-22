@@ -528,13 +528,6 @@ pub trait GameBar {
         let _ = frame;
         false
     }
-    /// **What moves in the bar by itself**, such as someone's camera: hands each small picture that
-    /// is new since the last call to `put`, at its place in the window, instead of having the whole
-    /// bar drawn again. It takes the place of the bar's pixels there, so it has what lies over it.
-    /// [`GameBar::draw`] draws the newest ones itself.
-    fn patches(&mut self, put: &mut dyn FnMut(Patch<'_>)) {
-        let _ = put;
-    }
     /// Whether the view's own work is to go on while the game plays, as it does while no game
     /// does: a bar that shows the view's library, whose pictures and lists keep coming.
     fn keeps_view_awake(&self) -> bool {
@@ -544,41 +537,6 @@ pub trait GameBar {
     /// (`x`, `y`, width, height) and what it is.
     fn targets(&self) -> Vec<([f32; 4], String)> {
         Vec::new()
-    }
-}
-
-/// A small picture in the window ([`GameBar::patches`]), all of it inside the window.
-#[derive(Clone, Copy, Debug)]
-pub struct Patch<'a> {
-    /// Where its left edge is.
-    pub x: u32,
-    /// Where its top edge is.
-    pub y: u32,
-    /// Its width.
-    pub width: u32,
-    /// Its height.
-    pub height: u32,
-    /// Four bytes for each of its pixels, straight alpha.
-    pub rgba: &'a [u8],
-}
-
-impl Patch<'_> {
-    /// Copies it into a picture of the window. Whether it is inside.
-    pub fn copy_into(&self, pixels: &mut [u8], (width, height): (u32, u32)) -> bool {
-        let row = self.width as usize * 4;
-        if row == 0
-            || self.x.saturating_add(self.width) > width
-            || self.y.saturating_add(self.height) > height
-            || self.rgba.len() < row * self.height as usize
-            || pixels.len() < width as usize * height as usize * 4
-        {
-            return false;
-        }
-        for (at, from) in self.rgba.chunks_exact(row).take(self.height as usize).enumerate() {
-            let to = ((self.y as usize + at) * width as usize + self.x as usize) * 4;
-            pixels[to..to + row].copy_from_slice(from);
-        }
-        true
     }
 }
 
@@ -2221,21 +2179,6 @@ mod desktop {
                 } else {
                     self.chrome.visible = false;
                     app.set_host_chrome(Some((&self.bar.pixels, size)));
-                }
-            }
-            if !redraw {
-                let (drawn, chrome, mut patched) = (&mut self.bar.pixels, &mut self.chrome, false);
-                bar.patches(&mut |patch| {
-                    if patch.copy_into(drawn, size) {
-                        if chrome.visible {
-                            patch.copy_into(&mut chrome.both, size);
-                        }
-                        app.set_host_patch(&patch);
-                        patched = true;
-                    }
-                });
-                if patched {
-                    app.show_host_patches();
                 }
             }
             // The bar's layer on the GPU, which the game's pictures then show in its place. Where

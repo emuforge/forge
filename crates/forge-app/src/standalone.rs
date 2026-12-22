@@ -851,8 +851,6 @@ pub(crate) struct App {
     host_menu: bool,
     /// Whether the desktop shell is currently showing its hover titlebar overlay.
     host_chrome: bool,
-    /// How many pictures had been shown at the last [`App::show_host_patches`].
-    host_patched: u64,
     /// Whether the mobile touch controller overlay owns the video overlay texture.
     pub(crate) touch_overlay: bool,
     /// Whether a call paused the game.
@@ -1643,27 +1641,6 @@ impl App {
                     self.redraw();
                 }
             }
-        }
-    }
-
-    /// Puts a small picture into what a view's bar drew over the game ([`App::set_host_chrome`]).
-    #[cfg(not(target_os = "android"))]
-    pub(crate) fn set_host_patch(&mut self, patch: &crate::shell::Patch<'_>) {
-        if let Some(video) = &mut self.video {
-            let (x, y) = (patch.x as i32, patch.y as i32);
-            let len = patch.width as usize * patch.height as usize * 4;
-            video.update_overlay_region(x, y, patch.width, patch.height, &patch.rgba[..len]);
-        }
-    }
-
-    /// Has the patches shown: with the game's next picture while its pictures come, and by
-    /// themselves when none came since the last patches.
-    #[cfg(not(target_os = "android"))]
-    pub(crate) fn show_host_patches(&mut self) {
-        if std::mem::replace(&mut self.host_patched, self.frames) == self.frames
-            && let Some(video) = &self.video
-        {
-            video.show();
         }
     }
 
@@ -2765,7 +2742,6 @@ pub(crate) fn open(
         menu_by,
         host_menu: false,
         host_chrome: false,
-        host_patched: 0,
         touch_overlay: false,
         paused: false,
         running: true,

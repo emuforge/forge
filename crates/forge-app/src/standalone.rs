@@ -757,6 +757,11 @@ const NO_GAMEPAD: Duration = Duration::from_millis(100);
 #[cfg(not(target_family = "wasm"))]
 const HOST_WAIT: Duration = Duration::from_millis(30);
 
+/// The least time between two drawings of the window for the host's pictures alone: cameras that
+/// are not in step share one.
+#[cfg(not(target_family = "wasm"))]
+const PICTURES_EVERY: Duration = Duration::from_millis(50);
+
 /// How often a save that changed is written, in frames.
 #[cfg(not(target_family = "wasm"))]
 const KEEP_EVERY: u64 = 120;
@@ -859,9 +864,9 @@ pub(crate) struct App {
     host_chrome: bool,
     /// Whether the GPU draws a view's bar over the game ([`App::set_host_bar`]).
     host_bar_on_gpu: bool,
-    /// Since when something of the host's over the game waits to be seen, and when the window was
-    /// drawn last ([`App::host_changed`]).
-    host_waits: Option<Instant>,
+    /// Until when something of the host's over the game waits for the game's next picture, and when
+    /// the window was drawn last ([`App::host_changed`]).
+    host_due: Option<Instant>,
     drawn_at: Option<Instant>,
     /// Whether the mobile touch controller overlay owns the video overlay texture.
     pub(crate) touch_overlay: bool,
@@ -1331,7 +1336,7 @@ impl App {
         if let Some(video) = &self.video {
             video.show();
         }
-        self.host_waits = None;
+        self.host_due = None;
         self.drawn_at = Some(Instant::now());
     }
 
@@ -1343,8 +1348,12 @@ impl App {
         if self.halted() || !draws {
             self.redraw();
         } else {
-            self.host_waits.get_or_insert(now);
+            self.host_waits(now + HOST_WAIT);
         }
+    }
+
+    fn host_waits(&mut self, until: Instant) {
+        self.host_due = Some(self.host_due.map_or(until, |due| due.min(until)));
     }
 
     fn say(&mut self, what: impl Into<String>) {
@@ -1658,7 +1667,10 @@ impl App {
         if let Some(video) = &mut self.video {
             video.update_ui_textures(frame);
         }
-        self.host_changed();
+        match self.drawn_at.map(|at| at + PICTURES_EVERY) {
+            Some(until) if !self.halted() && Instant::now() < until => self.host_waits(until),
+            _ => self.redraw(),
+        }
     }
 
     /// The pixels at the window's bottom that a view's bar takes: the game is fitted above them.
@@ -2321,7 +2333,7 @@ impl App {
         if !self.tick() {
             return Turn::End;
         }
-        let Some(shown) = self.host_waits.map(|since| since + HOST_WAIT) else {
+        let Some(shown) = self.host_due else {
             return Turn::Until(self.next);
         };
         if Instant::now() >= shown {
@@ -2811,7 +2823,7 @@ pub(crate) fn open(
         host_menu: false,
         host_chrome: false,
         host_bar_on_gpu: false,
-        host_waits: None,
+        host_due: None,
         drawn_at: None,
         touch_overlay: false,
         paused: false,

@@ -528,6 +528,18 @@ pub trait GameBar {
         let _ = frame;
         false
     }
+    /// **Records the bar for the GPU** in place of [`GameBar::draw`], without its layer, into
+    /// `frame`, whose size is the bar's window. Whether it did.
+    fn draw_gpu(&mut self, frame: &mut crate::ui_gpu::UiFrame) -> bool {
+        let _ = frame;
+        false
+    }
+    /// Whether a finger that moves here scrolls as the wheel does ([`GameBar::wheel`]), and only a
+    /// tap is a press. Elsewhere it is the pointer.
+    fn scrolls_at(&self, at: (f64, f64)) -> bool {
+        let _ = at;
+        false
+    }
     /// Whether the view's own work is to go on while the game plays, as it does while no game
     /// does: a bar that shows the view's library, whose pictures and lists keep coming.
     fn keeps_view_awake(&self) -> bool {

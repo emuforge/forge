@@ -49,6 +49,7 @@ use crate::touch_controls::{
 use crate::video::Video;
 use crate::{basics, logger};
 
+mod bar;
 pub mod documents;
 mod keyboard;
 #[cfg(feature = "scan")]
@@ -228,9 +229,13 @@ impl Activity {
     /// port tunings, and touch layout) with an optional [`GameMenu`].
     pub fn play_game(
         &mut self,
-        mut game: crate::shell::Game,
-        mut menu: Option<&mut dyn GameMenu>,
+        game: crate::shell::Game,
+        menu: Option<&mut dyn GameMenu>,
     ) -> Ended {
+        self.run_game(game, menu.map_or(Over::Core, Over::Menu))
+    }
+
+    fn run_game(&mut self, mut game: crate::shell::Game, mut over: Over<'_>) -> Ended {
         if self.destroyed {
             return Ended::Destroyed;
         }
@@ -250,7 +255,7 @@ impl Activity {
         let app = self.app.clone();
         let sender = app.create_waker();
         let waker = Waker::once(move || sender.wake());
-        let menu_by = if menu.is_some() { MenuBy::Host } else { MenuBy::Core };
+        let menu_by = if over.menu().is_some() { MenuBy::Host } else { MenuBy::Core };
         let mut state = match open(core, options, Devices::All, menu_by, Some(waker)) {
             Ok(state) => state,
             Err(e) => return Ended::Failed(e),
@@ -276,7 +281,7 @@ impl Activity {
         let (mut host, mut touch) = (MenuHost::default(), Touch::default());
         let mut metrics = query_display_metrics(&app);
         touch.set_scale(metrics.scale);
-        if let Some(menu) = menu.as_deref_mut() {
+        if let Some(menu) = over.menu() {
             menu.display_metrics(metrics);
         }
         let mut touch_layout = state
@@ -295,22 +300,29 @@ impl Activity {
         let mut last_pad_scan = Instant::now() - Duration::from_secs(10);
         let mut last_win = (0u32, 0u32);
         let mut last_metrics_check = Instant::now();
+        let mut keys = keyboard::Keyboard::new(&app);
+        let mut bar = bar::Bar::default();
+        let mut bar_inset = 0;
+        let mut last_view_turn = Instant::now();
         state.touch_pad.mark_dirty();
         while going && !destroyed {
             // Without a window, nothing is due. While the pause menu is open, poll at 60 fps
             // (`PAD_TURN`) so touch drag repositioning and elastic overscroll stay instant.
             let menu_wait = if host.open {
-                let anim = menu
-                    .as_deref()
+                let anim = over
+                    .menu()
                     .and_then(|m| m.next())
                     .map(|at| at.saturating_duration_since(Instant::now()));
                 Some(anim.map_or(PAD_TURN, |a| a.min(PAD_TURN)))
             } else {
                 None
             };
+            let bar_wait = (over.bar())
+                .and_then(|over| bar.next(over))
+                .map(|at| at.saturating_duration_since(Instant::now()));
             let wait = state.video.as_ref().map(|_| {
                 let base = state.next.saturating_duration_since(Instant::now());
-                menu_wait.map_or(base, |mw| base.min(mw))
+                [menu_wait, bar_wait].into_iter().flatten().fold(base, Duration::min)
             });
             app.poll_events(wait, |event| match event {
                 PollEvent::Wake => {
@@ -321,7 +333,7 @@ impl Activity {
                     state.window_came(&app);
                     metrics = query_display_metrics(&app);
                     touch.set_scale(metrics.scale);
-                    if let Some(menu) = menu.as_deref_mut() {
+                    if let Some(menu) = over.menu() {
                         menu.display_metrics(metrics);
                     }
                     touch_vp = None;
@@ -346,7 +358,7 @@ impl Activity {
                     }
                     metrics = query_display_metrics(&app);
                     touch.set_scale(metrics.scale);
-                    if let Some(menu) = menu.as_deref_mut() {
+                    if let Some(menu) = over.menu() {
                         menu.display_metrics(metrics);
                     }
                     touch_vp = None;
@@ -371,8 +383,13 @@ impl Activity {
             if state.video.is_none() {
                 state.awake.set(false);
             }
-            let touches =
-                state.read_input(&app, &touch_layout, touch_vp.as_ref(), &mut using_touch);
+            let touches = state.read_input(
+                &app,
+                &touch_layout,
+                touch_vp.as_ref(),
+                &mut using_touch,
+                (&mut bar, over.bar()),
+            );
             // Catch async Android WindowInsets updates on window resize or while insets are still
             // settling (avoids continuous JNI polling during gameplay and touch dragging).
             let cur_win = state.window_pixels();
@@ -385,7 +402,7 @@ impl Activity {
                 if m != metrics {
                     metrics = m;
                     touch.set_scale(m.scale);
-                    if let Some(menu) = menu.as_deref_mut() {
+                    if let Some(menu) = over.menu() {
                         menu.display_metrics(m);
                     }
                     touch_vp = None;
@@ -393,7 +410,7 @@ impl Activity {
                 }
             }
             let was_open = host.open;
-            if let Some(menu) = menu.as_deref_mut() {
+            if let Some(menu) = over.menu() {
                 state.game_menu(
                     &mut host,
                     menu,
@@ -418,6 +435,25 @@ impl Activity {
                 touch_renderer.invalidate();
                 touch_overlay_on = false;
                 state.touch_pad.mark_dirty();
+            }
+            // The view's bar over the game, with the system's keyboard while it takes text.
+            if last_view_turn.elapsed() >= VIEW_TURN && over.keeps_awake() {
+                last_view_turn = Instant::now();
+                over.woken();
+            }
+            if let Some(over) = over.bar() {
+                for typed in keyboard::typed() {
+                    keyboard::each(&typed, &mut |text| over.text(text));
+                }
+                keys.want(bar.keyboard(over), true);
+            } else {
+                keys.want(None, true);
+            }
+            bar.sync(&mut state, over.bar(), metrics, keyboard::covers());
+            if bar.inset() != bar_inset {
+                bar_inset = bar.inset();
+                touch_vp = None;
+                state.set_host_inset(bar_inset);
             }
             // A game that goes over to another controller gets its controls.
             if last_asked.elapsed() >= crate::touch_controls::ASK_AGAIN {
@@ -447,7 +483,9 @@ impl Activity {
                 if let Some(video) = &mut state.video {
                     let win = video.window_pixels();
                     if win.0 > 0 && win.1 > 0 {
-                        let vp = compute_viewport_for(win, metrics.insets, aspect, &touch_layout);
+                        let [left, top, right, bottom] = metrics.insets;
+                        let edges = [left, top, right, bottom.max(bar_inset as f32)];
+                        let vp = compute_viewport_for(win, edges, aspect, &touch_layout);
                         let vp_changed = touch_vp != Some(vp);
                         let need_sync = vp_changed
                             || !touch_overlay_on
@@ -456,7 +494,10 @@ impl Activity {
                             let _ = state.touch_pad.take_dirty();
                             let was_off = !touch_overlay_on;
                             if vp_changed || was_off {
-                                video.set_picture_bounds(vp.game_bounds);
+                                let above =
+                                    [0, 0, win.0 as i32, win.1.saturating_sub(bar_inset) as i32];
+                                let above = (bar_inset > 0).then_some(above);
+                                video.set_picture_bounds(vp.game_bounds.or(above));
                                 video.set_overlay_whole(true);
                                 if was_off {
                                     touch_renderer.invalidate();
@@ -496,8 +537,8 @@ impl Activity {
                 if let Some(video) = &mut state.video
                     && !state.host_menu
                 {
-                    video.set_picture_bounds(None);
                     video.set_overlay(None);
+                    state.set_host_inset(bar_inset);
                 }
                 touch_overlay_on = false;
                 state.touch_pad.mark_dirty();
@@ -1096,7 +1137,7 @@ impl Activity {
                 // The window has one drawer at a time: the game's, and then the view's again.
                 video = None;
                 keys.want(None, false);
-                let ended = match self.play_game(game, view.game_menu()) {
+                let ended = match self.run_game(game, Over::View(view)) {
                     Ended::Quit => ShellEnded::Quit,
                     Ended::Failed(why) => ShellEnded::Failed(why),
                     Ended::Destroyed => return false,
@@ -1121,6 +1162,44 @@ impl Activity {
         }
     }
 }
+
+/// Who draws over a game: the core's own menu, a front end's, or a view with its menu and its bar.
+enum Over<'a> {
+    Core,
+    Menu(&'a mut dyn GameMenu),
+    View(&'a mut dyn View),
+}
+
+impl Over<'_> {
+    fn menu(&mut self) -> Option<&mut dyn GameMenu> {
+        match self {
+            Self::Core => None,
+            Self::Menu(menu) => Some(&mut **menu),
+            Self::View(view) => view.game_menu(),
+        }
+    }
+
+    fn bar(&mut self) -> Option<&mut dyn crate::shell::GameBar> {
+        match self {
+            Self::View(view) => view.game_bar(),
+            _ => None,
+        }
+    }
+
+    /// Whether the view's own work goes on during the game.
+    fn keeps_awake(&mut self) -> bool {
+        self.bar().is_some_and(|bar| bar.keeps_view_awake())
+    }
+
+    fn woken(&mut self) {
+        if let Self::View(view) = self {
+            let _ = view.woken();
+        }
+    }
+}
+
+/// How often a view that stays awake during a game has its turn.
+const VIEW_TURN: Duration = Duration::from_millis(50);
 
 /// How often the app looks whether the file picker has answered.
 const PICKER_TURN: Duration = Duration::from_millis(100);
@@ -1389,11 +1468,21 @@ impl App {
         touch_layout: &TouchLayout,
         touch_vp: Option<&ViewportLayout>,
         using_touch: &mut bool,
+        (bar, mut over): (&mut bar::Bar, Option<&mut dyn crate::shell::GameBar>),
     ) -> Vec<MenuTouch> {
         let mut touches = Vec::new();
         let Ok(mut events) = app.input_events_iter() else { return touches };
         let menu = self.host_menu;
         while events.next(|event| {
+            // The bar over the game has the fingers that come down on it.
+            if !menu
+                && let Some(over) = over.as_deref_mut()
+                && let InputEvent::MotionEvent(motion) = event
+                && u32::from(motion.source()) & TOUCHSCREEN == TOUCHSCREEN
+                && bar.touch(over, motion)
+            {
+                return InputStatus::Handled;
+            }
             // During active gameplay (menu closed), process full multi-touch pointers directly
             // for the per-system on-screen controller.
             if !menu
@@ -1466,7 +1555,16 @@ impl App {
                     InputStatus::Handled
                 }
                 Heard::Back => {
-                    self.toggle_menu();
+                    let closed = !menu && over.as_deref_mut().is_some_and(|over| bar.back(over));
+                    if !closed {
+                        self.toggle_menu();
+                    }
+                    InputStatus::Handled
+                }
+                Heard::Text(typed) if !menu => {
+                    if let Some(over) = over.as_deref_mut().filter(|over| over.typing()) {
+                        over.text(&typed);
+                    }
                     InputStatus::Handled
                 }
                 Heard::Touch(true, at) if menu => {

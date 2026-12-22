@@ -791,6 +791,14 @@ pub trait View {
         false
     }
 
+    /// **The device's own keyboard on the screen**, for a view that takes text now, where a
+    /// device has one: the number changes when it is asked for again, as by a tap on the field
+    /// after the person closed it. `None` leaves it closed. What it covers is told as the
+    /// window's bottom edge ([`View::display_metrics`]).
+    fn keyboard(&self) -> Option<u32> {
+        self.typing().then_some(0)
+    }
+
     /// Text that was typed on a keyboard, while it takes text.
     fn text(&mut self, text: &str) -> Flow {
         let _ = text;

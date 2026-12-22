@@ -136,6 +136,37 @@ public class ForgeActivity extends NativeActivity {
         }
     }
 
+    /** The system's keyboard, once it was asked for. */
+    private Keyboard keyboard;
+
+    /** Opens the system's keyboard, which tells the app's library what is typed (keyboard.rs), or
+     *  closes it. With `sends`, Enter sends a line and the keyboard stays. */
+    public void showKeyboard(boolean on, boolean sends) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (keyboard == null) {
+                    if (!on) {
+                        return;
+                    }
+                    try {
+                        Bundle about = getPackageManager().getActivityInfo(
+                                getComponentName(), PackageManager.GET_META_DATA).metaData;
+                        keyboard = new Keyboard(
+                                ForgeActivity.this, about.getString("android.app.lib_name"));
+                    } catch (Exception e) {
+                        return;
+                    }
+                }
+                if (on) {
+                    keyboard.open(sends);
+                } else {
+                    keyboard.close();
+                }
+            }
+        });
+    }
+
     /** Plain text from Android's clipboard, or empty string when unavailable. */
     public String readClipboard() {
         final AtomicReference<String> out = new AtomicReference<>("");

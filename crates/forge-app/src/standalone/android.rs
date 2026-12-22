@@ -50,6 +50,7 @@ use crate::video::Video;
 use crate::{basics, logger};
 
 pub mod documents;
+mod keyboard;
 #[cfg(feature = "scan")]
 mod scan;
 
@@ -772,7 +773,15 @@ impl Activity {
         let mut dragging = false;
         let mut pad_names: Vec<(i32, String)> = Vec::new();
         let mut last_pad_scan = Instant::now() - Duration::from_secs(10);
-        let mut last_metrics = query_display_metrics(&app);
+        // What the system's keyboard covers is an edge of the window for a view.
+        let metrics_now = || {
+            let mut now = query_display_metrics(&app);
+            now.insets[3] = now.insets[3].max(keyboard::covers() as f32);
+            now
+        };
+        let mut keys = keyboard::Keyboard::new(&app);
+        let mut covered = keyboard::covers();
+        let mut last_metrics = metrics_now();
         touch.set_scale(last_metrics.scale);
         view.display_metrics(last_metrics);
         let came = |video: &mut Option<Video>| {
@@ -819,7 +828,7 @@ impl Activity {
                 }
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     came(&mut video);
-                    let m = query_display_metrics(&app);
+                    let m = metrics_now();
                     if m != last_metrics {
                         last_metrics = m;
                         touch.set_scale(m.scale);
@@ -837,7 +846,7 @@ impl Activity {
                     if let (Some(video), Some(window)) = (&video, app.native_window()) {
                         video.resize(window.width() as u32, window.height() as u32);
                     }
-                    let m = query_display_metrics(&app);
+                    let m = metrics_now();
                     if m != last_metrics {
                         last_metrics = m;
                         touch.set_scale(m.scale);
@@ -920,6 +929,20 @@ impl Activity {
                     Heard::Pad(status) => status,
                 }) {}
             }
+            for typed in keyboard::typed() {
+                // Enter closes the keyboard (Keyboard.java).
+                let mut say = |text: &str| {
+                    if text != "\r" && view.typing() {
+                        flows.push(view.text(text));
+                    }
+                };
+                keyboard::each(&typed, &mut say);
+            }
+            keys.want(view.keyboard(), false);
+            if covered != keyboard::covers() {
+                covered = keyboard::covers();
+                metrics_refresh_until = Some(Instant::now() + Duration::from_millis(300));
+            }
             let capturing = view.capturing_input();
             let wants_pads = view.wants_pads();
             if wants_pads && last_pad_scan.elapsed() >= Duration::from_millis(500) {
@@ -999,7 +1022,7 @@ impl Activity {
                     if poll_zero_insets {
                         last_zero_insets_poll = Instant::now();
                     }
-                    let m = query_display_metrics(&app);
+                    let m = metrics_now();
                     if m != last_metrics {
                         last_metrics = m;
                         touch.set_scale(m.scale);
@@ -1059,7 +1082,7 @@ impl Activity {
             if away {
                 // The window was the other screen's meanwhile (and may have rotated).
                 came(&mut video);
-                let m = query_display_metrics(&app);
+                let m = metrics_now();
                 if m != last_metrics {
                     last_metrics = m;
                     touch.set_scale(m.scale);
@@ -1072,6 +1095,7 @@ impl Activity {
             if let Some(game) = view.game() {
                 // The window has one drawer at a time: the game's, and then the view's again.
                 video = None;
+                keys.want(None, false);
                 let ended = match self.play_game(game, view.game_menu()) {
                     Ended::Quit => ShellEnded::Quit,
                     Ended::Failed(why) => ShellEnded::Failed(why),
@@ -1084,7 +1108,7 @@ impl Activity {
                 dragging = false;
                 view.ended(ended);
                 came(&mut video);
-                let m = query_display_metrics(&app);
+                let m = metrics_now();
                 if m != last_metrics {
                     last_metrics = m;
                     touch.set_scale(m.scale);

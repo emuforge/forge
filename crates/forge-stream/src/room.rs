@@ -99,6 +99,9 @@ pub struct RoomState {
     /// The encoder the game's stream is in, by the name the stream's settings give it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder: Option<String>,
+    /// Whom the host named the room's speaker: their tile is marked for everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<u32>,
 }
 
 impl RoomState {
@@ -282,6 +285,12 @@ pub enum ToRoom {
         /// Which.
         seat: usize,
     },
+    /// The host names the room's speaker, or no one (`None`).
+    Speaker {
+        /// Who.
+        #[serde(default)]
+        member: Option<u32>,
+    },
     /// The host sends someone away.
     Kick {
         /// Who.
@@ -337,6 +346,7 @@ impl ToRoom {
             Self::Seat { .. }
                 | Self::Release { .. }
                 | Self::Theme { .. }
+                | Self::Speaker { .. }
                 | Self::Kick { .. }
                 | Self::ChangeGame { .. }
                 | Self::Admit { .. }
@@ -427,6 +437,7 @@ mod tests {
             listed: false,
             theme: None,
             encoder: None,
+            speaker: None,
         }
     }
 
@@ -503,6 +514,10 @@ mod tests {
         let media = ToRoom::parse(r#"{"type":"media","camera":true,"mic":false}"#);
         assert_eq!(media, Some(ToRoom::Media { camera: true, mic: false }));
         assert!(!media.unwrap().host_only());
+        let speaker = ToRoom::parse(r#"{"type":"speaker","member":2}"#);
+        assert_eq!(speaker, Some(ToRoom::Speaker { member: Some(2) }));
+        assert!(speaker.unwrap().host_only());
+        assert_eq!(ToRoom::parse(r#"{"type":"speaker"}"#), Some(ToRoom::Speaker { member: None }));
     }
 
     #[test]

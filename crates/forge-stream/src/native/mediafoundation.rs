@@ -1,8 +1,9 @@
-//! **Windows Media Foundation H.264 decoder MFT** (`CMSH264DecoderMFT`).
+//! **Windows Media Foundation's H.264 decoder** (`CMSH264DecoderMFT`), which every Windows but the
+//! "N" editions has.
 //!
-//! Opens `mfplat.dll` and `ole32.dll` at run time via `libloading` so only standard Windows system
-//! DLLs are needed and static-CRT import tables stay clean. Feeds Annex-B H.264 samples in and reads
-//! `NV12` pictures out.
+//! It is opened at run time from `mfplat.dll` and `ole32.dll`. It is given no Direct3D device, so it
+//! decodes on the CPU. It starts with the first frame, on the thread that decodes, as COM has an
+//! object used in the apartment that made it.
 
 #![cfg(target_os = "windows")]
 
@@ -10,6 +11,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
+use super::h264::Sps;
 use super::{Chroma, Decoder, Picture};
 use crate::selkies::VideoFrame;
 use crate::selkies::wire::Codec;
@@ -45,7 +47,7 @@ const MF_MT_DEFAULT_STRIDE: Guid =
 const MF_MT_GEOMETRIC_APERTURE: Guid =
     guid(0x6675_8743, 0x7e5f, 0x400d, [0x98, 0x0a, 0xaa, 0x85, 0x96, 0xc8, 0x56, 0x96]);
 const MF_MT_MINIMUM_DISPLAY_APERTURE: Guid =
-    guid(0xd738_8766, 0x18fe, 0x48c6, [0x93, 0x77, 0xdc, 0x89, 0xa6, 0xd2, 0x00, 0xb8]);
+    guid(0xd738_8766, 0x18fe, 0x48c6, [0xa1, 0x77, 0xee, 0x89, 0x48, 0x67, 0xc8, 0xc4]);
 const MF_MEDIA_TYPE_VIDEO: Guid =
     guid(0x7364_6976, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]);
 const MF_VIDEO_FORMAT_H264: Guid =
@@ -62,10 +64,14 @@ const COINIT_MULTITHREADED: u32 = 0;
 const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0x0000_0000;
 const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
 const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003;
+const MF_E_NOTACCEPTING: HResult = 0xC00D_36B5u32 as i32;
 const MF_E_TRANSFORM_STREAM_CHANGE: HResult = 0xC00D_6D61u32 as i32;
 const MF_E_TRANSFORM_NEED_MORE_INPUT: HResult = 0xC00D_6D72u32 as i32;
 const MF_E_NO_MORE_TYPES: HResult = 0xC00D_36B9u32 as i32;
 const RPC_E_CHANGED_MODE: HResult = 0x8001_0106u32 as i32;
+/// How often the output may be taken for one frame, which has one picture and may have a change of
+/// the format ahead of it.
+const TURNS: usize = 8;
 
 #[repr(C)]
 struct MftOutputDataBuffer {
@@ -208,12 +214,13 @@ unsafe fn get_u32(attrs: Ptr, key: &Guid) -> Result<u32, HResult> {
 /// Native Windows Media Foundation H.264 decoder MFT.
 pub struct MediaFoundation {
     mf: &'static MfLibs,
+    /// Null until the first frame.
     mft: Ptr,
     width: u32,
     height: u32,
     coded_height: u32,
-    display_width: u32,
-    display_height: u32,
+    /// The size that the stream's parameter set says.
+    shown: Option<(u32, u32)>,
     stride: usize,
     provides_samples: bool,
     out_size: u32,
@@ -224,13 +231,29 @@ pub struct MediaFoundation {
 unsafe impl Send for MediaFoundation {}
 
 impl MediaFoundation {
-    /// Starts the Media Foundation H.264 decoder MFT and negotiates NV12 output.
+    /// A decoder, which starts with the first frame.
     ///
     /// # Errors
-    /// `mfplat.dll` or `CMSH264DecoderMFT` failed to initialize.
+    /// This Windows has no Media Foundation.
     pub fn new() -> Result<Self, String> {
-        let libs = mf()?;
-        // SAFETY: COM and Media Foundation startup calls.
+        Ok(Self {
+            mf: mf()?,
+            mft: ptr::null_mut(),
+            width: 0,
+            height: 0,
+            coded_height: 0,
+            shown: None,
+            stride: 0,
+            provides_samples: false,
+            out_size: 0,
+            pts_100ns: 0,
+        })
+    }
+
+    /// Makes the decoder on this thread.
+    fn open(&mut self) -> Result<(), String> {
+        let libs = self.mf;
+        // SAFETY: the calls are COM's and Media Foundation's, with the arguments they document.
         unsafe {
             let co = (libs.co_initialize_ex)(ptr::null_mut(), COINIT_MULTITHREADED);
             if co < 0 && co != RPC_E_CHANGED_MODE {
@@ -241,36 +264,30 @@ impl MediaFoundation {
                 return Err(format!("MFStartup failed (0x{started:08x})"));
             }
             let mut mft: Ptr = ptr::null_mut();
-            let clsid = CLSID_CMSH264_DECODER_MFT;
-            let iid = IID_IMF_TRANSFORM;
             let hr = (libs.co_create_instance)(
-                &raw const clsid,
+                &CLSID_CMSH264_DECODER_MFT,
                 ptr::null_mut(),
                 CLSCTX_INPROC_SERVER,
-                &raw const iid,
+                &IID_IMF_TRANSFORM,
                 &raw mut mft,
             );
             if hr < 0 || mft.is_null() {
                 let _ = (libs.mf_shutdown)();
                 return Err(format!("CoCreateInstance(CMSH264DecoderMFT) failed (0x{hr:08x})"));
             }
-            let mut this = Self {
-                mf: libs,
-                mft,
-                width: 0,
-                height: 0,
-                coded_height: 0,
-                display_width: 0,
-                display_height: 0,
-                stride: 0,
-                provides_samples: false,
-                out_size: 0,
-                pts_100ns: 0,
-            };
-            if let Err(why) = this.configure() {
-                return Err(why);
+            self.mft = mft;
+        }
+        self.configure().inspect_err(|_| self.close())
+    }
+
+    fn close(&mut self) {
+        if !self.mft.is_null() {
+            // SAFETY: the decoder is this one's own, and MFShutdown is for the MFStartup of `open`.
+            unsafe {
+                release(self.mft);
+                let _ = (self.mf.mf_shutdown)();
             }
-            Ok(this)
+            self.mft = ptr::null_mut();
         }
     }
 
@@ -373,17 +390,12 @@ impl MediaFoundation {
                     }
                 }
             }
-            if self.display_width > 0
-                && self.display_width <= self.width
-                && self.width - self.display_width < 16
+            // Some versions say no aperture, and the size is the coded one, in whole blocks.
+            if let Some((width, height)) = self.shown
+                && (width..width + 16).contains(&self.width)
+                && (height..height + 16).contains(&self.height)
             {
-                self.width = self.display_width;
-            }
-            if self.display_height > 0
-                && self.display_height <= self.height
-                && self.height - self.display_height < 16
-            {
-                self.height = self.display_height;
+                (self.width, self.height) = (width, height);
             }
             let default_stride = get_u32(ty, &MF_MT_DEFAULT_STRIDE)
                 .map(|v| (v as i32).unsigned_abs() as usize)
@@ -394,7 +406,7 @@ impl MediaFoundation {
 
     fn drain_output(&mut self) -> Result<Option<Picture>, String> {
         let mut last = None;
-        loop {
+        for _ in 0..TURNS {
             let mut out_sample: Ptr = ptr::null_mut();
             // SAFETY: IMFTransform::ProcessOutput = slot 25.
             unsafe {
@@ -496,6 +508,7 @@ impl MediaFoundation {
                 y_stride: stride,
                 uv_stride: stride,
                 chroma: Chroma::Interleaved,
+                full_range: false,
             }))
         };
         unsafe {
@@ -515,10 +528,15 @@ impl Decoder for MediaFoundation {
         if data.is_empty() {
             return Ok(None);
         }
-        if frame.header.width > 0 && frame.header.height > 0 {
-            self.display_width = u32::from(frame.header.width);
-            self.display_height = u32::from(frame.header.height);
+        if frame.header.key
+            && let Some(sps) = Sps::find(data)
+        {
+            self.shown = Some((sps.width, sps.height));
         }
+        if self.mft.is_null() {
+            self.open()?;
+        }
+        let mut waited = None;
         // SAFETY: create input IMFSample with an IMFMediaBuffer holding a copy of `data`.
         unsafe {
             let mut buf: Ptr = ptr::null_mut();
@@ -561,17 +579,30 @@ impl Decoder for MediaFoundation {
             // IMFTransform::ProcessInput = slot 24.
             let proc_in: unsafe extern "system" fn(Ptr, u32, Ptr, u32) -> HResult =
                 vtable_fn(self.mft, 24);
-            let hr = proc_in(self.mft, 0, sample, 0);
+            let mut hr = proc_in(self.mft, 0, sample, 0);
+            if hr == MF_E_NOTACCEPTING {
+                // It has pictures to give first.
+                match self.drain_output() {
+                    Ok(picture) => waited = picture,
+                    Err(why) => {
+                        release(sample);
+                        return Err(why);
+                    }
+                }
+                hr = proc_in(self.mft, 0, sample, 0);
+            }
             release(sample);
             if hr < 0 {
                 return Err(format!("IMFTransform::ProcessInput failed (0x{hr:08x})"));
             }
         }
-        self.drain_output()
+        Ok(self.drain_output()?.or(waited))
     }
 
     fn reset(&mut self) {
-        self.message(MFT_MESSAGE_COMMAND_FLUSH);
+        if !self.mft.is_null() {
+            self.message(MFT_MESSAGE_COMMAND_FLUSH);
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -581,11 +612,6 @@ impl Decoder for MediaFoundation {
 
 impl Drop for MediaFoundation {
     fn drop(&mut self) {
-        // SAFETY: release owned IMFTransform and balance MFStartup.
-        unsafe {
-            release(self.mft);
-            self.mft = ptr::null_mut();
-            let _ = (self.mf.mf_shutdown)();
-        }
+        self.close();
     }
 }

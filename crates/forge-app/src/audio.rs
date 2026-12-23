@@ -373,23 +373,54 @@ fn filler<T: SizedSample + FromSample<i16>>(
     move |out| {
         let period = out.len() / channels;
         ring.period.store(period, Relaxed);
-        // It starts, and starts again, only when there is enough to go on.
         let queued = ring.len();
-        started = started && queued >= period || queued >= period + READY / 2;
-        if started {
-            let remaining = ring.take_batch(|reader| {
+        if !started {
+            // It starts, and starts again after a shortfall, only when there is enough to go on.
+            if queued >= period + READY / 2 {
+                started = true;
+            } else {
+                for frame in out.chunks_mut(channels) {
+                    spread([0, 0], frame);
+                }
+                ring.tell_drained();
+                return;
+            }
+        }
+        if queued >= period {
+            // A full period is ready: draining down to zero remaining frames is not an underrun.
+            ring.take_batch(|reader| {
                 for frame in out.chunks_mut(channels) {
                     spread(reader.pop().unwrap_or_default(), frame);
                 }
             });
-            if remaining == 0 {
-                started = false;
-                ring.short.fetch_add(1, Relaxed);
-            }
         } else {
-            for frame in out.chunks_mut(channels) {
-                spread([0, 0], frame);
-            }
+            // Genuine shortfall: drain any remaining samples with a short linear fade to zero so
+            // underruns do not produce a hard full-period click, then re-arm until refilled.
+            let avail = queued.min(period);
+            let fade_len = avail.min(32);
+            let fade_start = avail - fade_len;
+            ring.take_batch(|reader| {
+                for (idx, frame) in out.chunks_mut(channels).enumerate() {
+                    let sample = if idx < avail {
+                        let s = reader.pop().unwrap_or_default();
+                        if fade_len > 0 && idx >= fade_start {
+                            let rem = (avail - idx) as i32;
+                            let denom = (fade_len + 1) as i32;
+                            [
+                                ((i32::from(s[0]) * rem) / denom) as i16,
+                                ((i32::from(s[1]) * rem) / denom) as i16,
+                            ]
+                        } else {
+                            s
+                        }
+                    } else {
+                        [0, 0]
+                    };
+                    spread(sample, frame);
+                }
+            });
+            started = false;
+            ring.short.fetch_add(1, Relaxed);
         }
         ring.tell_drained();
     }
@@ -440,7 +471,31 @@ impl SoundFeed {
     pub fn push(&self, samples: &[i16]) {
         match &self.inner {
             FeedInner::Ring { ring, step, stereo, resampler } => {
-                let volume = f64::from(f32::from_bits(ring.volume.load(Relaxed)));
+                let volume = f32::from_bits(ring.volume.load(Relaxed));
+                // 1:1 stereo fast path (e.g. 48,000 Hz -> 48,000 Hz): skip the Resampler mutex
+                // and f64 linear interpolation completely.
+                if *stereo && (*step - 1.0).abs() < 1e-9 {
+                    let vol_q15 = (volume.clamp(0.0, 1.0) * 32_768.0).round() as i32;
+                    ring.put_batch(|writer| {
+                        if vol_q15 >= 32_768 {
+                            for &[left, right] in samples.as_chunks::<2>().0 {
+                                writer.push([left, right]);
+                            }
+                        } else if vol_q15 <= 0 {
+                            for _ in samples.as_chunks::<2>().0 {
+                                writer.push([0, 0]);
+                            }
+                        } else {
+                            for &[left, right] in samples.as_chunks::<2>().0 {
+                                let l = ((i32::from(left) * vol_q15) / 32_768) as i16;
+                                let r = ((i32::from(right) * vol_q15) / 32_768) as i16;
+                                writer.push([l, r]);
+                            }
+                        }
+                    });
+                    return;
+                }
+                let volume = f64::from(volume);
                 let mut resampler = resampler.lock().unwrap_or_else(PoisonError::into_inner);
                 ring.put_batch(|writer| {
                     let put =
@@ -582,5 +637,75 @@ mod tests {
         };
         assert_eq!((spread(1), spread(2)), (vec![-500], vec![1000, -2000]));
         assert_eq!(spread(4), [1000, -2000, 1000, -2000]);
+    }
+
+    #[test]
+    fn a_feed_1_to_1_fast_path_preserves_samples_and_scales_volume() {
+        let ring = Arc::new(Ring::new());
+        let feed = SoundFeed {
+            inner: FeedInner::Ring {
+                ring: ring.clone(),
+                step: 1.0,
+                stereo: true,
+                resampler: Arc::new(Mutex::new(Resampler { last: [0.0; 2], at: 0.0 })),
+            },
+        };
+        feed.push(&[12_345, -23_456, 0, i16::MAX]);
+        assert_eq!(ring.take(), Some([12_345, -23_456]));
+        assert_eq!(ring.take(), Some([0, i16::MAX]));
+
+        ring.volume.store(0.5f32.to_bits(), Relaxed);
+        feed.push(&[1000, -1000]);
+        assert_eq!(ring.take(), Some([500, -500]));
+
+        ring.volume.store(0.0f32.to_bits(), Relaxed);
+        feed.push(&[1000, -1000]);
+        assert_eq!(ring.take(), Some([0, 0]));
+    }
+
+    #[test]
+    fn filler_does_not_false_underrun_on_exact_period_and_recovers_after_real_shortfall() {
+        let ring = Arc::new(Ring::new());
+        let period = PERIOD as usize;
+        // Prime with exactly 3 periods (1536 >= period + READY/2 = 1312).
+        ring.put_batch(|w| {
+            for _ in 0..(3 * period) {
+                w.push([4000, -4000]);
+            }
+        });
+        let mut fill = filler::<i16>(2, ring.clone());
+        let mut out = vec![0i16; 2 * period];
+
+        // Drain all 3 full periods; the third ends at remaining == 0 with zero underruns.
+        for _ in 0..3 {
+            fill(&mut out);
+            assert_eq!((out[0], out[1]), (4000, -4000));
+            assert_eq!((out[out.len() - 2], out[out.len() - 1]), (4000, -4000));
+            assert_eq!(ring.short.load(Relaxed), 0);
+        }
+
+        // Next callback gets a full period again immediately -> still zero underruns.
+        ring.put_batch(|w| {
+            for _ in 0..period {
+                w.push([2000, -2000]);
+            }
+        });
+        fill(&mut out);
+        assert_eq!((out[0], out[1]), (2000, -2000));
+        assert_eq!(ring.short.load(Relaxed), 0);
+
+        // Genuine shortfall: only 64 frames available (< period = 512).
+        ring.put_batch(|w| {
+            for _ in 0..64 {
+                w.push([3200, -3200]);
+            }
+        });
+        fill(&mut out);
+        assert_eq!(ring.short.load(Relaxed), 1);
+        assert_eq!((out[0], out[1]), (3200, -3200));
+        // Tail fades down smoothly and remainder is silent.
+        assert!(out[63 * 2].abs() < 3200 && out[63 * 2] > 0);
+        assert_eq!((out[64 * 2], out[64 * 2 + 1]), (0, 0));
+        assert_eq!(ring.len(), 0);
     }
 }

@@ -680,6 +680,13 @@ pub trait Console {
         false
     }
 
+    /// Monotonic generation counter for [`Console::battery`], when the console tracks save
+    /// writes. When `Some(gen)` is unchanged since the last persisted save, periodic save ticks
+    /// skip comparing the full battery buffer.
+    fn battery_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether this console already read and validated its own battery and port saves from
     /// `data_dir` when it was turned on (for example, a dynamically loaded `forge-c` core that
     /// runs its own inner [`Session`]). When `true`, the outer [`Session`] attaches to those
@@ -716,6 +723,13 @@ pub trait Console {
     /// card or a Controller Pak keeps. It is kept for a port that the console asked
     /// [`Start::card`] for, and is part of a state, as the battery is.
     fn card(&self, _port: usize) -> Option<&[u8]> {
+        None
+    }
+
+    /// Monotonic generation counter for [`Console::card`], when the console tracks memory card
+    /// writes. When `Some(gen)` is unchanged since the last persisted save, periodic save ticks
+    /// skip comparing the full card buffer.
+    fn card_generation(&self, _port: usize) -> Option<u64> {
         None
     }
 
@@ -1088,7 +1102,7 @@ impl App {
         }
         self.look_for_picture();
         if self.frames.is_multiple_of(KEEP_EVERY) {
-            self.session.keep_saves();
+            self.session.keep_saves_async();
         }
     }
 
@@ -1537,7 +1551,7 @@ impl App {
         let _ = self.session.console.sound();
         let _ = self.take_picture();
         if self.frames.is_multiple_of(KEEP_EVERY) {
-            self.session.keep_saves();
+            self.session.keep_saves_async();
         }
         Ok(!self.quit && self.session.stopped.is_none())
     }

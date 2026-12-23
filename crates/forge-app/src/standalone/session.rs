@@ -135,6 +135,8 @@ pub(crate) enum Which {
 pub(crate) struct Kept {
     pub(crate) which: Which,
     pub(crate) file: Battery,
+    /// Last persisted console generation for O(1) dirty-skip checks, when tracked.
+    pub(crate) last_gen: Option<u64>,
 }
 
 /// What a console has now of a save.
@@ -142,6 +144,14 @@ pub(crate) fn kept_now(console: &dyn Console, which: Which) -> Option<&[u8]> {
     match which {
         Which::Battery => console.battery(),
         Which::Card(port) => console.card(port),
+    }
+}
+
+/// Optional monotonic generation counter for a save.
+pub(crate) fn kept_generation(console: &dyn Console, which: Which) -> Option<u64> {
+    match which {
+        Which::Battery => console.battery_generation(),
+        Which::Card(port) => console.card_generation(port),
     }
 }
 
@@ -167,7 +177,8 @@ pub(crate) fn keep_saves(
             (None, None) if owns_saves => Battery::read_before(save, now),
             (None, None) => Battery::open(save, &now, |kept| console.load_battery(kept))?,
         };
-        kept.push(Kept { which: Which::Battery, file });
+        let last_gen = kept_generation(&*console, Which::Battery);
+        kept.push(Kept { which: Which::Battery, file, last_gen });
     }
     for (port, asked) in asked.cards.into_iter().enumerate() {
         let Some(now) = console.card(port) else { continue };
@@ -182,7 +193,8 @@ pub(crate) fn keep_saves(
             }
             (None, None) => continue,
         };
-        kept.push(Kept { which, file });
+        let last_gen = kept_generation(&*console, which);
+        kept.push(Kept { which, file, last_gen });
     }
     Ok(kept)
 }
@@ -938,11 +950,41 @@ impl Session {
         self.plugged = now;
     }
 
-    /// Writes the saves that have changed.
+    /// Writes the saves that have changed, synchronously flushing any pending background writes.
     pub fn keep_saves(&mut self) {
         for kept in &mut self.kept {
+            kept.file.flush();
+            if kept.file.needs_retry() {
+                kept.last_gen = None;
+            }
+            let gen_now = kept_generation(&*self.console, kept.which);
+            if gen_now.is_some() && gen_now == kept.last_gen {
+                continue;
+            }
             if let Some(now) = kept_now(&*self.console, kept.which) {
                 kept.file.keep(now);
+                kept.last_gen = if kept.file.needs_retry() { None } else { gen_now };
+            }
+        }
+    }
+
+    /// Writes the saves that have changed on a background thread during periodic gameplay ticks,
+    /// skipping unchanged buffers via generation counters and avoiding disk I/O stalls on the UI
+    /// thread.
+    pub fn keep_saves_async(&mut self) {
+        for kept in &mut self.kept {
+            kept.file.poll();
+            if kept.file.needs_retry() {
+                kept.last_gen = None;
+            }
+            let gen_now = kept_generation(&*self.console, kept.which);
+            if gen_now.is_some() && gen_now == kept.last_gen {
+                continue;
+            }
+            if let Some(now) = kept_now(&*self.console, kept.which)
+                && kept.file.keep_async(now)
+            {
+                kept.last_gen = if kept.file.needs_retry() { None } else { gen_now };
             }
         }
     }
@@ -1127,6 +1169,9 @@ impl Session {
             return Err(
                 "this console did not accept the save data (check size or save format)".into()
             );
+        }
+        for kept in &mut self.kept {
+            kept.last_gen = None;
         }
         self.keep_saves();
         Ok(())
@@ -1317,6 +1362,9 @@ impl Session {
             }
         }
         self.plug(self.plugged, true);
+        for kept in &mut self.kept {
+            kept.last_gen = None;
+        }
         Ok(differs)
     }
 

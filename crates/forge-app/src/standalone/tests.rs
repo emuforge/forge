@@ -1509,3 +1509,134 @@ fn open_bytes_unpacks_zip_passes_raw_zip_for_zip_cores_and_opens_chd_in_memory()
     assert!(files.contains(&"neo") && files.contains(&"chd") && files.contains(&"zip"));
     assert_eq!(files.iter().filter(|&&f| f == "zip").count(), 1);
 }
+
+#[test]
+fn card_generation_skips_unchanged_periodic_saves_and_persists_when_bumped() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct GenCardConsole {
+        card: Vec<u8>,
+        generation: Arc<AtomicU64>,
+    }
+
+    impl Console for GenCardConsole {
+        fn data(&self) -> Vec<u8> {
+            b"gencard".to_vec()
+        }
+        fn about(&self) -> (&'static str, String) {
+            ("GenCard", String::new())
+        }
+        fn step(&mut self, _: &[Input; PLAYERS]) -> Result<(), String> {
+            Ok(())
+        }
+        fn present(&mut self, _: &mut Screen<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn square(&self) -> f64 {
+            4.0 / 3.0
+        }
+        fn sound(&self) -> &[i16] {
+            &[]
+        }
+        fn sound_rate(&self) -> f64 {
+            48_000.0
+        }
+        fn frame_rate(&self) -> f64 {
+            60.0
+        }
+        fn set(&mut self, _: usize, _: i32) {}
+        fn save(&mut self) -> Result<Vec<u8>, String> {
+            Ok(vec![1])
+        }
+        fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn battery(&self) -> Option<&[u8]> {
+            None
+        }
+        fn card(&self, port: usize) -> Option<&[u8]> {
+            if port == 0 {
+                CARD_READS.fetch_add(1, Ordering::Relaxed);
+                Some(&self.card)
+            } else {
+                None
+            }
+        }
+        fn card_generation(&self, port: usize) -> Option<u64> {
+            (port == 0).then(|| self.generation.load(Ordering::Acquire))
+        }
+        fn write_memory(&mut self, _: usize, at: u64, from: &[u8]) -> Result<(), String> {
+            let at = at as usize;
+            self.card[at..at + from.len()].copy_from_slice(from);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    static CARD_READS: AtomicUsize = AtomicUsize::new(0);
+    static GEN_EMU: Emulator = Emulator {
+        name: "gencard",
+        version: "0",
+        commit: None,
+        files: &["bin"],
+        buttons: &[Button { name: "a", pad: "south" }],
+        own_screen: false,
+        settings: &[],
+        help: "",
+        load: |_, start| {
+            let initial = start.card(0)?.unwrap_or_else(|| vec![0u8; 4096]);
+            Ok(Box::new(GenCardConsole { card: initial, generation: Arc::new(AtomicU64::new(0)) }))
+        },
+    };
+    CARD_READS.store(0, Ordering::Relaxed);
+
+    let folder = folder("card-gen");
+    let rom = folder.join("game.bin");
+    let data = folder.join("data");
+    std::fs::write(&rom, b"rom").unwrap();
+
+    let mut session = Session::open(
+        Core { emulator: &GEN_EMU, opens: Opens::Files },
+        &rom,
+        &data,
+        false,
+        &[],
+        Waker::none(),
+    )
+    .unwrap();
+    let card_path = data.join("cards/port1.sav");
+    let reads_after_open = CARD_READS.load(Ordering::Relaxed);
+
+    // Unchanged generation must skip touching the card buffer or writing disk.
+    session.keep_saves_async();
+    session.keep_saves();
+    assert_eq!(
+        CARD_READS.load(Ordering::Relaxed),
+        reads_after_open,
+        "unchanged generation must skip reading the card buffer"
+    );
+    assert!(!card_path.exists(), "unchanged card must not write to disk");
+
+    // Mutate card via write_memory (which bumps generation) -> keep_saves_async persists it.
+    session.console().write_memory(0, 0, b"PS2!").unwrap();
+    session.keep_saves_async();
+    // Flush via synchronous keep_saves before reading file back.
+    session.keep_saves();
+    assert!(CARD_READS.load(Ordering::Relaxed) > reads_after_open);
+    let saved = std::fs::read(&card_path).unwrap();
+    assert_eq!(&saved[0..4], b"PS2!");
+
+    // Simulate a failed background save (target path blocked by a directory):
+    // subsequent keep_saves() must retry and succeed without another generation bump.
+    std::fs::remove_file(&card_path).unwrap();
+    std::fs::create_dir(&card_path).unwrap();
+    session.console().write_memory(0, 0, b"RTRY").unwrap();
+    session.keep_saves_async();
+    // Block until the failing background write joins, then remove the directory blocker.
+    session.keep_saves();
+    assert!(card_path.is_dir(), "blocked save must leave directory untouched");
+    std::fs::remove_dir(&card_path).unwrap();
+    session.keep_saves();
+    let retried = std::fs::read(&card_path).unwrap();
+    assert_eq!(&retried[0..4], b"RTRY");
+}

@@ -307,9 +307,26 @@ pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
 pub struct Battery {
     path: PathBuf,
     written: Vec<u8>,
+    needs_retry: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pending: Option<std::thread::JoinHandle<(bool, Vec<u8>)>>,
+    #[cfg(not(target_family = "wasm"))]
+    spare: Vec<u8>,
 }
 
 impl Battery {
+    fn from_written(path: PathBuf, written: Vec<u8>) -> Self {
+        Self {
+            path,
+            written,
+            needs_retry: false,
+            #[cfg(not(target_family = "wasm"))]
+            pending: None,
+            #[cfg(not(target_family = "wasm"))]
+            spare: Vec::new(),
+        }
+    }
+
     /// Opens a game's save. `now` is what the cartridge has, and `load` puts a save into it. A
     /// save that cannot be used is an error, so that it is never written over.
     pub fn open(
@@ -318,13 +335,13 @@ impl Battery {
         load: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Self, String> {
         match fs::read(&path) {
-            Ok(kept) if load(&kept) => Ok(Self { path, written: kept }),
+            Ok(kept) if load(&kept) => Ok(Self::from_written(path, kept)),
             Ok(_) => Err(format!(
                 "the save {} does not fit this game. Move it away to start without it",
                 path.display()
             )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Ok(Self { path, written: now.to_vec() })
+                Ok(Self::from_written(path, now.to_vec()))
             }
             Err(e) => Err(format!("cannot read the save {}: {e}", path.display())),
         }
@@ -333,7 +350,7 @@ impl Battery {
     /// A save that was read already: `written` is what the file has, or what the console has
     /// when there is no file yet. Only what differs from it is written.
     pub fn read_before(path: PathBuf, written: Vec<u8>) -> Self {
-        Self { path, written }
+        Self::from_written(path, written)
     }
 
     /// Keeps a copy of this save beside it, before a state with another one is loaded. The last
@@ -366,17 +383,140 @@ impl Battery {
         &self.path
     }
 
-    /// Writes the save if it has changed.
+    /// Whether a previous synchronous or background write failed and must be retried even if the
+    /// console's save generation counter has not advanced.
+    #[must_use]
+    pub fn needs_retry(&self) -> bool {
+        self.needs_retry
+    }
+
+    /// Reaps a finished background write without blocking so [`Self::needs_retry`] reflects its
+    /// outcome immediately.
+    pub fn poll(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self.pending.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+            self.flush();
+        }
+    }
+
+    /// Waits for any in-flight background write to finish and recycles its buffer.
+    pub fn flush(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(handle) = self.pending.take() {
+            match handle.join() {
+                Ok((ok, buf)) => {
+                    self.spare = buf;
+                    if !ok {
+                        // Force a retry on the next `keep()` if the async write failed.
+                        self.written.clear();
+                        self.needs_retry = true;
+                    }
+                }
+                Err(_) => {
+                    self.written.clear();
+                    self.needs_retry = true;
+                }
+            }
+        }
+    }
+
+    fn update_written(&mut self, now: &[u8]) {
+        if self.written.len() == now.len() {
+            self.written.copy_from_slice(now);
+        } else {
+            self.written.clear();
+            self.written.extend_from_slice(now);
+        }
+    }
+
+    /// Writes the save synchronously if it has changed.
     pub fn keep(&mut self, now: &[u8]) {
-        if self.written == now {
+        self.flush();
+        if !self.needs_retry && self.written == now {
             return;
         }
         match replace(&self.path, now) {
-            Ok(()) => self.written = now.to_vec(),
+            Ok(()) => {
+                self.update_written(now);
+                self.needs_retry = false;
+            }
             Err(e) => {
+                self.needs_retry = true;
                 log::error!(target: "app", "cannot write the save {}: {e}", self.path.display())
             }
         }
+    }
+
+    /// Writes the save on a background thread if it has changed, without blocking the caller.
+    ///
+    /// Returns `true` if `now` is already persisted or was handed to the background writer, or
+    /// `false` if a previous background write is still in flight (so callers can retry later).
+    pub fn keep_async(&mut self, now: &[u8]) -> bool {
+        #[cfg(target_family = "wasm")]
+        {
+            self.keep(now);
+            !self.needs_retry
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let Some(handle) = self.pending.as_ref() {
+                if !handle.is_finished() {
+                    return false;
+                }
+                self.flush();
+            }
+            if !self.needs_retry && self.written == now {
+                return true;
+            }
+            self.update_written(now);
+            self.needs_retry = false;
+            let mut buf = std::mem::take(&mut self.spare);
+            if buf.len() == now.len() {
+                buf.copy_from_slice(now);
+            } else {
+                buf.clear();
+                buf.extend_from_slice(now);
+            }
+            let path = self.path.clone();
+            match std::thread::Builder::new().name("forge-save".into()).spawn(move || {
+                let ok = match replace(&path, &buf) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::error!(
+                            target: "app",
+                            "cannot write the save {}: {e}",
+                            path.display()
+                        );
+                        false
+                    }
+                };
+                (ok, buf)
+            }) {
+                Ok(handle) => {
+                    self.pending = Some(handle);
+                    true
+                }
+                Err(e) => {
+                    log::warn!(target: "app", "cannot spawn save thread: {e}");
+                    if let Err(err) = replace(&self.path, now) {
+                        log::error!(
+                            target: "app",
+                            "cannot write the save {}: {err}",
+                            self.path.display()
+                        );
+                        self.written.clear();
+                        self.needs_retry = true;
+                    }
+                    !self.needs_retry
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Battery {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -602,5 +742,24 @@ mod tests {
         }
         assert_eq!(kept().len(), BACKUPS);
         assert!((5..=12).all(|save| kept().contains(&save)), "{:?}", kept());
+    }
+
+    #[test]
+    fn async_keep_persists_save_off_thread_and_flushes_on_drop() {
+        let path = folder("async-keep").join("saves/card.sav");
+        {
+            let mut battery = Battery::read_before(path.clone(), vec![0u8; 4096]);
+            assert!(battery.keep_async(&[0u8; 4096]));
+            assert!(!path.exists(), "unchanged buffer must not write");
+            let updated = vec![0x5Au8; 4096];
+            assert!(battery.keep_async(&updated));
+            battery.flush();
+            assert_eq!(fs::read(&path).unwrap(), updated);
+
+            // Second update relies on Drop::flush to guarantee durability.
+            let final_data = vec![0xA5u8; 4096];
+            assert!(battery.keep_async(&final_data));
+        }
+        assert_eq!(fs::read(&path).unwrap(), vec![0xA5u8; 4096]);
     }
 }

@@ -384,6 +384,7 @@ pub fn canonical_system(id: &str) -> &'static str {
         "sms" | "gg" | "msemu" | "mastersystem" => "sms",
         "sg1000" | "sgemu" => "sg1000",
         "psx" | "ps1" | "ps1emu" | "playstation" => "psx",
+        "ps2" | "ps2emu" | "playstation2" => "ps2",
         "arcade" | "cabemu" => "arcade",
         "pcengine" | "pce" | "pcemu" | "tg16" => "pcengine",
         "neogeo" | "ng" | "ngemu" => "neogeo",
@@ -431,6 +432,12 @@ pub fn console_theme(system: &str) -> ConsoleTheme {
             shell: [48, 49, 55],
             panel: [66, 68, 76],
             accent: [84, 132, 214],
+            aspect: 4.0 / 3.0,
+        },
+        "ps2" => ConsoleTheme {
+            shell: [18, 22, 32],
+            panel: [30, 36, 52],
+            accent: [46, 114, 232],
             aspect: 4.0 / 3.0,
         },
         "arcade" => ConsoleTheme {
@@ -1216,6 +1223,64 @@ fn xbox() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
     (portrait, landscape)
 }
 
+/// PlayStation 2 DualShock 2 layout: full dual-stick + D-pad + L1/L2/L3/R1/R2/R3 + face diamond
+/// + Select/Start in obsidian charcoal tones matching `ps2emu`'s DualShock 2 controller diagram.
+fn playstation2() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
+    const SLATE: [u8; 3] = [68, 74, 90];
+    const CAP: [u8; 3] = [42, 46, 58];
+    let shoulders = |y: f32, outer: f32, inner: f32| {
+        [
+            c_sh("l1", "L1", PadButton::LeftTrigger, SLATE, outer, y),
+            c_sh("l2", "L2", PadButton::LeftTrigger2, SLATE, inner, y),
+            c_sh("r2", "R2", PadButton::RightTrigger2, SLATE, 1.0 - inner, y),
+            c_sh("r1", "R1", PadButton::RightTrigger, SLATE, 1.0 - outer, y),
+        ]
+    };
+    let shapes = |x: f32, y: f32, dx: f32, dy: f32, scale: f32| {
+        [
+            c_btn("triangle", TRIANGLE, PadButton::North, CAP, x, y - dy, scale),
+            c_btn("square", SQUARE, PadButton::West, CAP, x - dx, y, scale),
+            c_btn("circle", CIRCLE, PadButton::East, CAP, x + dx, y, scale),
+            c_btn("cross", CROSS, PadButton::South, CAP, x, y + dy, scale),
+        ]
+    };
+    let sized = |mut control: ControlPlacement, scale: f32| {
+        control.scale = scale;
+        control
+    };
+    let press = |id, label, button, x, y| sized(c_btn(id, label, button, SLATE, x, y, 1.0), 0.68);
+    let select = |x, y| c_pill("select", "SELECT", PadButton::Select, SLATE, x, y);
+    let start = |x, y| c_pill("start", "START", PadButton::Start, SLATE, x, y);
+    let (left, right) = (PadButton::LeftThumb, PadButton::RightThumb);
+
+    let mut portrait: Vec<_> = shoulders(0.585, 0.115, 0.32).into();
+    portrait.push(c_menu(0.50, 0.585));
+    portrait.extend(shapes(0.79, 0.712, 0.125, 0.059, 0.93));
+    portrait.extend([
+        c_stick("stick_l", StickId::Left, false, 0.21, 0.715),
+        sized(c_dpad(0.21, 0.89), 0.78),
+        sized(c_stick("stick_r", StickId::Right, false, 0.79, 0.89), 0.85),
+        press("l3", "L3", left, 0.375, 0.79),
+        press("r3", "R3", right, 0.625, 0.79),
+        select(0.50, 0.835),
+        start(0.50, 0.90),
+    ]);
+
+    let mut landscape = shoulders(0.09, 0.055, 0.163).map(|control| sized(control, 0.89)).to_vec();
+    landscape.push(c_menu(0.105, 0.225));
+    landscape.extend(shapes(0.895, 0.43, 0.054, 0.12, 0.90));
+    landscape.extend([
+        c_stick("stick_l", StickId::Left, false, 0.105, 0.46),
+        sized(c_dpad(0.105, 0.79), 0.72),
+        sized(c_stick("stick_r", StickId::Right, false, 0.895, 0.79), 0.78),
+        press("l3", "L3", left, 0.185, 0.64),
+        press("r3", "R3", right, 0.815, 0.64),
+        select(0.08, 0.955),
+        start(0.92, 0.955),
+    ]);
+    (portrait, landscape)
+}
+
 impl PadMap {
     /// The one that a layout shows.
     fn of(layout: &TouchLayout) -> Self {
@@ -1265,6 +1330,7 @@ impl PadMap {
     fn default_for(system: &'static str, pad: &'static str, tall: bool) -> Self {
         let (portrait, landscape) = match system {
             "psx" => playstation(pad == "dualshock"),
+            "ps2" => playstation2(),
             "arcade" => arcade(pad, tall),
             "nes" => (
                 vec![
@@ -4200,5 +4266,123 @@ mod tests {
         let mut expected = vec![0u8; 360 * 720 * 4];
         render_rgba(&mut expected, &layout, &vp, Some(&pad), None);
         assert_eq!(screen, expected, "incremental dirty-rect render must match full render");
+    }
+
+    #[test]
+    fn ps2_dualshock2_profile_maps_all_controls_stays_apart_and_round_trips() {
+        assert_eq!(canonical_system("ps2"), "ps2");
+        assert_eq!(canonical_system("ps2emu"), "ps2");
+        assert_eq!(canonical_system("playstation2"), "ps2");
+        assert!(pads("ps2").is_empty());
+
+        let layout = TouchLayout::default_for("ps2emu");
+        assert_eq!(layout.system, "ps2");
+        assert_eq!(layout.pad(), None);
+
+        let expected_ids = [
+            "l1", "l2", "r2", "r1", "menu", "triangle", "square", "circle", "cross", "stick_l",
+            "dpad", "stick_r", "l3", "r3", "select", "start",
+        ];
+        for side in [TouchOrientation::Portrait, TouchOrientation::Landscape] {
+            let controls = layout.controls(side);
+            assert_eq!(controls.len(), expected_ids.len(), "{side:?} control count");
+            for id in expected_ids {
+                assert!(controls.iter().any(|c| c.id == id), "missing {id} in ps2 {side:?} layout");
+            }
+            assert!(
+                !controls.iter().any(|c| c.id == "analog"),
+                "ps2 DualShock 2 layout must not emit an unused ps1 analog button"
+            );
+        }
+
+        // Verify zero overlap, zero picture intrusion, and safe-area bounds across 4 phone sizes.
+        let screens = [(1080, 2400), (1080, 1920), (1344, 2992), (750, 1334)];
+        let round = |kind| matches!(kind, ControlKind::Circle { .. } | ControlKind::Stick { .. });
+        let mut wrong = Vec::new();
+        for (short, long) in screens {
+            for (window, insets) in
+                [((short, long), [0.0, 80.0, 0.0, 60.0]), ((long, short), [80.0, 0.0, 60.0, 0.0])]
+            {
+                let vp = compute_viewport_for(window, insets, 4.0 / 3.0, &layout);
+                let picture = vp.game_rect[1] + vp.game_rect[3];
+                let all: Vec<_> = layout
+                    .controls(vp.orientation)
+                    .iter()
+                    .map(|c| (c, TouchLayout::control_bounds(c, &vp)))
+                    .collect();
+                for (i, (a, (ax, ay, aw, ah))) in all.iter().enumerate() {
+                    let what = format!("ps2 {} in {window:?}", a.id);
+                    if vp.orientation == TouchOrientation::Portrait && ay - ah < picture - 1.0 {
+                        wrong.push(format!("{what} is on the picture"));
+                    }
+                    let [x, y, w, h] = vp.safe;
+                    let across = ax - aw >= x - 1.0 && ax + aw <= x + w + 1.0;
+                    if !across || ay - ah < y - 1.0 || ay + ah > y + h + 1.0 {
+                        wrong.push(format!("{what} is outside"));
+                    }
+                    for (b, (bx, by, bw, bh)) in &all[i + 1..] {
+                        let (dx, dy) = ((ax - bx).abs(), (ay - by).abs());
+                        let apart = if round(a.kind) && round(b.kind) {
+                            dx.hypot(dy) >= aw + bw
+                        } else {
+                            dx >= aw + bw - 1.0 || dy >= ah + bh - 1.0
+                        };
+                        if !apart {
+                            wrong.push(format!("{what} meets {}", b.id));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // Verify touch presses map to the expected standard PadButtons & analog axes.
+        let vp = compute_viewport_for((1080, 2400), [0.0, 80.0, 0.0, 60.0], 4.0 / 3.0, &layout);
+        let find = |id: &str| layout.portrait.iter().find(|c| c.id == id).expect("control");
+        let checks = [
+            ("cross", PadButton::South),
+            ("circle", PadButton::East),
+            ("square", PadButton::West),
+            ("triangle", PadButton::North),
+            ("l1", PadButton::LeftTrigger),
+            ("l2", PadButton::LeftTrigger2),
+            ("r1", PadButton::RightTrigger),
+            ("r2", PadButton::RightTrigger2),
+            ("l3", PadButton::LeftThumb),
+            ("r3", PadButton::RightThumb),
+            ("select", PadButton::Select),
+            ("start", PadButton::Start),
+        ];
+        for (id, expected_btn) in checks {
+            let mut pad = TouchPadState::default();
+            let (cx, cy, _, _) = TouchLayout::control_bounds(find(id), &vp);
+            assert!(!pad.pointer_down(1, (cx, cy), &layout, &vp));
+            assert!(pad.is_pressed(expected_btn), "{id} must trigger {expected_btn:?}");
+        }
+
+        // Verify left and right analog sticks emit positive/negative axes cleanly.
+        let mut pad = TouchPadState::default();
+        let (lx, ly, lrx, _) = TouchLayout::control_bounds(find("stick_l"), &vp);
+        let (rx, ry, rrx, _) = TouchLayout::control_bounds(find("stick_r"), &vp);
+        pad.pointer_down(1, (lx, ly), &layout, &vp);
+        pad.pointer_move(1, (lx + lrx * 0.8, ly), &layout, &vp);
+        pad.pointer_down(2, (rx, ry), &layout, &vp);
+        pad.pointer_move(2, (rx, ry - rrx * 0.8), &layout, &vp);
+        assert!(pad.value(PadAxis::LeftStickX) > 0.5, "stick_l right must emit +LeftStickX");
+        assert!(pad.value(PadAxis::RightStickY) > 0.5, "stick_r up must emit +RightStickY");
+
+        // Verify serialization round-trip and Bezel rendering.
+        let mut custom = layout.clone();
+        custom.mode = TouchMode::Bezel;
+        let reparsed = TouchLayout::parse("ps2emu", &custom.to_text());
+        assert_eq!(reparsed.system, "ps2");
+        assert_eq!(reparsed.mode, TouchMode::Bezel);
+        assert_eq!(reparsed.portrait.len(), custom.portrait.len());
+        assert_eq!(reparsed.landscape.len(), custom.landscape.len());
+
+        let mut rgba = vec![0u8; 360 * 720 * 4];
+        let small_vp = compute_viewport_for((360, 720), [0.0; 4], 4.0 / 3.0, &custom);
+        render_rgba(&mut rgba, &custom, &small_vp, None, None);
+        assert_eq!(rgba[(680 * 360 + 180) * 4 + 3], 255, "ps2 bezel deck must render opaque");
     }
 }

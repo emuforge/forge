@@ -29,6 +29,9 @@
 
 use std::io;
 
+mod fastmem;
+pub use fastmem::{AliasProt, ArenaAlias, FastmemArena, FastmemGuard, FaultCallback, FaultInfo};
+
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     any(target_arch = "x86_64", target_arch = "aarch64")

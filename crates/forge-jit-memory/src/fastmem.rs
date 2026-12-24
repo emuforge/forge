@@ -167,7 +167,8 @@ mod imp {
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
             // SAFETY: reserves a private `PROT_NONE` 4 GiB + 64 KiB virtual arena.
-            let arena = unsafe { libc::mmap(ptr::null_mut(), ARENA_SIZE, libc::PROT_NONE, flags, -1, 0) };
+            let arena =
+                unsafe { libc::mmap(ptr::null_mut(), ARENA_SIZE, libc::PROT_NONE, flags, -1, 0) };
             if arena == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
@@ -213,7 +214,8 @@ mod imp {
                     let size = libc::off_t::try_from(mapped_len)
                         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
                     // SAFETY: valid NUL-terminated name passed to `memfd_create`.
-                    let fd = unsafe { libc::memfd_create(c"forge-fastmem".as_ptr(), libc::MFD_CLOEXEC) };
+                    let fd =
+                        unsafe { libc::memfd_create(c"forge-fastmem".as_ptr(), libc::MFD_CLOEXEC) };
                     if fd < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -517,7 +519,11 @@ mod imp {
         // this handler is registered.
         let prev = unsafe {
             #[cfg(target_os = "macos")]
-            if sig == libc::SIGBUS { PREV_SIGBUS } else { PREV_SIGSEGV }
+            if sig == libc::SIGBUS {
+                PREV_SIGBUS
+            } else {
+                PREV_SIGSEGV
+            }
             #[cfg(not(target_os = "macos"))]
             PREV_SIGSEGV
         };
@@ -525,8 +531,11 @@ mod imp {
             let f = prev.sa_sigaction;
             if f != 0 && f != libc::SIG_DFL && f != libc::SIG_IGN {
                 // SAFETY: `f` is the previous `SA_SIGINFO` handler pointer saved by `sigaction`.
-                let func: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
-                    unsafe { std::mem::transmute(f) };
+                let func: unsafe extern "C" fn(
+                    libc::c_int,
+                    *mut libc::siginfo_t,
+                    *mut libc::c_void,
+                ) = unsafe { std::mem::transmute(f) };
                 // SAFETY: forwarding the kernel's original signal arguments.
                 unsafe { func(sig, info, uctx) };
                 return;
@@ -734,12 +743,7 @@ impl FastmemControl {
     ///
     /// # Errors
     /// Returns an OS error if `mprotect` fails or if the range exceeds 4 GiB.
-    pub fn protect_alias(
-        &self,
-        guest_offset: u32,
-        len: usize,
-        prot: AliasProt,
-    ) -> io::Result<()> {
+    pub fn protect_alias(&self, guest_offset: u32, len: usize, prot: AliasProt) -> io::Result<()> {
         self.inner.protect_alias(guest_offset, len, prot)
     }
 
@@ -826,12 +830,7 @@ impl FastmemArena {
     ///
     /// # Errors
     /// Returns an OS error if `mprotect` fails or if the range exceeds 4 GiB.
-    pub fn protect_alias(
-        &self,
-        guest_offset: u32,
-        len: usize,
-        prot: AliasProt,
-    ) -> io::Result<()> {
+    pub fn protect_alias(&self, guest_offset: u32, len: usize, prot: AliasProt) -> io::Result<()> {
         self.inner.protect_alias(guest_offset, len, prot)
     }
 

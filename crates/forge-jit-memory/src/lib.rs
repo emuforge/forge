@@ -30,7 +30,10 @@
 use std::io;
 
 mod fastmem;
-pub use fastmem::{AliasProt, ArenaAlias, FastmemArena, FastmemGuard, FaultCallback, FaultInfo};
+pub use fastmem::{
+    AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemGuard, FastmemRegion,
+    FaultCallback, FaultInfo,
+};
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),

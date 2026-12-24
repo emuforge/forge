@@ -20,6 +20,8 @@
 //!   and the recompiler falls back to software address checks.
 
 use std::io;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// Total size of the virtual address arena: 4 GiB plus a 64 KiB guard tail so
 /// multi-byte accesses near `0xFFFF_FFFF` always fault inside the arena.
@@ -136,8 +138,12 @@ mod imp {
     }
 
     // SAFETY: `ArenaImpl` owns its virtual arena and canonical mappings exclusively;
-    // no thread accesses them without synchronized access to the `FastmemArena`.
+    // safe methods only expose immutable addresses, `mprotect`, or region slices guarded by
+    // unique `FastmemArena` / `FastmemRegion` ownership.
     unsafe impl Send for ArenaImpl {}
+    // SAFETY: same as `Send`: `FastmemControl` only performs `mprotect` and reads constant metadata,
+    // while each `FastmemRegion` uniquely owns its disjoint canonical slice.
+    unsafe impl Sync for ArenaImpl {}
 
     fn prot_to_libc(prot: AliasProt) -> libc::c_int {
         match prot {
@@ -315,6 +321,11 @@ mod imp {
         }
 
         #[inline]
+        pub(super) fn region_count(&self) -> usize {
+            self.regions.len()
+        }
+
+        #[inline]
         pub(super) fn region(&self, index: usize) -> &[u8] {
             let r = &self.regions[index];
             // SAFETY: `r.canonical` is valid RW memory of at least `r.requested_len` bytes
@@ -323,11 +334,9 @@ mod imp {
         }
 
         #[inline]
-        pub(super) fn region_mut(&mut self, index: usize) -> &mut [u8] {
+        pub(super) fn region_ptr_len(&self, index: usize) -> (*mut u8, usize) {
             let r = &self.regions[index];
-            // SAFETY: `r.canonical` is valid RW memory of at least `r.requested_len` bytes,
-            // exclusively borrowed through `&mut self`.
-            unsafe { std::slice::from_raw_parts_mut(r.canonical, r.requested_len) }
+            (r.canonical, r.requested_len)
         }
 
         pub(super) fn protect_alias(
@@ -610,11 +619,14 @@ mod imp {
         pub(super) const fn page_size(&self) -> usize {
             4096
         }
+        pub(super) fn region_count(&self) -> usize {
+            0
+        }
         pub(super) fn region(&self, _index: usize) -> &[u8] {
             &[]
         }
-        pub(super) fn region_mut(&mut self, _index: usize) -> &mut [u8] {
-            &mut []
+        pub(super) fn region_ptr_len(&self, _index: usize) -> (*mut u8, usize) {
+            (std::ptr::null_mut(), 0)
         }
         pub(super) fn protect_alias(
             &self,
@@ -651,7 +663,101 @@ mod imp {
 /// A 4 GiB hardware fastmem virtual address arena with canonical RW backing
 /// regions and one or more aliased guest virtual windows.
 pub struct FastmemArena {
-    inner: imp::ArenaImpl,
+    inner: Arc<imp::ArenaImpl>,
+}
+
+/// Shared, sendable control handle for a [`FastmemArena`] split via
+/// [`FastmemArena::into_parts`]. Provides `arena_base`, `page_size`, and
+/// alias `mprotect` operations while each canonical backing region is owned
+/// independently as a [`FastmemRegion`].
+#[derive(Clone)]
+pub struct FastmemControl {
+    inner: Arc<imp::ArenaImpl>,
+}
+
+// SAFETY: `ArenaImpl` only exposes immutable pointers and OS `mprotect` calls
+// through `FastmemControl`; no mutable canonical slice is accessed through it.
+unsafe impl Sync for FastmemControl {}
+
+/// Exclusive owner of one canonical RW backing region inside a split
+/// [`FastmemArena`]. Dereferences to `&[u8]` / `&mut [u8]` and remains
+/// readable and writable even while arena alias pages are write-protected.
+pub struct FastmemRegion {
+    inner: Arc<imp::ArenaImpl>,
+    index: usize,
+}
+
+// SAFETY: Each `FastmemRegion` uniquely owns its disjoint canonical backing
+// mapping (`index`) for the lifetime of the handle.
+unsafe impl Send for FastmemRegion {}
+
+impl Deref for FastmemRegion {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.inner.region(self.index)
+    }
+}
+
+impl DerefMut for FastmemRegion {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        let (ptr, len) = self.inner.region_ptr_len(self.index);
+        if len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `FastmemRegion` was created by `FastmemArena::into_parts`, which
+        // hands out at most one `FastmemRegion` per distinct `index`, and each
+        // canonical region is a disjoint OS mapping.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+    }
+}
+
+impl FastmemControl {
+    /// Base host virtual address of the 4 GiB arena.
+    #[inline]
+    #[must_use]
+    pub fn arena_base(&self) -> *mut u8 {
+        self.inner.arena_base()
+    }
+
+    /// Host virtual memory page size in bytes.
+    #[inline]
+    #[must_use]
+    pub fn page_size(&self) -> usize {
+        self.inner.page_size()
+    }
+
+    /// Changes the virtual memory protection of `[guest_offset, guest_offset + len)`
+    /// inside the 4 GiB arena (rounded out to host page boundaries).
+    ///
+    /// # Errors
+    /// Returns an OS error if `mprotect` fails or if the range exceeds 4 GiB.
+    pub fn protect_alias(
+        &self,
+        guest_offset: u32,
+        len: usize,
+        prot: AliasProt,
+    ) -> io::Result<()> {
+        self.inner.protect_alias(guest_offset, len, prot)
+    }
+
+    /// Changes the virtual memory protection of every arena alias of backing
+    /// region `region_index` covering `[offset, offset + len)` (rounded out to
+    /// host page boundaries), leaving the canonical backing view read/write.
+    ///
+    /// # Errors
+    /// Returns an OS error if `mprotect` fails or if `region_index` is invalid.
+    pub fn protect_region_aliases(
+        &self,
+        region_index: usize,
+        offset: usize,
+        len: usize,
+        prot: AliasProt,
+    ) -> io::Result<()> {
+        self.inner.protect_region_aliases(region_index, offset, len, prot)
+    }
 }
 
 impl FastmemArena {
@@ -663,13 +769,26 @@ impl FastmemArena {
     /// [`io::ErrorKind::InvalidInput`] if an alias offset is misaligned or out of
     /// bounds, or an OS error if virtual memory allocation fails.
     pub fn new(region_sizes: &[usize], aliases: &[ArenaAlias]) -> io::Result<Self> {
-        Ok(Self { inner: imp::ArenaImpl::new(region_sizes, aliases)? })
+        Ok(Self { inner: Arc::new(imp::ArenaImpl::new(region_sizes, aliases)?) })
+    }
+
+    /// Splits this arena into a shared [`FastmemControl`] handle and one
+    /// uniquely owned [`FastmemRegion`] per backing region so callers can borrow
+    /// multiple regions mutably at the same time (e.g., main RAM and scratchpad).
+    #[must_use]
+    pub fn into_parts(self) -> (FastmemControl, Vec<FastmemRegion>) {
+        let count = self.inner.region_count();
+        let mut regions = Vec::with_capacity(count);
+        for index in 0..count {
+            regions.push(FastmemRegion { inner: Arc::clone(&self.inner), index });
+        }
+        (FastmemControl { inner: self.inner }, regions)
     }
 
     /// Base host virtual address of the 4 GiB arena.
     #[inline]
     #[must_use]
-    pub const fn arena_base(&self) -> *mut u8 {
+    pub fn arena_base(&self) -> *mut u8 {
         self.inner.arena_base()
     }
 
@@ -677,7 +796,7 @@ impl FastmemArena {
     /// Apple Silicon macOS).
     #[inline]
     #[must_use]
-    pub const fn page_size(&self) -> usize {
+    pub fn page_size(&self) -> usize {
         self.inner.page_size()
     }
 
@@ -693,7 +812,13 @@ impl FastmemArena {
     #[inline]
     #[must_use]
     pub fn region_mut(&mut self, index: usize) -> &mut [u8] {
-        self.inner.region_mut(index)
+        let (ptr, len) = self.inner.region_ptr_len(index);
+        if len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `&mut self` has unique ownership of `self.inner` (only `into_parts`
+        // clones the `Arc`).
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 
     /// Changes the virtual memory protection of `[guest_offset, guest_offset + len)`

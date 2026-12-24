@@ -194,9 +194,7 @@ mod supported {
         )
     ))]
     mod fastmem_tests {
-        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-
-        use crate::{AliasProt, ArenaAlias, CodeMemory, FastmemArena, FastmemGuard, FaultInfo};
+        use crate::{AliasProt, ArenaAlias, FastmemArena};
 
         #[test]
         fn fastmem_aliases_share_backing_and_canonical_stays_writable_when_alias_is_read_only() {
@@ -232,6 +230,10 @@ mod supported {
         #[cfg(target_arch = "aarch64")]
         #[test]
         fn fastmem_guard_redirects_mmio_and_smc_faults_inside_jit_code() {
+            use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+            use crate::{CodeMemory, FastmemGuard, FaultInfo};
+
             struct FaultState {
                 fault_pc: AtomicUsize,
                 redirect_pc: AtomicUsize,

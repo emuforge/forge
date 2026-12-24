@@ -262,6 +262,30 @@ pub trait ScreenHost {
     fn dmabuf(&mut self, _picture: DmabufPicture) -> Result<(), String> {
         Err("this host does not support DMA-BUF pictures".into())
     }
+
+    /// Whether this host accepts asynchronous DMA-BUF ring submissions via [`Self::dmabuf_push`]
+    /// and [`Self::dmabuf_wait`].
+    #[cfg(unix)]
+    fn accepts_dmabuf_ring(&self) -> bool {
+        false
+    }
+
+    /// Submits one DMA-BUF picture from ring slot `id` (non-zero) for asynchronous consumption.
+    ///
+    /// The core keeps the backing fd open and unwritten until [`Self::dmabuf_wait`] returns for
+    /// `id` (or `0` for all in-flight slots). Defaults to synchronous [`Self::dmabuf`].
+    ///
+    /// # Errors
+    /// The host cannot accept or encode the DMA-BUF.
+    #[cfg(unix)]
+    fn dmabuf_push(&mut self, _id: u64, picture: DmabufPicture) -> Result<(), String> {
+        self.dmabuf(picture)
+    }
+
+    /// Blocks until the host has finished reading DMA-BUF slot `id` (or all in-flight slots when
+    /// `id == 0`). No-op for synchronous hosts.
+    #[cfg(unix)]
+    fn dmabuf_wait(&mut self, _id: u64) {}
 }
 
 /// Where a console puts the picture of the frame that it ran, in [`Console::present`]
@@ -464,6 +488,44 @@ impl<'a> Screen<'a> {
             return Ok(());
         }
         Err("this host does not support DMA-BUF pictures".into())
+    }
+
+    /// Whether the active host supports asynchronous DMA-BUF ring submissions via
+    /// [`Self::dmabuf_push`] and [`Self::dmabuf_wait`].
+    #[cfg(unix)]
+    #[must_use]
+    pub fn accepts_dmabuf_ring(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.accepts_dmabuf_ring())
+    }
+
+    /// Hands a DMA-BUF picture from ring slot `id` (non-zero) to the host for asynchronous
+    /// encoding (falling back to synchronous [`Self::dmabuf`] when the host has no async ring).
+    ///
+    /// The core must call [`Self::dmabuf_wait`] for `id` before overwriting the buffer, and
+    /// `dmabuf_wait(0)` before destroying or reallocating its backing buffers.
+    ///
+    /// # Errors
+    /// The host does not accept DMA-BUF pictures, or importing/encoding failed.
+    #[cfg(unix)]
+    pub fn dmabuf_push(&mut self, id: u64, picture: DmabufPicture) -> Result<(), String> {
+        if let Some(host) = &mut self.host {
+            host.dmabuf_push(id, picture)?;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.shown = Some(Shown::Dmabuf(picture));
+            }
+            return Ok(());
+        }
+        Err("this host does not support DMA-BUF pictures".into())
+    }
+
+    /// Blocks until the host's async consumer has finished reading DMA-BUF slot `id` (or all
+    /// in-flight DMA-BUF slots when `id == 0`).
+    #[cfg(unix)]
+    pub fn dmabuf_wait(&mut self, id: u64) {
+        if let Some(host) = &mut self.host {
+            host.dmabuf_wait(id);
+        }
     }
 
     /// Whether the console presented a new picture (either pixels or a shared GPU buffer).

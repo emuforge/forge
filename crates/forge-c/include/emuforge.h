@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 /* The version of this interface: major version in the upper 16 bits, minor in the lower 16. */
-#define EMUFORGE_INTERFACE ((0u << 16) | 4u)
+#define EMUFORGE_INTERFACE ((0u << 16) | 5u)
 
 /* How many players a session has input for. */
 #define EMUFORGE_PLAYERS 4
@@ -139,6 +139,16 @@ typedef struct emuforge_screen_host {
     /* Optional (Unix DMA-BUF zero-copy, since 0.4): consumes one DMA-BUF picture before returning.
      * Returns 0 on success. */
     int (*show_dmabuf)(void *ctx, const emuforge_dmabuf_picture *picture);
+    /* Optional (Unix async DMA-BUF ring, since 0.5): returns non-zero if show_dmabuf_async and
+     * wait_dmabuf are supported. */
+    int (*accepts_dmabuf_ring)(void *ctx);
+    /* Optional (Unix async DMA-BUF ring, since 0.5): submits ring slot `id` (non-zero) for
+     * asynchronous encoding. The core must call wait_dmabuf(id) before overwriting or
+     * wait_dmabuf(0) before closing/reallocating the backing fd. Returns 0 on success. */
+    int (*show_dmabuf_async)(void *ctx, uint64_t id, const emuforge_dmabuf_picture *picture);
+    /* Optional (Unix async DMA-BUF ring, since 0.5): blocks until slot `id` (or all in-flight
+     * slots when `id == 0`) is no longer read by the host. */
+    void (*wait_dmabuf)(void *ctx, uint64_t id);
 } emuforge_screen_host;
 
 /* Host sound sink callbacks for zero-copy live (EMUFORGE_PACE_OWN) core audio. */

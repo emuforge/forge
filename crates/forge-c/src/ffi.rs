@@ -27,7 +27,7 @@ use crate::{Assets, Identity};
 
 /// The version of the interface: major version in the upper 16 bits, minor in the lower 16
 /// (`EMUFORGE_INTERFACE`).
-pub const INTERFACE: u32 = 4;
+pub const INTERFACE: u32 = 5;
 
 /// The first minor version whose cores read their game through [`FilesC`].
 pub const READS_FILES: u32 = 3;
@@ -269,6 +269,16 @@ pub struct ScreenHostC {
     pub accepts_dmabuf: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     /// Optional DMA-BUF picture consumer (since 0.4). Returns 0 on success.
     pub show_dmabuf: Option<unsafe extern "C" fn(*mut c_void, *const DmabufPictureC) -> c_int>,
+    /// Optional async DMA-BUF ring capability query (since 0.5). Returns non-zero if
+    /// `show_dmabuf_async` and `wait_dmabuf` are active.
+    pub accepts_dmabuf_ring: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    /// Optional async DMA-BUF picture producer (since 0.5). Hands ring slot `id` (non-zero) to
+    /// the host without waiting for encoding to finish. Returns 0 on success.
+    pub show_dmabuf_async:
+        Option<unsafe extern "C" fn(*mut c_void, u64, *const DmabufPictureC) -> c_int>,
+    /// Optional async DMA-BUF slot barrier (since 0.5). Blocks until slot `id` (or all in-flight
+    /// slots when `id == 0`) is no longer read by the host.
+    pub wait_dmabuf: Option<unsafe extern "C" fn(*mut c_void, u64)>,
 }
 
 /// `emuforge_sound_host` for zero-copy live (`Pace::Own`) core audio.
@@ -1100,6 +1110,56 @@ impl ScreenHost for CScreenHost<'_> {
             Ok(())
         } else {
             Err("host rejected DMA-BUF picture".into())
+        }
+    }
+
+    #[cfg(unix)]
+    fn accepts_dmabuf_ring(&self) -> bool {
+        if self.has(offset_of!(ScreenHostC, accepts_dmabuf_ring) + size_of::<usize>())
+            && let Some(func) = self.host.accepts_dmabuf_ring
+        {
+            // SAFETY: caller keeps to emuforge.h.
+            return unsafe { func(self.host.ctx) } != 0;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn dmabuf_push(
+        &mut self,
+        id: u64,
+        picture: forge_app::screen::DmabufPicture,
+    ) -> Result<(), String> {
+        if self.has(offset_of!(ScreenHostC, show_dmabuf_async) + size_of::<usize>())
+            && let Some(func) = self.host.show_dmabuf_async
+        {
+            let c_pic = DmabufPictureC {
+                size: size_of::<DmabufPictureC>() as u32,
+                fd: picture.fd,
+                width: picture.size.0,
+                height: picture.size.1,
+                offset: picture.offset,
+                stride: picture.stride,
+                drm_format: picture.drm_format,
+                modifier: picture.modifier,
+            };
+            // SAFETY: caller keeps to emuforge.h.
+            return if unsafe { func(self.host.ctx, id, &raw const c_pic) } == 0 {
+                Ok(())
+            } else {
+                Err("host rejected async DMA-BUF picture".into())
+            };
+        }
+        self.dmabuf(picture)
+    }
+
+    #[cfg(unix)]
+    fn dmabuf_wait(&mut self, id: u64) {
+        if self.has(offset_of!(ScreenHostC, wait_dmabuf) + size_of::<usize>())
+            && let Some(func) = self.host.wait_dmabuf
+        {
+            // SAFETY: caller keeps to emuforge.h.
+            unsafe { func(self.host.ctx, id) };
         }
     }
 }

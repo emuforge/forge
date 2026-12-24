@@ -92,7 +92,86 @@ fn setting(of: &Value) -> Option<Setting> {
     })
 }
 
-/// **The emulator that a core's `hello` is of.** It is made once for each build and kept.
+/// Whether a `hello` setting object describes the same static [`Setting`] as `existing`.
+fn same_setting(existing: &Setting, of: &Value) -> bool {
+    let number = |name: &str, or: i64| of[name].as_i64().unwrap_or(or) as i32;
+    let Some(id) = of["id"].as_str() else {
+        return false;
+    };
+    if existing.name != id
+        || existing.label != of["name"].as_str().unwrap_or(id)
+        || existing.at_reset != of["at_reset"].as_bool().unwrap_or_default()
+    {
+        return false;
+    }
+    let values_match = match (existing.values, of["kind"].as_str()) {
+        (Values::Toggle, Some("toggle")) => true,
+        (Values::Choice(existing_choices), Some("choice")) => {
+            let incoming = of["choices"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            existing_choices.iter().copied().eq(incoming)
+        }
+        (Values::Range(min, max, step, unit), Some("range")) => {
+            min == number("min", 0)
+                && max == number("max", 100)
+                && step == number("step", 1)
+                && unit == of["unit"].as_str().unwrap_or_default()
+        }
+        _ => false,
+    };
+    values_match
+        && existing.default == value_of(existing.values, &of["default"]).unwrap_or_default()
+}
+
+/// Whether `of` is a valid core setting entry that [`setting`] will parse.
+fn is_core_setting(of: &Value) -> bool {
+    of["owner"] == "core"
+        && matches!(of["kind"].as_str(), Some("toggle" | "choice" | "range"))
+        && of["id"].as_str().is_some()
+}
+
+/// Whether a cached [`Emulator`] matches every static field parsed from `hello`.
+///
+/// Two builds with the same `(name, version, commit)` can still expose different settings or
+/// supported file extensions (for example a WASM build without native-only GPU/render-scale
+/// settings vs a native build streamed from `emuserver`).
+fn same_emulator(existing: &Emulator, hello: &Value, name: &str, version: &str) -> bool {
+    let its = &hello["emulator"];
+    if (existing.name, existing.version, existing.commit) != (name, version, its["commit"].as_str())
+    {
+        return false;
+    }
+    let settings = hello["settings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let own_screen = settings.iter().any(|s| s["id"] == "aspect" && s["default"] == "Console");
+    if existing.own_screen != own_screen {
+        return false;
+    }
+    let files = its["files"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    if !existing.files.iter().copied().eq(files) {
+        return false;
+    }
+    let buttons = hello["buttons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|of| Some((of["name"].as_str()?, of["pad"].as_str().unwrap_or("none"))));
+    if !existing.buttons.iter().map(|b| (b.name, b.pad)).eq(buttons) {
+        return false;
+    }
+    let core_settings = settings.iter().filter(|s| is_core_setting(s));
+    let mut existing_iter = existing.settings.iter();
+    for of in core_settings {
+        let Some(cur) = existing_iter.next() else {
+            return false;
+        };
+        if !same_setting(cur, of) {
+            return false;
+        }
+    }
+    existing_iter.next().is_none()
+}
+
+/// **The emulator that a core's `hello` is of.** It is made once for each distinct descriptor and
+/// kept.
 ///
 /// # Errors
 /// It is no `hello`.
@@ -102,8 +181,7 @@ pub fn emulator(hello: &Value) -> Result<&'static Emulator, String> {
     let text = |name: &str| its[name].as_str();
     let (name, version) = (text("name").ok_or("it has no name")?, text("version").unwrap_or("0"));
     let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-    let same = |e: &&&Emulator| (e.name, e.version, e.commit) == (name, version, text("commit"));
-    if let Some(emulator) = known.iter().find(same) {
+    if let Some(emulator) = known.iter().find(|e| same_emulator(e, hello, name, version)) {
         return Ok(emulator);
     }
     let all = |list: &Value| list.as_array().cloned().unwrap_or_default();
@@ -309,5 +387,38 @@ mod tests {
         );
         let again = emulator(&hello).expect("an emulator");
         assert!(std::ptr::eq(again, session.emulator()), "it is made once");
+    }
+
+    #[test]
+    fn wasm_and_native_hellos_with_same_version_do_not_collide() {
+        let wasm_hello = json!({
+            "emulator": {"name": "dualemu", "version": "0.1.2", "commit": "0.1.2", "files": ["chd"]},
+            "buttons": [{"name": "cross", "pad": "south"}],
+            "settings": [
+                {"id": "region", "name": "Region", "owner": "core", "kind": "choice",
+                 "choices": ["Auto", "NTSC"], "default": "Auto", "value": "Auto"},
+            ],
+        });
+        let native_hello = json!({
+            "emulator": {"name": "dualemu", "version": "0.1.2", "commit": "0.1.2", "files": ["cue", "chd"]},
+            "buttons": [{"name": "cross", "pad": "south"}],
+            "settings": [
+                {"id": "render_scale", "name": "Render scale", "owner": "core", "kind": "choice",
+                 "choices": ["1x", "2x", "4x"], "default": "1x", "value": "1x"},
+                {"id": "region", "name": "Region", "owner": "core", "kind": "choice",
+                 "choices": ["Auto", "NTSC"], "default": "Auto", "value": "Auto"},
+            ],
+        });
+
+        let wasm = emulator(&wasm_hello).expect("wasm emulator");
+        let native = emulator(&native_hello).expect("native emulator");
+        assert!(!std::ptr::eq(wasm, native), "distinct setting sets must not alias");
+        assert!(wasm.settings.iter().all(|s| s.name != "render_scale"));
+        assert!(native.settings.iter().any(|s| s.name == "render_scale"));
+        assert_eq!(wasm.files, &["chd"]);
+        assert_eq!(native.files, &["cue", "chd"]);
+
+        assert!(std::ptr::eq(wasm, emulator(&wasm_hello).expect("wasm cached")));
+        assert!(std::ptr::eq(native, emulator(&native_hello).expect("native cached")));
     }
 }

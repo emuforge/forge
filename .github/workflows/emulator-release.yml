@@ -555,6 +555,19 @@ jobs:
             esac
           done
           (cd emulator && retry rustup target add "${targets[@]}")
+      - name: Install NASM
+        env:
+          ARCHS: ${{ inputs.windows_archs }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=release/retry.sh
+          . forge/release/retry.sh
+          if [[ " $ARCHS " == *" x86_64 "* ]] && ! command -v nasm >/dev/null 2>&1; then
+            retry choco install -y --no-progress nasm
+            if [ -d "/c/Program Files/NASM" ]; then
+              echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+            fi
+          fi
       - name: Build and package
         env:
           ID: ${{ needs.label.outputs.id }}

@@ -20,9 +20,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # What an app that uses forge-app needs.
+      # What an app that uses forge-app needs (plus nasm for x86_64 SIMD crates such as rav1d).
       - name: Install what the app needs
-        run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo apt-get -o Acquire::Retries=5 install -y -qq libasound2-dev libudev-dev
+        run: sudo apt-get -o Acquire::Retries=5 update -qq && sudo apt-get -o Acquire::Retries=5 install -y -qq libasound2-dev libudev-dev nasm
       - name: Format
         run: tools/check.sh format
       - name: Clippy

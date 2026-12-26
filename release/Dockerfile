@@ -10,12 +10,12 @@ ARG BASE_ARCH=x86_64
 FROM quay.io/pypa/manylinux_2_28_${BASE_ARCH}:latest
 
 # The libraries that forge-app links, what makes the AppImage (gensquashfs, from EPEL, writes zstd,
-# which mksquashfs 4.3 here cannot), and what builds a core's C and C++ parts (xbemu's, which the
-# front end builds too: cmake, ninja and python3).
+# which mksquashfs 4.3 here cannot), and what builds a core's C, C++, and assembly parts (cmake,
+# nasm, ninja and python3).
 RUN dnf install -y --setopt=install_weak_deps=False epel-release \
     && dnf install -y --setopt=install_weak_deps=False \
         clang lld git alsa-lib-devel systemd-devel squashfs-tools squashfs-tools-ng file cmake \
-        ninja-build python3 \
+        nasm ninja-build python3 \
     && dnf clean all
 
 ARG RUST_TOOLCHAIN

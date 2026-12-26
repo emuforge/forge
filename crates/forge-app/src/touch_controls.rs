@@ -385,6 +385,7 @@ pub fn canonical_system(id: &str) -> &'static str {
         "sg1000" | "sgemu" => "sg1000",
         "psx" | "ps1" | "ps1emu" | "playstation" => "psx",
         "ps2" | "ps2emu" | "playstation2" => "ps2",
+        "nx2" | "nx2emu" | "switch2" => "nx2",
         "arcade" | "cabemu" => "arcade",
         "pcengine" | "pce" | "pcemu" | "tg16" => "pcengine",
         "neogeo" | "ng" | "ngemu" => "neogeo",
@@ -439,6 +440,12 @@ pub fn console_theme(system: &str) -> ConsoleTheme {
             panel: [30, 36, 52],
             accent: [46, 114, 232],
             aspect: 4.0 / 3.0,
+        },
+        "nx2" => ConsoleTheme {
+            shell: [22, 26, 34],
+            panel: [34, 40, 54],
+            accent: [34, 211, 238],
+            aspect: 16.0 / 9.0,
         },
         "arcade" => ConsoleTheme {
             shell: [24, 22, 30],
@@ -1281,6 +1288,69 @@ fn playstation2() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
     (portrait, landscape)
 }
 
+/// Switch 2 Pro-style layout: dual sticks, D-pad, L/ZL/R/ZR shoulders, L3/R3 stick clicks,
+/// A(East)/B(South)/X(North)/Y(West) face diamond, and -/+ center pills in matte charcoal with
+/// cyan and coral-red accents.
+fn nx2() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
+    const SLATE: [u8; 3] = [66, 74, 90];
+    const CAP: [u8; 3] = [44, 50, 64];
+    const CYAN: [u8; 3] = [28, 144, 172];
+    const CORAL: [u8; 3] = [204, 56, 82];
+    let shoulders = |y: f32, outer: f32, inner: f32| {
+        [
+            c_sh("l", "L", PadButton::LeftTrigger, CYAN, outer, y),
+            c_sh("zl", "ZL", PadButton::LeftTrigger2, SLATE, inner, y),
+            c_sh("zr", "ZR", PadButton::RightTrigger2, SLATE, 1.0 - inner, y),
+            c_sh("r", "R", PadButton::RightTrigger, CORAL, 1.0 - outer, y),
+        ]
+    };
+    let face = |x: f32, y: f32, dx: f32, dy: f32, scale: f32| {
+        [
+            c_btn("x", "X", PadButton::North, CAP, x, y - dy, scale),
+            c_btn("y", "Y", PadButton::West, CAP, x - dx, y, scale),
+            c_btn("a", "A", PadButton::East, CAP, x + dx, y, scale),
+            c_btn("b", "B", PadButton::South, CAP, x, y + dy, scale),
+        ]
+    };
+    let sized = |mut control: ControlPlacement, scale: f32| {
+        control.scale = scale;
+        control
+    };
+    let press = |id, label, button, x, y| sized(c_btn(id, label, button, SLATE, x, y, 1.0), 0.68);
+    let minus = |x, y| c_pill("minus", "-", PadButton::Select, SLATE, x, y);
+    let plus = |x, y| c_pill("plus", "+", PadButton::Start, SLATE, x, y);
+    let (left, right) = (PadButton::LeftThumb, PadButton::RightThumb);
+
+    let mut portrait: Vec<_> = shoulders(0.585, 0.115, 0.32).into();
+    portrait.push(c_menu(0.50, 0.585));
+    portrait.extend(face(0.79, 0.712, 0.125, 0.059, 0.93));
+    portrait.extend([
+        c_stick("stick_l", StickId::Left, false, 0.21, 0.715),
+        sized(c_dpad(0.21, 0.89), 0.78),
+        sized(c_stick("stick_r", StickId::Right, false, 0.79, 0.89), 0.85),
+        press("l3", "L3", left, 0.375, 0.79),
+        press("r3", "R3", right, 0.625, 0.79),
+        minus(0.50, 0.835),
+        plus(0.50, 0.90),
+    ]);
+
+    let mut landscape = shoulders(0.09, 0.055, 0.163).map(|control| sized(control, 0.89)).to_vec();
+    // Place Menu inside the left side rail so it stays clear of a 16:9 widescreen picture on
+    // 20:9 phones in landscape overlay mode.
+    landscape.push(c_menu(0.036, 0.225));
+    landscape.extend(face(0.895, 0.43, 0.054, 0.12, 0.90));
+    landscape.extend([
+        c_stick("stick_l", StickId::Left, false, 0.105, 0.46),
+        sized(c_dpad(0.105, 0.79), 0.72),
+        sized(c_stick("stick_r", StickId::Right, false, 0.895, 0.79), 0.78),
+        press("l3", "L3", left, 0.185, 0.64),
+        press("r3", "R3", right, 0.815, 0.64),
+        minus(0.08, 0.955),
+        plus(0.92, 0.955),
+    ]);
+    (portrait, landscape)
+}
+
 impl PadMap {
     /// The one that a layout shows.
     fn of(layout: &TouchLayout) -> Self {
@@ -1331,6 +1401,7 @@ impl PadMap {
         let (portrait, landscape) = match system {
             "psx" => playstation(pad == "dualshock"),
             "ps2" => playstation2(),
+            "nx2" => nx2(),
             "arcade" => arcade(pad, tall),
             "nes" => (
                 vec![
@@ -3743,12 +3814,14 @@ mod tests {
     }
 
     /// The systems with one controller, and the shape of their picture.
-    const ONE_PAD: [(&str, f32); 20] = [
+    const ONE_PAD: [(&str, f32); 22] = [
         ("nes", 4.0 / 3.0),
         ("snes", 4.0 / 3.0),
         ("md", 4.0 / 3.0),
         ("n64", 4.0 / 3.0),
         ("xbox", 4.0 / 3.0),
+        ("ps2", 4.0 / 3.0),
+        ("nx2", 16.0 / 9.0),
         ("gb", 10.0 / 9.0),
         ("gba", 1.5),
         ("ngp", 160.0 / 152.0),
@@ -4384,5 +4457,81 @@ mod tests {
         let small_vp = compute_viewport_for((360, 720), [0.0; 4], 4.0 / 3.0, &custom);
         render_rgba(&mut rgba, &custom, &small_vp, None, None);
         assert_eq!(rgba[(680 * 360 + 180) * 4 + 3], 255, "ps2 bezel deck must render opaque");
+    }
+
+    #[test]
+    fn nx2_switch2_profile_maps_all_controls_stays_apart_and_round_trips() {
+        assert_eq!(canonical_system("nx2"), "nx2");
+        assert_eq!(canonical_system("nx2emu"), "nx2");
+        assert_eq!(canonical_system("switch2"), "nx2");
+        assert!(pads("nx2").is_empty());
+
+        let theme = console_theme("nx2emu");
+        assert!((theme.aspect - 16.0 / 9.0).abs() < 0.001, "nx2 default aspect must be 16:9");
+
+        let layout = TouchLayout::default_for("nx2emu");
+        assert_eq!(layout.system, "nx2");
+        assert_eq!(layout.pad(), None);
+
+        let expected_ids = [
+            "l", "zl", "zr", "r", "menu", "x", "y", "a", "b", "stick_l", "dpad", "stick_r", "l3",
+            "r3", "minus", "plus",
+        ];
+        for side in [TouchOrientation::Portrait, TouchOrientation::Landscape] {
+            let controls = layout.controls(side);
+            assert_eq!(controls.len(), expected_ids.len(), "{side:?} control count");
+            for id in expected_ids {
+                assert!(controls.iter().any(|c| c.id == id), "missing {id} in nx2 {side:?} layout");
+            }
+        }
+
+        // Verify touch presses map to the expected standard PadButtons (A=East, B=South, X=North, Y=West).
+        let vp = compute_viewport_for((1080, 2400), [0.0, 80.0, 0.0, 60.0], 16.0 / 9.0, &layout);
+        let find = |id: &str| layout.portrait.iter().find(|c| c.id == id).expect("control");
+        let checks = [
+            ("a", PadButton::East),
+            ("b", PadButton::South),
+            ("x", PadButton::North),
+            ("y", PadButton::West),
+            ("l", PadButton::LeftTrigger),
+            ("zl", PadButton::LeftTrigger2),
+            ("r", PadButton::RightTrigger),
+            ("zr", PadButton::RightTrigger2),
+            ("l3", PadButton::LeftThumb),
+            ("r3", PadButton::RightThumb),
+            ("minus", PadButton::Select),
+            ("plus", PadButton::Start),
+        ];
+        for (id, expected_btn) in checks {
+            let mut pad = TouchPadState::default();
+            let (cx, cy, _, _) = TouchLayout::control_bounds(find(id), &vp);
+            assert!(!pad.pointer_down(1, (cx, cy), &layout, &vp));
+            assert!(pad.is_pressed(expected_btn), "{id} must trigger {expected_btn:?}");
+        }
+
+        // Verify left and right analog sticks emit positive/negative axes cleanly.
+        let mut pad = TouchPadState::default();
+        let (lx, ly, lrx, _) = TouchLayout::control_bounds(find("stick_l"), &vp);
+        let (rx, ry, rrx, _) = TouchLayout::control_bounds(find("stick_r"), &vp);
+        pad.pointer_down(1, (lx, ly), &layout, &vp);
+        pad.pointer_move(1, (lx + lrx * 0.8, ly), &layout, &vp);
+        pad.pointer_down(2, (rx, ry), &layout, &vp);
+        pad.pointer_move(2, (rx, ry - rrx * 0.8), &layout, &vp);
+        assert!(pad.value(PadAxis::LeftStickX) > 0.5, "stick_l right must emit +LeftStickX");
+        assert!(pad.value(PadAxis::RightStickY) > 0.5, "stick_r up must emit +RightStickY");
+
+        // Verify serialization round-trip and Bezel rendering.
+        let mut custom = layout.clone();
+        custom.mode = TouchMode::Bezel;
+        let reparsed = TouchLayout::parse("nx2emu", &custom.to_text());
+        assert_eq!(reparsed.system, "nx2");
+        assert_eq!(reparsed.mode, TouchMode::Bezel);
+        assert_eq!(reparsed.portrait.len(), custom.portrait.len());
+        assert_eq!(reparsed.landscape.len(), custom.landscape.len());
+
+        let mut rgba = vec![0u8; 360 * 720 * 4];
+        let small_vp = compute_viewport_for((360, 720), [0.0; 4], 16.0 / 9.0, &custom);
+        render_rgba(&mut rgba, &custom, &small_vp, None, None);
+        assert_eq!(rgba[(680 * 360 + 180) * 4 + 3], 255, "nx2 bezel deck must render opaque");
     }
 }

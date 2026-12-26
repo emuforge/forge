@@ -2,8 +2,10 @@
 //!
 //! CD CHDs store 2,352-byte sectors with 96 bytes of subcode after each (2,448-byte units), with
 //! each track padded to a multiple of four sectors and audio stored big-endian. DVD CHDs store
-//! 2,048-byte user sectors directly (`unit_bytes == 2048`). Hard-disk CHDs store their sectors in
-//! order, a unit each, with their geometry in `GDDD` metadata ([`crate::hdd`]).
+//! 2,048-byte user sectors directly (`unit_bytes == 2048`), or as a single `MODE1` data track in
+//! 2,448-byte units (`chdman createcd` on a DVD image) when the track exceeds the CD sector limit.
+//! Hard-disk CHDs store their sectors in order, a unit each, with their geometry in `GDDD` metadata
+//! ([`crate::hdd`]).
 
 use crate::dvd;
 use crate::{
@@ -22,8 +24,9 @@ const DVD_STRIDE: u64 = DVD_SECTOR as u64;
 const FILL: u32 = 4;
 /// More than any that are made. It is kept in memory.
 const MAX_HUNK: u64 = 16 * 1024 * 1024;
-/// More bytes than the sectors of 99 CD tracks have, with what they are filled up with.
-const MAX_BYTES: u64 = (MAX_SECTORS as u64 + 99 * (FILL as u64 + 150)) * STRIDE;
+/// More bytes than a dual-layer DVD or 99-track CD has in 2,448-byte CD CHD units, including
+/// track padding and pauses.
+const MAX_BYTES: u64 = (MAX_DVD_DUAL_LAYER_SECTORS as u64 + 99 * (FILL as u64 + 150)) * STRIDE;
 /// More bytes than a dual-layer DVD has.
 const MAX_DVD_BYTES: u64 = MAX_DVD_DUAL_LAYER_SECTORS as u64 * DVD_STRIDE;
 /// More bytes than a hard disk that 28-bit sector numbers reach (ATA-1 to ATA-5).
@@ -286,6 +289,37 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
     }
     tracks.sort_by_key(|track| track.number);
 
+    if let [track] = tracks.as_slice()
+        && is_cd_stride_dvd_track(track)
+    {
+        let end = u64::from(track.frames) * STRIDE;
+        if end > bytes {
+            return Err(format!("track {} is not all in the CHD", track.number));
+        }
+        let mut hunks = Hunks::new(chd);
+        let kind = dvd::detect_dvd_kind(track.frames, |lba, buf| {
+            hunks.read(0, u64::from(lba) * STRIDE, buf)
+        })
+        .map_err(|e| wrong(&e))?;
+        let mut layout = Layout::for_kind(kind);
+        let place = Place::File {
+            file: 0,
+            offset: 0,
+            stride: STRIDE,
+            format: Format::Dvd,
+            subchannel: Subchannel::None,
+        };
+        layout.add(track.frames, place)?;
+        layout.tracks.push(Track {
+            number: track.number,
+            kind: TrackKind::Data,
+            pause: 0,
+            start: 0,
+            end: track.frames,
+        });
+        return Ok(layout.disc(Box::new(hunks)));
+    }
+
     for track in &tracks {
         let end = (sector + u64::from(track.frames)) * STRIDE;
         if end > bytes || (track.pregap_is_there && track.pregap > track.frames) {
@@ -319,6 +353,19 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
 
     let hunks = Hunks::new(chd);
     Ok(layout.disc(Box::new(hunks)))
+}
+
+/// Returns whether a single CD-stride CHD track represents a DVD image packed by `chdman createcd`
+/// (one `MODE1` / `MODE1/2048` data track longer than a CD and within dual-layer DVD capacity,
+/// without an embedded pregap or a postgap).
+fn is_cd_stride_dvd_track(track: &Entry) -> bool {
+    track.number == 1
+        && track.kind == TrackKind::Data
+        && track.format == Format::Data
+        && track.frames > MAX_SECTORS
+        && track.frames <= MAX_DVD_DUAL_LAYER_SECTORS
+        && track.postgap == 0
+        && (!track.pregap_is_there || track.pregap == 0)
 }
 
 /// When the first track's pause is the disc's first two seconds and is not in the file, it is

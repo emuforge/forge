@@ -959,3 +959,240 @@ fn a_playlist_has_the_discs_of_a_game() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Builds a minimal valid uncompressed v5 CD-stride (`unit_bytes = 2448`) CHD with `total_frames`
+/// logical frames.
+///
+/// Uncompressed v5 CHDs encode all-zero hunks as map entry `0` without storing hunk bytes, so
+/// DVD-sized test images take kilobytes and build in under a millisecond.
+///
+/// `populated` lists `(lba, user_sector)` pairs to place into the image; all other sectors are
+/// zero-filled.
+fn sparse_cd_stride_chd(
+    total_frames: u32,
+    frames_per_hunk: u32,
+    populated: &[(u32, [u8; DVD_SECTOR])],
+    tracks: &[&str],
+) -> Vec<u8> {
+    use ::chd::metadata::KnownMetadata;
+    use std::collections::BTreeMap;
+
+    const HEADER_LEN: usize = 124;
+    let stride = SECTOR + SUBCODE;
+    let hunk_bytes = frames_per_hunk as usize * stride;
+    let logical_bytes = u64::from(total_frames) * stride as u64;
+    let total_hunks = total_frames.div_ceil(frames_per_hunk) as usize;
+
+    let map_offset = HEADER_LEN as u64;
+    let map_bytes = total_hunks * 4;
+    let meta_offset = if tracks.is_empty() { 0 } else { map_offset + map_bytes as u64 };
+
+    let mut out = vec![0u8; HEADER_LEN + map_bytes];
+    out[0..8].copy_from_slice(b"MComprHD");
+    out[8..12].copy_from_slice(&(HEADER_LEN as u32).to_be_bytes());
+    out[12..16].copy_from_slice(&5u32.to_be_bytes());
+    // Bytes 16..32 remain zero: uncompressed CHD v5 (compressors = 0).
+    out[32..40].copy_from_slice(&logical_bytes.to_be_bytes());
+    out[40..48].copy_from_slice(&map_offset.to_be_bytes());
+    out[48..56].copy_from_slice(&meta_offset.to_be_bytes());
+    out[56..60].copy_from_slice(&(hunk_bytes as u32).to_be_bytes());
+    out[60..64].copy_from_slice(&(stride as u32).to_be_bytes());
+
+    for (i, &text) in tracks.iter().enumerate() {
+        let payload = format!("{text}\0");
+        let len = payload.len();
+        let entry_start = out.len();
+        let next_offset = if i + 1 < tracks.len() { (entry_start + 16 + len) as u64 } else { 0 };
+        out.extend_from_slice(&(KnownMetadata::CdRomTrack2 as u32).to_be_bytes());
+        out.push(0x01); // METADATA_FLAG_CHECKSUM
+        out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        out.extend_from_slice(&next_offset.to_be_bytes());
+        out.extend_from_slice(payload.as_bytes());
+    }
+
+    let mut by_hunk: BTreeMap<u32, Vec<(u32, &[u8; DVD_SECTOR])>> = BTreeMap::new();
+    for (lba, data) in populated {
+        by_hunk.entry(*lba / frames_per_hunk).or_default().push((*lba, data));
+    }
+
+    for (hunk_idx, entries) in by_hunk {
+        let aligned = out.len().next_multiple_of(hunk_bytes).max(hunk_bytes);
+        out.resize(aligned, 0);
+        let block = (aligned / hunk_bytes) as u32;
+        let map_pos = HEADER_LEN + hunk_idx as usize * 4;
+        out[map_pos..map_pos + 4].copy_from_slice(&block.to_be_bytes());
+
+        let hunk_start = out.len();
+        out.resize(hunk_start + hunk_bytes, 0);
+        let first_lba = hunk_idx * frames_per_hunk;
+        for (lba, data) in entries {
+            let offset = hunk_start + (lba - first_lba) as usize * stride;
+            out[offset..offset + DVD_SECTOR].copy_from_slice(data);
+            // Put non-zero bytes in the unused CD-stride trailer to prove user-sector reads
+            // only consume bytes 0..2048 of each 2,448-byte unit.
+            out[offset + DVD_SECTOR..offset + stride].fill(0x5A);
+        }
+    }
+
+    out
+}
+
+#[test]
+fn createcd_style_dvd_chd_opens_as_dvd_and_reads_user_sectors_and_frames() {
+    let total_frames = MAX_SECTORS + 100;
+    let mut sector5 = [0u8; DVD_SECTOR];
+    for (i, byte) in sector5.iter_mut().enumerate() {
+        *byte = ((i * 13) ^ 0xA5) as u8;
+    }
+    let mut pvd = [0u8; DVD_SECTOR];
+    write_iso9660_pvd(&mut pvd, total_frames);
+
+    let meta = format!(
+        "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:{total_frames} PREGAP:0 PGTYPE:MODE1 PGSUB:NONE \
+         POSTGAP:0"
+    );
+    let bytes = sparse_cd_stride_chd(total_frames, 64, &[(5, sector5), (16, pvd)], &[&meta]);
+
+    let mut disc = Disc::from_chd_bytes(bytes).unwrap();
+    assert_eq!(disc.kind(), DiscKind::DvdSingleLayer);
+    assert!(disc.is_dvd());
+    assert_eq!(disc.layer_break(), None);
+    assert!(!disc.has_subchannel());
+    assert_eq!(disc.sectors(), total_frames);
+    assert_eq!(
+        disc.tracks(),
+        &[Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: total_frames }]
+    );
+
+    let mut user = [0u8; DVD_SECTOR];
+    disc.read_user_sector(5, &mut user).unwrap();
+    assert_eq!(user, sector5);
+    disc.read_user_sector(16, &mut user).unwrap();
+    assert_eq!(user, pvd);
+
+    let mut frame = [0u8; DVD_DATA_FRAME];
+    disc.read_dvd_frame(5, &mut frame).unwrap();
+    assert_eq!(&frame[..4], &[0x20, 0x03, 0x00, 0x05]);
+    assert_eq!(&frame[4..12], &[0u8; 8]);
+    assert_eq!(&frame[12..12 + DVD_SECTOR], &sector5[..]);
+    assert_eq!(&frame[12 + DVD_SECTOR..], &[0u8; 4]);
+
+    // Reading the final valid sector succeeds; one past the end fails.
+    disc.read_user_sector(total_frames - 1, &mut user).unwrap();
+    assert_eq!(user, [0u8; DVD_SECTOR]);
+    assert!(disc.read_user_sector(total_frames, &mut user).is_err());
+
+    // Dual-layer detection also works for createcd-packed DVD CHDs.
+    let layer1_start = 4096u32;
+    let mut pvd_l0 = [0u8; DVD_SECTOR];
+    write_iso9660_pvd(&mut pvd_l0, layer1_start);
+    let mut pvd_l1 = [0u8; DVD_SECTOR];
+    write_iso9660_pvd(&mut pvd_l1, total_frames - layer1_start);
+    let dl_bytes = sparse_cd_stride_chd(
+        total_frames,
+        64,
+        &[(16, pvd_l0), (layer1_start + 16, pvd_l1)],
+        &[&meta],
+    );
+    let mut dl_disc = Disc::from_chd_bytes(dl_bytes).unwrap();
+    assert_eq!(dl_disc.kind(), DiscKind::DvdDualLayer { layer1_start });
+    assert_eq!(dl_disc.layer_break(), Some(layer1_start));
+    dl_disc.read_dvd_frame(layer1_start, &mut frame).unwrap();
+    assert_eq!(&frame[..4], &[0x21, 0x03, 0x00, 0x00]);
+
+    // A normal single-track MODE1 CD CHD within MAX_SECTORS stays DiscKind::Cd.
+    let cd_meta = "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:32 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE \
+        POSTGAP:0";
+    let mut cd_pvd = [0u8; DVD_SECTOR];
+    write_iso9660_pvd(&mut cd_pvd, 32);
+    let cd_bytes = sparse_cd_stride_chd(32, 8, &[(16, cd_pvd)], &[cd_meta]);
+    let cd_disc = Disc::from_chd_bytes(cd_bytes).unwrap();
+    assert_eq!(cd_disc.kind(), DiscKind::Cd);
+    assert!(!cd_disc.is_dvd());
+
+    // Native unit_bytes == 2048 DVD CHDs continue to work identically.
+    {
+        use ::chd::write::{ChdWriteOptions, ChdWriter};
+        let mut dvd_iso = vec![0u8; 32 * DVD_SECTOR];
+        dvd_iso[5 * DVD_SECTOR..6 * DVD_SECTOR].copy_from_slice(&sector5);
+        write_iso9660_pvd(&mut dvd_iso[16 * DVD_SECTOR..17 * DVD_SECTOR], 32);
+        let options = ChdWriteOptions::dvd().logical_bytes(dvd_iso.len() as u64);
+        let hunk_len = options.sizes().0 as usize;
+        let mut writer = ChdWriter::new(Cursor::new(Vec::new()), options).unwrap();
+        for chunk in dvd_iso.chunks(hunk_len) {
+            writer.write_hunk(chunk).unwrap();
+        }
+        let native_bytes = writer.finish().unwrap().into_inner();
+        let mut native_disc = Disc::from_chd_bytes(native_bytes).unwrap();
+        assert_eq!(native_disc.kind(), DiscKind::DvdSingleLayer);
+        assert_eq!(native_disc.sectors(), 32);
+        native_disc.read_user_sector(5, &mut user).unwrap();
+        assert_eq!(user, sector5);
+    }
+}
+
+#[test]
+fn createcd_chd_rejects_oversized_and_invalid_tracks_over_cd_limit() {
+    let total_frames = MAX_SECTORS + 100;
+
+    // 1. Oversized header logical_bytes beyond the dual-layer DVD CD-stride ceiling.
+    let valid_meta = format!(
+        "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:{total_frames} PREGAP:0 PGTYPE:MODE1 PGSUB:NONE \
+         POSTGAP:0"
+    );
+    let mut too_big_header = sparse_cd_stride_chd(32, 8, &[], &[&valid_meta]);
+    let over_ceiling = (u64::from(MAX_DVD_DUAL_LAYER_SECTORS) + 20_000) * (SECTOR + SUBCODE) as u64;
+    too_big_header[32..40].copy_from_slice(&over_ceiling.to_be_bytes());
+    let err = Disc::from_chd_bytes(too_big_header).unwrap_err();
+    assert!(err.contains("longer than a disc"), "unexpected error: {err}");
+
+    // 2. Truncated CHD whose CHT2 FRAMES exceeds logical_bytes.
+    let truncated = sparse_cd_stride_chd(32, 8, &[], &[&valid_meta]);
+    let err = Disc::from_chd_bytes(truncated).unwrap_err();
+    assert!(err.contains("not all in the CHD"), "unexpected error: {err}");
+
+    // 3. Multi-track CHD exceeding MAX_SECTORS must remain rejected.
+    let multi_t1 = "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:300000 PREGAP:0 PGTYPE:MODE1 \
+        PGSUB:NONE POSTGAP:0";
+    let multi_t2 = "TRACK:2 TYPE:MODE1 SUBTYPE:NONE FRAMES:150000 PREGAP:0 PGTYPE:MODE1 \
+        PGSUB:NONE POSTGAP:0";
+    let multi = sparse_cd_stride_chd(450_000, 4096, &[], &[multi_t1, multi_t2]);
+    let err = Disc::from_chd_bytes(multi).unwrap_err();
+    assert!(err.contains("longer than a disc"), "unexpected error: {err}");
+
+    // 4. Single-track MODE1_RAW exceeding MAX_SECTORS must be rejected.
+    let raw_meta = format!(
+        "TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:{total_frames} PREGAP:0 PGTYPE:MODE1 \
+         PGSUB:NONE POSTGAP:0"
+    );
+    let raw = sparse_cd_stride_chd(total_frames, 4096, &[], &[&raw_meta]);
+    let err = Disc::from_chd_bytes(raw).unwrap_err();
+    assert!(err.contains("longer than a disc"), "unexpected error: {err}");
+
+    // 5. Embedded pregap or non-zero postgap on an oversized single MODE1 track must be rejected.
+    let pregap_meta = format!(
+        "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:{total_frames} PREGAP:150 PGTYPE:VMODE1 \
+         PGSUB:NONE POSTGAP:0"
+    );
+    let pregap = sparse_cd_stride_chd(total_frames, 4096, &[], &[&pregap_meta]);
+    let err = Disc::from_chd_bytes(pregap).unwrap_err();
+    assert!(err.contains("longer than a disc"), "unexpected error: {err}");
+
+    let postgap_meta = format!(
+        "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:{total_frames} PREGAP:0 PGTYPE:MODE1 \
+         PGSUB:NONE POSTGAP:10"
+    );
+    let postgap = sparse_cd_stride_chd(total_frames, 4096, &[], &[&postgap_meta]);
+    let err = Disc::from_chd_bytes(postgap).unwrap_err();
+    assert!(err.contains("longer than a disc"), "unexpected error: {err}");
+
+    // 6. Single-track MODE1 exceeding MAX_DVD_DUAL_LAYER_SECTORS must be rejected.
+    let over_dvd = MAX_DVD_DUAL_LAYER_SECTORS + 1;
+    let over_dvd_meta = format!(
+        "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:{over_dvd} PREGAP:0 PGTYPE:MODE1 \
+         PGSUB:NONE POSTGAP:0"
+    );
+    let over_dvd_bytes = sparse_cd_stride_chd(over_dvd, 6500, &[], &[&over_dvd_meta]);
+    let err = Disc::from_chd_bytes(over_dvd_bytes).unwrap_err();
+    assert!(err.contains("longer than a disc"), "unexpected error: {err}");
+}

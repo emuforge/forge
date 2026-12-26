@@ -20,21 +20,24 @@
 //! - **Savestates** are the console's own, with eight bytes before them (`FGLR` and its length),
 //!   as libretro's buffer can be longer than a state. A state of the app without them is read too.
 //!
-//! A console that runs by itself ([`Pace::Own`]) is refused: libretro runs a core a frame at a
-//! time, and such a console needs the front end's GPU device, which libretro gives only for
-//! Vulkan. libretro calls a core from one thread at a time, and so does every function here.
+//! A console that runs by itself ([`Pace::Own`]) is supported too: the adapter gives it a
+//! [`SoundFeed`] backed by a bounded stereo ring buffer, starts its threads on load, drains its
+//! pushed sound and newest picture on each `retro_run`, and stops it on unload or reset. libretro
+//! calls a core from one thread at a time, and so does every function here.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
+use forge_app::audio::SoundSink;
 use forge_app::basics::PadRead;
 use forge_app::files::{self, Battery};
 use forge_app::screen::Screen;
 use forge_app::standalone::{
     CompanionFiles, Console, Controls, Core, Emulator, Input, LoadDisc, LoadPath, LoadPaths, Opens,
-    PLAYERS, Pace, Pointer, Setting, Start, Values,
+    PLAYERS, Pace, Pointer, Setting, SoundFeed, Start, Values,
 };
 use forge_disc::Disc;
 use gilrs::{Axis as PadAxis, Button as PadButton};
@@ -420,7 +423,7 @@ pub fn run() {
 /// `retro_serialize_size`. The state is made here, and given by the `retro_serialize` that
 /// follows before the next frame.
 pub fn serialize_size() -> usize {
-    with_playing("retro_serialize_size", |playing| playing.state().map_or(0, <[u8]>::len))
+    with_playing("retro_serialize_size", |playing| playing.state_quiet().map_or(0, <[u8]>::len))
         .unwrap_or(0)
 }
 
@@ -519,6 +522,9 @@ pub fn unload_game() {
     if let Some(Only(mut playing)) = playing {
         guarded("retro_unload_game", (), || {
             playing.keep_saves();
+            if playing.console.pace() == Pace::Own {
+                playing.console.run(false);
+            }
             playing.console.turn_off();
             drop(playing);
         });
@@ -1039,6 +1045,81 @@ impl RetroPad {
     }
 }
 
+/// Bounded stereo audio ring bridging a live (`Pace::Own`) core's [`SoundFeed`] to libretro's
+/// per-frame `retro_run` audio batch callback.
+struct LiveAudioState {
+    samples: VecDeque<i16>,
+    capacity_frames: usize,
+    period_frames: usize,
+    drained: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct LiveSoundSink(Mutex<LiveAudioState>);
+
+impl LiveSoundSink {
+    fn new(sample_rate: f64, frame_rate: f64) -> Self {
+        let rate =
+            if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 };
+        let fps = if frame_rate.is_finite() && frame_rate > 0.0 { frame_rate } else { 60.0 };
+        let period_frames = (rate / fps).round().clamp(256.0, 4096.0) as usize;
+        // ~100 ms of stereo headroom, at least 4 periods.
+        let capacity_frames = (period_frames * 6).max(4096);
+        Self(Mutex::new(LiveAudioState {
+            samples: VecDeque::with_capacity(capacity_frames * 2),
+            capacity_frames,
+            period_frames,
+            drained: None,
+        }))
+    }
+
+    fn drain_into(&self, out: &mut Vec<i16>) {
+        out.clear();
+        let cb = {
+            let mut state = lock(&self.0);
+            if state.samples.is_empty() {
+                return;
+            }
+            out.extend(state.samples.drain(..));
+            state.drained.clone()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+impl SoundSink for LiveSoundSink {
+    fn push(&self, samples: &[i16]) {
+        let even = &samples[..samples.len() / 2 * 2];
+        if even.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.0);
+        let max_samples = state.capacity_frames * 2;
+        let room = max_samples.saturating_sub(state.samples.len());
+        let take = even.len().min(room);
+        if take > 0 {
+            state.samples.extend(&even[..take]);
+        }
+    }
+
+    fn queued(&self) -> usize {
+        lock(&self.0).samples.len() / 2
+    }
+
+    fn period(&self) -> usize {
+        lock(&self.0).period_frames
+    }
+
+    fn capacity(&self) -> usize {
+        lock(&self.0).capacity_frames
+    }
+
+    fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>) {
+        lock(&self.0).drained = Some(drained);
+    }
+}
+
 /// A game that is played.
 struct Playing {
     console: Box<dyn Console>,
@@ -1054,6 +1135,9 @@ struct Playing {
     /// Where the console puts its picture, and what its older `draw` writes into.
     memory: Vec<u8>,
     scratch: Vec<u8>,
+    /// Live (`Pace::Own`) sound sink and reusable drain buffer.
+    live_sound: Option<Arc<LiveSoundSink>>,
+    audio_scratch: Vec<i16>,
     kept: Vec<Kept>,
     frames: u64,
     plugged: [bool; PLAYERS],
@@ -1089,13 +1173,14 @@ impl Playing {
             start = start.with_game_name(name.clone());
         }
         let mut console = source.turn_on(emulator, &start)?;
-        if console.pace() == Pace::Own {
-            return Err(format!(
-                "{} runs by itself, on threads of its own: libretro runs a core a frame at a time, \
-                 and it is not offered through libretro yet",
-                emulator.name
-            ));
-        }
+        let is_live = console.pace() == Pace::Own;
+        let live_sound = if is_live {
+            let sink = Arc::new(LiveSoundSink::new(console.sound_rate(), console.frame_rate()));
+            console.sound_feed(SoundFeed::from_sink(sink.clone()));
+            Some(sink)
+        } else {
+            None
+        };
         let kept = keep_saves(&mut *console, &start, &data_dir)?;
         let mut format = sys::PIXEL_FORMAT_XRGB8888;
         if !environment(sys::ENVIRONMENT_SET_PIXEL_FORMAT, &mut format) {
@@ -1119,6 +1204,8 @@ impl Playing {
             values,
             memory: Vec::new(),
             scratch: Vec::new(),
+            live_sound,
+            audio_scratch: Vec::new(),
             kept,
             frames: 0,
             plugged: [true, false, false, false],
@@ -1152,6 +1239,9 @@ impl Playing {
         }
         playing.turned_on();
         playing.update_option_visibility();
+        if is_live {
+            playing.console.run(true);
+        }
         // The first picture says the picture's size before the first frame.
         let size = playing.present().unwrap_or((0, 0));
         let fps = playing.console.frame_rate();
@@ -1159,13 +1249,23 @@ impl Playing {
         let aspect = emulator
             .first_shape_for(playing.console.square(), playing.console.preferred_shape())
             as f32;
+        let (base_width, base_height, max_width, max_height) = if size != (0, 0) {
+            (size.0, size.1, size.0 * 2, size.1 * 2)
+        } else if is_live {
+            // Live cores render asynchronously and may not have produced a frame yet at load.
+            // Give the front end a valid non-zero initial geometry; `resize` updates it once the
+            // first picture arrives.
+            (1280, 720, 1920, 1080)
+        } else {
+            (0, 0, 0, 0)
+        };
         *lock(&AV) = SystemAvInfo {
             geometry: GameGeometry {
-                base_width: size.0,
-                base_height: size.1,
+                base_width,
+                base_height,
                 // Room for a picture twice as large, such as a high resolution of the console.
-                max_width: size.0 * 2,
-                max_height: size.1 * 2,
+                max_width,
+                max_height,
                 aspect_ratio: aspect,
             },
             timing: SystemTiming { fps, sample_rate },
@@ -1310,8 +1410,13 @@ impl Playing {
         }
     }
 
-    fn sound(&self, front: Front) {
-        let sound = self.console.sound();
+    fn sound(&mut self, front: Front) {
+        let sound: &[i16] = if let Some(sink) = &self.live_sound {
+            sink.drain_into(&mut self.audio_scratch);
+            &self.audio_scratch
+        } else {
+            self.console.sound()
+        };
         let mut left = &sound[..sound.len() / 2 * 2];
         if let Some(audio) = front.audio {
             while !left.is_empty() {
@@ -1397,6 +1502,16 @@ impl Playing {
 
     /// The state for `retro_serialize`, made once until the next frame.
     fn state(&mut self) -> Option<&[u8]> {
+        self.make_state(true)
+    }
+
+    /// The state for `retro_serialize_size`: silent when savestates are unsupported so front ends
+    /// probing capability on game load do not show an on-screen error.
+    fn state_quiet(&mut self) -> Option<&[u8]> {
+        self.make_state(false)
+    }
+
+    fn make_state(&mut self, notify_error: bool) -> Option<&[u8]> {
         if self.stopped.is_some() {
             return None;
         }
@@ -1405,7 +1520,11 @@ impl Playing {
                 Ok(state) if !state.is_empty() => self.state = Some(wrapped(&state)),
                 Ok(_) => return None,
                 Err(why) => {
-                    say(&format!("The state cannot be saved: {why}"));
+                    if notify_error {
+                        say(&format!("The state cannot be saved: {why}"));
+                    } else {
+                        log::debug!(target: "libretro", "savestates unavailable: {why}");
+                    }
                     return None;
                 }
             }
@@ -1449,6 +1568,12 @@ impl Playing {
     /// Turns the console off and on, with the settings that waited. What it keeps stays.
     fn turn_on_again(&mut self) {
         self.keep_saves();
+        let was_live = self.console.pace() == Pace::Own;
+        if was_live {
+            // Release GPU/memory resources of a live core before starting its replacement.
+            self.console.run(false);
+            self.console.turn_off();
+        }
         let mut start = Start::in_folder(&self.values, &self.data_dir)
             .with_settings(self.emulator.settings)
             .with_companions(self.companions.clone());
@@ -1457,7 +1582,20 @@ impl Playing {
         }
         let mut console = match self.source.turn_on(self.emulator, &start) {
             Ok(console) => console,
-            Err(why) => return say(&why),
+            Err(why) => {
+                if was_live {
+                    self.stopped = Some(why.clone());
+                }
+                return say(&why);
+            }
+        };
+        let is_live = console.pace() == Pace::Own;
+        let live_sound = if is_live {
+            let sink = Arc::new(LiveSoundSink::new(console.sound_rate(), console.frame_rate()));
+            console.sound_feed(SoundFeed::from_sink(sink.clone()));
+            Some(sink)
+        } else {
+            None
         };
         let kept = match keep_saves(&mut *console, &start, &self.data_dir) {
             Ok(kept) => kept,
@@ -1466,12 +1604,16 @@ impl Playing {
         let rumbles = self.rumble.is_some() && console.rumbles();
         console.set_rumble(rumbles);
         drop(std::mem::replace(&mut self.console, console));
+        self.live_sound = live_sound;
         self.kept = kept;
         self.turned_on_with.clone_from(&self.values);
         self.stopped = None;
         self.state = None;
         self.turned_on();
         self.update_option_visibility();
+        if is_live {
+            self.console.run(true);
+        }
     }
 
     /// The game stops, until a state is loaded or it is reset.
@@ -1551,5 +1693,210 @@ mod tests {
         assert!(pad.is_pressed(PadButton::North));
         assert!(!pad.is_pressed(PadButton::East));
         assert!(!pad.is_pressed(PadButton::Mode), "guide is the front end's");
+    }
+
+    #[test]
+    fn live_sound_sink_buffers_stereo_samples_and_notifies_on_drain() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink = Arc::new(LiveSoundSink::new(48_000.0, 60.0));
+        assert_eq!(sink.period(), 800);
+        assert!(sink.capacity() >= 4096);
+        assert_eq!(sink.queued(), 0);
+
+        let drained_calls = Arc::new(AtomicUsize::new(0));
+        let counter = drained_calls.clone();
+        sink.on_drained(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let feed = SoundFeed::from_sink(sink.clone());
+        feed.push(&[100, -100, 200, -200, 999]); // trailing odd sample ignored
+        assert_eq!(feed.queued(), 2);
+
+        let mut out = Vec::new();
+        sink.drain_into(&mut out);
+        assert_eq!(out, [100, -100, 200, -200]);
+        assert_eq!(feed.queued(), 0);
+        assert_eq!(drained_calls.load(Ordering::Relaxed), 1);
+
+        // Draining when empty does not invoke the callback unnecessarily.
+        sink.drain_into(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(drained_calls.load(Ordering::Relaxed), 1);
+
+        // Overflow drops excess incoming frames rather than growing unboundedly.
+        let cap = sink.capacity();
+        let big = vec![42i16; (cap + 64) * 2];
+        feed.push(&big);
+        assert_eq!(feed.queued(), cap);
+    }
+
+    #[test]
+    fn live_pace_own_console_runs_presents_and_streams_audio_through_adapter() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static VIDEO_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_SIZE: Mutex<(u32, u32)> = Mutex::new((0, 0));
+        static AUDIO_SAMPLES: Mutex<Vec<i16>> = Mutex::new(Vec::new());
+        static LIVE_RUNNING: AtomicBool = AtomicBool::new(false);
+        static LIVE_OFF: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn env_cb(cmd: c_uint, data: *mut c_void) -> bool {
+            match cmd {
+                sys::ENVIRONMENT_SET_PIXEL_FORMAT => {
+                    // SAFETY: adapter passes a valid pointer to c_uint.
+                    unsafe { *data.cast::<c_uint>() == sys::PIXEL_FORMAT_XRGB8888 }
+                }
+                sys::ENVIRONMENT_GET_INPUT_BITMASKS => false,
+                sys::ENVIRONMENT_SET_GEOMETRY | sys::ENVIRONMENT_SET_SYSTEM_AV_INFO => true,
+                _ => false,
+            }
+        }
+
+        unsafe extern "C" fn video_cb(
+            data: *const c_void,
+            width: c_uint,
+            height: c_uint,
+            _pitch: usize,
+        ) {
+            VIDEO_CALLS.fetch_add(1, Ordering::Relaxed);
+            if !data.is_null() {
+                *lock(&LAST_SIZE) = (width, height);
+            }
+        }
+
+        unsafe extern "C" fn audio_cb(data: *const i16, frames: usize) -> usize {
+            // SAFETY: adapter passes `frames * 2` readable i16 samples.
+            let slice = unsafe { std::slice::from_raw_parts(data, frames * 2) };
+            lock(&AUDIO_SAMPLES).extend_from_slice(slice);
+            frames
+        }
+
+        struct MockLive {
+            feed: Option<SoundFeed>,
+            step_count: usize,
+        }
+
+        impl Console for MockLive {
+            fn data(&self) -> Vec<u8> {
+                b"mocklive".to_vec()
+            }
+            fn about(&self) -> (&'static str, String) {
+                ("Mock", "live".into())
+            }
+            fn pace(&self) -> Pace {
+                Pace::Own
+            }
+            fn run(&mut self, running: bool) {
+                LIVE_RUNNING.store(running, Ordering::Relaxed);
+            }
+            fn turn_off(&mut self) {
+                LIVE_OFF.store(true, Ordering::Relaxed);
+            }
+            fn sound_feed(&mut self, feed: SoundFeed) {
+                self.feed = Some(feed);
+            }
+            fn step(&mut self, _input: &[Input; PLAYERS]) -> Result<(), String> {
+                self.step_count += 1;
+                if let Some(feed) = &self.feed {
+                    feed.push(&[11, 22, 33, 44]);
+                }
+                Ok(())
+            }
+            fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+                // First present (during load) has no frame yet; after step 1 emits 320x180.
+                if self.step_count == 0 {
+                    return Ok(());
+                }
+                let px = screen.pixels(320, 180);
+                px.fill(0x7f);
+                Ok(())
+            }
+            fn square(&self) -> f64 {
+                16.0 / 9.0
+            }
+            fn sound(&self) -> &[i16] {
+                &[]
+            }
+            fn sound_rate(&self) -> f64 {
+                48_000.0
+            }
+            fn frame_rate(&self) -> f64 {
+                60.0
+            }
+            fn set(&mut self, _setting: usize, _value: i32) {}
+            fn save(&mut self) -> Result<Vec<u8>, String> {
+                Err("no savestates".into())
+            }
+            fn load_state(&mut self, _state: &[u8]) -> Result<(), String> {
+                Err("no savestates".into())
+            }
+            fn battery(&self) -> Option<&[u8]> {
+                None
+            }
+        }
+
+        fn load_mock(_: &[u8], _: &Start) -> Result<Box<dyn Console>, String> {
+            Ok(Box::new(MockLive { feed: None, step_count: 0 }))
+        }
+
+        static LIVE_EMU: Emulator = Emulator {
+            name: "mocklive",
+            version: "0.1.0",
+            commit: None,
+            files: &["bin"],
+            buttons: &[],
+            own_screen: true,
+            settings: &[],
+            help: "",
+            load: load_mock,
+        };
+
+        fn make_core() -> Core {
+            Core { emulator: &LIVE_EMU, opens: Opens::Files }
+        }
+
+        VIDEO_CALLS.store(0, Ordering::Relaxed);
+        *lock(&LAST_SIZE) = (0, 0);
+        lock(&AUDIO_SAMPLES).clear();
+        LIVE_RUNNING.store(false, Ordering::Relaxed);
+        LIVE_OFF.store(false, Ordering::Relaxed);
+
+        set_environment(make_core, Some(env_cb));
+        set_video(Some(video_cb));
+        set_audio(Some(audio_cb));
+
+        let payload = [0u8; 4];
+        let info = GameInfo {
+            path: std::ptr::null(),
+            data: payload.as_ptr().cast(),
+            size: payload.len(),
+            meta: std::ptr::null(),
+        };
+        // SAFETY: `info` is valid for the duration of `load_game`.
+        assert!(unsafe { load_game(make_core, &info) });
+        assert!(LIVE_RUNNING.load(Ordering::Relaxed));
+
+        // Initial AV geometry must be non-zero even before the first frame arrives.
+        let mut av = SystemAvInfo::default();
+        // SAFETY: `av` is a valid writable `SystemAvInfo`.
+        unsafe { av_info(&raw mut av) };
+        assert_eq!((av.geometry.base_width, av.geometry.base_height), (1280, 720));
+        assert_eq!(av.timing.sample_rate, 48_000.0);
+
+        // Unsupported savestates report 0 size cleanly.
+        assert_eq!(serialize_size(), 0);
+
+        // One `retro_run` delivers video (updating geometry) and drains pushed live audio.
+        run();
+        assert_eq!(VIDEO_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(*lock(&LAST_SIZE), (320, 180));
+        assert_eq!(lock(&AUDIO_SAMPLES).as_slice(), &[11, 22, 33, 44]);
+
+        // Unload stops and turns off the live console cleanly.
+        unload_game();
+        assert!(!LIVE_RUNNING.load(Ordering::Relaxed));
+        assert!(LIVE_OFF.load(Ordering::Relaxed));
     }
 }

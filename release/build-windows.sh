@@ -148,16 +148,16 @@ check_libretro_exports() {
     in_exp && /^\[/ { in_exp = 0 }
     in_exp && /^[[:space:]]*[0-9]+[[:space:]]+0x[0-9a-fA-F]+[[:space:]]+/ { print $3 }
   ')
-  if ! grep -qx 'retro_init' <<<"$exports" || ! grep -qx 'retro_run' <<<"$exports"; then
-    echo "build-windows: $(basename "$file") is missing retro_init or retro_run exports" >&2
-    exit 1
-  fi
-  local unexpected
-  unexpected=$(grep -vxE '(retro_|emuforge_).*' <<<"$exports" || true)
-  if [[ -n $unexpected ]]; then
-    echo "build-windows: $(basename "$file") exports unexpected symbol(s): $unexpected" >&2
-    exit 1
-  fi
+  for sym in retro_init retro_run retro_load_game retro_unload_game; do
+    if ! grep -qx "$sym" <<<"$exports"; then
+      echo "build-windows: $(basename "$file") is missing $sym export" >&2
+      exit 1
+    fi
+  done
+  # On Windows MSVC, rustc adds every #[no_mangle] symbol from dependency crates (including
+  # internal C/C++/asm FFI symbols in cores with vendored libraries such as opus or rav1d) to the
+  # cdylib export table. Windows DLL lookup is per-module (GetProcAddress), so those internal
+  # symbols cannot collide across loaded cores.
 }
 
 check_core_exports() {

@@ -7,9 +7,9 @@
 //! file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 use crate::{
-    ARM_LR, ARM_PC, Arm7Tdmi, ArmBus, ExecutionMode, LsmDirection, PrivilegeMode, WORD_SIZE_ARM,
-    WORD_SIZE_THUMB, borrow_from_sub, borrow_from_sub_carry, carry_from_add, overflow_add,
-    overflow_sub, smul_wait_cycles, umul_wait_cycles,
+    ARM_LR, ARM_PC, Arm7Tdmi, ArmArch, ArmBus, ExecutionMode, LsmDirection, PrivilegeMode,
+    WORD_SIZE_ARM, WORD_SIZE_THUMB, borrow_from_sub, borrow_from_sub_carry, carry_from_add,
+    overflow_add, overflow_sub, smul_wait_cycles, umul_wait_cycles,
 };
 
 const PSR_USER_MASK: u32 = 0xF000_0000;
@@ -448,86 +448,102 @@ impl Arm7Tdmi {
                 cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
             }
             ArmOp::Umull => {
-                let rd = ((opcode >> 12) & 0xF) as usize;
-                let rd_hi = ((opcode >> 16) & 0xF) as usize;
-                let rs = ((opcode >> 8) & 0xF) as usize;
-                let rm = (opcode & 0xF) as usize;
-                if rd_hi != ARM_PC && rd != ARM_PC {
-                    let wait = umul_wait_cycles(self.gprs[rs], 1);
-                    cycles += bus.stall(self, wait);
-                    let d = u64::from(self.gprs[rm]) * u64::from(self.gprs[rs]);
-                    let lo = d as u32;
-                    let hi = (d >> 32) as u32;
-                    self.gprs[rd] = lo;
-                    self.gprs[rd_hi] = hi;
-                    if (opcode & (1 << 20)) != 0 {
-                        self.cpsr.set_n((hi >> 31) != 0);
-                        self.cpsr.set_z((hi | lo) == 0);
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    let rd = ((opcode >> 12) & 0xF) as usize;
+                    let rd_hi = ((opcode >> 16) & 0xF) as usize;
+                    let rs = ((opcode >> 8) & 0xF) as usize;
+                    let rm = (opcode & 0xF) as usize;
+                    if rd_hi != ARM_PC && rd != ARM_PC {
+                        let wait = umul_wait_cycles(self.gprs[rs], 1);
+                        cycles += bus.stall(self, wait);
+                        let d = u64::from(self.gprs[rm]) * u64::from(self.gprs[rs]);
+                        let lo = d as u32;
+                        let hi = (d >> 32) as u32;
+                        self.gprs[rd] = lo;
+                        self.gprs[rd_hi] = hi;
+                        if (opcode & (1 << 20)) != 0 {
+                            self.cpsr.set_n((hi >> 31) != 0);
+                            self.cpsr.set_z((hi | lo) == 0);
+                        }
                     }
+                    cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
                 }
-                cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
             }
             ArmOp::Umlal => {
-                let rd = ((opcode >> 12) & 0xF) as usize;
-                let rd_hi = ((opcode >> 16) & 0xF) as usize;
-                let rs = ((opcode >> 8) & 0xF) as usize;
-                let rm = (opcode & 0xF) as usize;
-                if rd_hi != ARM_PC && rd != ARM_PC {
-                    let wait = umul_wait_cycles(self.gprs[rs], 2);
-                    cycles += bus.stall(self, wait);
-                    let d = u64::from(self.gprs[rm]) * u64::from(self.gprs[rs])
-                        + u64::from(self.gprs[rd]);
-                    let lo = d as u32;
-                    let hi = self.gprs[rd_hi].wrapping_add((d >> 32) as u32);
-                    self.gprs[rd] = lo;
-                    self.gprs[rd_hi] = hi;
-                    if (opcode & (1 << 20)) != 0 {
-                        self.cpsr.set_n((hi >> 31) != 0);
-                        self.cpsr.set_z((hi | lo) == 0);
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    let rd = ((opcode >> 12) & 0xF) as usize;
+                    let rd_hi = ((opcode >> 16) & 0xF) as usize;
+                    let rs = ((opcode >> 8) & 0xF) as usize;
+                    let rm = (opcode & 0xF) as usize;
+                    if rd_hi != ARM_PC && rd != ARM_PC {
+                        let wait = umul_wait_cycles(self.gprs[rs], 2);
+                        cycles += bus.stall(self, wait);
+                        let d = u64::from(self.gprs[rm]) * u64::from(self.gprs[rs])
+                            + u64::from(self.gprs[rd]);
+                        let lo = d as u32;
+                        let hi = self.gprs[rd_hi].wrapping_add((d >> 32) as u32);
+                        self.gprs[rd] = lo;
+                        self.gprs[rd_hi] = hi;
+                        if (opcode & (1 << 20)) != 0 {
+                            self.cpsr.set_n((hi >> 31) != 0);
+                            self.cpsr.set_z((hi | lo) == 0);
+                        }
                     }
+                    cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
                 }
-                cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
             }
             ArmOp::Smull => {
-                let rd = ((opcode >> 12) & 0xF) as usize;
-                let rd_hi = ((opcode >> 16) & 0xF) as usize;
-                let rs = ((opcode >> 8) & 0xF) as usize;
-                let rm = (opcode & 0xF) as usize;
-                if rd_hi != ARM_PC && rd != ARM_PC {
-                    let wait = smul_wait_cycles(self.gprs[rs], 1);
-                    cycles += bus.stall(self, wait);
-                    let d = i64::from(self.gprs[rm] as i32) * i64::from(self.gprs[rs] as i32);
-                    let lo = d as u32;
-                    let hi = (d >> 32) as u32;
-                    self.gprs[rd] = lo;
-                    self.gprs[rd_hi] = hi;
-                    if (opcode & (1 << 20)) != 0 {
-                        self.cpsr.set_n((hi >> 31) != 0);
-                        self.cpsr.set_z((hi | lo) == 0);
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    let rd = ((opcode >> 12) & 0xF) as usize;
+                    let rd_hi = ((opcode >> 16) & 0xF) as usize;
+                    let rs = ((opcode >> 8) & 0xF) as usize;
+                    let rm = (opcode & 0xF) as usize;
+                    if rd_hi != ARM_PC && rd != ARM_PC {
+                        let wait = smul_wait_cycles(self.gprs[rs], 1);
+                        cycles += bus.stall(self, wait);
+                        let d = i64::from(self.gprs[rm] as i32) * i64::from(self.gprs[rs] as i32);
+                        let lo = d as u32;
+                        let hi = (d >> 32) as u32;
+                        self.gprs[rd] = lo;
+                        self.gprs[rd_hi] = hi;
+                        if (opcode & (1 << 20)) != 0 {
+                            self.cpsr.set_n((hi >> 31) != 0);
+                            self.cpsr.set_z((hi | lo) == 0);
+                        }
                     }
+                    cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
                 }
-                cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
             }
             ArmOp::Smlal => {
-                let rd = ((opcode >> 12) & 0xF) as usize;
-                let rd_hi = ((opcode >> 16) & 0xF) as usize;
-                let rs = ((opcode >> 8) & 0xF) as usize;
-                let rm = (opcode & 0xF) as usize;
-                if rd_hi != ARM_PC && rd != ARM_PC {
-                    let wait = smul_wait_cycles(self.gprs[rs], 2);
-                    cycles += bus.stall(self, wait);
-                    let d = (i64::from(self.gprs[rm] as i32) * i64::from(self.gprs[rs] as i32))
-                        .wrapping_add(i64::from(self.gprs[rd]));
-                    let lo = d as u32;
-                    let hi = self.gprs[rd_hi].wrapping_add((d >> 32) as u32);
-                    self.gprs[rd] = lo;
-                    self.gprs[rd_hi] = hi;
-                    if (opcode & (1 << 20)) != 0 {
-                        self.cpsr.set_n((hi >> 31) != 0);
-                        self.cpsr.set_z((hi | lo) == 0);
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    let rd = ((opcode >> 12) & 0xF) as usize;
+                    let rd_hi = ((opcode >> 16) & 0xF) as usize;
+                    let rs = ((opcode >> 8) & 0xF) as usize;
+                    let rm = (opcode & 0xF) as usize;
+                    if rd_hi != ARM_PC && rd != ARM_PC {
+                        let wait = smul_wait_cycles(self.gprs[rs], 2);
+                        cycles += bus.stall(self, wait);
+                        let d = (i64::from(self.gprs[rm] as i32) * i64::from(self.gprs[rs] as i32))
+                            .wrapping_add(i64::from(self.gprs[rd]));
+                        let lo = d as u32;
+                        let hi = self.gprs[rd_hi].wrapping_add((d >> 32) as u32);
+                        self.gprs[rd] = lo;
+                        self.gprs[rd_hi] = hi;
+                        if (opcode & (1 << 20)) != 0 {
+                            self.cpsr.set_n((hi >> 31) != 0);
+                            self.cpsr.set_z((hi | lo) == 0);
+                        }
                     }
+                    cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
                 }
-                cycles += self.active_nonseq_cycles32 - self.active_seq_cycles32;
             }
             ArmOp::Swp => {
                 let rm = (opcode & 0xF) as usize;
@@ -574,21 +590,29 @@ impl Arm7Tdmi {
                 self.arm_msr_spsr(opcode, operand);
             }
             ArmOp::Bx => {
-                let rm = (opcode & 0xF) as usize;
-                let target = self.gprs[rm];
-                let mode =
-                    if (target & 1) != 0 { ExecutionMode::Thumb } else { ExecutionMode::Arm };
-                self.set_mode(mode);
-                self.gprs[ARM_PC] = target & !1;
-                cycles += match self.execution_mode {
-                    ExecutionMode::Thumb => self.write_pc_thumb(bus),
-                    ExecutionMode::Arm => self.write_pc_arm(bus),
-                };
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    let rm = (opcode & 0xF) as usize;
+                    let target = self.gprs[rm];
+                    let mode =
+                        if (target & 1) != 0 { ExecutionMode::Thumb } else { ExecutionMode::Arm };
+                    self.set_mode(mode);
+                    self.gprs[ARM_PC] = target & !1;
+                    cycles += match self.execution_mode {
+                        ExecutionMode::Thumb => self.write_pc_thumb(bus),
+                        ExecutionMode::Arm => self.write_pc_arm(bus),
+                    };
+                }
             }
             ArmOp::Bkpt => {
-                let imm = (((opcode >> 4) & 0xFFF0) | (opcode & 0xF)) as u16;
-                bus.bkpt32(self, imm);
-                cycles = 0;
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    let imm = (((opcode >> 4) & 0xFFF0) | (opcode & 0xF)) as u16;
+                    bus.bkpt32(self, imm);
+                    cycles = 0;
+                }
             }
             ArmOp::LdrImm => {
                 self.arm_load_store_mode2(bus, opcode, true, false, false, false, &mut cycles)
@@ -638,10 +662,34 @@ impl Arm7Tdmi {
             ArmOp::StrbtReg => {
                 self.arm_load_store_mode2(bus, opcode, false, true, true, true, &mut cycles)
             }
-            ArmOp::Ldrh => self.arm_load_store_mode3(bus, opcode, 0, &mut cycles),
-            ArmOp::Strh => self.arm_load_store_mode3(bus, opcode, 1, &mut cycles),
-            ArmOp::Ldrsb => self.arm_load_store_mode3(bus, opcode, 2, &mut cycles),
-            ArmOp::Ldrsh => self.arm_load_store_mode3(bus, opcode, 3, &mut cycles),
+            ArmOp::Ldrh => {
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    self.arm_load_store_mode3(bus, opcode, 0, &mut cycles);
+                }
+            }
+            ArmOp::Strh => {
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    self.arm_load_store_mode3(bus, opcode, 1, &mut cycles);
+                }
+            }
+            ArmOp::Ldrsb => {
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    self.arm_load_store_mode3(bus, opcode, 2, &mut cycles);
+                }
+            }
+            ArmOp::Ldrsh => {
+                if self.arch == ArmArch::Armv3 {
+                    bus.hit_illegal(self, opcode);
+                } else {
+                    self.arm_load_store_mode3(bus, opcode, 3, &mut cycles);
+                }
+            }
             ArmOp::Ldm => self.arm_ldm(bus, opcode, &mut cycles),
             ArmOp::Stm => self.arm_stm(bus, opcode, &mut cycles),
             ArmOp::B => {
@@ -910,7 +958,7 @@ impl Arm7Tdmi {
         if (mask & PSR_USER_MASK) != 0 {
             self.cpsr.0 = (self.cpsr.0 & !PSR_USER_MASK) | (operand & PSR_USER_MASK);
         }
-        if (mask & PSR_STATE_MASK) != 0 {
+        if self.arch != ArmArch::Armv3 && (mask & PSR_STATE_MASK) != 0 {
             self.cpsr.0 = (self.cpsr.0 & !PSR_STATE_MASK) | (operand & PSR_STATE_MASK);
         }
         if self.privilege_mode != PrivilegeMode::User && (mask & PSR_PRIV_MASK) != 0 {
@@ -934,7 +982,12 @@ impl Arm7Tdmi {
         let c = (opcode & 0x0001_0000) != 0;
         let f = (opcode & 0x0008_0000) != 0;
         let mut mask = if c { 0x0000_00FF } else { 0 } | if f { 0xFF00_0000 } else { 0 };
-        mask &= PSR_USER_MASK | PSR_PRIV_MASK | PSR_STATE_MASK;
+        let allowed = if self.arch == ArmArch::Armv3 {
+            PSR_USER_MASK | PSR_PRIV_MASK
+        } else {
+            PSR_USER_MASK | PSR_PRIV_MASK | PSR_STATE_MASK
+        };
+        mask &= allowed;
         self.spsr.0 = (self.spsr.0 & !mask) | (operand & mask) | 0x0000_0010;
     }
 
@@ -1136,7 +1189,7 @@ impl Arm7Tdmi {
         let user_bank = s_bit && (rs & 0x8000) == 0 && rs != 0;
         let saved_priv = self.privilege_mode;
         if user_bank {
-            self.set_privilege_mode(PrivilegeMode::System);
+            self.set_privilege_mode(PrivilegeMode::User);
         }
 
         address = bus.load_multiple(self, address, rs, dir, cycles);
@@ -1181,7 +1234,7 @@ impl Arm7Tdmi {
         let mut address = self.gprs[rn];
         let saved_priv = self.privilege_mode;
         if s_bit {
-            self.set_privilege_mode(PrivilegeMode::System);
+            self.set_privilege_mode(PrivilegeMode::User);
         }
 
         address = bus.store_multiple(self, address, rs, dir, cycles);

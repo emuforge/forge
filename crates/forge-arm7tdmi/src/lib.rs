@@ -40,6 +40,17 @@ pub const BASE_IRQ: u32 = 0x0000_0018;
 /// Exception vector: FIQ.
 pub const BASE_FIQ: u32 = 0x0000_001C;
 
+/// ARM architecture variant implemented by [`Arm7Tdmi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ArmArch {
+    /// ARMv4T (ARM7TDMI, e.g. GBA): ARM + Thumb, System mode, 64-bit mul, halfword/signed loads.
+    #[default]
+    Armv4T = 0,
+    /// ARMv3 (ARM7DI, e.g. Dreamcast AICA): 32-bit ARM only, no Thumb, resets to Supervisor (`0xD3`).
+    Armv3 = 1,
+}
+
 /// Instruction execution state (ARM 32-bit vs Thumb 16-bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -259,6 +270,12 @@ impl Psr {
     #[inline(always)]
     pub fn set_irq_disable(&mut self, val: bool) {
         self.0 = (self.0 & !0x80) | ((val as u32) << 7);
+    }
+
+    /// Set the FIQ disable bit (bit 6).
+    #[inline(always)]
+    pub fn set_fiq_disable(&mut self, val: bool) {
+        self.0 = (self.0 & !0x40) | ((val as u32) << 6);
     }
 
     /// Set the Thumb state bit (bit 5).
@@ -532,6 +549,8 @@ pub struct Arm7Tdmi {
     pub execution_mode: ExecutionMode,
     /// Current privilege mode.
     pub privilege_mode: PrivilegeMode,
+    /// Architecture variant (`Armv4T` by default; `Armv3` for ARM7DI).
+    pub arch: ArmArch,
 
     /// Address mask for the active code region (maintained by [`ArmBus::set_active_region`]).
     pub active_mask: u32,
@@ -569,6 +588,7 @@ impl Arm7Tdmi {
             prefetch: [0; 2],
             execution_mode: ExecutionMode::Arm,
             privilege_mode: PrivilegeMode::System,
+            arch: ArmArch::Armv4T,
             active_mask: 0,
             active_seq_cycles32: 0,
             active_seq_cycles16: 0,
@@ -577,15 +597,34 @@ impl Arm7Tdmi {
         }
     }
 
-    /// Reset the CPU to System mode at address 0, fill the ARM prefetch pipeline, and call
-    /// [`ArmBus::on_reset`].
+    /// Create an ARMv3 (ARM7DI) instance for 32-bit ARM-only hosts such as Dreamcast AICA.
+    /// Call [`Arm7Tdmi::reset`] before running.
+    #[must_use]
+    pub const fn new_armv3() -> Self {
+        let mut cpu = Self::new();
+        cpu.arch = ArmArch::Armv3;
+        cpu.privilege_mode = PrivilegeMode::Supervisor;
+        cpu.cpsr = Psr((PrivilegeMode::Supervisor as u32) | 0xC0);
+        cpu
+    }
+
+    /// Reset the CPU (`System` mode for ARMv4T; `Supervisor` with `I=1, F=1` for ARMv3)
+    /// at address 0, fill the ARM prefetch pipeline, and call [`ArmBus::on_reset`].
     pub fn reset<B: ArmBus + ?Sized>(&mut self, bus: &mut B) {
         self.gprs = [0; 16];
         self.banked_registers = [[0; 7]; 6];
         self.banked_spsrs = [0; 6];
 
-        self.privilege_mode = PrivilegeMode::System;
-        self.cpsr = Psr(PrivilegeMode::System as u32);
+        match self.arch {
+            ArmArch::Armv4T => {
+                self.privilege_mode = PrivilegeMode::System;
+                self.cpsr = Psr(PrivilegeMode::System as u32);
+            }
+            ArmArch::Armv3 => {
+                self.privilege_mode = PrivilegeMode::Supervisor;
+                self.cpsr = Psr((PrivilegeMode::Supervisor as u32) | 0xC0);
+            }
+        }
         self.spsr = Psr(0);
 
         self.shifter_operand = 0;
@@ -628,7 +667,11 @@ impl Arm7Tdmi {
     /// breaking out of the current execution loop (`next_event = cycles`).
     #[inline(always)]
     pub fn set_mode(&mut self, mode: ExecutionMode) {
+        let mode = if self.arch == ArmArch::Armv3 { ExecutionMode::Arm } else { mode };
         if mode == self.execution_mode {
+            if self.arch == ArmArch::Armv3 {
+                self.cpsr.set_thumb(false);
+            }
             return;
         }
         self.execution_mode = mode;
@@ -682,8 +725,13 @@ impl Arm7Tdmi {
     /// Synchronize execution mode and privilege mode after writing `cpsr`, then notify the bus.
     #[inline]
     pub fn read_cpsr<B: ArmBus + ?Sized>(&mut self, bus: &mut B) {
-        let mode = if self.cpsr.thumb() { ExecutionMode::Thumb } else { ExecutionMode::Arm };
-        self.set_mode(mode);
+        if self.arch == ArmArch::Armv3 {
+            self.cpsr.set_thumb(false);
+            self.set_mode(ExecutionMode::Arm);
+        } else {
+            let mode = if self.cpsr.thumb() { ExecutionMode::Thumb } else { ExecutionMode::Arm };
+            self.set_mode(mode);
+        }
         self.set_privilege_mode(self.cpsr.priv_mode());
         bus.read_cpsr(self);
     }
@@ -727,6 +775,25 @@ impl Arm7Tdmi {
         self.cycles += self.write_pc_arm(bus);
         self.spsr = cpsr;
         self.cpsr.set_irq_disable(true);
+        self.halted = false;
+    }
+
+    /// Raise a Fast Interrupt Request (FIQ) exception (if `CPSR.F == 0`).
+    pub fn raise_fiq<B: ArmBus + ?Sized>(&mut self, bus: &mut B) {
+        if self.cpsr.fiq_disable() {
+            return;
+        }
+        let cpsr = self.cpsr;
+        let instr_width = self.instruction_length();
+        self.set_privilege_mode(PrivilegeMode::Fiq);
+        self.cpsr.set_priv_mode(PrivilegeMode::Fiq);
+        self.gprs[ARM_LR] = self.gprs[ARM_PC].wrapping_sub(instr_width).wrapping_add(WORD_SIZE_ARM);
+        self.gprs[ARM_PC] = BASE_FIQ;
+        self.set_mode(ExecutionMode::Arm);
+        self.cycles += self.write_pc_arm(bus);
+        self.spsr = cpsr;
+        self.cpsr.set_irq_disable(true);
+        self.cpsr.set_fiq_disable(true);
         self.halted = false;
     }
 
@@ -867,4 +934,279 @@ pub(crate) const fn overflow_add(m: u32, n: u32, d: u32) -> bool {
 #[inline(always)]
 pub(crate) const fn overflow_sub(m: u32, n: u32, d: u32) -> bool {
     ((m ^ n) & (m ^ d) & 0x8000_0000) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_state::{StateIo, Stateful};
+
+    struct TestBus {
+        ram: Vec<u8>,
+        illegal_count: u32,
+        last_illegal: u32,
+    }
+
+    impl TestBus {
+        fn new(size: usize) -> Self {
+            Self { ram: vec![0; size], illegal_count: 0, last_illegal: 0 }
+        }
+
+        fn write_word(&mut self, addr: u32, val: u32) {
+            let i = (addr as usize) & (self.ram.len() - 4);
+            self.ram[i..i + 4].copy_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    impl ArmBus for TestBus {
+        fn load32(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
+            let aligned = ((address & !3) as usize) & (self.ram.len() - 4);
+            let word = u32::from_le_bytes([
+                self.ram[aligned],
+                self.ram[aligned + 1],
+                self.ram[aligned + 2],
+                self.ram[aligned + 3],
+            ]);
+            word.rotate_right((address & 3) * 8)
+        }
+
+        fn load16(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
+            let aligned = ((address & !1) as usize) & (self.ram.len() - 2);
+            u32::from(u16::from_le_bytes([self.ram[aligned], self.ram[aligned + 1]]))
+        }
+
+        fn load8(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
+            let idx = (address as usize) & (self.ram.len() - 1);
+            u32::from(self.ram[idx])
+        }
+
+        fn store32(&mut self, _cpu: &mut Arm7Tdmi, address: u32, value: u32, _cycles: &mut i32) {
+            let aligned = ((address & !3) as usize) & (self.ram.len() - 4);
+            self.ram[aligned..aligned + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn store16(&mut self, _cpu: &mut Arm7Tdmi, address: u32, value: u16, _cycles: &mut i32) {
+            let aligned = ((address & !1) as usize) & (self.ram.len() - 2);
+            self.ram[aligned..aligned + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn store8(&mut self, _cpu: &mut Arm7Tdmi, address: u32, value: u8, _cycles: &mut i32) {
+            let idx = (address as usize) & (self.ram.len() - 1);
+            self.ram[idx] = value;
+        }
+
+        fn fetch32(&self, masked_offset: u32) -> u32 {
+            let i = (masked_offset as usize) & (self.ram.len() - 4);
+            u32::from_le_bytes([self.ram[i], self.ram[i + 1], self.ram[i + 2], self.ram[i + 3]])
+        }
+
+        fn fetch16(&self, masked_offset: u32) -> u16 {
+            let i = (masked_offset as usize) & (self.ram.len() - 2);
+            u16::from_le_bytes([self.ram[i], self.ram[i + 1]])
+        }
+
+        fn set_active_region(&mut self, cpu: &mut Arm7Tdmi, _address: u32) {
+            cpu.active_mask = (self.ram.len() as u32) - 4;
+            cpu.active_seq_cycles32 = 0;
+            cpu.active_nonseq_cycles32 = 0;
+        }
+
+        fn process_events(&mut self, cpu: &mut Arm7Tdmi) {
+            cpu.next_event = cpu.cycles + 1000;
+        }
+
+        fn hit_illegal(&mut self, cpu: &mut Arm7Tdmi, opcode: u32) {
+            self.illegal_count += 1;
+            self.last_illegal = opcode;
+            cpu.raise_undefined(self);
+        }
+    }
+
+    fn next_pc(cpu: &Arm7Tdmi) -> u32 {
+        cpu.gprs[ARM_PC].wrapping_sub(cpu.instruction_length())
+    }
+
+    #[test]
+    fn armv3_reset_state_and_fiq_banking_return() {
+        let mut bus = TestBus::new(4096);
+        // 0x00: B 0x100
+        bus.write_word(0x00, 0xEA00_003E);
+        // 0x1C (FIQ vector):
+        //   MOV R8, #0x77          (0xE3A0_8077)
+        //   MOV R9, #0x88          (0xE3A0_9088)
+        //   SUBS PC, LR, #4        (0xE25E_F004)
+        bus.write_word(0x1C, 0xE3A0_8077);
+        bus.write_word(0x20, 0xE3A0_9088);
+        bus.write_word(0x24, 0xE25E_F004);
+
+        // 0x100:
+        //   MOV R8, #0x11          (0xE3A0_8011)
+        //   MOV R9, #0x22          (0xE3A0_9022)
+        //   ADD R0, R0, #1         (0xE280_0001)
+        //   ADD R0, R0, #2         (0xE280_0002)
+        bus.write_word(0x100, 0xE3A0_8011);
+        bus.write_word(0x104, 0xE3A0_9022);
+        bus.write_word(0x108, 0xE280_0001);
+        bus.write_word(0x10C, 0xE280_0002);
+
+        let mut cpu = Arm7Tdmi::new_armv3();
+        cpu.reset(&mut bus);
+
+        assert_eq!(cpu.privilege_mode, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.cpsr.0, 0xD3);
+        assert!(cpu.cpsr.irq_disable());
+        assert!(cpu.cpsr.fiq_disable());
+        assert!(!cpu.cpsr.thumb());
+
+        // Step B 0x100, MOV R8, MOV R9
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.gprs[8], 0x11);
+        assert_eq!(cpu.gprs[9], 0x22);
+        assert_eq!(next_pc(&cpu), 0x108);
+
+        // While F=1, raise_fiq must be ignored.
+        cpu.raise_fiq(&mut bus);
+        assert_eq!(cpu.privilege_mode, PrivilegeMode::Supervisor);
+        assert_eq!(next_pc(&cpu), 0x108);
+
+        // Enable FIQ (clear F), mark halted, then raise FIQ.
+        cpu.cpsr.set_fiq_disable(false);
+        cpu.halted = true;
+        cpu.raise_fiq(&mut bus);
+
+        assert!(!cpu.halted);
+        assert_eq!(cpu.privilege_mode, PrivilegeMode::Fiq);
+        assert_eq!(next_pc(&cpu), BASE_FIQ);
+        assert!(cpu.cpsr.irq_disable());
+        assert!(cpu.cpsr.fiq_disable());
+        assert_eq!(cpu.gprs[ARM_LR], 0x10C); // interrupted instr (0x108) + 4
+        assert_eq!(cpu.spsr.0, 0x93); // Supervisor with I=1, F=0
+
+        // Execute FIQ handler (writes FIQ-banked R8/R9 and returns via SUBS PC, LR, #4).
+        cpu.step(&mut bus); // MOV R8, #0x77
+        cpu.step(&mut bus); // MOV R9, #0x88
+        assert_eq!(cpu.gprs[8], 0x77);
+        assert_eq!(cpu.gprs[9], 0x88);
+        cpu.step(&mut bus); // SUBS PC, LR, #4
+
+        // Back in Supervisor with original R8/R9 and CPSR restored, ready at 0x108.
+        assert_eq!(cpu.privilege_mode, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.cpsr.0, 0x93);
+        assert_eq!(cpu.gprs[8], 0x11);
+        assert_eq!(cpu.gprs[9], 0x22);
+        assert_eq!(next_pc(&cpu), 0x108);
+
+        // Verify FIQ-banked R8/R9 were preserved in bank 1.
+        assert_eq!(cpu.banked_registers[1][2], 0x77);
+        assert_eq!(cpu.banked_registers[1][3], 0x88);
+
+        // Execute the interrupted instruction ADD R0, R0, #1.
+        cpu.step(&mut bus);
+        assert_eq!(cpu.gprs[0], 1);
+    }
+
+    #[test]
+    fn armv3_gates_armv4t_opcodes_and_thumb_bit() {
+        let mut bus = TestBus::new(4096);
+        // Undefined vector at 0x04: MOVS PC, LR (0xE1B0_F00E)
+        bus.write_word(0x04, 0xE1B0_F00E);
+        // 0x100: BX R0             (0xE12F_FF10)
+        // 0x104: UMULL R2,R3,R0,R1 (0xE083_2190)
+        // 0x108: LDRH R0, [R1]     (0xE1D1_00B0)
+        // 0x10C: MSR CPSR_c, #0x33 (0xE321_F033) - attempts to set Thumb bit
+        bus.write_word(0x100, 0xE12F_FF10);
+        bus.write_word(0x104, 0xE083_2190);
+        bus.write_word(0x108, 0xE1D1_00B0);
+        bus.write_word(0x10C, 0xE321_F033);
+
+        let mut cpu = Arm7Tdmi::new_armv3();
+        cpu.reset(&mut bus);
+        cpu.gprs[ARM_PC] = 0x100;
+        cpu.write_pc_arm(&mut bus);
+
+        // BX -> illegal -> undef vector -> MOVS PC, LR returns to 0x104
+        cpu.step(&mut bus);
+        assert_eq!(bus.illegal_count, 1);
+        assert_eq!(next_pc(&cpu), BASE_UNDEF);
+        cpu.step(&mut bus);
+        assert_eq!(next_pc(&cpu), 0x104);
+
+        // UMULL -> illegal
+        cpu.step(&mut bus);
+        assert_eq!(bus.illegal_count, 2);
+        cpu.step(&mut bus);
+        assert_eq!(next_pc(&cpu), 0x108);
+
+        // LDRH -> illegal
+        cpu.step(&mut bus);
+        assert_eq!(bus.illegal_count, 3);
+        cpu.step(&mut bus);
+        assert_eq!(next_pc(&cpu), 0x10C);
+
+        // MSR attempting to set Thumb bit must keep ARM mode and T=0
+        cpu.step(&mut bus);
+        assert_eq!(cpu.execution_mode, ExecutionMode::Arm);
+        assert!(!cpu.cpsr.thumb());
+    }
+
+    #[test]
+    fn armv4t_default_compat_and_state_roundtrip() {
+        let mut bus = TestBus::new(1024);
+        let mut cpu = Arm7Tdmi::new();
+        cpu.reset(&mut bus);
+        assert_eq!(cpu.arch, ArmArch::Armv4T);
+        assert_eq!(cpu.privilege_mode, PrivilegeMode::System);
+        assert_eq!(cpu.cpsr.0, PrivilegeMode::System as u32);
+
+        cpu.gprs[3] = 0x1234_5678;
+        let mut writer = StateIo::save();
+        cpu.state(&mut writer);
+        assert!(writer.failed().is_none());
+        let bytes = writer.into_bytes();
+
+        let mut restored = Arm7Tdmi::new();
+        let mut reader = StateIo::load(bytes);
+        restored.state(&mut reader);
+        assert!(reader.failed().is_none());
+        assert_eq!(restored.gprs[3], 0x1234_5678);
+        assert_eq!(restored.privilege_mode, PrivilegeMode::System);
+    }
+
+    #[test]
+    fn armv3_ldm_stm_s_bit_uses_user_bank() {
+        let mut bus = TestBus::new(4096);
+        // 0x100: STMIA R0, {R13, R14}^  (0xE8C0_6000) - store User SP/LR from Supervisor mode
+        // 0x104: LDMIA R1, {R13, R14}^  (0xE8D1_6000) - load User SP/LR from Supervisor mode
+        bus.write_word(0x100, 0xE8C0_6000);
+        bus.write_word(0x104, 0xE8D1_6000);
+        bus.write_word(0x300, 0xAAAA_BBBB);
+        bus.write_word(0x304, 0xCCCC_DDDD);
+
+        let mut cpu = Arm7Tdmi::new_armv3();
+        cpu.reset(&mut bus);
+        // Set User bank SP/LR
+        cpu.banked_registers[0][0] = 0x1111_2222;
+        cpu.banked_registers[0][1] = 0x3333_4444;
+        // Set Supervisor SP/LR
+        cpu.gprs[ARM_SP] = 0x5555_6666;
+        cpu.gprs[ARM_LR] = 0x7777_8888;
+        cpu.gprs[0] = 0x200;
+        cpu.gprs[1] = 0x300;
+        cpu.gprs[ARM_PC] = 0x100;
+        cpu.write_pc_arm(&mut bus);
+
+        cpu.step(&mut bus); // STMIA R0, {R13, R14}^
+        assert_eq!(bus.fetch32(0x200), 0x1111_2222);
+        assert_eq!(bus.fetch32(0x204), 0x3333_4444);
+        assert_eq!(cpu.privilege_mode, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.gprs[ARM_SP], 0x5555_6666);
+
+        cpu.step(&mut bus); // LDMIA R1, {R13, R14}^
+        assert_eq!(cpu.privilege_mode, PrivilegeMode::Supervisor);
+        assert_eq!(cpu.gprs[ARM_SP], 0x5555_6666);
+        assert_eq!(cpu.banked_registers[0][0], 0xAAAA_BBBB);
+        assert_eq!(cpu.banked_registers[0][1], 0xCCCC_DDDD);
+    }
 }

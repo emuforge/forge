@@ -1485,3 +1485,86 @@ fn cdi_v2_v3_v35_multisession_and_mode2_2336_sectors_parse_and_read() {
     assert!(Disc::from_cdi_bytes(vec![0u8; 32]).is_err());
     assert!(Disc::from_cdi_bytes(vec![0u8; 4]).is_err());
 }
+
+#[test]
+fn chd_gdrom_mode1_2048_and_cht2_redump_cue_promotion_work() {
+    // 1. CHGD with 2048-byte MODE1 tracks (standard TOSEC .gdi -> chdman createcd) + AUDIO swap.
+    use ::chd::write::{ChdWriteOptions, ChdWriter};
+
+    let mut t1_user = [0u8; DVD_SECTOR];
+    t1_user[0..15].copy_from_slice(b"SEGA SEGAKATANA");
+    let mut t3_user = [0u8; DVD_SECTOR];
+    t3_user[0..15].copy_from_slice(b"SEGA SEGAKATANA");
+    t3_user[16..24].copy_from_slice(b"GD-HD-OK");
+
+    let stride = SECTOR + SUBCODE;
+    let mut raw = Vec::new();
+    // Track 1: 4 frames (2048-byte MODE1 at unit offset 0..2048).
+    for i in 0..4u8 {
+        let mut unit = vec![0u8; stride];
+        if i == 0 {
+            unit[..DVD_SECTOR].copy_from_slice(&t1_user);
+        }
+        raw.extend_from_slice(&unit);
+    }
+    // Track 2: 4 frames AUDIO (big-endian in CHD -> byte-swapped back to LE on read).
+    for _ in 0..4 {
+        let mut unit = vec![0u8; stride];
+        unit[0] = 0x12;
+        unit[1] = 0x34;
+        raw.extend_from_slice(&unit);
+    }
+    // Track 3: 4 frames (2048-byte MODE1 at unit offset 0..2048).
+    for i in 0..4u8 {
+        let mut unit = vec![0u8; stride];
+        if i == 0 {
+            unit[..DVD_SECTOR].copy_from_slice(&t3_user);
+        }
+        raw.extend_from_slice(&unit);
+    }
+
+    let options = ChdWriteOptions::cd().logical_bytes(raw.len() as u64);
+    let hunk_bytes = options.sizes().0 as usize;
+    raw.resize(raw.len().next_multiple_of(hunk_bytes), 0);
+    let mut writer = ChdWriter::new(Cursor::new(Vec::new()), options).unwrap();
+    for chunk in raw.chunks(hunk_bytes) {
+        writer.write_hunk(chunk).unwrap();
+    }
+    let chgd_tag = u32::from_be_bytes(*b"CHGD");
+    for m in [
+        "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PAD:0 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0",
+        "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:4 PAD:0 PREGAP:150 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0",
+        "TRACK:3 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PAD:0 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0",
+    ] {
+        writer.add_metadata(chgd_tag, m.as_bytes(), true).unwrap();
+    }
+    let mut disc = Disc::from_chd_bytes(writer.finish().unwrap().into_inner()).unwrap();
+    assert!(disc.is_gdrom());
+    assert_eq!(disc.sessions().len(), 2);
+    let mut out = [0u8; DVD_SECTOR];
+    disc.read_user_sector(45_000, &mut out).unwrap();
+    assert_eq!(&out[..24], &t3_user[..24]);
+    let audio = read(&mut disc, 154);
+    assert_eq!(&audio[..2], &[0x34, 0x12]);
+
+    // 2. Redump Dreamcast .cue packed as CHT2 (> MAX_SECTORS with SEGA SEGAKATANA at Track 3).
+    // Track 1: 450 frames (padded to 452), Track 2: 706 frames (padded to 708), Track 3: 504,150.
+    let t3_hunk_frame = 452 + 708;
+    let total_frames = t3_hunk_frame + 504_150;
+    let cht2_bytes = sparse_cd_stride_chd(
+        total_frames,
+        8,
+        &[(t3_hunk_frame, t3_user)],
+        &[
+            "TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:450 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+            "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:706 PREGAP:150 PGTYPE:VAUDIO PGSUB:NONE POSTGAP:0",
+            "TRACK:3 TYPE:MODE1 SUBTYPE:NONE FRAMES:504150 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+        ],
+    );
+    let mut disc2 = Disc::from_chd_bytes(cht2_bytes).unwrap();
+    assert!(disc2.is_gdrom());
+    assert_eq!(disc2.sessions().len(), 2);
+    assert_eq!(disc2.tracks()[2].start, GD_HD_START_LBA);
+    disc2.read_user_sector(GD_HD_START_LBA, &mut out).unwrap();
+    assert_eq!(&out[..24], &t3_user[..24]);
+}

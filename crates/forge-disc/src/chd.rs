@@ -282,7 +282,7 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
         .iter()
         .filter(|entry| entry.metatag == GDROM_TRACK_TAG || entry.metatag == GDROM_OLD_TAG)
         .collect();
-    let is_gdrom = !gd_entries.is_empty();
+    let mut is_gdrom = !gd_entries.is_empty();
 
     let mut tracks: Vec<_> = if is_gdrom {
         gd_entries
@@ -304,6 +304,14 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
         return Err("the CHD is not of a CD".into());
     }
     tracks.sort_by_key(|track| track.number);
+
+    let mut hunks = Hunks::new(chd);
+
+    // A Redump Dreamcast .cue packed with `chdman createcd` emits CHT2 instead of CHGD, which
+    // exceeds CD capacity (> MAX_SECTORS) and has `SEGA SEGAKATANA` at Track 3 Index 1.
+    if !is_gdrom && looks_like_redump_gdrom_cht(&tracks, bytes, &mut hunks) {
+        is_gdrom = true;
+    }
 
     if is_gdrom {
         let mut layout = Layout::for_kind(DiscKind::GdRom);
@@ -386,7 +394,6 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
                 end: last_hd.end,
             });
         }
-        let hunks = Hunks::new(chd);
         return Ok(layout.disc(Box::new(hunks)));
     }
 
@@ -400,7 +407,6 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
         if end > bytes {
             return Err(format!("track {} is not all in the CHD", track.number));
         }
-        let mut hunks = Hunks::new(chd);
         let kind = dvd::detect_dvd_kind(track.frames, |lba, buf| {
             hunks.read(0, u64::from(lba) * STRIDE, buf)
         })
@@ -455,8 +461,54 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
     // A pause before the first track is in the two seconds that are not counted
     skip_first_pause(&mut layout, &tracks[0]);
 
-    let hunks = Hunks::new(chd);
     Ok(layout.disc(Box::new(hunks)))
+}
+
+/// Detects a Redump Dreamcast `.cue` packed into `CHT2` metadata (`tracks.len() >= 3`, total
+/// sectors beyond CD capacity, and Track 3 Index 1 starting with `SEGA SEGAKATANA`).
+fn looks_like_redump_gdrom_cht(tracks: &[Entry], bytes: u64, hunks: &mut Hunks) -> bool {
+    if tracks.len() < 3 {
+        return false;
+    }
+    let total_frames: u64 = tracks.iter().map(|t| u64::from(t.frames)).sum();
+    if total_frames <= u64::from(MAX_SECTORS) {
+        return false;
+    }
+    let mut sector = 0u64;
+    let mut t3 = None;
+    for track in tracks {
+        if track.number == 3 {
+            t3 = Some((track, sector));
+            break;
+        }
+        sector += u64::from(track.frames).next_multiple_of(FILL.into());
+    }
+    let Some((track, t3_sector)) = t3 else {
+        return false;
+    };
+    if track.kind != TrackKind::Data {
+        return false;
+    }
+    let index1 = t3_sector + if track.pregap_is_there { u64::from(track.pregap) } else { 0 };
+    if (index1 + 1) * STRIDE > bytes {
+        return false;
+    }
+    let mut raw = [0u8; 64];
+    if hunks.read(0, index1 * STRIDE, &mut raw).is_err() {
+        return false;
+    }
+    let user_off = match track.format {
+        Format::Data | Format::Dvd => 0,
+        Format::Mode2_2336 => 8,
+        Format::Raw | Format::Swapped => {
+            if raw[15] == 2 {
+                24
+            } else {
+                16
+            }
+        }
+    };
+    raw.get(user_off..user_off + 15) == Some(b"SEGA SEGAKATANA")
 }
 
 /// Returns whether a single CD-stride CHD track represents a DVD image packed by `chdman createcd`
@@ -519,7 +571,7 @@ impl Entry {
                 (TrackKind::Data, Format::Raw)
             }
             "MODE1" | "MODE1/2048" | "MODE2_FORM1" => (TrackKind::Data, Format::Data),
-            "MODE2_FORM_MIX" | "MODE2/2336" => (TrackKind::Data, Format::Mode2_2336),
+            "MODE2" | "MODE2_FORM_MIX" | "MODE2/2336" => (TrackKind::Data, Format::Mode2_2336),
             _ => return None,
         };
         let subchannel = match value("SUBTYPE").unwrap_or("NONE") {

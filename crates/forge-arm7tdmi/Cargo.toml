@@ -15,5 +15,10 @@ unsafe_op_in_unsafe_fn = "deny"
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 
+[features]
+default = []
+jit = ["dep:forge-jit-memory"]
+
 [dependencies]
 forge-state = { path = "../forge-state" }
+forge-jit-memory = { path = "../forge-jit-memory", optional = true }

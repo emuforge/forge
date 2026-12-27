@@ -747,6 +747,7 @@ dependencies = [
 name = "forge-arm7tdmi"
 version = "0.1.0"
 dependencies = [
+ "forge-jit-memory",
  "forge-state",
 ]
 

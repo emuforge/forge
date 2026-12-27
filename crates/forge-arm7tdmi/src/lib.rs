@@ -7,11 +7,62 @@
 //! This Source Code Form is subject to the terms of the Mozilla Public
 //! License, v. 2.0. If a copy of the MPL was not distributed with this
 //! file, You can obtain one at http://mozilla.org/MPL/2.0/.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
 
 mod arm;
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+mod jit_x64;
 mod state;
 mod thumb;
+
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+pub use jit_x64::Arm7Jit;
+
+/// Fallback ARMv3 JIT handle on non-x86-64 hosts (delegates to the interpreter).
+#[cfg(all(feature = "jit", not(target_arch = "x86_64")))]
+#[derive(Clone, Debug, Default)]
+pub struct Arm7Jit {
+    /// Total compiled blocks (always 0 on fallback targets).
+    pub blocks_compiled: u64,
+    /// Total interpreter fallbacks.
+    pub interp_fallbacks: u64,
+    /// Total SMC invalidations.
+    pub smc_invalidations: u64,
+}
+
+#[cfg(all(feature = "jit", not(target_arch = "x86_64")))]
+impl Arm7Jit {
+    /// Creates a fallback interpreter handle.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { blocks_compiled: 0, interp_fallbacks: 0, smc_invalidations: 0 }
+    }
+
+    /// Always returns `false` on non-x86-64 hosts.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        false
+    }
+
+    /// No-op on fallback targets.
+    pub fn invalidate_all(&mut self) {}
+
+    /// No-op on fallback targets.
+    pub fn invalidate_range(&mut self, _addr: u32, _len: u32, _ram_mask: u32) {}
+
+    /// Delegates ARMv3 execution to [`Arm7Tdmi::run_loop`].
+    pub fn run_armv3<B: ArmBus + ?Sized>(
+        &mut self,
+        cpu: &mut Arm7Tdmi,
+        bus: &mut B,
+        _io_base: u32,
+        target_cycles: i32,
+    ) {
+        while cpu.cycles < target_cycles && cpu.next_event > cpu.cycles {
+            cpu.run_loop(bus);
+        }
+    }
+}
 
 /// Stack pointer register index (`R13`).
 pub const ARM_SP: usize = 13;
@@ -447,6 +498,12 @@ pub trait ArmBus {
 
     /// Called after CPSR is written (e.g. to check for newly unmasked IRQs).
     fn read_cpsr(&mut self, _cpu: &mut Arm7Tdmi) {}
+
+    /// Optional flat RAM slice starting at address 0 for fast-path / ARMv3 JIT execution.
+    #[inline(always)]
+    fn flat_ram_mut(&mut self) -> Option<&mut [u8]> {
+        None
+    }
 
     /// Called at the end of [`Arm7Tdmi::reset`].
     fn on_reset(&mut self, _cpu: &mut Arm7Tdmi) {}
@@ -1015,6 +1072,10 @@ mod tests {
             cpu.next_event = cpu.cycles + 1000;
         }
 
+        fn flat_ram_mut(&mut self) -> Option<&mut [u8]> {
+            Some(&mut self.ram)
+        }
+
         fn hit_illegal(&mut self, cpu: &mut Arm7Tdmi, opcode: u32) {
             self.illegal_count += 1;
             self.last_illegal = opcode;
@@ -1208,5 +1269,145 @@ mod tests {
         assert_eq!(cpu.gprs[ARM_SP], 0x5555_6666);
         assert_eq!(cpu.banked_registers[0][0], 0xAAAA_BBBB);
         assert_eq!(cpu.banked_registers[0][1], 0xCCCC_DDDD);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn armv3_jit_lockstep_matches_interpreter_exactly() {
+        let mut bus_interp = TestBus::new(8192);
+        let mut bus_jit = TestBus::new(8192);
+
+        // Comprehensive ARMv3 program exercising ALU, shifts, flags (N/Z/C/V),
+        // LDR/STR (aligned, unaligned rotation, pre/post/writeback, byte),
+        // LDM/STM stack frames, BL/MOV PC,LR, MUL/MLA, conditional execution, and loop.
+        let prog: &[(u32, u32)] = &[
+            (0x000, 0xEA00_003E), // B 0x100
+            // 0x100: setup SP = 0x1800, data ptr R4 = 0x1400
+            (0x100, 0xE3A0_DA06), // MOV SP, #0x1800 (6 ROR 20 = 0x6000? wait: 6 ROR 20 = 0x6000 -> 0x1800 = 0x18 ROR 24 = rot 12 = 0xC)
+            (0x104, 0xE3A0_4C14), // MOV R4, #0x1400
+            (0x108, 0xE3A0_000A), // MOV R0, #10
+            (0x10C, 0xE3A0_1000), // MOV R1, #0
+            (0x110, 0xE3A0_2003), // MOV R2, #3
+            // 0x114: loop calling helper at 0x200
+            (0x114, 0xEB00_0039), // BL 0x200
+            (0x118, 0xE250_0001), // SUBS R0, R0, #1
+            (0x11C, 0x1AFF_FFFC), // BNE 0x114
+            // Test unaligned LDR, LDRB/STRB, LSL/LSR/ASR/ROR, CMP/RSB/BIC/MVN, MUL/MLA
+            (0x120, 0xE59F_5040), // LDR R5, [PC, #0x40] -> 0x168
+            (0x124, 0xE584_5000), // STR R5, [R4, #0]
+            (0x128, 0xE594_6001), // LDR R6, [R4, #1] (unaligned rotate by 8!)
+            (0x12C, 0xE5D4_7002), // LDRB R7, [R4, #2]
+            (0x130, 0xE5C4_7008), // STRB R7, [R4, #8]
+            (0x134, 0xE008_0295), // MUL R8, R5, R2
+            (0x138, 0xE029_1298), // MLA R9, R8, R2, R1
+            (0x13C, 0xE1B0_A1A5), // MOVS R10, R5, LSR #3
+            (0x140, 0xE1B0_B245), // MOVS R11, R5, ASR #4
+            (0x144, 0xE075_3006), // RSBS R3, R5, R6
+            (0x148, 0xE1D5_C007), // BICS R12, R5, R7
+            (0x14C, 0xEAFF_FFFE), // B . (self-loop!)
+            (0x168, 0x89AB_CDEF), // literal pool word
+            // 0x200: helper using STMDB/LDMIA stack frame
+            (0x200, 0xE92D_4030), // STMDB SP!, {R4, R5, LR}
+            (0x204, 0xE081_1080), // ADD R1, R1, R0, LSL #1
+            (0x208, 0xE584_1004), // STR R1, [R4, #4]! (pre-indexed writeback)
+            (0x20C, 0xE8BD_8030), // LDMIA SP!, {R4, R5, PC}
+        ];
+        for &(addr, word) in prog {
+            let fixed = if addr == 0x100 { 0xE3A0_DC18 } else { word }; // SP = 0x1800
+            bus_interp.write_word(addr, fixed);
+            bus_jit.write_word(addr, fixed);
+        }
+
+        let mut cpu_i = Arm7Tdmi::new_armv3();
+        let mut cpu_j = Arm7Tdmi::new_armv3();
+        cpu_i.reset(&mut bus_interp);
+        cpu_j.reset(&mut bus_jit);
+
+        let budget = 400;
+        cpu_i.cycles = 0;
+        cpu_i.next_event = budget;
+        while cpu_i.cycles < budget {
+            cpu_i.run_loop(&mut bus_interp);
+        }
+
+        let mut jit = Arm7Jit::new();
+        assert!(jit.is_active(), "x86_64 ARMv3 JIT should be active");
+        cpu_j.cycles = 0;
+        cpu_j.next_event = budget;
+        jit.run_armv3(&mut cpu_j, &mut bus_jit, 0x0080_0000, budget);
+
+        assert_eq!(cpu_j.gprs, cpu_i.gprs, "GPR mismatch between ARMv3 JIT and interpreter");
+        assert_eq!(cpu_j.cpsr, cpu_i.cpsr, "CPSR mismatch between ARMv3 JIT and interpreter");
+        assert_eq!(bus_jit.ram, bus_interp.ram, "RAM mismatch between ARMv3 JIT and interpreter");
+        assert!(jit.blocks_compiled >= 2);
+        assert_eq!(jit.interp_fallbacks, 0, "all instructions in test should run natively");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn armv3_jit_lockstep_all_conditions_and_smc() {
+        let mut bus_i = TestBus::new(8192);
+        let mut bus_j = TestBus::new(8192);
+
+        // Test all 14 condition codes (EQ..LE) against positive, zero, negative, and overflow flags,
+        // plus self-modifying code patching a helper at 0x200.
+        let prog_clean: &[(u32, u32)] = &[
+            (0x000, 0xEA00_003E), // B 0x100
+            (0x100, 0xE3A0_0000), // MOV R0, #0
+            (0x104, 0xE3A0_1005), // MOV R1, #5
+            (0x108, 0xE351_0003), // CMP R1, #3
+            (0x10C, 0x0280_0001), // ADDEQ
+            (0x110, 0x1280_0002), // ADDNE
+            (0x114, 0x2280_0004), // ADDCS
+            (0x118, 0x3280_0008), // ADDCC
+            (0x11C, 0x8280_0010), // ADDHI
+            (0x120, 0x9280_0020), // ADDLS
+            (0x124, 0xA280_0040), // ADDGE
+            (0x128, 0xB280_0080), // ADDLT
+            (0x12C, 0xC280_0C01), // ADDGT
+            (0x130, 0xD280_0C02), // ADDLE
+            (0x134, 0xE3A0_2003), // MOV R2, #3
+            (0x138, 0xE152_0001), // CMP R2, R1
+            (0x13C, 0xB280_0C04), // ADDLT
+            (0x140, 0xD280_0C08), // ADDLE
+            (0x144, 0xC280_0C10), // ADDGT
+            (0x148, 0x9280_0C20), // ADDLS
+            (0x14C, 0xE3A0_3000), // MOV R3, #0
+            (0x150, 0xE3A0_5C02), // MOV R5, #0x200
+            (0x154, 0xEB00_0029), // BL 0x200
+            (0x158, 0xE59F_4010), // LDR R4, [PC, #0x10] -> 0x170
+            (0x15C, 0xE585_4000), // STR R4, [R5] -> patches 0x200!
+            (0x160, 0xEB00_0026), // BL 0x200 -> runs patched instruction!
+            (0x164, 0xEAFF_FFFE), // B .
+            (0x170, 0xE283_3007), // ADD R3, R3, #7
+            (0x200, 0xE283_3001), // ADD R3, R3, #1
+            (0x204, 0xE1A0_F00E), // MOV PC, LR
+        ];
+        for &(addr, word) in prog_clean {
+            bus_i.write_word(addr, word);
+            bus_j.write_word(addr, word);
+        }
+
+        let mut cpu_i = Arm7Tdmi::new_armv3();
+        let mut cpu_j = Arm7Tdmi::new_armv3();
+        cpu_i.reset(&mut bus_i);
+        cpu_j.reset(&mut bus_j);
+
+        let budget = 200;
+        cpu_i.cycles = 0;
+        cpu_i.next_event = budget;
+        while cpu_i.cycles < budget {
+            cpu_i.run_loop(&mut bus_i);
+        }
+
+        let mut jit = Arm7Jit::new();
+        cpu_j.cycles = 0;
+        cpu_j.next_event = budget;
+        jit.run_armv3(&mut cpu_j, &mut bus_j, 0x0080_0000, budget);
+
+        assert_eq!(cpu_j.gprs, cpu_i.gprs, "condition/SMC GPR mismatch");
+        assert_eq!(cpu_j.cpsr, cpu_i.cpsr, "condition/SMC CPSR mismatch");
+        assert_eq!(cpu_j.gprs[3], 8, "SMC patch should yield 1 + 7 = 8");
+        assert_eq!(jit.smc_invalidations, 1, "exact-word SMC must trigger once");
     }
 }

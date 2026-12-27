@@ -10,16 +10,20 @@
 #![cfg_attr(not(feature = "jit"), forbid(unsafe_code))]
 
 mod arm;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+mod jit_a64;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 mod jit_x64;
 mod state;
 mod thumb;
 
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+pub use jit_a64::Arm7Jit;
 #[cfg(all(feature = "jit", target_arch = "x86_64"))]
 pub use jit_x64::Arm7Jit;
 
-/// Fallback ARMv3 JIT handle on non-x86-64 hosts (delegates to the interpreter).
-#[cfg(all(feature = "jit", not(target_arch = "x86_64")))]
+/// Fallback ARMv3 JIT handle on non-x86-64/non-AArch64 hosts (delegates to the interpreter).
+#[cfg(all(feature = "jit", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[derive(Clone, Debug, Default)]
 pub struct Arm7Jit {
     /// Total compiled blocks (always 0 on fallback targets).
@@ -30,7 +34,7 @@ pub struct Arm7Jit {
     pub smc_invalidations: u64,
 }
 
-#[cfg(all(feature = "jit", not(target_arch = "x86_64")))]
+#[cfg(all(feature = "jit", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 impl Arm7Jit {
     /// Creates a fallback interpreter handle.
     #[must_use]
@@ -38,7 +42,7 @@ impl Arm7Jit {
         Self { blocks_compiled: 0, interp_fallbacks: 0, smc_invalidations: 0 }
     }
 
-    /// Always returns `false` on non-x86-64 hosts.
+    /// Always returns `false` on non-JIT hosts.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         false
@@ -1331,7 +1335,7 @@ mod tests {
         }
 
         let mut jit = Arm7Jit::new();
-        assert!(jit.is_active(), "x86_64 ARMv3 JIT should be active");
+        assert!(jit.is_active(), "native ARMv3 JIT should be active");
         cpu_j.cycles = 0;
         cpu_j.next_event = budget;
         jit.run_armv3(&mut cpu_j, &mut bus_jit, 0x0080_0000, budget);
@@ -1341,6 +1345,239 @@ mod tests {
         assert_eq!(bus_jit.ram, bus_interp.ram, "RAM mismatch between ARMv3 JIT and interpreter");
         assert!(jit.blocks_compiled >= 2);
         assert_eq!(jit.interp_fallbacks, 0, "all instructions in test should run natively");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn armv3_jit_lockstep_shifts_overflow_ldm_stm_and_mmio() {
+        struct MmioBus {
+            ram: Vec<u8>,
+            mmio_writes: Vec<(u32, u32)>,
+        }
+        impl MmioBus {
+            fn new(size: usize) -> Self {
+                Self { ram: vec![0; size], mmio_writes: Vec::new() }
+            }
+            fn write_word(&mut self, addr: u32, val: u32) {
+                let i = (addr as usize) & (self.ram.len() - 4);
+                self.ram[i..i + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        impl ArmBus for MmioBus {
+            fn load32(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
+                if address >= 0x0080_0000 {
+                    return 0x1357_2468 ^ (address & 0xFFFF);
+                }
+                let aligned = ((address & !3) as usize) & (self.ram.len() - 4);
+                let word = u32::from_le_bytes([
+                    self.ram[aligned],
+                    self.ram[aligned + 1],
+                    self.ram[aligned + 2],
+                    self.ram[aligned + 3],
+                ]);
+                word.rotate_right((address & 3) * 8)
+            }
+            fn load16(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
+                let aligned = ((address & !1) as usize) & (self.ram.len() - 2);
+                u32::from(u16::from_le_bytes([self.ram[aligned], self.ram[aligned + 1]]))
+            }
+            fn load8(&mut self, _cpu: &mut Arm7Tdmi, address: u32, _cycles: &mut i32) -> u32 {
+                let idx = (address as usize) & (self.ram.len() - 1);
+                u32::from(self.ram[idx])
+            }
+            fn store32(
+                &mut self,
+                _cpu: &mut Arm7Tdmi,
+                address: u32,
+                value: u32,
+                _cycles: &mut i32,
+            ) {
+                if address >= 0x0080_0000 {
+                    self.mmio_writes.push((address, value));
+                    return;
+                }
+                let aligned = ((address & !3) as usize) & (self.ram.len() - 4);
+                self.ram[aligned..aligned + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            fn store16(
+                &mut self,
+                _cpu: &mut Arm7Tdmi,
+                address: u32,
+                value: u16,
+                _cycles: &mut i32,
+            ) {
+                let aligned = ((address & !1) as usize) & (self.ram.len() - 2);
+                self.ram[aligned..aligned + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            fn store8(&mut self, _cpu: &mut Arm7Tdmi, address: u32, value: u8, _cycles: &mut i32) {
+                let idx = (address as usize) & (self.ram.len() - 1);
+                self.ram[idx] = value;
+            }
+            fn fetch32(&self, masked_offset: u32) -> u32 {
+                let i = (masked_offset as usize) & (self.ram.len() - 4);
+                u32::from_le_bytes([self.ram[i], self.ram[i + 1], self.ram[i + 2], self.ram[i + 3]])
+            }
+            fn fetch16(&self, masked_offset: u32) -> u16 {
+                let i = (masked_offset as usize) & (self.ram.len() - 2);
+                u16::from_le_bytes([self.ram[i], self.ram[i + 1]])
+            }
+            fn set_active_region(&mut self, cpu: &mut Arm7Tdmi, _address: u32) {
+                cpu.active_mask = (self.ram.len() as u32) - 4;
+                cpu.active_seq_cycles32 = 0;
+                cpu.active_nonseq_cycles32 = 0;
+            }
+            fn process_events(&mut self, cpu: &mut Arm7Tdmi) {
+                cpu.next_event = cpu.cycles + 1000;
+            }
+            fn flat_ram_mut(&mut self) -> Option<&mut [u8]> {
+                Some(&mut self.ram)
+            }
+        }
+
+        let mut bus_i = MmioBus::new(8192);
+        let mut bus_j = MmioBus::new(8192);
+        // Exercises signed overflow (VS/VC), negative (MI/PL), LSR #32, ASR #32, ROR #5,
+        // TEQ/TST/CMN/MVN/ORR/EOR, post-indexed LDR/STR, LDMIB/STMDA, forward+backward
+        // direct B/BL chaining, and atomic MMIO LDR/STR fallback.
+        let prog: &[(u32, u32)] = &[
+            (0x000, 0xEA00_003E), // B 0x100
+            (0x100, 0xE3A0_0000), // MOV R0, #0 (accumulator of condition bits)
+            (0x104, 0xE3A0_1102), // MOV R1, #0x8000_0000 (2 ROR 2)
+            (0x108, 0xE251_2001), // SUBS R2, R1, #1 -> 0x7FFF_FFFF (V=1, N=0, C=1, Z=0)
+            (0x10C, 0x6280_0001), // ADDVS R0, R0, #1
+            (0x110, 0x7280_0002), // ADDVC R0, R0, #2 (not taken)
+            (0x114, 0x5280_0004), // ADDPL R0, R0, #4
+            (0x118, 0x4280_0008), // ADDMI R0, R0, #8 (not taken)
+            (0x11C, 0xE1B0_3021), // MOVS R3, R1, LSR #32 -> 0, C=1, V preserved!
+            (0x120, 0x6280_0010), // ADDVS R0, R0, #16 (V must still be 1!)
+            (0x124, 0x2280_0020), // ADDCS R0, R0, #32 (C must be 1!)
+            (0x128, 0x0280_0040), // ADDEQ R0, R0, #64 (Z must be 1!)
+            (0x12C, 0xE1B0_4041), // MOVS R4, R1, ASR #32 -> 0xFFFF_FFFF, C=1, N=1
+            (0x130, 0x4280_0080), // ADDMI R0, R0, #128
+            (0x134, 0xE194_52E2), // ORRS R5, R4, R2, ROR #5
+            (0x138, 0xE135_0004), // TEQ R5, R4
+            (0x13C, 0xE115_0001), // TST R5, R1
+            (0x140, 0xE171_0001), // CMN R1, R1 -> 0, C=1, V=1, Z=1
+            (0x144, 0xE1F0_6002), // MVNS R6, R2 -> 0x8000_0000
+            // Forward BL to 0x240 (triggers cold_miss -> hot-patch direct B imm26!)
+            (0x148, 0xEB00_003C), // BL 0x240
+            (0x14C, 0xEB00_003B), // BL 0x240 (second call hits hot-patched B imm26!)
+            // Atomic MMIO load and store at 0x0080_0010 (triggers EXIT_FALLBACK cleanly)
+            (0x150, 0xE3A0_7502), // MOV R7, #0x0080_0000 (2 ROR 10)
+            (0x154, 0xE597_8010), // LDR R8, [R7, #0x10] (MMIO load)
+            (0x158, 0xE587_8014), // STR R8, [R7, #0x14] (MMIO store)
+            // STMDA / LDMIB test on RAM buffer at 0x1600
+            (0x15C, 0xE3A0_9C16), // MOV R9, #0x1600
+            (0x160, 0xE829_001F), // STMDA R9!, {R0-R4}
+            (0x164, 0xE9B9_07C0), // LDMIB R9!, {R6-R10}
+            // Post-indexed LDR/STR with shifted register offset
+            (0x168, 0xE3A0_BC15), // MOV R11, #0x1500
+            (0x16C, 0xE3A0_C002), // MOV R12, #2
+            (0x170, 0xE68B_810C), // STR R8, [R11], R12, LSL #2 (stores at 0x1500, R11=0x1508)
+            (0x174, 0xE61B_A10C), // LDR R10, [R11], -R12, LSL #2 (loads 0x1508, R11=0x1500)
+            (0x178, 0xEAFF_FFFE), // B .
+            // 0x240: helper called twice
+            (0x240, 0xE280_0003), // ADD R0, R0, #3
+            (0x244, 0xE1A0_F00E), // MOV PC, LR
+        ];
+        for &(addr, word) in prog {
+            bus_i.write_word(addr, word);
+            bus_j.write_word(addr, word);
+        }
+
+        let mut cpu_i = Arm7Tdmi::new_armv3();
+        let mut cpu_j = Arm7Tdmi::new_armv3();
+        cpu_i.reset(&mut bus_i);
+        cpu_j.reset(&mut bus_j);
+
+        let budget = 250;
+        cpu_i.cycles = 0;
+        cpu_i.next_event = budget;
+        while cpu_i.cycles < budget {
+            cpu_i.run_loop(&mut bus_i);
+        }
+
+        let mut jit = Arm7Jit::new();
+        assert!(jit.is_active(), "native ARMv3 JIT should be active");
+        cpu_j.cycles = 0;
+        cpu_j.next_event = budget;
+        jit.run_armv3(&mut cpu_j, &mut bus_j, 0x0080_0000, budget);
+
+        assert_eq!(cpu_j.gprs, cpu_i.gprs, "extended lockstep GPR mismatch");
+        assert_eq!(cpu_j.cpsr, cpu_i.cpsr, "extended lockstep CPSR mismatch");
+        assert_eq!(bus_j.ram, bus_i.ram, "extended lockstep RAM mismatch");
+        assert_eq!(bus_j.mmio_writes, bus_i.mmio_writes, "MMIO write mismatch");
+        assert_eq!(jit.interp_fallbacks, 2, "exactly 2 MMIO ops should fall back");
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn armv3_jit_bench_vs_interpreter() {
+        let mut bus_i = TestBus::new(16_384);
+        let mut bus_j = TestBus::new(16_384);
+
+        // Realistic AICA-style inner mixing/driver loop:
+        // R4 = buffer pointer (0x1000..0x1800), R0 = outer counter, R1 = inner counter,
+        // exercises shifted ALU, MUL/MLA, LDR/STR, LDM/STM, and BNE hot loop.
+        let prog: &[(u32, u32)] = &[
+            (0x000, 0xEA00_003E), // B 0x100
+            (0x100, 0xE3A0_DC20), // MOV SP, #0x2000
+            (0x104, 0xE3A0_0040), // MOV R0, #64 (outer)
+            (0x108, 0xE3A0_5003), // MOV R5, #3
+            (0x10C, 0xE3A0_6007), // MOV R6, #7
+            // 0x110: outer loop
+            (0x110, 0xE3A0_4C10), // MOV R4, #0x1000
+            (0x114, 0xE3A0_1080), // MOV R1, #128 (inner)
+            // 0x118: inner loop
+            (0x118, 0xE594_2000), // LDR R2, [R4, #0]
+            (0x11C, 0xE082_2101), // ADD R2, R2, R1, LSL #2
+            (0x120, 0xE023_2596), // MLA R3, R6, R5, R2
+            (0x124, 0xE023_31A2), // EOR R3, R3, R2, LSR #3
+            (0x128, 0xE484_3004), // STR R3, [R4], #4
+            (0x12C, 0xE251_1001), // SUBS R1, R1, #1
+            (0x130, 0x1AFF_FFF8), // BNE 0x118
+            (0x134, 0xE250_0001), // SUBS R0, R0, #1
+            (0x138, 0x1AFF_FFF4), // BNE 0x110
+            (0x13C, 0xEAFF_FFFE), // B .
+        ];
+        for &(addr, word) in prog {
+            bus_i.write_word(addr, word);
+            bus_j.write_word(addr, word);
+        }
+
+        let mut cpu_i = Arm7Tdmi::new_armv3();
+        let mut cpu_j = Arm7Tdmi::new_armv3();
+        cpu_i.reset(&mut bus_i);
+        cpu_j.reset(&mut bus_j);
+
+        let budget = 200_000;
+        let t0 = std::time::Instant::now();
+        cpu_i.cycles = 0;
+        cpu_i.next_event = budget;
+        while cpu_i.cycles < budget {
+            cpu_i.run_loop(&mut bus_i);
+        }
+        let dt_interp = t0.elapsed();
+
+        let mut jit = Arm7Jit::new();
+        assert!(jit.is_active());
+        let t1 = std::time::Instant::now();
+        cpu_j.cycles = 0;
+        cpu_j.next_event = budget;
+        jit.run_armv3(&mut cpu_j, &mut bus_j, 0x0080_0000, budget);
+        let dt_jit = t1.elapsed();
+
+        assert_eq!(cpu_j.gprs, cpu_i.gprs, "bench GPR mismatch");
+        assert_eq!(cpu_j.cpsr, cpu_i.cpsr, "bench CPSR mismatch");
+        assert_eq!(bus_j.ram, bus_i.ram, "bench RAM mismatch");
+        assert_eq!(jit.interp_fallbacks, 0);
+        let speedup = dt_interp.as_secs_f64() / dt_jit.as_secs_f64().max(1e-9);
+        eprintln!(
+            "ARMv3 bench ({budget} cycles): interp={:.3}ms, jit={:.3}ms, speedup={:.2}x",
+            dt_interp.as_secs_f64() * 1000.0,
+            dt_jit.as_secs_f64() * 1000.0,
+            speedup
+        );
     }
 
     #[cfg(feature = "jit")]

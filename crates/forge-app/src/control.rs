@@ -31,13 +31,15 @@ pub const INTERFACE: &str = "0.1";
 
 /// Every call that a running game answers, in the order that `hello` gives them. `--core` has
 /// `load` and `unload` too.
-pub const CALLS: [&str; 19] = [
+pub const CALLS: [&str; 21] = [
     "hello",
     "info",
     "settings",
     "set",
     "controls",
     "default_controls",
+    "input",
+    "press",
     "slots",
     "save_state",
     "load_state",
@@ -220,6 +222,22 @@ fn reset_name(how: ResetHow) -> &'static str {
     }
 }
 
+/// When synthetic controller input from an `input` or `press` call is automatically released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRelease {
+    /// Hold until the next `input` or `press` call for this player.
+    Hold,
+    /// Release after this many frames.
+    Frames(u64),
+    /// Release after this many milliseconds.
+    Millis(u64),
+}
+
+/// Default hold duration in milliseconds for `press` when neither `frames` nor `ms` is given.
+/// Long enough (~6 frames at 60 Hz) that both stepped and live (`Pace::Own`) cores reliably
+/// observe the press.
+const DEFAULT_PRESS_MS: u64 = 100;
+
 /// What a host can do itself that a menu else does with files on the disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Itself {
@@ -285,6 +303,21 @@ pub trait Control {
     /// Puts every control back to its default.
     fn default_controls(&mut self) {
         self.session_mut().default_controls();
+    }
+
+    /// Applies synthetic controller input for `player` (`0..PLAYERS`), optionally releasing it
+    /// automatically after `release`. Hosts that step controller input directly (such as the C
+    /// API) return `Code::NotSupported`.
+    ///
+    /// # Errors
+    /// The host does not accept synthetic control-channel input, or `player` is out of range.
+    fn set_input(
+        &mut self,
+        _player: usize,
+        _input: crate::standalone::Input,
+        _release: InputRelease,
+    ) -> Result<(), Error> {
+        Err(Error::new(Code::NotSupported, "this host steps controller input directly"))
     }
 
     /// Re-reads `controls.txt` from disk and applies updated mappings live.
@@ -546,6 +579,156 @@ pub fn answer(host: &mut dyn Control, call: &Map<String, Value>) -> Result<Value
         "default_controls" => {
             host.default_controls();
             json!({})
+        }
+        "input" | "press" => {
+            stopped(host)?;
+            let player = match call.get("player") {
+                None => 0usize,
+                Some(v) => {
+                    let p = v.as_u64().ok_or_else(|| Error::bad("\"player\" must be an integer"))?
+                        as usize;
+                    if p >= crate::standalone::PLAYERS {
+                        return Err(Error::bad(format!(
+                            "players are 0 to {}",
+                            crate::standalone::PLAYERS - 1
+                        )));
+                    }
+                    p
+                }
+            };
+            let emulator_buttons = host.session().emulator().buttons;
+            let analog_buttons = host.session().analog();
+            let console_axes = host.session().console_ref().axes();
+            let mut input = crate::standalone::Input::default();
+            let mut held_buttons: Vec<&str> = Vec::new();
+            let mut held_axes = Map::new();
+
+            let mut apply_button = |btn_name: &str| -> Result<(), Error> {
+                if let Some(bit) =
+                    emulator_buttons.iter().position(|b| b.name.eq_ignore_ascii_case(btn_name))
+                {
+                    input.buttons |= 1u32 << bit;
+                    if let Some(pos) = analog_buttons.iter().position(|&b| b == bit)
+                        && pos < input.pressure.len()
+                    {
+                        input.pressure[pos] = u8::MAX;
+                    }
+                    let canonical = emulator_buttons[bit].name;
+                    if !held_buttons.contains(&canonical) {
+                        held_buttons.push(canonical);
+                    }
+                    return Ok(());
+                }
+                for (axis_idx, axis) in console_axes.iter().enumerate() {
+                    if axis_idx >= input.axes.len() {
+                        break;
+                    }
+                    if axis.names[0].eq_ignore_ascii_case(btn_name) {
+                        input.axes[axis_idx] = -i16::MAX;
+                        held_axes.insert(axis.pad.to_owned(), json!(-1.0));
+                        return Ok(());
+                    }
+                    if axis.names[1].eq_ignore_ascii_case(btn_name) {
+                        input.axes[axis_idx] = i16::MAX;
+                        held_axes.insert(axis.pad.to_owned(), json!(1.0));
+                        return Ok(());
+                    }
+                }
+                let mut valid: Vec<&str> = emulator_buttons.iter().map(|b| b.name).collect();
+                for axis in console_axes {
+                    valid.push(axis.names[0]);
+                    valid.push(axis.names[1]);
+                }
+                Err(Error::bad(format!(
+                    "unknown button \"{btn_name}\" (valid: {})",
+                    valid.join(", ")
+                )))
+            };
+
+            if let Some(single) = call.get("button") {
+                let s = single.as_str().ok_or_else(|| Error::bad("\"button\" must be a string"))?;
+                apply_button(s)?;
+            }
+            if let Some(list) = call.get("buttons") {
+                let arr = list
+                    .as_array()
+                    .ok_or_else(|| Error::bad("\"buttons\" must be an array of strings"))?;
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| Error::bad("\"buttons\" entries must be strings"))?;
+                    apply_button(s)?;
+                }
+            }
+            if let Some(axes_val) = call.get("axes") {
+                let obj =
+                    axes_val.as_object().ok_or_else(|| Error::bad("\"axes\" must be an object"))?;
+                for (axis_name, raw_val) in obj {
+                    let axis_idx = console_axes
+                        .iter()
+                        .position(|a| a.pad.eq_ignore_ascii_case(axis_name))
+                        .ok_or_else(|| {
+                            let valid: Vec<&str> = console_axes.iter().map(|a| a.pad).collect();
+                            Error::bad(format!(
+                                "unknown axis \"{axis_name}\" (valid: {})",
+                                valid.join(", ")
+                            ))
+                        })?;
+                    let v = raw_val
+                        .as_f64()
+                        .ok_or_else(|| {
+                            Error::bad(format!("axis \"{axis_name}\" must be a number"))
+                        })?
+                        .clamp(-1.0, 1.0);
+                    let scaled = (v * f64::from(i16::MAX)).round() as i16;
+                    input.axes[axis_idx] = scaled.max(-i16::MAX);
+                    held_axes.insert(console_axes[axis_idx].pad.to_owned(), json!(v));
+                }
+            }
+
+            if name == "press" && held_buttons.is_empty() && held_axes.is_empty() {
+                return Err(Error::bad("\"press\" requires \"button\", \"buttons\", or \"axes\""));
+            }
+
+            let frames_opt = call.get("frames");
+            let ms_opt = call.get("ms");
+            if frames_opt.is_some() && ms_opt.is_some() {
+                return Err(Error::bad("give either \"frames\" or \"ms\", not both"));
+            }
+            let release = if let Some(v) = frames_opt {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| Error::bad("\"frames\" must be a positive integer"))?;
+                InputRelease::Frames(n)
+            } else if let Some(v) = ms_opt {
+                let ms = v
+                    .as_u64()
+                    .filter(|&ms| ms > 0)
+                    .ok_or_else(|| Error::bad("\"ms\" must be a positive integer"))?;
+                InputRelease::Millis(ms)
+            } else if name == "press" {
+                InputRelease::Millis(DEFAULT_PRESS_MS)
+            } else {
+                InputRelease::Hold
+            };
+
+            host.set_input(player, input, release)?;
+
+            let mut out = Map::new();
+            out.insert("player".into(), json!(player));
+            out.insert("buttons".into(), json!(held_buttons));
+            out.insert("axes".into(), Value::Object(held_axes));
+            match release {
+                InputRelease::Hold => {}
+                InputRelease::Frames(n) => {
+                    out.insert("frames".into(), json!(n));
+                }
+                InputRelease::Millis(ms) => {
+                    out.insert("ms".into(), json!(ms));
+                }
+            }
+            Value::Object(out)
         }
         "slots" => Value::Array(
             (host.session().slots().iter())

@@ -1167,6 +1167,26 @@ fn the_calls_do_what_the_menu_and_the_keys_do() {
     let none = call(&mut app, json!({"call": "read_memory", "region": "ram", "address": 0}));
     assert_eq!(none.unwrap_err().code, control::Code::NotSupported);
     assert_eq!(call(&mut app, json!({"call": "fly"})).unwrap_err().code, control::Code::BadRequest);
+    // Synthetic controller input via `press` and `input`.
+    let pressed = call(&mut app, json!({"call": "press", "button": "a", "frames": 2})).unwrap();
+    assert_eq!(pressed["buttons"], json!(["a"]));
+    assert_eq!(pressed["frames"], 2);
+    assert_eq!(app.input()[0].buttons & 1, 1);
+    frames(&mut app, 2);
+    assert_eq!(app.input()[0].buttons & 1, 1, "still held until the release frame runs");
+    frames(&mut app, 1);
+    assert_eq!(app.input()[0].buttons & 1, 0, "auto-released after frames elapsed");
+    let held = call(&mut app, json!({"call": "input", "buttons": ["a", "b1"]})).unwrap();
+    assert_eq!(held["buttons"], json!(["a", "b1"]));
+    assert_eq!(app.input()[0].buttons & 0b11, 0b11);
+    frames(&mut app, 3);
+    assert_eq!(app.input()[0].buttons & 0b11, 0b11, "held without timeout persists");
+    call(&mut app, json!({"call": "input"})).unwrap();
+    assert_eq!(app.input()[0].buttons, 0, "empty input clears synthetic buttons");
+    assert_eq!(
+        call(&mut app, json!({"call": "press", "button": "nonexistent"})).unwrap_err().code,
+        control::Code::BadRequest
+    );
     call(&mut app, json!({"call": "quit"})).unwrap();
     assert!(app.quit);
 }

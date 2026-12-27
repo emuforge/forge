@@ -864,6 +864,15 @@ pub(crate) enum MenuBy {
     None,
 }
 
+/// Synthetic controller input injected through the control channel (`--control` / `--core`).
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Default)]
+struct ControlInput {
+    input: Input,
+    until_frame: Option<u64>,
+    until_time: Option<Instant>,
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct App {
     options: Options,
@@ -953,6 +962,8 @@ pub(crate) struct App {
     events: Vec<Event>,
     /// Whether anybody is told what happens.
     listened: bool,
+    /// Synthetic controller state injected via `--control` / `--core` (`input` / `press`).
+    control_input: [ControlInput; PLAYERS],
     /// The socket that programs control the game through (`--control`).
     #[cfg(unix)]
     server: Option<Server>,
@@ -999,8 +1010,37 @@ impl App {
             {
                 *input = input.with(pad);
             }
+            let synthetic = self.control_input[slot].input;
+            if synthetic != Input::default() {
+                *input = input.with(synthetic);
+            }
         }
         input
+    }
+
+    /// Releases any timed synthetic control-channel inputs whose frame or wall-clock deadline has
+    /// elapsed.
+    fn expire_control_input(&mut self, now: Instant) {
+        for slot in &mut self.control_input {
+            let expired = slot.until_frame.is_some_and(|frame| self.frames >= frame)
+                || slot.until_time.is_some_and(|deadline| now >= deadline);
+            if expired {
+                *slot = ControlInput::default();
+            }
+        }
+    }
+
+    /// Whether any timed synthetic control-channel input is due to be released now.
+    fn has_expired_control_input(&self, now: Instant) -> bool {
+        self.control_input.iter().any(|slot| {
+            slot.until_frame.is_some_and(|frame| self.frames >= frame)
+                || slot.until_time.is_some_and(|deadline| now >= deadline)
+        })
+    }
+
+    /// Earliest wall-clock release deadline among active timed control-channel inputs.
+    fn next_control_input_deadline(&self) -> Option<Instant> {
+        self.control_input.iter().filter_map(|slot| slot.until_time).min()
     }
 
     /// What the game sees of what is held: not what was the menu's.
@@ -1037,6 +1077,7 @@ impl App {
         if self.session.stopped.is_some() {
             return;
         }
+        self.expire_control_input(Instant::now());
         let seen = self.seen();
         let dot = self.mouse.at.zip(self.video.as_ref()).map(|(at, video)| video.dot_at(at));
         let mut pointer = self.mouse.frame(dot);
@@ -2201,6 +2242,33 @@ impl Control for App {
         self.controls_changed();
     }
 
+    fn set_input(
+        &mut self,
+        player: usize,
+        input: Input,
+        release: crate::control::InputRelease,
+    ) -> Result<(), crate::control::Error> {
+        if player >= PLAYERS {
+            return Err(crate::control::Error::new(
+                crate::control::Code::BadRequest,
+                format!("players are 0 to {}", PLAYERS - 1),
+            ));
+        }
+        let now = Instant::now();
+        let (until_frame, until_time) = match release {
+            crate::control::InputRelease::Hold => (None, None),
+            crate::control::InputRelease::Frames(n) => (Some(self.frames.saturating_add(n)), None),
+            crate::control::InputRelease::Millis(ms) => {
+                (None, Some(now + Duration::from_millis(ms)))
+            }
+        };
+        self.control_input[player] = ControlInput { input, until_frame, until_time };
+        // Wake the next frame turn immediately so both stepped and live (`Pace::Own`) cores
+        // observe the updated controller state without waiting for the next frame tick.
+        self.next = now;
+        Ok(())
+    }
+
     fn reload_controls(&mut self) {
         self.session.reload_controls();
         self.controls_changed();
@@ -2348,14 +2416,18 @@ impl App {
         if !self.tick() {
             return Turn::End;
         }
+        let mut until = self.next;
+        if let Some(deadline) = self.next_control_input_deadline() {
+            until = until.min(deadline);
+        }
         let Some(shown) = self.host_due else {
-            return Turn::Until(self.next);
+            return Turn::Until(until);
         };
         if Instant::now() >= shown {
             self.redraw();
-            return Turn::Until(self.next);
+            return Turn::Until(until);
         }
-        Turn::Until(self.next.min(shown))
+        Turn::Until(until.min(shown))
     }
 
     /// **Takes a window that is there already**, a front end's, for the game. It gives it back
@@ -2696,7 +2768,7 @@ impl App {
         #[cfg(not(target_os = "android"))]
         self.sync_window_touch(woken, now);
         // A call wakes the app too, which is no frame of a stepped console's.
-        if now >= self.next || (woken && own) {
+        if now >= self.next || (woken && own) || self.has_expired_control_input(now) {
             let frame = Duration::from_secs_f64(1.0 / self.session.console.frame_rate());
             self.poll_gamepads();
             if self.halted() {
@@ -2891,6 +2963,7 @@ pub(crate) fn open(
         awake: crate::awake::Awake::new(emulator.name, "Playing a game"),
         events: Vec::new(),
         listened,
+        control_input: [ControlInput::default(); PLAYERS],
         #[cfg(unix)]
         server,
         played: options.play_record.is_some().then(played::Played::default),

@@ -227,6 +227,9 @@ pub struct Sh4 {
     pub delayed_pc: u32,
     /// Whether the next instruction is executing inside a branch delay slot.
     pub in_delay_slot: bool,
+    /// Whether the active single-step delay slot belongs to `RTE` (fetched/decoded
+    /// in pre-`RTE` privileged mode even if `SSR.MD == 0` dropped to user mode).
+    pub(crate) rte_delay_slot: bool,
     /// Status register (`SR`).
     pub sr: u32,
     /// Saved status register (`SSR`).
@@ -293,6 +296,7 @@ impl Sh4 {
             pc: 0xA000_0000,
             delayed_pc: 0,
             in_delay_slot: false,
+            rte_delay_slot: false,
             sr: sr::RESET_VALUE,
             ssr: 0,
             spc: 0,
@@ -333,6 +337,7 @@ impl Sh4 {
         self.pc = 0xA000_0000;
         self.delayed_pc = 0;
         self.in_delay_slot = false;
+        self.rte_delay_slot = false;
         self.sr = sr::RESET_VALUE;
         self.ssr = 0;
         self.spc = 0;
@@ -437,6 +442,7 @@ impl Sh4 {
         self.set_sr(self.ssr | sr::MD | sr::RB | sr::BL);
         self.pc = self.vbr.wrapping_add(vector_offset);
         self.in_delay_slot = false;
+        self.rte_delay_slot = false;
         self.halted = false;
         self.cycles = self.cycles.wrapping_add(7);
     }

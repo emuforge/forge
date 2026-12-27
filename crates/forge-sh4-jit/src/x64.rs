@@ -697,6 +697,9 @@ impl Asm {
     pub fn shr32_cl(&mut self, r: Reg) {
         self.shift_cl(false, 5, r);
     }
+    pub fn shr64_cl(&mut self, r: Reg) {
+        self.shift_cl(true, 5, r);
+    }
     pub fn sar32_cl(&mut self, r: Reg) {
         self.shift_cl(false, 7, r);
     }

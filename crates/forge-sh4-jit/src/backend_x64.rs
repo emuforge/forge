@@ -62,6 +62,9 @@ const OFF_WRITE64_FN: i32 = offset_of!(Sh4JitContext, write64_fn) as i32;
 const OFF_PREF_FN: i32 = offset_of!(Sh4JitContext, pref_fn) as i32;
 const OFF_IO_VAL64: i32 = offset_of!(Sh4JitContext, io_val64) as i32;
 const OFF_R_BANK_PTR: i32 = offset_of!(Sh4JitContext, r_bank_ptr) as i32;
+const OFF_HALFWORD_BITMAP_PTR: i32 = offset_of!(Sh4JitContext, halfword_bitmap_ptr) as i32;
+const OFF_IRQ_PENDING: i32 = offset_of!(Sh4JitContext, irq_pending) as i32;
+const OFF_SAVED_VA: i32 = offset_of!(Sh4JitContext, saved_va) as i32;
 const OFF_XMM_EXP_MASK: i32 = offset_of!(Sh4JitContext, xmm_exp_mask) as i32;
 const OFF_XMM_SIGN_MASK: i32 = offset_of!(Sh4JitContext, xmm_sign_mask) as i32;
 const OFF_XMM_ABS_MASK: i32 = offset_of!(Sh4JitContext, xmm_abs_mask) as i32;
@@ -80,7 +83,9 @@ pub struct CompileConfig {
     pub fd: bool,
     /// `SR.MD` (1 = privileged).
     pub priv_mode: bool,
-    /// Fast direct Main RAM access enabled (`MMUCR.AT == 0 && ram_len > 0`).
+    /// `MMUCR.AT` (1 = MMU translation enabled; P1/P2 stay fast-RAM, P0/P3 use MMU helpers).
+    pub mmu_at: bool,
+    /// Fast direct Main RAM access enabled (`ram_len > 0`).
     pub fast_ram: bool,
     /// Physical base of Main RAM (`0x0C00_0000`).
     pub ram_base: u32,
@@ -222,9 +227,11 @@ struct IoStub {
     post_update_reg: Option<(u8, i32)>,
 }
 
-/// Out-of-line SMC hit stub.
+/// Out-of-line SMC hit stub (performs inline L2 halfword-bitmap check before
+/// exiting to Rust, eliminating false-positive exits for data writes on code pages).
 struct SmcStub {
     label: Label,
+    resume: Label,
     exit: DelayExit,
     size: u32,
 }
@@ -546,14 +553,40 @@ impl Compiler {
         let resume_lbl = self.a.label();
 
         if self.cfg.fast_ram {
-            // Fast path: va < 0xE000_0000 && (va & 0xFC00_0000) != 0x7C00_0000
-            // && ((va & 0x1FFF_FFFF) & align) - ram_base < ram_len.
-            self.a.cmp32_ri(Reg::Rsi, 0xE000_0000);
-            self.a.jcc(Cc::Ae, slow_lbl);
-            self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
-            self.a.and32_ri(Reg::Rcx, 0xFC00_0000);
-            self.a.cmp32_ri(Reg::Rcx, 0x7C00_0000);
-            self.a.jcc(Cc::E, slow_lbl);
+            if self.cfg.mmu_at {
+                // When MMUCR.AT == 1, only P1/P2 (0x8000_0000..0xC000_0000) in privileged
+                // mode bypass TLB translation. P0/P3/P4 go through the MMU read helper.
+                if !self.cfg.priv_mode {
+                    self.a.jmp(slow_lbl);
+                    self.a.bind(resume_lbl);
+                    let exit = self.make_delay_exit(next_pc, cycles_after);
+                    self.io_stubs.push(IoStub {
+                        label: slow_lbl,
+                        resume: resume_lbl,
+                        is_write: false,
+                        is_pref: false,
+                        size,
+                        fault_pc,
+                        cycles_before: self.cycles,
+                        exit,
+                        post_update_reg: None,
+                    });
+                    return;
+                }
+                self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                self.a.sub32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
+                self.a.cmp32_ri(Reg::Rcx, 0x4000_0000);
+                self.a.jcc(Cc::Ae, slow_lbl);
+            } else {
+                // Fast path: va < 0xE000_0000 && (va & 0xFC00_0000) != 0x7C00_0000
+                // && ((va & 0x1FFF_FFFF) & align) - ram_base < ram_len.
+                self.a.cmp32_ri(Reg::Rsi, 0xE000_0000);
+                self.a.jcc(Cc::Ae, slow_lbl);
+                self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                self.a.and32_ri(Reg::Rcx, 0xFC00_0000);
+                self.a.cmp32_ri(Reg::Rcx, 0x7C00_0000);
+                self.a.jcc(Cc::E, slow_lbl);
+            }
 
             let align_mask = match size {
                 1 => 0x1FFF_FFFF,
@@ -613,82 +646,101 @@ impl Compiler {
         let resume_lbl = self.a.label();
 
         if self.cfg.fast_ram {
-            self.a.cmp32_ri(Reg::Rsi, 0xE000_0000);
-            self.a.jcc(Cc::Ae, sq_check_lbl);
+            if self.cfg.mmu_at && !self.cfg.priv_mode {
+                // User mode with MMU enabled: all data/SQ writes check TLB / SQMD in helper.
+                self.a.jmp(slow_lbl);
+                self.a.bind(resume_lbl);
+            } else {
+                self.a.cmp32_ri(Reg::Rsi, 0xE000_0000);
+                self.a.jcc(Cc::Ae, sq_check_lbl);
 
-            self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
-            self.a.and32_ri(Reg::Rcx, 0xFC00_0000);
-            self.a.cmp32_ri(Reg::Rcx, 0x7C00_0000);
-            self.a.jcc(Cc::E, slow_lbl);
+                if self.cfg.mmu_at {
+                    // Only P1/P2 (0x8000_0000..0xC000_0000) bypass TLB when MMUCR.AT == 1.
+                    self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                    self.a.sub32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
+                    self.a.cmp32_ri(Reg::Rcx, 0x4000_0000);
+                    self.a.jcc(Cc::Ae, slow_lbl);
+                } else {
+                    self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                    self.a.and32_ri(Reg::Rcx, 0xFC00_0000);
+                    self.a.cmp32_ri(Reg::Rcx, 0x7C00_0000);
+                    self.a.jcc(Cc::E, slow_lbl);
+                }
 
-            let align_mask = match size {
-                1 => 0x1FFF_FFFF,
-                2 => 0x1FFF_FFFE,
-                _ => 0x1FFF_FFFC,
-            };
-            self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
-            self.a.and32_ri(Reg::Rcx, align_mask);
-            self.a.sub32_ri(Reg::Rcx, self.cfg.ram_base as i32);
-            let max_off = self.cfg.ram_len.saturating_sub(size - 1);
-            self.a.cmp32_ri(Reg::Rcx, max_off);
-            self.a.jcc(Cc::Ae, slow_lbl);
+                let align_mask = match size {
+                    1 => 0x1FFF_FFFF,
+                    2 => 0x1FFF_FFFE,
+                    _ => 0x1FFF_FFFC,
+                };
+                self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                self.a.and32_ri(Reg::Rcx, align_mask);
+                self.a.sub32_ri(Reg::Rcx, self.cfg.ram_base as i32);
+                let max_off = self.cfg.ram_len.saturating_sub(size - 1);
+                self.a.cmp32_ri(Reg::Rcx, max_off);
+                self.a.jcc(Cc::Ae, slow_lbl);
 
-            // Fast RAM write!
-            match size {
-                1 => self.a.mov8_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
-                2 => self.a.mov16_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
-                4 => self.a.mov32_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
-                _ => self.a.mov64_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
-            }
-            if let Some((reg, _)) = post_update_reg {
-                self.store_r(reg, Reg::Rsi);
-            }
+                // Fast RAM write!
+                match size {
+                    1 => self.a.mov8_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
+                    2 => self.a.mov16_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
+                    4 => self.a.mov32_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
+                    _ => self.a.mov64_mr_sib(Reg::R13, Reg::Rcx, 1, 0, Reg::Rdx),
+                }
+                if let Some((reg, _)) = post_update_reg {
+                    self.store_r(reg, Reg::Rsi);
+                }
 
-            // Inline L1 4 KiB SMC check (`code_pages[rcx >> 12] != 0`, plus next page for 8B crossing).
-            let smc_lbl = self.a.label();
-            self.a.mov32_rr(Reg::R8, Reg::Rcx);
-            self.a.shr32_ri(Reg::R8, 12);
-            self.a.mov64_rm(Reg::R9, Reg::Rbp, OFF_CODE_PAGES_PTR);
-            self.a.cmp8_mi_sib(Reg::R9, Reg::R8, 1, 0, 0);
-            self.a.jcc(Cc::Ne, smc_lbl);
-            if size == 8 {
+                // Inline L1 4 KiB SMC check (`code_pages[rcx >> 12] != 0`, plus next page for 8B crossing).
+                let smc_lbl = self.a.label();
                 self.a.mov32_rr(Reg::R8, Reg::Rcx);
-                self.a.add32_ri(Reg::R8, 7);
                 self.a.shr32_ri(Reg::R8, 12);
+                self.a.mov64_rm(Reg::R9, Reg::Rbp, OFF_CODE_PAGES_PTR);
                 self.a.cmp8_mi_sib(Reg::R9, Reg::R8, 1, 0, 0);
                 self.a.jcc(Cc::Ne, smc_lbl);
-            }
-            self.a.jmp(resume_lbl);
+                if size == 8 {
+                    self.a.mov32_rr(Reg::R8, Reg::Rcx);
+                    self.a.add32_ri(Reg::R8, 7);
+                    self.a.shr32_ri(Reg::R8, 12);
+                    self.a.cmp8_mi_sib(Reg::R9, Reg::R8, 1, 0, 0);
+                    self.a.jcc(Cc::Ne, smc_lbl);
+                }
+                self.a.jmp(resume_lbl);
 
-            let smc_exit = self.make_delay_exit(next_pc, cycles_after);
-            self.smc_stubs.push(SmcStub { label: smc_lbl, exit: smc_exit, size });
+                let smc_exit = self.make_delay_exit(next_pc, cycles_after);
+                self.smc_stubs.push(SmcStub {
+                    label: smc_lbl,
+                    resume: resume_lbl,
+                    exit: smc_exit,
+                    size,
+                });
 
-            // Inline Store Queue write (`0xE000_0000..=0xE3FF_FFFF`).
-            self.a.bind(sq_check_lbl);
-            self.a.cmp32_ri(Reg::Rsi, 0xE400_0000);
-            self.a.jcc(Cc::Ae, slow_lbl);
-            self.a.mov64_rm(Reg::R8, Reg::Rbp, OFF_SQ0_PTR);
-            self.a.mov64_rm(Reg::R9, Reg::Rbp, OFF_SQ1_PTR);
-            self.a.test32_ri(Reg::Rsi, 0x20);
-            self.a.cmov64(Cc::Ne, Reg::R8, Reg::R9);
-            let sq_mask = match size {
-                1 => 0x1F,
-                2 => 0x1E,
-                4 => 0x1C,
-                _ => 0x18,
-            };
-            self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
-            self.a.and32_ri(Reg::Rcx, sq_mask);
-            match size {
-                1 => self.a.mov8_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
-                2 => self.a.mov16_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
-                4 => self.a.mov32_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
-                _ => self.a.mov64_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
+                // Inline Store Queue write (`0xE000_0000..=0xE3FF_FFFF`, privileged or MMU off).
+                self.a.bind(sq_check_lbl);
+                self.a.cmp32_ri(Reg::Rsi, 0xE400_0000);
+                self.a.jcc(Cc::Ae, slow_lbl);
+                self.a.mov64_rm(Reg::R8, Reg::Rbp, OFF_SQ0_PTR);
+                self.a.mov64_rm(Reg::R9, Reg::Rbp, OFF_SQ1_PTR);
+                self.a.test32_ri(Reg::Rsi, 0x20);
+                self.a.cmov64(Cc::Ne, Reg::R8, Reg::R9);
+                let sq_mask = match size {
+                    1 => 0x1F,
+                    2 => 0x1E,
+                    4 => 0x1C,
+                    _ => 0x18,
+                };
+                self.a.mov32_rr(Reg::Rcx, Reg::Rsi);
+                self.a.and32_ri(Reg::Rcx, sq_mask);
+                match size {
+                    1 => self.a.mov8_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
+                    2 => self.a.mov16_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
+                    4 => self.a.mov32_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
+                    _ => self.a.mov64_mr_sib(Reg::R8, Reg::Rcx, 1, 0, Reg::Rdx),
+                }
+                if let Some((reg, _)) = post_update_reg {
+                    self.store_r(reg, Reg::Rsi);
+                }
+                self.a.bind(resume_lbl);
             }
-            if let Some((reg, _)) = post_update_reg {
-                self.store_r(reg, Reg::Rsi);
-            }
-            self.a.bind(resume_lbl);
         } else {
             self.a.jmp(slow_lbl);
             self.a.bind(resume_lbl);
@@ -1614,8 +1666,47 @@ impl Compiler {
                 return Some((1, false));
             }
             0xE => {
-                // LDC Rm, GBR / Rn_BANK (SR/VBR/SSR/SPC -> interpreter)
+                // LDC Rm, SR / GBR / Rn_BANK (VBR/SSR/SPC -> interpreter)
                 match m {
+                    0 if self.cfg.priv_mode && self.delay_exit.is_none() => {
+                        // LDC Rm, SR (4 cycles): fast-path when MD/RB/FD are unchanged
+                        // (covers Katana IRQ mask/unmask critical sections inline!).
+                        self.load_r(Reg::Rax, n);
+                        self.a.and32_ri(Reg::Rax, sr::VALID);
+                        self.a.mov32_rm(Reg::Rcx, Reg::Rbp, OFF_SR);
+                        self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+                        self.a.xor32_rr(Reg::Rdx, Reg::Rcx);
+                        self.a.test32_ri(Reg::Rdx, sr::MD | sr::RB | sr::FD);
+                        let interp_lbl = self.a.label();
+                        self.exit_stubs.push(ExitStub {
+                            label: interp_lbl,
+                            pc: fault_pc,
+                            reason: exit_reason::INTERP_STEP,
+                            cycles_delta: self.cycles,
+                            use_eax_pc: false,
+                        });
+                        self.a.jcc(Cc::Ne, interp_lbl);
+                        self.a.mov32_mr(Reg::Rbp, OFF_SR, Reg::Rax);
+
+                        // Only exit to check interrupts if an IRQ is pending AND BL == 0.
+                        let cont = self.a.label();
+                        self.a.mov32_rm(Reg::Rcx, Reg::Rbp, OFF_IRQ_PENDING);
+                        self.a.test32_rr(Reg::Rcx, Reg::Rcx);
+                        self.a.jcc(Cc::E, cont);
+                        self.a.test32_ri(Reg::Rax, sr::BL);
+                        self.a.jcc(Cc::Ne, cont);
+                        let irq_exit_lbl = self.a.label();
+                        self.exit_stubs.push(ExitStub {
+                            label: irq_exit_lbl,
+                            pc: next_pc,
+                            reason: exit_reason::IO_EXIT,
+                            cycles_delta: self.cycles + 4,
+                            use_eax_pc: false,
+                        });
+                        self.a.jmp(irq_exit_lbl);
+                        self.a.bind(cont);
+                        return Some((4, false));
+                    }
                     1 => {
                         self.load_r(Reg::Rax, n);
                         self.a.mov32_mr(Reg::Rbp, OFF_GBR, Reg::Rax);
@@ -1789,7 +1880,7 @@ impl Compiler {
                 Some((1, false))
             }
             0x06 | 0x16 | 0x26 | 0x56 => {
-                // LDS.L @Rm+, MACH/MACL/PR/FPUL (FPSCR -> interpreter)
+                // LDS.L @Rm+, MACH/MACL/PR/FPUL
                 let off = match op & 0xFF {
                     0x06 => OFF_MACH,
                     0x16 => OFF_MACL,
@@ -1805,8 +1896,18 @@ impl Compiler {
                 self.a.mov32_mr(Reg::Rbp, off, Reg::Rax);
                 Some((1, false))
             }
+            0x66 if !self.cfg.fd => {
+                // LDS.L @Rm+, FPSCR (inline FR bank swap + mode update, ends block!)
+                self.load_r(Reg::Rsi, n);
+                self.emit_mem_read(4, fault_pc, next_pc, self.cycles + 1);
+                self.load_r(Reg::Rcx, n);
+                self.a.add32_ri(Reg::Rcx, 4);
+                self.store_r(n, Reg::Rcx);
+                self.emit_set_fpscr_eax();
+                Some((1, true))
+            }
             0x0A | 0x1A | 0x2A | 0x5A => {
-                // LDS Rm, MACH/MACL/PR/FPUL (FPSCR -> interpreter)
+                // LDS Rm, MACH/MACL/PR/FPUL
                 let off = match op & 0xFF {
                     0x0A => OFF_MACH,
                     0x1A => OFF_MACL,
@@ -1817,6 +1918,26 @@ impl Compiler {
                 self.load_r(Reg::Rax, n);
                 self.a.mov32_mr(Reg::Rbp, off, Reg::Rax);
                 Some((1, false))
+            }
+            0x6A if !self.cfg.fd => {
+                // LDS Rm, FPSCR (inline FR bank swap + mode update, ends block!)
+                self.load_r(Reg::Rax, n);
+                self.emit_set_fpscr_eax();
+                Some((1, true))
+            }
+            0x1B if !self.cfg.mmu_at => {
+                // TAS.B @Rn: read byte, set T = (byte == 0), write (byte | 0x80).
+                // With MMU disabled, byte writes cannot fault, so setting T before the
+                // write ensures T is committed even if the store exits via SMC/IO_EXIT.
+                self.load_r(Reg::Rsi, n);
+                self.emit_mem_read(1, fault_pc, next_pc, self.cycles + 4);
+                self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+                self.a.or32_ri(Reg::Rdx, 0x80);
+                self.a.test32_ri(Reg::Rax, 0xFF);
+                self.set_t_cc(Cc::E);
+                self.load_r(Reg::Rsi, n);
+                self.emit_mem_write(1, fault_pc, next_pc, self.cycles + 4, None);
+                Some((4, false))
             }
             _ => None,
         }
@@ -2179,13 +2300,24 @@ impl Compiler {
                 }
                 0xF => match n {
                     0x3 => {
-                        // FSCHG: toggles FPSCR.SZ and ends block
+                        // FSCHG: toggles FPSCR.SZ + OFF_MODE bit 1 and dispatches to new mode!
                         self.a.mov32_rm(Reg::Rax, Reg::Rbp, OFF_FPSCR);
                         self.a.xor32_ri(Reg::Rax, fpscr::SZ);
                         self.a.mov32_mr(Reg::Rbp, OFF_FPSCR, Reg::Rax);
+                        self.a.mov32_rm(Reg::Rax, Reg::Rbp, OFF_MODE);
+                        self.a.xor32_ri(Reg::Rax, 2);
+                        self.a.mov32_mr(Reg::Rbp, OFF_MODE, Reg::Rax);
                         Some((1, true))
                     }
-                    0xB => None, // FRCHG (swaps FR/XF bank) -> interpreter
+                    0xB => {
+                        // FRCHG: swaps FR[0..16] <-> XF[0..16] in 16 SSE2 instructions!
+                        // Does NOT alter mode bits (PR/SZ/DN/FD/MD), so stays in block!
+                        self.emit_swap_fp_banks();
+                        self.a.mov32_rm(Reg::Rax, Reg::Rbp, OFF_FPSCR);
+                        self.a.xor32_ri(Reg::Rax, fpscr::FR);
+                        self.a.mov32_mr(Reg::Rbp, OFF_FPSCR, Reg::Rax);
+                        Some((1, false))
+                    }
                     _ if (n & 1) == 0 && !pr => {
                         // FSCA FPUL, DRn: 4-instruction table lookup!
                         let idx = n & 14;
@@ -2229,6 +2361,50 @@ impl Compiler {
             }
             _ => None,
         }
+    }
+
+    /// Swaps `FR[0..16]` and `XF[0..16]` in place using 4 packed 128-bit SSE2 pairs.
+    /// Clobbers `r8`, `xmm0`, `xmm1`.
+    fn emit_swap_fp_banks(&mut self) {
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, OFF_XF_PTR);
+        for off in [0i32, 16, 32, 48] {
+            self.a.movups_xm(Xmm::Xmm0, Reg::Rbx, off);
+            self.a.movups_xm(Xmm::Xmm1, Reg::R8, off);
+            self.a.movups_mx(Reg::Rbx, off, Xmm::Xmm1);
+            self.a.movups_mx(Reg::R8, off, Xmm::Xmm0);
+        }
+    }
+
+    /// Writes masked `eax` into `FPSCR`, swapping `FR`/`XF` if `FPSCR.FR` flips,
+    /// and updates `OFF_MODE` bits `[2:0]` (`PR | SZ<<1 | DN<<2`) inline so
+    /// `dispatch_stub` jumps straight into the new mode's compiled block.
+    fn emit_set_fpscr_eax(&mut self) {
+        self.a.and32_ri(Reg::Rax, fpscr::VALID);
+        self.a.mov32_rm(Reg::Rcx, Reg::Rbp, OFF_FPSCR);
+        self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+        let skip_swap = self.a.label();
+        self.a.test32_ri(Reg::Rcx, fpscr::FR);
+        self.a.jcc(Cc::E, skip_swap);
+        self.emit_swap_fp_banks();
+        self.a.bind(skip_swap);
+        self.a.mov32_mr(Reg::Rbp, OFF_FPSCR, Reg::Rax);
+
+        // Sync OFF_MODE bits 0=PR (bit 19), 1=SZ (bit 20), 2=DN (bit 18).
+        self.a.mov32_rm(Reg::Rcx, Reg::Rbp, OFF_MODE);
+        self.a.and32_ri(Reg::Rcx, !0x7);
+        self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+        self.a.shr32_ri(Reg::Rdx, 19);
+        self.a.and32_ri(Reg::Rdx, 1);
+        self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+        self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+        self.a.shr32_ri(Reg::Rdx, 19);
+        self.a.and32_ri(Reg::Rdx, 2);
+        self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+        self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+        self.a.shr32_ri(Reg::Rdx, 16);
+        self.a.and32_ri(Reg::Rdx, 4);
+        self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+        self.a.mov32_mr(Reg::Rbp, OFF_MODE, Reg::Rcx);
     }
 
     /// Loads 64-bit `FMOV` (`SZ=1`) memory-order pair (`FR/XF[even]` low, `FR/XF[even+1]` high).
@@ -2434,10 +2610,42 @@ impl Compiler {
             self.a.jmp_m(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         }
 
-        // 3. SMC hit stubs (rcx holds RAM offset written).
+        // 3. SMC hit stubs (`rcx` holds RAM offset written).
+        // Performs an exact inline Level-2 halfword-bitmap check first so data
+        // writes sharing a 4 KiB page with code resume natively with ZERO Rust exit!
         for smc in core::mem::take(&mut self.smc_stubs) {
             self.a.bind(smc.label);
-            self.a.mov32_mr(Reg::Rbp, OFF_SMC_OFF, Reg::Rcx);
+            let real_smc = self.a.label();
+            self.a.mov32_rr(Reg::R10, Reg::Rcx); // preserve ram_off
+            self.a.mov32_rr(Reg::R8, Reg::Rcx);
+            self.a.shr32_ri(Reg::R8, 7); // word_idx = (ram_off >> 1) >> 6
+            self.a.mov64_rm(Reg::R9, Reg::Rbp, OFF_HALFWORD_BITMAP_PTR);
+            self.a.mov64_rm_sib(Reg::Rax, Reg::R9, Reg::R8, 8, 0);
+            self.a.shr32_ri(Reg::Rcx, 1);
+            self.a.and32_ri(Reg::Rcx, 63); // cl = bit_idx
+            match smc.size {
+                1 | 2 => {
+                    self.a.shr64_cl(Reg::Rax);
+                    self.a.test32_ri(Reg::Rax, 1);
+                    self.a.jcc(Cc::E, smc.resume);
+                }
+                4 => {
+                    // 4-byte aligned: bit_idx is even (0..=62), never crosses u64 word.
+                    self.a.shr64_cl(Reg::Rax);
+                    self.a.test32_ri(Reg::Rax, 3);
+                    self.a.jcc(Cc::E, smc.resume);
+                }
+                _ => {
+                    // 8-byte store (4-byte aligned): crosses u64 word only when bit_idx == 62.
+                    self.a.cmp32_ri(Reg::Rcx, 62);
+                    self.a.jcc(Cc::E, real_smc);
+                    self.a.shr64_cl(Reg::Rax);
+                    self.a.test32_ri(Reg::Rax, 0xF);
+                    self.a.jcc(Cc::E, smc.resume);
+                }
+            }
+            self.a.bind(real_smc);
+            self.a.mov32_mr(Reg::Rbp, OFF_SMC_OFF, Reg::R10);
             self.a.mov32_mi(Reg::Rbp, OFF_SMC_SIZE, smc.size);
             self.emit_delay_exit_body(smc.exit, exit_reason::SMC, None);
         }
@@ -2460,7 +2668,7 @@ impl Compiler {
             } else if io.is_write {
                 // Save esi across call if post_update_reg needs it!
                 if io.post_update_reg.is_some() {
-                    self.a.mov32_mr(Reg::Rbp, OFF_SMC_OFF, Reg::Rsi);
+                    self.a.mov32_mr(Reg::Rbp, OFF_SAVED_VA, Reg::Rsi);
                 }
                 // write*_fn(ctx: rdi, va: esi, val: rdx, fault_pc: ecx) -> eax
                 self.a.mov64_rr(Reg::Rdi, Reg::Rbp);
@@ -2476,7 +2684,7 @@ impl Compiler {
                     let skip_upd = self.a.label();
                     self.a.cmp32_ri(Reg::Rax, 2); // fault -> do not update Rn
                     self.a.jcc(Cc::E, skip_upd);
-                    self.a.mov32_rm(Reg::Rcx, Reg::Rbp, OFF_SMC_OFF);
+                    self.a.mov32_rm(Reg::Rcx, Reg::Rbp, OFF_SAVED_VA);
                     self.store_r(reg, Reg::Rcx);
                     self.a.bind(skip_upd);
                 }
@@ -2628,9 +2836,16 @@ pub fn compile_block_x64(
     let mut c = Compiler::new(start_pc, cfg);
     let mut pc = start_pc;
     let max_insns = cfg.max_insns.clamp(1, MAX_BLOCK_INSNS);
+    let translated_region = cfg.mmu_at && !(0x8000_0000..0xC000_0000).contains(&start_pc);
+    let start_page = start_pc & !0x3FF;
 
     while (c.insn_count as usize) < max_insns {
-        let op = fetch_u16(pc)?;
+        if translated_region && (pc & !0x3FF) != start_page {
+            break;
+        }
+        let Some(op) = fetch_u16(pc) else {
+            break;
+        };
 
         if let Some(br) = classify_branch(op, pc) {
             match br {
@@ -2646,6 +2861,13 @@ pub fn compile_block_x64(
                 }
                 BranchKind::CondSlot { on_true, target } => {
                     let slot_pc = pc.wrapping_add(2);
+                    if translated_region && (slot_pc & !0x3FF) != start_page {
+                        if c.insn_count == 0 {
+                            return None;
+                        }
+                        c.emit_interp_exit(pc);
+                        return Some(c.finish());
+                    }
                     let Some(slot_op) = fetch_u16(slot_pc) else {
                         break;
                     };
@@ -2689,17 +2911,31 @@ pub fn compile_block_x64(
 
                     c.a.test32_mi(Reg::Rbp, OFF_LATCH, sr::T);
                     let cc = if on_true { Cc::Ne } else { Cc::E };
+                    if sends {
+                        // Mode changed in delay slot: dispatch dynamically via updated OFF_MODE!
+                        let taken_lbl = c.a.label();
+                        c.a.jcc(cc, taken_lbl);
+                        c.a.mov32_ri(Reg::Rax, pc.wrapping_add(4));
+                        c.emit_indirect_branch(c.cycles + 1);
+                        c.a.bind(taken_lbl);
+                        c.a.mov32_ri(Reg::Rax, target);
+                        c.emit_indirect_branch(c.cycles + 2);
+                        return Some(c.finish());
+                    }
                     c.emit_cond_static_branch(cc, target, c.cycles + 2);
                     c.cycles += 1;
                     pc = pc.wrapping_add(4);
-                    if sends {
-                        c.emit_static_branch(pc, c.cycles);
-                        return Some(c.finish());
-                    }
                     continue;
                 }
                 BranchKind::StaticSlot { target, sets_pr } => {
                     let slot_pc = pc.wrapping_add(2);
+                    if translated_region && (slot_pc & !0x3FF) != start_page {
+                        if c.insn_count == 0 {
+                            return None;
+                        }
+                        c.emit_interp_exit(pc);
+                        return Some(c.finish());
+                    }
                     let Some(slot_op) = fetch_u16(slot_pc) else {
                         break;
                     };
@@ -2719,7 +2955,7 @@ pub fn compile_block_x64(
                     c.delay_exit = Some(DelayExit::Static { target, cycles_after: c.cycles + 2 });
                     let slot_res = c.lower_non_branch(slot_op, slot_pc, pc);
                     c.delay_exit = None;
-                    let Some((scyc, _)) = slot_res else {
+                    let Some((scyc, sends)) = slot_res else {
                         if c.insn_count == 0 {
                             return None;
                         }
@@ -2732,11 +2968,23 @@ pub fn compile_block_x64(
                     c.cycles += scyc + 2;
                     c.insn_count += 2;
                     c.end_pc = slot_pc.wrapping_add(2);
-                    c.emit_static_branch(target, c.cycles);
+                    if sends {
+                        c.a.mov32_ri(Reg::Rax, target);
+                        c.emit_indirect_branch(c.cycles);
+                    } else {
+                        c.emit_static_branch(target, c.cycles);
+                    }
                     return Some(c.finish());
                 }
                 BranchKind::RegSlot { rn, base, sets_pr } => {
                     let slot_pc = pc.wrapping_add(2);
+                    if translated_region && (slot_pc & !0x3FF) != start_page {
+                        if c.insn_count == 0 {
+                            return None;
+                        }
+                        c.emit_interp_exit(pc);
+                        return Some(c.finish());
+                    }
                     let Some(slot_op) = fetch_u16(slot_pc) else {
                         break;
                     };
@@ -2781,6 +3029,13 @@ pub fn compile_block_x64(
                 }
                 BranchKind::Rts => {
                     let slot_pc = pc.wrapping_add(2);
+                    if translated_region && (slot_pc & !0x3FF) != start_page {
+                        if c.insn_count == 0 {
+                            return None;
+                        }
+                        c.emit_interp_exit(pc);
+                        return Some(c.finish());
+                    }
                     let Some(slot_op) = fetch_u16(slot_pc) else {
                         break;
                     };
@@ -2831,7 +3086,9 @@ pub fn compile_block_x64(
         pc = pc.wrapping_add(2);
         c.end_pc = pc;
         if ends {
-            c.emit_static_branch(pc, c.cycles);
+            // Mode-changing op (FSCHG / LDS FPSCR): jump via dispatch_stub using updated OFF_MODE!
+            c.a.mov32_ri(Reg::Rax, pc);
+            c.emit_indirect_branch(c.cycles);
             return Some(c.finish());
         }
     }

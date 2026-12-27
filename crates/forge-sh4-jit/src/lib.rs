@@ -4,18 +4,21 @@
 //! - Dual-mapped W^X 16 MiB executable code cache split into 8 x 2 MiB ring
 //!   partitions with incoming-edge unlinking on eviction.
 //! - Tagged direct-mapped dispatch table (`262,144` entries) keyed by `(pc, mode)`
-//!   where `mode` encodes `(FPSCR.PR, FPSCR.SZ, FPSCR.DN, SR.FD, SR.MD, fast_ram)`.
+//!   where `mode` encodes `(FPSCR.PR, FPSCR.SZ, FPSCR.DN, SR.FD, SR.MD, fast_ram,
+//!   MMUCR.AT, MMUCR.SV, PTEH.ASID)`.
 //! - Static 2-way `jmp rel32` direct block chaining, tight inline self-loop
 //!   back-edges with cycle-limit checks, and delay-slot hoisting.
-//! - Fast inline Main RAM loads/stores (`MMUCR.AT == 0`) with 2-level Self-Modifying
-//!   Code (SMC) tracking (`4 KiB` L1 page table + L2 16-bit halfword bitmap) and
+//! - Fast inline Main RAM loads/stores (both unmapped `MMUCR.AT == 0` and P1/P2
+//!   kernel space under `MMUCR.AT == 1`) with 2-level inline Self-Modifying Code
+//!   (SMC) tracking (`4 KiB` L1 page table + inline L2 16-bit halfword bitmap) and
 //!   [`Sh4Jit::invalidate_range`] for external DMA writes.
 //! - Inline Store Queue (`SQ0`/`SQ1`) writes and out-of-line `PREF` burst helper.
 //! - Inline SSE2 scalar and packed FPU (`addss`/`subss`/`mulss`/`divss`/`sqrtss`,
-//!   little-endian 64-bit `FMOV`, 4-wide `f64x2` `FTRV`, `FIPR`, and 65,536-entry
-//!   `FSCA` lookup table).
-//! - Clean fallback to [`forge_sh4::Sh4::step`] when MMU translation is active
-//!   (`MMUCR.AT == 1`) or on rare/privileged/exception instructions.
+//!   little-endian 64-bit `FMOV`, `FRCHG`, `FSCHG`, `LDS FPSCR`, 4-wide `f64x2`
+//!   `FTRV`, `FIPR`, and 65,536-entry `FSCA` lookup table).
+//! - Native MMU-aware compilation when `MMUCR.AT == 1` (P1/P2 fast path, 1 KiB
+//!   page-bounded P0/P3 virtual blocks with selective epoch-based TLB eviction,
+//!   and exact interpreter fallback on ITLB misses and rare privileged ops).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
@@ -269,6 +272,17 @@ mod imp {
     }
 
     /// Encodes active SH-4 architectural mode bits relevant to compiled code.
+    ///
+    /// Layout:
+    /// - bit 0: `FPSCR.PR`
+    /// - bit 1: `FPSCR.SZ`
+    /// - bit 2: `FPSCR.DN`
+    /// - bit 3: `SR.FD`
+    /// - bit 4: `SR.MD`
+    /// - bit 5: `fast_ram`
+    /// - bit 6: `MMUCR.AT`
+    /// - bit 7: `MMUCR.SV`
+    /// - bits 8..15: `PTEH.ASID` (when `MMUCR.AT == 1`)
     #[inline]
     fn jit_mode(cpu: &Sh4, fast_ram: bool) -> u32 {
         let pr = u32::from((cpu.fpscr & fpscr::PR) != 0);
@@ -277,7 +291,10 @@ mod imp {
         let fd = u32::from((cpu.sr & sr::FD) != 0) << 3;
         let md = u32::from((cpu.sr & sr::MD) != 0) << 4;
         let fr = u32::from(fast_ram) << 5;
-        pr | sz | dn | fd | md | fr
+        let at = u32::from(cpu.mmu.enabled()) << 6;
+        let sv = u32::from((cpu.mmu.mmucr & forge_sh4::mmu::mmucr::SV) != 0) << 7;
+        let asid = if cpu.mmu.enabled() { u32::from(cpu.mmu.asid()) << 8 } else { 0 };
+        pr | sz | dn | fd | md | fr | at | sv | asid
     }
 
     /// Native `x86_64` (+ SSE2) dynamic recompiler for [`Sh4`].
@@ -287,11 +304,14 @@ mod imp {
         dispatch: Vec<DispatchEntry>,
         blocks: HashMap<u64, BlockMeta>,
         incoming: HashMap<u64, Vec<IncomingLink>>,
+        mmu_blocks: Vec<u64>,
         smc: SmcBitmap,
         ctx: Box<Sh4JitContext>,
         stats: JitStats,
         last_ram_base: u32,
         last_ram_len: u32,
+        last_mmu_epoch: u64,
+        last_mmu_full_epoch: u64,
         max_block_insns: usize,
         force_slow_ram: bool,
     }
@@ -330,6 +350,7 @@ mod imp {
             let smc = SmcBitmap::new();
             let mut ctx = Box::new(Sh4JitContext::default());
             ctx.code_pages_ptr = smc.code_pages.as_ptr();
+            ctx.halfword_bitmap_ptr = smc.halfword_bitmap.as_ptr();
             ctx.dispatch_ptr = dispatch.as_ptr();
             ctx.exit_trampoline = exit;
             ctx.dispatch_stub = dispatch_stub;
@@ -340,11 +361,14 @@ mod imp {
                 dispatch,
                 blocks: HashMap::with_capacity(4096),
                 incoming: HashMap::with_capacity(4096),
+                mmu_blocks: Vec::with_capacity(1024),
                 smc,
                 ctx,
                 stats: JitStats::default(),
                 last_ram_base: 0,
                 last_ram_len: 0,
+                last_mmu_epoch: 0,
+                last_mmu_full_epoch: 0,
                 max_block_insns: MAX_BLOCK_INSNS,
                 force_slow_ram: false,
             })
@@ -374,6 +398,7 @@ mod imp {
             self.parts.clear_blocks();
             self.blocks.clear();
             self.incoming.clear();
+            self.mmu_blocks.clear();
         }
 
         /// Returns a snapshot of runtime JIT statistics.
@@ -411,8 +436,47 @@ mod imp {
             self.parts.clear_blocks();
             self.blocks.clear();
             self.incoming.clear();
+            self.mmu_blocks.clear();
             self.smc.clear();
             self.dispatch.fill(DispatchEntry::empty(self.trampolines.uncompiled));
+        }
+
+        /// Evicts only compiled P0/P3 virtual blocks when the SH-4 TLB changes,
+        /// leaving all unmapped P1/P2 blocks compiled and directly linked.
+        fn evict_mmu_blocks(&mut self) {
+            if self.mmu_blocks.is_empty() {
+                return;
+            }
+            let doomed = core::mem::take(&mut self.mmu_blocks);
+            self.evict_keys(&doomed);
+        }
+
+        /// Evicts only compiled P0/P3 blocks overlapping the old or new virtual page
+        /// replaced by a single `LDTLB`, keeping all unaffected virtual blocks hot.
+        fn evict_mmu_ranges(&mut self, old: (u32, u32), new: (u32, u32)) {
+            if self.mmu_blocks.is_empty() {
+                return;
+            }
+            let (old_vpn, old_mask) = old;
+            let (new_vpn, new_mask) = new;
+            if old_mask == 0 && new_mask == 0 {
+                return;
+            }
+            let mut doomed = Vec::new();
+            self.mmu_blocks.retain(|&key| {
+                let pc = key as u32;
+                let hit = (old_mask != 0 && (pc & old_mask) == old_vpn)
+                    || (new_mask != 0 && (pc & new_mask) == new_vpn);
+                if hit {
+                    doomed.push(key);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !doomed.is_empty() {
+                self.evict_keys(&doomed);
+            }
         }
 
         /// Runs `cpu` until `cpu.cycles >= until`, returning actual cycles executed.
@@ -433,6 +497,18 @@ mod imp {
             }
 
             while cpu.cycles < until {
+                // Evict affected P0/P3 virtual blocks if any TLB/MMUCR mapping changed.
+                if cpu.mmu.full_epoch != self.last_mmu_full_epoch
+                    || cpu.mmu.epoch.wrapping_sub(self.last_mmu_epoch) > 1
+                {
+                    self.evict_mmu_blocks();
+                    self.last_mmu_epoch = cpu.mmu.epoch;
+                    self.last_mmu_full_epoch = cpu.mmu.full_epoch;
+                } else if cpu.mmu.epoch != self.last_mmu_epoch {
+                    self.evict_mmu_ranges(cpu.mmu.ldtlb_old, cpu.mmu.ldtlb_new);
+                    self.last_mmu_epoch = cpu.mmu.epoch;
+                }
+
                 // Sync on-chip TMU timers if due.
                 if cpu.cycles >= cpu.onchip_next_event() {
                     cpu.sync_tmu();
@@ -463,18 +539,12 @@ mod imp {
                     continue;
                 }
 
-                // Clean decoded-block interpreter fallback when MMU translation is
-                // active (`MMUCR.AT == 1`) so MMU titles run at full interpreter +
-                // idle-loop-skip speed instead of single-stepping instruction by instruction.
-                if cpu.mmu.enabled() {
-                    let slice = until.saturating_sub(cpu.cycles).clamp(1, 4096);
-                    self.stats.interp_fallbacks += 1;
-                    cpu.run(bus, slice);
-                    continue;
-                }
-
-                // Single-step fallback on misaligned PC or P4/on-chip fetch.
-                if (cpu.pc & 1) != 0 || cpu.pc >= 0xE000_0000 {
+                // Single-step fallback on misaligned PC, P4/on-chip fetch, or user-mode
+                // access to privileged P1/P2/P3/P4 address space (raises ADDR_ERR_READ).
+                if (cpu.pc & 1) != 0
+                    || cpu.pc >= 0xE000_0000
+                    || (cpu.mmu.enabled() && (cpu.sr & sr::MD) == 0 && cpu.pc >= 0x8000_0000)
+                {
                     self.stats.interp_fallbacks += 1;
                     cpu.step(bus);
                     continue;
@@ -623,6 +693,7 @@ mod imp {
             ctx.xf_ptr = cpu.xf.as_mut_ptr();
             ctx.ram_ptr = ram_ptr;
             ctx.code_pages_ptr = self.smc.code_pages.as_ptr();
+            ctx.halfword_bitmap_ptr = self.smc.halfword_bitmap.as_ptr();
             ctx.dispatch_ptr = self.dispatch.as_ptr();
             ctx.sq0_ptr = cpu.cache.sq.sq0.as_mut_ptr();
             ctx.sq1_ptr = cpu.cache.sq.sq1.as_mut_ptr();
@@ -641,6 +712,7 @@ mod imp {
             ctx.smc_off = 0;
             ctx.smc_size = 0;
             ctx.io_exit_flag = 0;
+            ctx.irq_pending = u32::from(cpu.onchip.pending_interrupt(bus.irl_level()).is_some());
 
             ctx.cycles = cpu.cycles;
             ctx.limit = limit;
@@ -678,7 +750,7 @@ mod imp {
         /// code cache, registers SMC coverage, and links static branches.
         fn compile_and_install<B: Bus>(
             &mut self,
-            cpu: &Sh4,
+            cpu: &mut Sh4,
             bus: &mut B,
             pc: u32,
             mode: u32,
@@ -686,13 +758,34 @@ mod imp {
         ) -> Option<*const u8> {
             let ram_base = bus.ram_base();
             let ram_len = bus.ram().len() as u32;
+            let mmu_at = cpu.mmu.enabled();
+            let priv_mode = (cpu.sr & sr::MD) != 0;
+            let translated_region = mmu_at && !(0x8000_0000..0xC000_0000).contains(&pc);
+
+            // Translate the starting virtual page once; if it misses/faults, return None
+            // so `cpu.step(bus)` delivers the exact architectural ITLB miss / fault!
+            let start_phys = if translated_region {
+                let mut mmu_probe = cpu.mmu.clone();
+                match mmu_probe.translate_fetch(pc, priv_mode) {
+                    Ok(p) => {
+                        cpu.mmu = mmu_probe;
+                        p
+                    }
+                    Err(_) => return None,
+                }
+            } else {
+                pc & 0x1FFF_FFFF
+            };
+            let phys_page_base = start_phys & !0x3FF;
+            let va_page_base = pc & !0x3FF;
 
             let cfg = CompileConfig {
                 pr: (cpu.fpscr & fpscr::PR) != 0,
                 sz: (cpu.fpscr & fpscr::SZ) != 0,
                 dn: (cpu.fpscr & fpscr::DN) != 0,
                 fd: (cpu.sr & sr::FD) != 0,
-                priv_mode: (cpu.sr & sr::MD) != 0,
+                priv_mode,
+                mmu_at,
                 fast_ram,
                 ram_base,
                 ram_len,
@@ -704,7 +797,14 @@ mod imp {
                 if (va & 1) != 0 || va >= 0xE000_0000 {
                     return None;
                 }
-                let phys = va & 0x1FFF_FFFF;
+                let phys = if translated_region {
+                    if (va & !0x3FF) != va_page_base {
+                        return None;
+                    }
+                    phys_page_base | (va & 0x3FF)
+                } else {
+                    va & 0x1FFF_FFFF
+                };
                 let off = phys.wrapping_sub(ram_base) as usize;
                 let ram = bus.ram();
                 if let Some(s) = ram.get(off..off.wrapping_add(2)) {
@@ -761,11 +861,13 @@ mod imp {
                 }
             }
 
-            // Mark RAM coverage in the 2-level SMC bitmap if this block lives in Main RAM.
-            let phys_start = pc & 0x1FFF_FFFF;
-            let ram_off = phys_start.wrapping_sub(ram_base);
+            // Mark RAM coverage in the 2-level SMC bitmap using translated physical start.
+            let ram_off = start_phys.wrapping_sub(ram_base);
             if ram_len > 0 && ram_off < ram_len {
                 self.smc.mark_block(ram_off, compiled.byte_len, key);
+            }
+            if translated_region {
+                self.mmu_blocks.push(key);
             }
 
             self.parts.note(key, code_ptr, outgoing.iter().map(|o| o.target_key));
@@ -815,6 +917,10 @@ mod imp {
                         }
                     }
                 }
+            }
+            if !self.mmu_blocks.is_empty() {
+                let blocks = &self.blocks;
+                self.mmu_blocks.retain(|k| blocks.contains_key(k));
             }
         }
 
@@ -888,34 +994,68 @@ mod imp {
     }
 
     /// Checks whether a slow-path write should return `1` (exit to Rust after op)
-    /// so timers, interrupts, MMU/OCRAM mode changes, or DMA writes take effect.
+    /// so timers, interrupts, MMU/OCRAM/TLB changes, or true RAM SMC take effect.
+    ///
+    /// VRAM (`0x0400_0000..0x07FF_FFFF`), AICA RAM (`0x0080_0000..0x00FF_FFFF`),
+    /// TA FIFO (`0x1000_0000..0x13FF_FFFF`), OCRAM, and non-code MMU P0/P3 RAM
+    /// writes return `0` and stay inside native JIT code without exiting to Rust.
     #[inline]
     fn write_needs_exit<B: Bus>(
         ctx: &mut Sh4JitContext,
-        cpu: &Sh4,
+        cpu: &mut Sh4,
         bus: &B,
         va: u32,
         size: u32,
     ) -> u32 {
-        // Track potential RAM write through slow path (e.g. when fast_ram is disabled).
-        if ctx.ram_len > 0 && va < 0xE000_0000 {
-            let phys = va & 0x1FFF_FFFF;
-            let off = phys.wrapping_sub(ctx.ram_base);
-            if off < ctx.ram_len {
-                ctx.smc_off = off;
-                ctx.smc_size = size;
+        // Any P4 on-chip/TLB/cache write (`0xE400_0000..`) or Area 7 P2 alias (`0x1F00_0000..`)
+        // must return to Rust so MMUCR/PTEH/CCR/TMU/INTC/DMAC changes take effect immediately.
+        if va >= 0xE400_0000 {
+            return 1;
+        }
+        // OCRAM (`0x7C00_0000..0x8000_0000`) never contains Main RAM code or MMIO.
+        if (va & 0xFC00_0000) == 0x7C00_0000 && cpu.cache.ocram_enabled() {
+            return 0;
+        }
+
+        if va < 0xE000_0000 {
+            let phys = if cpu.mmu.enabled() {
+                // Write just succeeded in `bus_write_*`, so translation is in UTLB.
+                match cpu.translate_va(va, true) {
+                    Ok(p) => p,
+                    Err(_) => return 1,
+                }
+            } else {
+                va & 0x1FFF_FFFF
+            };
+            if phys >= 0x1F00_0000 {
                 return 1;
             }
+            if ctx.ram_len > 0 {
+                let off = phys.wrapping_sub(ctx.ram_base);
+                if off < ctx.ram_len {
+                    // Check L1 4 KiB code page before triggering an SMC exit!
+                    let page = (off >> 12) as usize;
+                    // SAFETY: `code_pages_ptr` points to `SmcBitmap::code_pages` (4097 bytes)
+                    // and `off < ctx.ram_len <= 16 MiB`, so `page < 4096`.
+                    let has_page = unsafe { *ctx.code_pages_ptr.add(page) != 0 };
+                    if has_page {
+                        ctx.smc_off = off;
+                        ctx.smc_size = size;
+                        return 1;
+                    }
+                    return 0;
+                }
+            }
         }
-        // Any on-chip peripheral / MMU / CCR / MMIO write exits cleanly to resync
-        // timers, interrupts, mode bits, or DMA invalidations.
-        if va >= 0xE400_0000
-            || (va & 0x1FFF_FFFF) >= 0x1F00_0000
-            || cpu.onchip_next_event() < ctx.limit
-            || (bus.irl_level() < 15 && (cpu.sr & sr::BL) == 0)
-            || ctx.ram_len > 0
-        {
-            return 1;
+
+        let irl = bus.irl_level();
+        if let Some((prio, _)) = cpu.onchip.pending_interrupt(irl) {
+            ctx.irq_pending = 1;
+            if (cpu.sr & sr::BL) == 0 && prio > ((cpu.sr & sr::IMASK) >> 4) {
+                return 1;
+            }
+        } else {
+            ctx.irq_pending = 0;
         }
         0
     }
@@ -1139,19 +1279,39 @@ mod imp {
         sync_in(ctx, cpu);
         match cpu.bus_pref(bus, addr) {
             Ok(()) => {
-                // Check if the Store Queue burst targeted Main RAM (possible SMC).
-                let qacr = if (addr & 0x20) == 0 { cpu.cache.sq.qacr0 } else { cpu.cache.sq.qacr1 };
-                let phys = ((qacr & 0x1C) << 24) | (addr & 0x03FF_FFE0);
-                if ctx.ram_len > 0 {
+                // Check if the Store Queue burst targeted a compiled Main RAM page.
+                let phys = if cpu.mmu.enabled() {
+                    let priv_mode = (cpu.sr & sr::MD) != 0;
+                    cpu.mmu.translate_sq(addr, priv_mode).ok()
+                } else {
+                    let qacr =
+                        if (addr & 0x20) == 0 { cpu.cache.sq.qacr0 } else { cpu.cache.sq.qacr1 };
+                    Some(((qacr & 0x1C) << 24) | (addr & 0x03FF_FFE0))
+                };
+                if let Some(phys) = phys
+                    && ctx.ram_len > 0
+                {
                     let off = phys.wrapping_sub(ctx.ram_base);
                     if off < ctx.ram_len {
-                        ctx.smc_off = off;
-                        ctx.smc_size = 32;
-                        return 1;
+                        let page = (off >> 12) as usize;
+                        // SAFETY: `code_pages_ptr` points to `SmcBitmap::code_pages` (4097 bytes)
+                        // and `off < ctx.ram_len <= 16 MiB`, so `page < 4096`.
+                        let has_page = unsafe { *ctx.code_pages_ptr.add(page) != 0 };
+                        if has_page {
+                            ctx.smc_off = off;
+                            ctx.smc_size = 32;
+                            return 1;
+                        }
                     }
                 }
-                if bus.irl_level() < 15 && (cpu.sr & sr::BL) == 0 {
-                    return 1;
+                let irl = bus.irl_level();
+                if let Some((prio, _)) = cpu.onchip.pending_interrupt(irl) {
+                    ctx.irq_pending = 1;
+                    if (cpu.sr & sr::BL) == 0 && prio > ((cpu.sr & sr::IMASK) >> 4) {
+                        return 1;
+                    }
+                } else {
+                    ctx.irq_pending = 0;
                 }
                 0
             }

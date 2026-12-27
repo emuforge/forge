@@ -1736,15 +1736,19 @@ impl Sh4 {
 
         let pc = self.pc;
         let was_in_slot = self.in_delay_slot;
+        let was_rte_slot = self.rte_delay_slot;
         let fault_pc = if was_in_slot { pc.wrapping_sub(2) } else { pc };
 
         let Some((word, _phys)) = self.fetch_code(bus, pc, fault_pc, true) else {
             self.in_delay_slot = false;
+            self.rte_delay_slot = false;
             return self.cycles.wrapping_sub(start_cycles).max(1);
         };
+        self.rte_delay_slot = false;
 
         let mode = {
             let m = block_mode(self.sr, self.fpscr);
+            let m = if was_rte_slot { (m & 0b0011) | 0b1000 } else { m };
             #[cfg(test)]
             let m = if self.flat_mem { (m & 0b0011) | 0b1000 } else { m };
             m
@@ -1834,6 +1838,7 @@ impl Sh4 {
                         K::Rts => self.pr,
                         K::Rte => {
                             let spc = self.spc;
+                            self.rte_delay_slot = true;
                             self.set_sr(self.ssr);
                             spc
                         }

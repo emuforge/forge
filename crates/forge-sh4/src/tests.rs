@@ -1249,3 +1249,48 @@ fn singlesteptests_sh4_sweep() {
     }
     assert!(failed_files.is_empty(), "{} SingleStepTests files failed", failed_files.len());
 }
+
+#[test]
+fn rte_kernel_to_user_delay_slot_step_matches_run() {
+    // Regression test for Windows CE kernel->user RTE with MMU enabled:
+    // RTE at P1 address 0x8C00_0000 restores SSR (MD=0 user mode) and SPC (P0 user code).
+    // Its delay slot at P1 0x8C00_0002 must still fetch in pre-RTE privileged mode without
+    // raising ADDR_ERR_READ in single-step (`Sh4::step`) mode!
+    let setup = || {
+        let mut bus = TestBus::new(0x0C00_0000, 0x1_0000);
+        let mut cpu = Sh4::new();
+        cpu.pc = 0x8C00_0000;
+        cpu.spc = 0x0001_0000; // P0 user return PC
+        cpu.ssr = 0x0000_0000; // User mode (MD=0, BL=0)
+        cpu.vbr = 0x8C00_5000;
+        cpu.mmu.mmucr = mmucr::AT;
+        cpu.mmu.utlb[0].valid = true;
+        cpu.mmu.utlb[0].vpn = 0x0001_0000;
+        cpu.mmu.utlb[0].ppn = 0x0C00_2000;
+        cpu.mmu.utlb[0].size = 1; // 4 KiB
+        cpu.mmu.utlb[0].pr = 3; // User RWX
+        cpu.mmu.utlb[0].shared = true;
+        cpu.mmu.utlb[0].dirty = true;
+        // Kernel P1 handler: RTE; ADD #7, R0
+        bus.load_program(0x0C00_0000, &[0x002B, 0x7007]);
+        // User P0 target: ADD #3, R0; BRA -4; NOP
+        bus.load_program(0x0C00_2000, &[0x7003, 0xAFFE, 0x0009]);
+        (cpu, bus)
+    };
+
+    let (mut step_cpu, mut step_bus) = setup();
+    let (mut run_cpu, mut run_bus) = setup();
+
+    // Execute RTE + delay slot + first user instruction via `step`
+    step_cpu.step(&mut step_bus);
+    step_cpu.step(&mut step_bus);
+    step_cpu.step(&mut step_bus);
+
+    run_cpu.run(&mut run_bus, step_cpu.cycles);
+
+    assert_eq!(step_cpu.sr & sr::MD, 0, "must have dropped to user mode");
+    assert_eq!(step_cpu.r[0], 10);
+    assert_eq!(step_cpu.pc, 0x0001_0002);
+    assert_eq!(run_cpu.r[0], step_cpu.r[0]);
+    assert_eq!(run_cpu.sr, step_cpu.sr);
+}

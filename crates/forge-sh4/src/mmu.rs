@@ -272,6 +272,14 @@ pub struct MmuState {
     pub(crate) itlb_ptea: [u8; ITLB_ENTRIES],
     /// Simple round-robin replacement pointer for ITLB refills.
     pub(crate) itlb_next: u8,
+    /// Monotonic generation bumped on any TLB/MMUCR mapping change (for JIT invalidation).
+    pub epoch: u64,
+    /// Generation bumped only on full/array TLB invalidations (not single-entry `LDTLB`).
+    pub full_epoch: u64,
+    /// `(vpn & mask, mask)` of the previous valid UTLB entry overwritten by the last `LDTLB`.
+    pub ldtlb_old: (u32, u32),
+    /// `(vpn & mask, mask)` of the new valid UTLB entry installed by the last `LDTLB`.
+    pub ldtlb_new: (u32, u32),
 }
 
 impl Default for MmuState {
@@ -295,6 +303,10 @@ impl MmuState {
             itlb: [ItlbEntry::default(); ITLB_ENTRIES],
             itlb_ptea: [0; ITLB_ENTRIES],
             itlb_next: 0,
+            epoch: 0,
+            full_epoch: 0,
+            ldtlb_old: (0, 0),
+            ldtlb_new: (0, 0),
         }
     }
 
@@ -319,6 +331,8 @@ impl MmuState {
         for entry in &mut self.itlb {
             entry.valid = false;
         }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.full_epoch = self.full_epoch.wrapping_add(1);
     }
 
     /// Returns whether address translation is enabled (`MMUCR.AT == 1`).
@@ -330,10 +344,15 @@ impl MmuState {
 
     /// Writes `MMUCR`, handling the write-only `TI` invalidation bit.
     pub fn write_mmucr(&mut self, val: u32) {
+        let old = self.mmucr;
         if (val & mmucr::TI) != 0 {
             self.invalidate_all();
         }
         self.mmucr = val & mmucr::VALID;
+        if ((old ^ self.mmucr) & (mmucr::AT | mmucr::SV)) != 0 {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.full_epoch = self.full_epoch.wrapping_add(1);
+        }
     }
 
     /// Current `ASID` from `PTEH[7:0]`.
@@ -367,10 +386,23 @@ impl MmuState {
     pub fn ldtlb(&mut self) {
         let idx = self.urc();
         let e = &mut self.utlb[idx];
+        self.ldtlb_old = if e.valid {
+            let mask = e.vpn_mask();
+            (e.vpn & mask, mask)
+        } else {
+            (0, 0)
+        };
         e.vpn = self.pteh & 0xFFFF_FC00;
         e.asid = (self.pteh & 0xFF) as u8;
         e.set_from_data1(self.ptel);
         e.ptea = (self.ptea & 0xF) as u8;
+        self.ldtlb_new = if e.valid {
+            let mask = e.vpn_mask();
+            (e.vpn & mask, mask)
+        } else {
+            (0, 0)
+        };
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// Records `TEA` and `PTEH.VPN` for an MMU exception.
@@ -610,5 +642,7 @@ impl MmuState {
             }
             _ => {}
         }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.full_epoch = self.full_epoch.wrapping_add(1);
     }
 }

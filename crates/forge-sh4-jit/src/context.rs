@@ -140,6 +140,12 @@ pub struct Sh4JitContext {
     pub io_val64: u64,
     /// Pointer to `Sh4::r_bank[0]` (8 x `u32`).
     pub r_bank_ptr: *mut u32,
+    /// Pointer to `SmcBitmap::halfword_bitmap` (1 bit per 16-bit RAM halfword) for inline L2 SMC check.
+    pub halfword_bitmap_ptr: *const u64,
+    /// Non-zero when any external IRL or on-chip interrupt is currently pending.
+    pub irq_pending: u32,
+    /// Scratch slot preserving virtual address across slow-path pre-decrement stores.
+    pub saved_va: u32,
     /// Packed SSE2 constant `[0x7F80_0000; 4]` (exponent mask).
     pub xmm_exp_mask: [u32; 4],
     /// Packed SSE2 constant `[0x8000_0000; 4]` (sign mask).
@@ -195,6 +201,9 @@ impl Default for Sh4JitContext {
             pref_fn: core::ptr::null(),
             io_val64: 0,
             r_bank_ptr: core::ptr::null_mut(),
+            halfword_bitmap_ptr: core::ptr::null(),
+            irq_pending: 0,
+            saved_va: 0,
             xmm_exp_mask: [0x7F80_0000; 4],
             xmm_sign_mask: [0x8000_0000; 4],
             xmm_abs_mask: [0x7FFF_FFFF; 4],

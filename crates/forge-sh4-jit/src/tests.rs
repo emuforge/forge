@@ -403,7 +403,7 @@ fn lockstep_smc_false_positive_and_dma_invalidation() {
 }
 
 #[test]
-fn lockstep_tmu_irq_and_mmu_fallback() {
+fn lockstep_tmu_irq_and_mmu_native() {
     let mut jit = Sh4Jit::new().unwrap();
     let mut cpu = Sh4::new();
     let mut bus = TestBus::new(0x1_0000);
@@ -420,16 +420,18 @@ fn lockstep_tmu_irq_and_mmu_fallback() {
 
     // Main loop: spins incrementing R1
     bus.load_program(0x0C00_0000, &[0x7101, 0xAFFE, 0x0009]);
-    // IRQ handler at VBR + 0x600: sets R7 = 0x55, clears TSTR, RTE
+    // IRQ handler at VBR + 0x600: sets R7 = 0x55, RTE
     bus.load_program(0x0C00_1600, &[0xE755, 0x002B, 0x0009]);
 
     jit.run_checked(&mut cpu, &mut bus, 120).expect("TMU IRQ lockstep");
     assert_eq!(cpu.r[7], 0x55);
 
-    // Verify MMUCR.AT = 1 falls back cleanly to interpreter and matches lockstep!
+    // 1. MMUCR.AT = 1 compiles and runs P0 virtual code + P0/P1 data natively in JIT!
     let mut mcpu = Sh4::new();
     let mut mbus = TestBus::new(0x1_0000);
     mcpu.pc = 0x0001_0000; // Virtual P0 address mapped via UTLB -> physical 0x0C00_2000
+    mcpu.r[4] = 0x0001_0040; // P0 data address -> physical 0x0C00_2040
+    mcpu.r[5] = 0x8C00_3000; // P1 unmapped fast-RAM address -> physical 0x0C00_3000
     mcpu.mmu.mmucr = mmucr::AT;
     mcpu.mmu.utlb[0].valid = true;
     mcpu.mmu.utlb[0].vpn = 0x0001_0000;
@@ -438,13 +440,149 @@ fn lockstep_tmu_irq_and_mmu_fallback() {
     mcpu.mmu.utlb[0].pr = 3; // RW
     mcpu.mmu.utlb[0].shared = true;
     mcpu.mmu.utlb[0].dirty = true;
-    mbus.load_program(0x0C00_2000, &[0xE011, 0x7005, 0xAFFE, 0x0009]);
+    mbus.load_program(
+        0x0C00_2000,
+        &[
+            0x6042, // MOV.L @R4, R0 (P0 load -> 0xABCD_1234)
+            0x2502, // MOV.L R0, @R5 (P1 fast-RAM store)
+            0x6152, // MOV.L @R5, R1 (P1 fast-RAM load)
+            0x7105, // ADD #5, R1
+            0x2412, // MOV.L R1, @R4 (P0 store back)
+            0xAFFE, // BRA -4
+            0x0009, // NOP
+        ],
+    );
     mbus.write_ram_u32(0x0C00_2040, 0xABCD_1234);
 
+    let before_blocks = jit.stats().blocks_compiled;
     let before_fb = jit.stats().interp_fallbacks;
-    jit.run_checked(&mut mcpu, &mut mbus, 20).expect("MMU AT=1 fallback lockstep");
-    assert_eq!(mcpu.r[0], 0x16);
-    assert!(jit.stats().interp_fallbacks > before_fb);
+    jit.run_checked(&mut mcpu, &mut mbus, 30).expect("MMU AT=1 native JIT lockstep");
+    assert_eq!(mcpu.r[0], 0xABCD_1234);
+    assert_eq!(mcpu.r[1], 0xABCD_1239);
+    assert_eq!(mbus.read_ram_u32(0x0C00_2040), 0xABCD_1239);
+    assert_eq!(mbus.read_ram_u32(0x0C00_3000), 0xABCD_1234);
+    assert!(jit.stats().blocks_compiled > before_blocks, "MMU P0 block should compile natively");
+    assert_eq!(jit.stats().interp_fallbacks, before_fb, "MMU P0 block should not fall back");
+
+    // 2. Flush ITLB/UTLB (`MMUCR.TI`) and remap the same virtual P0 address via `LDTLB`
+    //    (bumping MMU epoch) -> JIT must evict the old virtual block and compile the new one!
+    mbus.load_program(0x0C00_4000, &[0xE077, 0xAFFE, 0x0009]); // MOV #0x77, R0
+    mcpu.pc = 0x0001_0000;
+    mcpu.mmu.write_mmucr(mmucr::AT | mmucr::TI);
+    mcpu.mmu.pteh = 0x0001_0000;
+    mcpu.mmu.ptel = 0x0C00_4000 | (1 << 8) | (1 << 4) | (3 << 5) | (1 << 2) | (1 << 1); // V|4K|PR=3|D|SH
+    mcpu.mmu.ldtlb();
+    let next_until = mcpu.cycles + 12;
+    jit.run_checked(&mut mcpu, &mut mbus, next_until).expect("MMU LDTLB remap lockstep");
+    assert_eq!(mcpu.r[0], 0x77);
+
+    // 3. Cross-page delay-slot ITLB miss: branch at 0x0001_03FE -> delay slot at 0x0001_0400 (unmapped)
+    //    must raise ITLB miss with SPC = 0x0001_03FE (branch PC), matching interpreter!
+    let mut xcpu = Sh4::new();
+    let mut xbus = TestBus::new(0x1_0000);
+    xcpu.pc = 0x0001_03FA;
+    xcpu.vbr = 0x8C00_5000;
+    xcpu.set_sr(sr::MD);
+    xcpu.mmu.mmucr = mmucr::AT;
+    xcpu.mmu.utlb[0].valid = true;
+    xcpu.mmu.utlb[0].vpn = 0x0001_0000;
+    xcpu.mmu.utlb[0].ppn = 0x0C00_2000;
+    xcpu.mmu.utlb[0].size = 0; // 1 KiB page (0x0001_0000..=0x0001_03FF)
+    xcpu.mmu.utlb[0].pr = 3;
+    xcpu.mmu.utlb[0].shared = true;
+    xcpu.mmu.utlb[0].dirty = true;
+    xbus.load_program(
+        0x0C00_23FA,
+        &[
+            0xE001, // 0x0001_03FA: MOV #1, R0
+            0xE102, // 0x0001_03FC: MOV #2, R1
+            0xA010, // 0x0001_03FE: BRA +32 (delay slot at 0x0001_0400 misses ITLB!)
+        ],
+    );
+    // TLB miss handler at VBR + 0x400: record R9 = 0x44 and spin
+    xbus.load_program(0x0C00_5400, &[0xE944, 0xAFFE, 0x0009]);
+    jit.invalidate_all();
+    jit.run_checked(&mut xcpu, &mut xbus, 20).expect("cross-page delay-slot ITLB miss lockstep");
+    assert_eq!(xcpu.r[9], 0x44);
+    assert_eq!(xcpu.spc, 0x0001_03FE);
+    assert_eq!(xcpu.mmu.tea, 0x0001_0400);
+}
+
+#[test]
+fn lockstep_frchg_fpscr_fschg_tas_and_inline_smc() {
+    let mut jit = Sh4Jit::new().unwrap();
+    let mut cpu = Sh4::new();
+    let mut bus = TestBus::new(0x1_0000);
+    cpu.pc = 0x8C00_0000;
+    cpu.set_fpscr(fpscr::DN);
+    for i in 0..16 {
+        cpu.fr[i] = (i as f32 + 1.0).to_bits();
+        cpu.xf[i] = (i as f32 + 100.0).to_bits();
+    }
+    cpu.r[1] = fpscr::FR | fpscr::SZ | fpscr::DN; // toggles FR (bank swap!) + SZ=1
+    cpu.r[2] = 0x8C00_0080; // pointer to FPSCR value in RAM (same 4 KiB page as code!)
+    cpu.r[3] = 0x8C00_0090; // pointer to 64-bit FMOV buffer (same 4 KiB page as code!)
+    cpu.r[4] = 0x8C00_00A0; // pointer to TAS.B byte (zero -> T=1, bit7 set)
+    cpu.r[5] = 0x8C00_00A1; // pointer to TAS.B byte (non-zero -> T=0, bit7 set)
+    bus.write_ram_u32(0x0C00_0080, fpscr::DN); // toggles FR back & SZ=0
+    bus.ram[0x00A0] = 0x00;
+    bus.ram[0x00A1] = 0x25;
+
+    bus.load_program(
+        0x0C00_0000,
+        &[
+            0xFBFD, // FRCHG (swaps fr <-> xf inline!)
+            0x416A, // LDS R1, FPSCR (FR=1 -> 1 -> no swap, SZ=1!)
+            0xF30A, // FMOV DR0, @R3 (SZ=1 64-bit store to same 4 KiB page -> inline L2 SMC!)
+            0x4266, // LDS.L @R2+, FPSCR (FR=1 -> 0 -> swaps back! SZ=0!)
+            0xF3FD, // FSCHG (SZ=0 -> 1!)
+            0xF238, // FMOV @R3, DR2 (SZ=1 64-bit load)
+            0xF3FD, // FSCHG (SZ=1 -> 0!)
+            0x441B, // TAS.B @R4 (was 0x00 -> 0x80, T=1)
+            0x0629, // MOVT R6 (expect 1)
+            0x451B, // TAS.B @R5 (was 0x25 -> 0xA5, T=0)
+            0x0729, // MOVT R7 (expect 0)
+            0xAFFE, // BRA -4
+            0x0009, // NOP
+        ],
+    );
+
+    let before_fb = jit.stats().interp_fallbacks;
+    jit.run_checked(&mut cpu, &mut bus, 40)
+        .expect("FRCHG/LDS FPSCR/FSCHG/TAS.B/inline-SMC lockstep");
+    assert_eq!(jit.stats().interp_fallbacks, before_fb, "all new ops must run natively in JIT");
+    assert_eq!(jit.stats().smc_invalidations, 0, "same-page data write must not invalidate code");
+    assert_eq!(cpu.r[6], 1);
+    assert_eq!(cpu.r[7], 0);
+    assert_eq!(bus.ram[0x00A0], 0x80);
+    assert_eq!(bus.ram[0x00A1], 0xA5);
+    // DR0 (from xf[0..2] while FR=1) was stored at R3 and reloaded into DR2 after FR swapped back:
+    assert_eq!(cpu.fr[2], (100.0f32).to_bits());
+    assert_eq!(cpu.fr[3], (101.0f32).to_bits());
+
+    // Inline LDC Rm, SR (mask + unmask with no pending IRQ -> zero fallbacks!)
+    let mut scpu = Sh4::new();
+    let mut sbus = TestBus::new(0x1_0000);
+    scpu.pc = 0x8C00_0000;
+    scpu.set_sr(sr::MD); // BL=0, IMASK=0
+    scpu.r[0] = sr::MD | sr::IMASK; // mask IRQs (MD/RB/FD unchanged)
+    scpu.r[1] = sr::MD; // unmask IRQs (MD/RB/FD unchanged)
+    sbus.load_program(
+        0x0C00_0000,
+        &[
+            0x400E, // LDC R0, SR (inline mask)
+            0x7201, // ADD #1, R2
+            0x410E, // LDC R1, SR (inline unmask, no IRQ pending)
+            0x7201, // ADD #1, R2
+            0xAFFE, // BRA -4
+            0x0009, // NOP
+        ],
+    );
+    jit.invalidate_all();
+    let fb_before = jit.stats().interp_fallbacks;
+    jit.run_checked(&mut scpu, &mut sbus, 24).expect("inline LDC Rm, SR lockstep");
+    assert_eq!(jit.stats().interp_fallbacks, fb_before, "LDC Rm, SR must stay inline");
+    assert_eq!(scpu.r[2], 2);
 }
 
 #[test]

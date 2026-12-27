@@ -485,7 +485,7 @@ impl Sh4 {
             return None;
         }
         let phys = if self.mmu.enabled() {
-            let priv_mode = (self.sr & sr::MD) != 0;
+            let priv_mode = (self.sr & sr::MD) != 0 || self.rte_delay_slot;
             if deliver_fault {
                 match self.mmu.translate_fetch(pc, priv_mode) {
                     Ok(p) => p,

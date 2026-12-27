@@ -167,6 +167,78 @@ pub struct SharedPicture {
     pub stride: u32,
 }
 
+/// One Metal buffer (`MTLBuffer`) and pair of `MTLSharedEvent`s exported by a
+/// MoltenVK core (`VK_EXT_metal_objects`) for zero-copy Metal presentation on macOS.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct MetalSharedBuffer {
+    /// The core's identifier for this buffer, referenced by [`MetalSharedPicture::id`].
+    pub id: u32,
+    /// Non-null borrowed `MTLBuffer` pointer retained by [`Video::import_metal`].
+    pub(crate) mtl_buffer: std::ptr::NonNull<std::ffi::c_void>,
+    /// Buffer capacity in bytes.
+    pub size: u64,
+    /// Non-null borrowed `MTLSharedEvent` signaled by the core when a frame is ready.
+    pub(crate) ready: std::ptr::NonNull<std::ffi::c_void>,
+    /// Non-null borrowed `MTLSharedEvent` signaled by Metal once it finishes reading this buffer.
+    pub(crate) released: std::ptr::NonNull<std::ffi::c_void>,
+}
+
+#[cfg(target_os = "macos")]
+// SAFETY: Objective-C Metal handles (`MTLBuffer`, `MTLSharedEvent`) are
+// thread-safe reference-counted Cocoa objects kept alive by the exporting ring
+// until retained by `Video::import_metal`.
+#[expect(unsafe_code, reason = "thread-safe Metal handles passed to Video::import_metal")]
+unsafe impl Send for MetalSharedBuffer {}
+
+#[cfg(target_os = "macos")]
+impl MetalSharedBuffer {
+    /// Wraps raw borrowed `MTLBuffer` and `MTLSharedEvent` pointers exported
+    /// via `VK_EXT_metal_objects`. Returns `None` if any pointer is null.
+    ///
+    /// # Safety
+    /// `mtl_buffer` must be a live `id<MTLBuffer>` of at least `size` bytes,
+    /// and `ready` / `released` must be live `id<MTLSharedEvent>` instances
+    /// valid through [`Screen::share_metal`] (where Metal retains them).
+    #[expect(
+        unsafe_code,
+        reason = "validates and wraps raw Metal pointers from VK_EXT_metal_objects"
+    )]
+    pub unsafe fn from_raw(
+        id: u32,
+        mtl_buffer: *mut std::ffi::c_void,
+        size: u64,
+        ready: *mut std::ffi::c_void,
+        released: *mut std::ffi::c_void,
+    ) -> Option<Self> {
+        Some(Self {
+            id,
+            mtl_buffer: std::ptr::NonNull::new(mtl_buffer)?,
+            size,
+            ready: std::ptr::NonNull::new(ready)?,
+            released: std::ptr::NonNull::new(released)?,
+        })
+    }
+}
+
+/// Picture coordinates and timeline event values inside a [`MetalSharedBuffer`].
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalSharedPicture {
+    /// Buffer id matching [`MetalSharedBuffer::id`].
+    pub id: u32,
+    /// Picture dimensions `(width, height)` in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of the first row inside the buffer (multiple of 4).
+    pub offset: u32,
+    /// Row stride in bytes (multiple of 4).
+    pub stride: u32,
+    /// `MTLSharedEvent` value signaled on `ready` when the core finished writing.
+    pub ready_value: u64,
+    /// `MTLSharedEvent` value Metal must signal on `released` when done reading.
+    pub released_value: u64,
+}
+
 /// The GPU that the app draws with, as Vulkan names it (`VkPhysicalDeviceIDProperties`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sharing {
@@ -192,6 +264,9 @@ pub(crate) enum Shown {
     /// A shared picture.
     #[cfg(not(target_family = "wasm"))]
     Shared(SharedPicture),
+    /// A zero-copy Metal shared buffer picture on macOS.
+    #[cfg(target_os = "macos")]
+    MetalShared(MetalSharedPicture),
     /// A zero-copy Linux DMA-BUF picture.
     #[cfg(all(unix, not(target_family = "wasm")))]
     Dmabuf(DmabufPicture),
@@ -206,6 +281,8 @@ impl Shown {
             Shown::Pixels(size) => size,
             #[cfg(not(target_family = "wasm"))]
             Shown::Shared(picture) => picture.size,
+            #[cfg(target_os = "macos")]
+            Shown::MetalShared(picture) => picture.size,
             #[cfg(all(unix, not(target_family = "wasm")))]
             Shown::Dmabuf(picture) => picture.size,
             #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -439,6 +516,51 @@ impl<'a> Screen<'a> {
         #[cfg(target_family = "wasm")]
         let _ = picture;
         Err("there is no window to share buffers with".into())
+    }
+
+    /// Returns `true` when a Metal window is active and can present zero-copy
+    /// [`MetalSharedBuffer`] frames without CPU RGBA readback.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn supports_metal_sharing(&self) -> bool {
+        self.video.is_some()
+    }
+
+    /// Returns the Metal `MTLDevice.registryID` of the active macOS window so
+    /// a Vulkan/MoltenVK core can confirm both sides share the same GPU.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn metal_device_registry_id(&self) -> Option<u64> {
+        self.video.as_ref().map(|video| video.metal_device_registry_id())
+    }
+
+    /// Imports a ring of zero-copy [`MetalSharedBuffer`]s (`MTLBuffer` +
+    /// `MTLSharedEvent`s) into the macOS Metal renderer.
+    ///
+    /// # Errors
+    /// Returns an error when no Metal window is active or a buffer does not
+    /// belong to the active Metal device.
+    #[cfg(target_os = "macos")]
+    pub fn share_metal(&mut self, buffers: Vec<MetalSharedBuffer>) -> Result<(), String> {
+        match &mut self.video {
+            Some(video) => video.import_metal(buffers),
+            None => Err("there is no Metal window to share buffers with".into()),
+        }
+    }
+
+    /// Presents one zero-copy frame from a previously imported [`MetalSharedBuffer`].
+    ///
+    /// # Errors
+    /// Returns an error when no Metal window is active or `picture` references
+    /// an unknown or undersized buffer.
+    #[cfg(target_os = "macos")]
+    pub fn show_metal(&mut self, picture: MetalSharedPicture) -> Result<(), String> {
+        let Some(video) = &mut self.video else {
+            return Err("there is no Metal window to share buffers with".into());
+        };
+        video.show_metal(picture)?;
+        self.shown = Some(Shown::MetalShared(picture));
+        Ok(())
     }
 
     /// Whether there is a window for [`Self::hardware`] now. The system gives it some time after the

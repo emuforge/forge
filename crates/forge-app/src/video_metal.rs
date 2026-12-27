@@ -25,7 +25,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_menu::canvas_size;
 use objc2::Message;
+#[cfg(target_os = "macos")]
+use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
+#[cfg(target_os = "macos")]
+use objc2::runtime::AnyObject;
 use objc2::runtime::ProtocolObject;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSView, NSWindowStyleMask};
@@ -55,6 +59,8 @@ use winit::window::{Fullscreen, Window};
 use crate::place::{
     Place, bytes, dot_at, place, place_in_bounds, place_integer, place_overlay, top,
 };
+#[cfg(target_os = "macos")]
+use crate::screen::{MetalSharedBuffer, MetalSharedPicture};
 use crate::screen::{SharedBuffer, SharedPicture, Sharing};
 use crate::ui_gpu::{UiFrame, env_forces_software_ui};
 use crate::ui_metal::UiMetal;
@@ -185,6 +191,23 @@ struct UiLayer {
     place: [i32; 4],
 }
 
+/// One imported zero-copy `MTLBuffer` and its `MTLSharedEvent` pair on macOS.
+#[cfg(target_os = "macos")]
+struct SharedMetalSlot {
+    id: u32,
+    buffer: Retained<Buffer>,
+    size: u64,
+    ready: Retained<AnyObject>,
+    released: Retained<AnyObject>,
+}
+
+/// Queued `MTLSharedEvent` release signal flushed on the next Metal command buffer.
+#[cfg(target_os = "macos")]
+struct PendingMetalRelease {
+    event: Retained<AnyObject>,
+    value: u64,
+}
+
 /// A window with a picture, and perhaps something over it.
 pub struct Video {
     device: Retained<Device>,
@@ -231,6 +254,18 @@ pub struct Video {
     drawable: Cell<(u32, u32)>,
     /// The last commands that were sent, for [`Video::error`].
     last: RefCell<Option<Retained<Commands>>>,
+    /// Imported zero-copy Metal shared buffers (`VK_EXT_metal_objects`).
+    #[cfg(target_os = "macos")]
+    metal_shared: Vec<SharedMetalSlot>,
+    /// Currently displayed zero-copy Metal shared picture, if active.
+    #[cfg(target_os = "macos")]
+    metal_shown: Option<MetalSharedPicture>,
+    /// One-shot `(buffer_id, ready_value)` wait encoded before the first draw of a new shared frame.
+    #[cfg(target_os = "macos")]
+    metal_pending_wait: Cell<Option<(u32, u64)>>,
+    /// Release signals for replaced Metal shared slots, encoded on the next Metal command buffer.
+    #[cfg(target_os = "macos")]
+    metal_pending_releases: RefCell<Vec<PendingMetalRelease>>,
     /// The window. It is dropped last, as the layer is in its view.
     window: Window,
 }
@@ -371,6 +406,14 @@ impl Video {
             picture_bounds: None,
             drawable: Cell::new((0, 0)),
             last: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            metal_shared: Vec::new(),
+            #[cfg(target_os = "macos")]
+            metal_shown: None,
+            #[cfg(target_os = "macos")]
+            metal_pending_wait: Cell::new(None),
+            #[cfg(target_os = "macos")]
+            metal_pending_releases: RefCell::new(Vec::new()),
             window,
         };
         let inner = video.window.inner_size();
@@ -737,6 +780,12 @@ impl Video {
         if !written {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(prev) = self.metal_shown.take() {
+            self.metal_pending_wait.set(None);
+            self.queue_metal_release(prev);
+            self.flush_metal_releases();
+        }
         self.pixels[at].1 = size;
         self.shown = at;
         self.size = size;
@@ -768,6 +817,148 @@ impl Video {
     /// Shows a picture in a shared buffer: none can be shared with Metal yet.
     pub(crate) fn show_shared(&mut self, picture: SharedPicture) -> Result<(), String> {
         Err(format!("buffer {} was never shared", picture.id))
+    }
+
+    /// Returns the Metal `MTLDevice.registryID` for GPU identity checks.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub(crate) fn metal_device_registry_id(&self) -> u64 {
+        // SAFETY: `self.device` is a valid `id<MTLDevice>`.
+        unsafe { msg_send![&*self.device, registryID] }
+    }
+
+    /// Imports a ring of zero-copy `MTLBuffer` + `MTLSharedEvent` handles
+    /// exported from MoltenVK (`VK_EXT_metal_objects`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn import_metal(&mut self, buffers: Vec<MetalSharedBuffer>) -> Result<(), String> {
+        self.release_all_metal_shared();
+        let expected_reg = self.metal_device_registry_id();
+        let mut imported = Vec::with_capacity(buffers.len());
+        for raw in buffers {
+            // SAFETY: Caller's `MetalSharedBuffer::from_raw` contract guarantees
+            // live `MTLBuffer` and `MTLSharedEvent` Objective-C handles.
+            let buffer: Retained<Buffer> =
+                unsafe { Retained::retain(raw.mtl_buffer.as_ptr().cast()) }
+                    .ok_or_else(|| "null MTLBuffer pointer".to_owned())?;
+            let ready: Retained<AnyObject> = unsafe { Retained::retain(raw.ready.as_ptr().cast()) }
+                .ok_or_else(|| "null ready MTLSharedEvent pointer".to_owned())?;
+            let released: Retained<AnyObject> =
+                unsafe { Retained::retain(raw.released.as_ptr().cast()) }
+                    .ok_or_else(|| "null released MTLSharedEvent pointer".to_owned())?;
+            // SAFETY: `buffer` is a valid `id<MTLBuffer>` whose `device` is an `id<MTLDevice>`.
+            let buf_dev: *mut AnyObject = unsafe { msg_send![&*buffer, device] };
+            let buf_reg: u64 = if buf_dev.is_null() {
+                0
+            } else {
+                // SAFETY: `buf_dev` is a non-null `id<MTLDevice>`.
+                unsafe { msg_send![buf_dev, registryID] }
+            };
+            if buf_reg != expected_reg {
+                return Err("shared Metal buffer belongs to a different Metal device".into());
+            }
+            if (buffer.length() as u64) < raw.size {
+                return Err(format!(
+                    "shared Metal buffer {} is {} bytes, smaller than declared {}",
+                    raw.id,
+                    buffer.length(),
+                    raw.size
+                ));
+            }
+            imported.push(SharedMetalSlot { id: raw.id, buffer, size: raw.size, ready, released });
+        }
+        self.metal_shared = imported;
+        Ok(())
+    }
+
+    /// Selects one zero-copy shared Metal picture for subsequent draws.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show_metal(&mut self, picture: MetalSharedPicture) -> Result<(), String> {
+        let (w, h) = picture.size;
+        if w == 0
+            || h == 0
+            || picture.stride < w * 4
+            || !picture.stride.is_multiple_of(4)
+            || !picture.offset.is_multiple_of(4)
+        {
+            return Err("invalid Metal shared picture geometry".into());
+        }
+        let end = u64::from(picture.offset)
+            .saturating_add(u64::from(picture.stride).saturating_mul(u64::from(h)));
+        let Some(slot) = self.metal_shared.iter().find(|s| s.id == picture.id) else {
+            return Err(format!("Metal shared buffer {} was never imported", picture.id));
+        };
+        if end > slot.size {
+            return Err(format!(
+                "Metal shared picture ({w}x{h}, stride {}) overflows buffer {} ({} bytes)",
+                picture.stride, picture.id, slot.size
+            ));
+        }
+        if let Some(prev) = self.metal_shown
+            && (prev.id != picture.id || prev.released_value != picture.released_value)
+        {
+            self.queue_metal_release(prev);
+        }
+        self.metal_shown = Some(picture);
+        self.metal_pending_wait.set(Some((picture.id, picture.ready_value)));
+        self.size = picture.size;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn queue_metal_release(&self, pic: MetalSharedPicture) {
+        if let Some(slot) = self.metal_shared.iter().find(|s| s.id == pic.id) {
+            self.metal_pending_releases.borrow_mut().push(PendingMetalRelease {
+                event: slot.released.clone(),
+                value: pic.released_value,
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_metal_wait(&self, commands: &Commands) {
+        if let Some((id, val)) = self.metal_pending_wait.take()
+            && let Some(slot) = self.metal_shared.iter().find(|s| s.id == id)
+        {
+            // SAFETY: `commands` has no active encoder and `slot.ready` is a valid `id<MTLSharedEvent>`.
+            unsafe {
+                let () = msg_send![commands, encodeWaitForEvent: &*slot.ready, value: val];
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_metal_releases(&self, commands: &Commands) {
+        let mut pending = self.metal_pending_releases.borrow_mut();
+        for rel in pending.drain(..) {
+            // SAFETY: `commands` has no active encoder and `rel.event` is a valid `id<MTLSharedEvent>`.
+            unsafe {
+                let () = msg_send![commands, encodeSignalEvent: &*rel.event, value: rel.value];
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn flush_metal_releases(&self) {
+        if self.metal_pending_releases.borrow().is_empty() {
+            return;
+        }
+        autoreleasepool(|_| {
+            if let Some(commands) = self.queue.commandBuffer() {
+                self.encode_metal_releases(&commands);
+                commands.commit();
+                self.last.replace(Some(commands));
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn release_all_metal_shared(&mut self) {
+        if let Some(shown) = self.metal_shown.take() {
+            self.queue_metal_release(shown);
+        }
+        self.metal_pending_wait.set(None);
+        self.flush_metal_releases();
+        self.metal_shared.clear();
     }
 
     /// **Keeps a view's display list, which every picture of the game has over it** from now on, in
@@ -866,12 +1057,18 @@ impl Video {
             let target = drawable.texture();
             let size = (target.width() as u32, target.height() as u32);
             let clear = if over_picture { [0, 0, 0, 255] } else { frame.clear };
+            #[cfg(target_os = "macos")]
+            if over_picture {
+                self.encode_metal_wait(&commands);
+            }
             let Some(encoder) = pass(&commands, &target, clear) else { return };
             if over_picture {
                 self.encode_picture(&commands, &encoder, self.picture_place(size.0, size.1), size);
             }
             ui.encode(&commands, &encoder, size);
             encoder.endEncoding();
+            #[cfg(target_os = "macos")]
+            self.encode_metal_releases(&commands);
             self.window.pre_present_notify();
             commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
             commands.commit();
@@ -884,11 +1081,17 @@ impl Video {
     pub fn show(&self) {
         let window = self.window_size();
         if window.width == 0 || window.height == 0 {
+            #[cfg(target_os = "macos")]
+            self.flush_metal_releases();
             return;
         }
         self.resize(window.width, window.height);
         autoreleasepool(|_| {
-            let Some(drawable) = self.layer.nextDrawable() else { return };
+            let Some(drawable) = self.layer.nextDrawable() else {
+                #[cfg(target_os = "macos")]
+                self.flush_metal_releases();
+                return;
+            };
             let Some(commands) = self.queue.commandBuffer() else { return };
             let target = drawable.texture();
             let size = (target.width() as u32, target.height() as u32);
@@ -1006,6 +1209,10 @@ impl Video {
         picture: Option<Place>,
         overlay: bool,
     ) {
+        #[cfg(target_os = "macos")]
+        if picture.is_some() {
+            self.encode_metal_wait(commands);
+        }
         let Some(encoder) = pass(commands, target, [0, 0, 0, 255]) else { return };
         if let Some(place) = picture {
             self.encode_picture(commands, &encoder, place, size);
@@ -1029,6 +1236,8 @@ impl Video {
             }
         }
         encoder.endEncoding();
+        #[cfg(target_os = "macos")]
+        self.encode_metal_releases(commands);
     }
 
     /// Draws the image over the picture, if there is one.
@@ -1050,10 +1259,51 @@ impl Video {
         place: Place,
         size: (u32, u32),
     ) {
-        let (pixels, (width, height)) = &self.pixels[self.shown];
         let [x, _, w, h] = place;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(pic) = self.metal_shown
+            && let Some(slot) = self.metal_shared.iter().find(|s| s.id == pic.id)
+        {
+            let (pw, ph) = pic.size;
+            if pw == 0 || ph == 0 {
+                return;
+            }
+            let y = top(place, size.1);
+            let uniforms = PictureUniforms {
+                size: [pw as i32, ph as i32],
+                stride: (pic.stride / 4) as i32,
+                _pad: 0,
+                place: [x as f32, y as f32, w as f32, h as f32],
+            };
+            encoder.setRenderPipelineState(&self.picture_pipeline);
+            encoder.setViewport(viewport([x, y, w, h]));
+            // SAFETY: `uniforms` matches `Picture` in `SHADERS`; `slot.buffer` was
+            // bounds-checked in `show_metal` and synchronized via `MTLSharedEvent`.
+            unsafe {
+                encoder.setFragmentBytes_length_atIndex(
+                    NonNull::from(&uniforms).cast::<c_void>(),
+                    size_of::<PictureUniforms>(),
+                    0,
+                );
+                encoder.setFragmentBuffer_offset_atIndex(
+                    Some(&slot.buffer),
+                    pic.offset as usize,
+                    1,
+                );
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
+            return;
+        }
+        let (pixels, (width, height)) = &self.pixels[self.shown];
         let Some(dots) = &pixels.item else { return };
-        if *width == 0 || *height == 0 || w <= 0 || h <= 0 {
+        if *width == 0 || *height == 0 {
             return;
         }
         let y = top(place, size.1);
@@ -1088,6 +1338,13 @@ impl Video {
             return None;
         }
         Some(commands.error().map_or(u32::MAX, |e| e.code() as u32))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.release_all_metal_shared();
     }
 }
 

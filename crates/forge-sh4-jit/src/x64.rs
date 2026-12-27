@@ -88,17 +88,6 @@ pub enum Cc {
 #[derive(Clone, Copy, Debug)]
 pub struct Label(usize);
 
-/// Patchable 5-byte `jmp rel32` site emitted at a block's static branch exit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct JmpPatch {
-    /// Offset of the `0xE9` opcode byte relative to block start.
-    pub patch_off: usize,
-    /// Offset of the fallback stub (immediately after `jmp` or out-of-line).
-    pub fallback_off: usize,
-    /// Guest target PC for direct chaining.
-    pub target_pc: u32,
-}
-
 /// Builds a 5-byte `jmp rel32` instruction from `from` to `to`, returning `None`
 /// if the relative displacement exceeds `i32`.
 #[inline]

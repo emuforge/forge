@@ -20,13 +20,14 @@ use core::mem::offset_of;
 
 use forge_sh4::{fpscr, fpu::QNAN_F32, fpu::QNAN_F64, sr};
 
+use crate::common::{
+    BranchKind, CompileConfig, CompiledBlock, JmpPatch, MAX_BLOCK_INSNS, classify_branch,
+    classify_spin_op, is_slot_prohibited,
+};
 use crate::context::{
     DISPATCH_MASK, DispatchEntry, SOFT_TLB_MASK, Sh4JitContext, SoftTlbEntry, exit_reason,
 };
-use crate::x64::{Asm, Cc, JmpPatch, Label, Reg, Xmm};
-
-/// Maximum SH-4 instructions compiled into a single native basic block.
-pub const MAX_BLOCK_INSNS: usize = 64;
+use crate::x64::{Asm, Cc, Label, Reg, Xmm};
 
 /// Offsets into [`Sh4JitContext`].
 const OFF_XF_PTR: i32 = offset_of!(Sh4JitContext, xf_ptr) as i32;
@@ -81,43 +82,6 @@ const OFF_XMM_EXP_MASK: i32 = offset_of!(Sh4JitContext, xmm_exp_mask) as i32;
 const OFF_XMM_SIGN_MASK: i32 = offset_of!(Sh4JitContext, xmm_sign_mask) as i32;
 const OFF_XMM_ABS_MASK: i32 = offset_of!(Sh4JitContext, xmm_abs_mask) as i32;
 const OFF_XMM_QNAN_F32: i32 = offset_of!(Sh4JitContext, xmm_qnan_f32) as i32;
-
-/// Compilation configuration derived from active SH-4 architectural mode bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CompileConfig {
-    /// `FPSCR.PR` (0 = single, 1 = double).
-    pub pr: bool,
-    /// `FPSCR.SZ` (0 = 32-bit `FMOV`, 1 = 64-bit `FMOV`).
-    pub sz: bool,
-    /// `FPSCR.DN` (1 = flush subnormals to signed zero).
-    pub dn: bool,
-    /// `SR.FD` (1 = FPU disabled).
-    pub fd: bool,
-    /// `SR.MD` (1 = privileged).
-    pub priv_mode: bool,
-    /// `MMUCR.AT` (1 = MMU translation enabled; P1/P2 stay fast-RAM, P0/P3 use soft-TLB/helpers).
-    pub mmu_at: bool,
-    /// `CCR.ORA` (1 = 8 KiB OCRAM scratchpad enabled at `0x7C00_0000..=0x7FFF_FFFF`).
-    pub ocram_en: bool,
-    /// Fast direct Main RAM access enabled (`ram_len > 0`).
-    pub fast_ram: bool,
-    /// Physical base of Main RAM (`0x0C00_0000`).
-    pub ram_base: u32,
-    /// Byte length of Main RAM (`16 MiB` on Dreamcast).
-    pub ram_len: u32,
-    /// Maximum instructions to emit in this block (`1` for single-step tests).
-    pub max_insns: usize,
-}
-
-/// Output of compiling one SH-4 basic block to `x86_64` machine code.
-pub struct CompiledBlock {
-    /// Emitted native machine-code bytes.
-    pub code: Vec<u8>,
-    /// Total byte span of SH-4 instructions covered by this block (for SMC).
-    pub byte_len: u32,
-    /// Patchable static 5-byte `jmp rel32` sites for direct block chaining.
-    pub patches: Vec<JmpPatch>,
-}
 
 /// Emits permanent `extern "sysv64"` ABI trampolines (`enter`, `exit`,
 /// `dispatch`, `uncompiled`).
@@ -3009,137 +2973,6 @@ impl Compiler {
             byte_len: self.end_pc.wrapping_sub(self.start_pc),
             patches: self.patches,
         }
-    }
-}
-
-/// Classification of an SH-4 branch instruction for block compilation.
-enum BranchKind {
-    CondNoSlot { on_true: bool, target: u32 },
-    CondSlot { on_true: bool, target: u32 },
-    StaticSlot { target: u32, sets_pr: bool },
-    RegSlot { rn: u8, base: u32, sets_pr: bool },
-    Rts,
-}
-
-/// Checks if `op` is a branch instruction supported natively by the JIT.
-fn classify_branch(op: u16, pc: u32) -> Option<BranchKind> {
-    let n = ((op >> 8) & 15) as u8;
-    let m = ((op >> 4) & 15) as u8;
-    let i8s = i32::from(op as i8) as u32;
-    let d12 = ((i32::from(op) << 20) >> 19) as u32;
-    let branch8 = pc.wrapping_add(4).wrapping_add(i8s << 1);
-    let branch12 = pc.wrapping_add(4).wrapping_add(d12);
-
-    match op >> 12 {
-        0x0 => match op & 15 {
-            0x3 if m == 0x0 => {
-                Some(BranchKind::RegSlot { rn: n, base: pc.wrapping_add(4), sets_pr: true })
-            }
-            0x3 if m == 0x2 => {
-                Some(BranchKind::RegSlot { rn: n, base: pc.wrapping_add(4), sets_pr: false })
-            }
-            0xB if ((op >> 4) & 0xFF) == 0x00 => Some(BranchKind::Rts),
-            _ => None,
-        },
-        0x4 => match op & 0xFF {
-            0x0B => Some(BranchKind::RegSlot { rn: n, base: 0, sets_pr: true }),
-            0x2B => Some(BranchKind::RegSlot { rn: n, base: 0, sets_pr: false }),
-            _ => None,
-        },
-        0x8 => match n {
-            0x9 => Some(BranchKind::CondNoSlot { on_true: true, target: branch8 }),
-            0xB => Some(BranchKind::CondNoSlot { on_true: false, target: branch8 }),
-            0xD => Some(BranchKind::CondSlot { on_true: true, target: branch8 }),
-            0xF => Some(BranchKind::CondSlot { on_true: false, target: branch8 }),
-            _ => None,
-        },
-        0xA => Some(BranchKind::StaticSlot { target: branch12, sets_pr: false }),
-        0xB => Some(BranchKind::StaticSlot { target: branch12, sets_pr: true }),
-        _ => None,
-    }
-}
-
-/// Returns `true` if `op` is illegal inside a branch delay slot (branches,
-/// `TRAPA`, PC-relative loads/`MOVA`).
-fn is_slot_prohibited(op: u16) -> bool {
-    let hi = op >> 12;
-    if hi == 0x9 || hi == 0xA || hi == 0xB || hi == 0xD {
-        return true;
-    }
-    if hi == 0x8 && matches!((op >> 8) & 15, 0x9 | 0xB | 0xD | 0xF) {
-        return true;
-    }
-    if hi == 0xC && matches!((op >> 8) & 15, 0x3 | 0x7) {
-        return true;
-    }
-    if hi == 0x0 {
-        let low = op & 15;
-        let m = (op >> 4) & 15;
-        if low == 0x3 && (m == 0 || m == 2) {
-            return true;
-        }
-        if low == 0xB && ((op >> 4) & 0xFF) <= 2 {
-            return true;
-        }
-    }
-    hi == 0x4 && matches!(op & 0xFF, 0x0B | 0x2B)
-}
-
-/// Classifies a non-branch SH-4 instruction for exact pure read-only spin-loop
-/// detection. Returns `Some((gpr_reads, gpr_writes, reads_t, writes_t))` only for
-/// side-effect-free read-only operations (no stores, no MMU/SR/FPU/PR/GBR mutations).
-fn classify_spin_op(op: u16) -> Option<(u16, u16, bool, bool)> {
-    let n = (op >> 8) & 15;
-    let m = (op >> 4) & 15;
-    let rn = 1u16 << n;
-    let rm = 1u16 << m;
-    match op >> 12 {
-        0x0 => match op & 15 {
-            0x8 if ((op >> 4) & 0xFF) <= 1 => Some((0, 0, false, true)), // CLRT / SETT
-            0x9 if ((op >> 4) & 0xFF) == 0 => Some((0, 0, false, false)), // NOP
-            0xC..=0xE => Some((1 | rm, rn, false, false)),               // MOV.{B,W,L} @(R0,Rm), Rn
-            _ => None,
-        },
-        0x2 => match op & 15 {
-            0x8 | 0xC => Some((rn | rm, 0, false, true)), // TST / CMP/STR
-            0x9..=0xB => Some((rn | rm, rn, false, false)), // AND / XOR / OR
-            _ => None,
-        },
-        0x3 => match op & 15 {
-            0x0 | 0x2 | 0x3 | 0x6 | 0x7 => Some((rn | rm, 0, false, true)), // CMP/*
-            0x8 | 0xC => Some((rn | rm, rn, false, false)),                 // SUB / ADD
-            _ => None,
-        },
-        0x4 => match op & 0xFF {
-            0x00 | 0x01 | 0x20 | 0x21 => Some((rn, rn, false, true)), // SHLL/SHLR/SHAL/SHAR
-            0x08 | 0x09 | 0x18 | 0x19 | 0x28 | 0x29 => Some((rn, rn, false, false)), // SHLLn/SHLRn
-            0x11 | 0x15 => Some((rn, 0, false, true)),                // CMP/PZ, CMP/PL
-            _ => match op & 15 {
-                0xC | 0xD => Some((rn | rm, rn, false, false)), // SHAD / SHLD
-                _ => None,
-            },
-        },
-        0x5 => Some((rm, rn, false, false)), // MOV.L @(disp,Rm), Rn
-        0x6 => match op & 15 {
-            0x0..=0x3 | 0x7..=0x9 | 0xB..=0xF => Some((rm, rn, false, false)), // MOV/loads/NOT/NEG/SWAP/EXT
-            _ => None,
-        },
-        0x7 => Some((rn, rn, false, false)), // ADD #imm, Rn
-        0x8 => match n {
-            0x4 | 0x5 => Some((rm, 1, false, false)), // MOV.{B,W} @(disp,Rm), R0
-            0x8 => Some((1, 0, false, true)),         // CMP/EQ #imm, R0
-            _ => None,
-        },
-        0x9 | 0xD => Some((0, rn, false, false)), // MOV.{W,L} @(disp,PC), Rn
-        0xC => match n {
-            0x4..=0x6 => Some((0, 1, false, false)), // MOV.{B,W,L} @(disp,GBR), R0
-            0x7 => Some((0, 1, false, false)),       // MOVA @(disp,PC), R0
-            0x8 => Some((1, 0, false, true)),        // TST #imm, R0
-            0x9..=0xB => Some((1, 1, false, false)), // AND/XOR/OR #imm, R0
-            _ => None,
-        },
-        0xE => Some((0, rn, false, false)), // MOV #imm, Rn
-        _ => None,
     }
 }
 

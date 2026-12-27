@@ -1,7 +1,7 @@
 //! Lockstep verification, `SingleStepTests/sh4` JIT sweep, and performance
 //! benchmark tests for `forge-sh4-jit`.
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use std::time::Instant;
 
@@ -114,8 +114,55 @@ fn availability_and_basic_init() {
     fn assert_send<T: Send>() {}
     assert_send::<Sh4Jit>();
     assert!(is_available());
-    let jit = Sh4Jit::new().expect("x86_64 SH-4 JIT init");
+    let jit = Sh4Jit::new().expect("native SH-4 JIT init");
     assert_eq!(jit.stats().blocks_compiled, 0);
+}
+
+#[test]
+fn a64_backend_assembles_trampolines_and_blocks_cleanly() {
+    let (tramp, exit_off, dispatch_off, uncompiled_off) =
+        crate::backend_a64::emit_a64_trampolines();
+    assert!(!tramp.is_empty());
+    assert_eq!(tramp.len() % 4, 0);
+    assert!(
+        exit_off < dispatch_off && dispatch_off < uncompiled_off && uncompiled_off < tramp.len()
+    );
+
+    let prog: [u16; 12] = [
+        0x6052, // MOV.L @R5, R0
+        0x301C, // ADD R1, R0
+        0x202A, // XOR R2, R0
+        0x2502, // MOV.L R0, @R5
+        0xF1FD, // FTRV XMTRX, FV0
+        0xF1ED, // FIPR FV4, FV0
+        0xF8FD, // FSCA FPUL, DR8
+        0xFBFD, // FRCHG
+        0x4410, // DT R4
+        0x8FF5, // BF/S 0x8C00_0000
+        0x7301, // ADD #1, R3
+        0x0009, // NOP
+    ];
+    let cfg = crate::common::CompileConfig {
+        pr: false,
+        sz: false,
+        dn: true,
+        fd: false,
+        priv_mode: true,
+        mmu_at: true,
+        ocram_en: true,
+        fast_ram: true,
+        ram_base: 0x0C00_0000,
+        ram_len: 16 * 1024 * 1024,
+        max_insns: crate::common::MAX_BLOCK_INSNS,
+    };
+    let blk = crate::backend_a64::compile_block_a64(0x8C00_0000, cfg, |va| {
+        let idx = ((va.wrapping_sub(0x8C00_0000)) >> 1) as usize;
+        prog.get(idx).copied()
+    })
+    .expect("AArch64 block compile");
+    assert!(!blk.code.is_empty());
+    assert_eq!(blk.code.len() % 4, 0);
+    assert_eq!(blk.byte_len, 24);
 }
 
 #[test]

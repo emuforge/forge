@@ -1,5 +1,6 @@
-//! Shared `#[repr(C)]` runtime context pinned in `RBP` while executing
-//! compiled native SH-4 `x86_64` blocks.
+//! Shared `#[repr(C, align(16))]` runtime context pinned in a callee-saved
+//! register (`RBP` on `x86_64`, `X19` on `aarch64`) while executing compiled
+//! native SH-4 blocks.
 
 use forge_sh4::Sh4;
 
@@ -61,11 +62,13 @@ impl DispatchEntry {
     }
 }
 
-/// Runtime execution context pinned in `RBP` across compiled `x86_64` SH-4 blocks.
+/// Runtime execution context pinned in `RBP` (`x86_64`) or `X19` (`aarch64`)
+/// across compiled native SH-4 blocks.
 ///
 /// Hot fields sit within the first 128 bytes so `x86_64` uses compact `disp8`
-/// encodings (`[rbp + off]`).
-#[repr(C)]
+/// encodings (`[rbp + off]`), and 16-byte alignment guarantees AArch64 `LDR Q`
+/// unsigned-immediate loads of `xmm_*` constants never misalign.
+#[repr(C, align(16))]
 pub struct Sh4JitContext {
     // --- Hot pointers (0..80) ---
     /// Pointer to `Sh4::r[0]` (pinned in `R12`, 16 x `u32`).
@@ -178,17 +181,22 @@ pub struct Sh4JitContext {
     pub ssr: u32,
     /// Cached `Sh4::spc`.
     pub spc: u32,
-    /// Explicit padding to keep SSE2 constant arrays 16-byte aligned.
-    pub _pad_sys: u32,
-    /// Packed SSE2 constant `[0x7F80_0000; 4]` (exponent mask).
+    /// Explicit padding to keep SIMD constant arrays 16-byte aligned (offset 336).
+    pub _pad_sys: [u32; 3],
+    /// Packed SIMD constant `[0x7F80_0000; 4]` (exponent mask).
     pub xmm_exp_mask: [u32; 4],
-    /// Packed SSE2 constant `[0x8000_0000; 4]` (sign mask).
+    /// Packed SIMD constant `[0x8000_0000; 4]` (sign mask).
     pub xmm_sign_mask: [u32; 4],
-    /// Packed SSE2 constant `[0x7FFF_FFFF; 4]` (abs mask).
+    /// Packed SIMD constant `[0x7FFF_FFFF; 4]` (abs mask).
     pub xmm_abs_mask: [u32; 4],
-    /// Packed SSE2 constant `[QNAN_F32; 4]`.
+    /// Packed SIMD constant `[QNAN_F32; 4]`.
     pub xmm_qnan_f32: [u32; 4],
 }
+
+const _: () = assert!(core::mem::offset_of!(Sh4JitContext, xmm_exp_mask) % 16 == 0);
+const _: () = assert!(core::mem::offset_of!(Sh4JitContext, xmm_sign_mask) % 16 == 0);
+const _: () = assert!(core::mem::offset_of!(Sh4JitContext, xmm_abs_mask) % 16 == 0);
+const _: () = assert!(core::mem::offset_of!(Sh4JitContext, xmm_qnan_f32) % 16 == 0);
 
 impl Default for Sh4JitContext {
     fn default() -> Self {
@@ -245,7 +253,7 @@ impl Default for Sh4JitContext {
             vbr: 0,
             ssr: 0,
             spc: 0,
-            _pad_sys: 0,
+            _pad_sys: [0; 3],
             xmm_exp_mask: [0x7F80_0000; 4],
             xmm_sign_mask: [0x8000_0000; 4],
             xmm_abs_mask: [0x7FFF_FFFF; 4],

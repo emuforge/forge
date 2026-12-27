@@ -1,21 +1,27 @@
-//! Native `x86_64` (+ SSE2) dynamic recompiler for the Hitachi SH-4 (SH7091) CPU.
+//! Native `x86_64` (+ SSE2) and `aarch64` (+ NEON) dynamic recompiler for the
+//! Hitachi SH-4 (SH7091) CPU.
 //!
 //! Built on [`forge_sh4`] and [`forge_jit_memory::CodeMemory`]:
-//! - Dual-mapped W^X 16 MiB executable code cache split into 8 x 2 MiB ring
-//!   partitions with incoming-edge unlinking on eviction.
+//! - W^X 16 MiB executable code cache (dual-mapped `memfd` on Linux/Android,
+//!   `MAP_JIT` on macOS Apple Silicon) split into 8 x 2 MiB ring partitions with
+//!   incoming-edge unlinking on eviction.
 //! - Tagged direct-mapped dispatch table (`262,144` entries) keyed by `(pc, mode)`
 //!   where `mode` encodes `(FPSCR.PR, FPSCR.SZ, FPSCR.DN, SR.FD, SR.MD, fast_ram,
-//!   MMUCR.AT, MMUCR.SV, PTEH.ASID)`.
-//! - Static 2-way `jmp rel32` direct block chaining, tight inline self-loop
-//!   back-edges with cycle-limit checks, and delay-slot hoisting.
+//!   MMUCR.AT, MMUCR.SV, PTEH.ASID, CCR.ORA)`.
+//! - Static 2-way direct block chaining (`jmp rel32` on `x86_64`, `b imm26` on
+//!   `aarch64`), tight inline self-loop back-edges with cycle-limit checks,
+//!   exact pure read-only idle spin-skip, and delay-slot hoisting.
 //! - Fast inline Main RAM loads/stores (both unmapped `MMUCR.AT == 0` and P1/P2
-//!   kernel space under `MMUCR.AT == 1`) with 2-level inline Self-Modifying Code
-//!   (SMC) tracking (`4 KiB` L1 page table + inline L2 16-bit halfword bitmap) and
-//!   [`Sh4Jit::invalidate_range`] for external DMA writes.
-//! - Inline Store Queue (`SQ0`/`SQ1`) writes and out-of-line `PREF` burst helper.
-//! - Inline SSE2 scalar and packed FPU (`addss`/`subss`/`mulss`/`divss`/`sqrtss`,
-//!   little-endian 64-bit `FMOV`, `FRCHG`, `FSCHG`, `LDS FPSCR`, 4-wide `f64x2`
-//!   `FTRV`, `FIPR`, and 65,536-entry `FSCA` lookup table).
+//!   kernel space plus inline 4 KiB soft-TLB for P0/P3 under `MMUCR.AT == 1`)
+//!   with 2-level inline Self-Modifying Code (SMC) tracking (`4 KiB` L1 page
+//!   table + inline L2 16-bit halfword bitmap) and [`Sh4Jit::invalidate_range`]
+//!   for external DMA writes.
+//! - Inline 8 KiB OCRAM scratchpad, inline Store Queue (`SQ0`/`SQ1`) writes,
+//!   and out-of-line `PREF` burst helper.
+//! - Inline SSE2 (`x86_64`) and 128-bit NEON (`aarch64`) scalar and vector FPU
+//!   (single & double precision, little-endian 64-bit `FMOV`, `FRCHG`, `FSCHG`,
+//!   `LDS FPSCR`, 4-wide `f64x2` `FTRV`, `FIPR`, and 65,536-entry `FSCA` lookup
+//!   table).
 //! - Native MMU-aware compilation when `MMUCR.AT == 1` (P1/P2 fast path, 1 KiB
 //!   page-bounded P0/P3 virtual blocks with selective epoch-based TLB eviction,
 //!   and exact interpreter fallback on ITLB misses and rare privileged ops).
@@ -23,13 +29,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+#[cfg(any(target_arch = "aarch64", test))]
+mod a64;
+#[cfg(any(target_arch = "aarch64", test))]
+mod backend_a64;
 #[cfg(target_arch = "x86_64")]
 mod backend_x64;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod code_parts;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
+mod common;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 mod context;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod smc;
 #[cfg(target_arch = "x86_64")]
 mod x64;
@@ -45,7 +57,7 @@ use forge_sh4::{Bus, Sh4};
 #[inline]
 #[must_use]
 pub const fn is_available() -> bool {
-    cfg!(target_arch = "x86_64")
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
 }
 
 /// Runtime telemetry counters for [`Sh4Jit`].
@@ -210,29 +222,80 @@ const XF_NAMES: [&str; 16] = [
 ];
 
 // =============================================================================
-// x86_64 Native JIT Implementation
+// Native JIT Implementation (`x86_64` + SSE2 and `aarch64` + NEON)
 // =============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod imp {
     use std::collections::HashMap;
     use std::io;
 
     use forge_sh4::{Bus, Sh4, fpscr, sr};
 
-    use crate::backend_x64::{
-        CompileConfig, MAX_BLOCK_INSNS, compile_block_x64, emit_x64_trampolines,
-    };
     use crate::code_parts::{CodeParts, DEFAULT_PART_BYTES, DEFAULT_PART_COUNT, Dropped};
+    use crate::common::{CompileConfig, CompiledBlock, MAX_BLOCK_INSNS};
     use crate::context::{
         DISPATCH_LEN, DISPATCH_MASK, DispatchEntry, SOFT_TLB_LEN, SOFT_TLB_MASK, Sh4JitContext,
         SoftTlbEntry, exit_reason,
     };
     use crate::smc::SmcBitmap;
-    use crate::x64::encode_jmp_rel32;
     use crate::{JitDiff, JitStats, compare_state};
 
+    #[cfg(target_arch = "x86_64")]
     type EnterFn = unsafe extern "sysv64" fn(*mut Sh4JitContext, *const u8);
+    #[cfg(target_arch = "aarch64")]
+    type EnterFn = unsafe extern "C" fn(*mut Sh4JitContext, *const u8);
+
+    #[inline]
+    fn emit_trampolines() -> (Vec<u8>, usize, usize, usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::backend_x64::emit_x64_trampolines()
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::backend_a64::emit_a64_trampolines()
+        }
+    }
+
+    #[inline]
+    fn compile_block(
+        pc: u32,
+        cfg: CompileConfig,
+        fetch_u16: impl FnMut(u32) -> Option<u16>,
+    ) -> Option<CompiledBlock> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::backend_x64::compile_block_x64(pc, cfg, fetch_u16)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::backend_a64::compile_block_a64(pc, cfg, fetch_u16)
+        }
+    }
+
+    /// Patches a direct-branch site (`jmp rel32` on `x86_64`, `b imm26` on `aarch64`).
+    ///
+    /// # Safety
+    /// No compiled code may be executing, and `patch_addr` must point to a valid
+    /// patchable branch site inside `parts`.
+    #[inline]
+    unsafe fn patch_direct_branch(parts: &mut CodeParts, patch_addr: *const u8, target: *const u8) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(jmp) = crate::x64::encode_jmp_rel32(patch_addr, target) {
+            // SAFETY: Caller guarantees exclusive access and valid 5-byte `jmp rel32` site.
+            unsafe {
+                parts.patch(patch_addr, &jmp);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(br) = crate::a64::encode_b_rel26(patch_addr, target) {
+            // SAFETY: Caller guarantees exclusive access and valid 4-byte `b imm26` site.
+            unsafe {
+                parts.patch(patch_addr, &br);
+            }
+        }
+    }
 
     /// Permanent ABI trampoline entry points installed at the base of partition 0.
     struct Trampolines {
@@ -301,7 +364,7 @@ mod imp {
         pr | sz | dn | fd | md | fr | at | sv | asid | ocram
     }
 
-    /// Native `x86_64` (+ SSE2) dynamic recompiler for [`Sh4`].
+    /// Native dynamic recompiler (`x86_64` + SSE2 / `aarch64` + NEON) for [`Sh4`].
     pub struct Sh4Jit {
         parts: CodeParts,
         trampolines: Trampolines,
@@ -329,14 +392,14 @@ mod imp {
     unsafe impl Send for Sh4Jit {}
 
     impl Sh4Jit {
-        /// Allocates the 16 MiB W^X code cache, permanent `x86_64` trampolines,
+        /// Allocates the 16 MiB W^X code cache, permanent native trampolines,
         /// dispatch table, and two-level SMC bitmap.
         ///
         /// # Errors
         /// Returns an I/O error if executable W^X memory allocation fails.
         pub fn new() -> io::Result<Self> {
             let mut parts = CodeParts::new(DEFAULT_PART_COUNT, DEFAULT_PART_BYTES)?;
-            let (bytes, exit_off, dispatch_off, uncompiled_off) = emit_x64_trampolines();
+            let (bytes, exit_off, dispatch_off, uncompiled_off) = emit_trampolines();
             let base = parts
                 .memory
                 .push(&bytes)
@@ -344,7 +407,7 @@ mod imp {
             parts.begin();
 
             // SAFETY: `base` points to the `enter` trampoline just pushed into W^X
-            // executable memory with `extern "sysv64"` ABI matching `EnterFn`.
+            // executable memory with host calling convention matching `EnterFn`.
             let enter: EnterFn = unsafe { core::mem::transmute::<*const u8, EnterFn>(base) };
             let exit = base.wrapping_add(exit_off);
             let dispatch_stub = base.wrapping_add(dispatch_off);
@@ -834,7 +897,7 @@ mod imp {
             };
 
             let cycles = cpu.cycles;
-            let compiled = compile_block_x64(pc, cfg, |va| {
+            let compiled = compile_block(pc, cfg, |va| {
                 if (va & 1) != 0 || va >= 0xE000_0000 {
                     return None;
                 }
@@ -878,13 +941,11 @@ mod imp {
                     .or_default()
                     .push(IncomingLink { patch_addr, fallback_addr });
 
-                if let Some(target_meta) = self.blocks.get(&target_key)
-                    && let Some(jmp) = encode_jmp_rel32(patch_addr, target_meta.code)
-                {
+                if let Some(target_meta) = self.blocks.get(&target_key) {
                     // SAFETY: No compiled code is currently running; `patch_addr` is a
-                    // 5-byte `jmp rel32` site inside `self.parts`.
+                    // live direct-branch site inside `self.parts`.
                     unsafe {
-                        self.parts.patch(patch_addr, &jmp);
+                        patch_direct_branch(&mut self.parts, patch_addr, target_meta.code);
                     }
                 }
             }
@@ -892,12 +953,10 @@ mod imp {
             // Link existing blocks waiting on `key` to jump directly to `code_ptr`.
             if let Some(waiters) = self.incoming.get(&key) {
                 for link in waiters {
-                    if let Some(jmp) = encode_jmp_rel32(link.patch_addr, code_ptr) {
-                        // SAFETY: No compiled code is running; `link.patch_addr` is a
-                        // live 5-byte `jmp rel32` site inside `self.parts`.
-                        unsafe {
-                            self.parts.patch(link.patch_addr, &jmp);
-                        }
+                    // SAFETY: No compiled code is running; `link.patch_addr` is a
+                    // live direct-branch site inside `self.parts`.
+                    unsafe {
+                        patch_direct_branch(&mut self.parts, link.patch_addr, code_ptr);
                     }
                 }
             }
@@ -945,14 +1004,15 @@ mod imp {
                     }
                     if let Some(waiters) = self.incoming.get(&key) {
                         for link in waiters {
-                            if !dropped.contains(link.patch_addr)
-                                && let Some(jmp) =
-                                    encode_jmp_rel32(link.patch_addr, link.fallback_addr)
-                            {
+                            if !dropped.contains(link.patch_addr) {
                                 // SAFETY: No compiled code is running; `link.patch_addr` is
-                                // outside the evicted partition and points to a 5-byte `jmp`.
+                                // outside the evicted partition and points to a live branch site.
                                 unsafe {
-                                    self.parts.patch(link.patch_addr, &jmp);
+                                    patch_direct_branch(
+                                        &mut self.parts,
+                                        link.patch_addr,
+                                        link.fallback_addr,
+                                    );
                                 }
                             }
                         }
@@ -980,12 +1040,14 @@ mod imp {
                 // Unlink every caller jumping directly to this evicted block.
                 if let Some(waiters) = self.incoming.get(&key) {
                     for link in waiters {
-                        if let Some(jmp) = encode_jmp_rel32(link.patch_addr, link.fallback_addr) {
-                            // SAFETY: No compiled code is running; `link.patch_addr` is a
-                            // valid 5-byte `jmp rel32` site inside `self.parts`.
-                            unsafe {
-                                self.parts.patch(link.patch_addr, &jmp);
-                            }
+                        // SAFETY: No compiled code is running; `link.patch_addr` is a
+                        // valid direct-branch site inside `self.parts`.
+                        unsafe {
+                            patch_direct_branch(
+                                &mut self.parts,
+                                link.patch_addr,
+                                link.fallback_addr,
+                            );
                         }
                     }
                 }
@@ -1004,7 +1066,7 @@ mod imp {
     }
 
     // -------------------------------------------------------------------------
-    // Out-of-line `extern "sysv64"` Memory & `PREF` Helpers
+    // Out-of-line Native Memory & `PREF` Helpers (`sysv64` on x86_64, `C` on aarch64)
     // -------------------------------------------------------------------------
 
     /// Copies live scalar registers from `ctx` into `cpu` before a bus call.
@@ -1156,279 +1218,291 @@ mod imp {
         check_external_irq(ctx, cpu, bus)
     }
 
-    unsafe extern "sysv64" fn read8_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        fault_pc: u32,
-    ) -> u64 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_read_u8(bus, va) {
-            Ok(v) => {
-                populate_soft_tlb(ctx, cpu, va);
-                u64::from(i32::from(v as i8) as u32)
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                1u64 << 32
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn read16_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        fault_pc: u32,
-    ) -> u64 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_read_u16(bus, va) {
-            Ok(v) => {
-                populate_soft_tlb(ctx, cpu, va);
-                u64::from(i32::from(v as i16) as u32)
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                1u64 << 32
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn read32_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        fault_pc: u32,
-    ) -> u64 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_read_u32(bus, va) {
-            Ok(v) => {
-                populate_soft_tlb(ctx, cpu, va);
-                u64::from(v)
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                1u64 << 32
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn read64_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        fault_pc: u32,
-    ) -> u32 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_read_u64(bus, va) {
-            Ok(v) => {
-                populate_soft_tlb(ctx, cpu, va);
-                ctx.io_val64 = v;
-                0
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                1
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn write8_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        val: u64,
-        fault_pc: u32,
-    ) -> u32 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_write_u8(bus, va, val as u8) {
-            Ok(()) => {
-                ctx.sr = cpu.sr;
-                let known_phys = populate_soft_tlb(ctx, cpu, va);
-                write_needs_exit(ctx, cpu, bus, va, 1, known_phys)
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                2
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn write16_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        val: u64,
-        fault_pc: u32,
-    ) -> u32 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_write_u16(bus, va, val as u16) {
-            Ok(()) => {
-                ctx.sr = cpu.sr;
-                let known_phys = populate_soft_tlb(ctx, cpu, va);
-                write_needs_exit(ctx, cpu, bus, va, 2, known_phys)
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                2
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn write32_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        val: u64,
-        fault_pc: u32,
-    ) -> u32 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_write_u32(bus, va, val as u32) {
-            Ok(()) => {
-                ctx.sr = cpu.sr;
-                let known_phys = populate_soft_tlb(ctx, cpu, va);
-                write_needs_exit(ctx, cpu, bus, va, 4, known_phys)
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                2
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn write64_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        va: u32,
-        val: u64,
-        fault_pc: u32,
-    ) -> u32 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_write_u64(bus, va, val) {
-            Ok(()) => {
-                ctx.sr = cpu.sr;
-                let known_phys = populate_soft_tlb(ctx, cpu, va);
-                write_needs_exit(ctx, cpu, bus, va, 8, known_phys)
-            }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                2
-            }
-        }
-    }
-
-    unsafe extern "sysv64" fn pref_helper<B: Bus>(
-        ctx_ptr: *mut Sh4JitContext,
-        addr: u32,
-        fault_pc: u32,
-    ) -> u32 {
-        // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
-        // are exclusively borrowed by `Sh4Jit::run`.
-        let (ctx, cpu, bus) = unsafe {
-            let ctx = &mut *ctx_ptr;
-            let cpu = &mut *ctx.cpu_ptr;
-            let bus = &mut *ctx.bus_ptr.cast::<B>();
-            (ctx, cpu, bus)
-        };
-        sync_in(ctx, cpu);
-        match cpu.bus_pref(bus, addr) {
-            Ok(()) => {
-                // Check if the Store Queue burst targeted a compiled Main RAM page.
-                let phys = if cpu.mmu.enabled() {
-                    let priv_mode = (cpu.sr & sr::MD) != 0;
-                    cpu.mmu.translate_sq(addr, priv_mode).ok()
-                } else {
-                    let qacr =
-                        if (addr & 0x20) == 0 { cpu.cache.sq.qacr0 } else { cpu.cache.sq.qacr1 };
-                    Some(((qacr & 0x1C) << 24) | (addr & 0x03FF_FFE0))
+    macro_rules! define_io_helpers {
+        ($abi:literal) => {
+            unsafe extern $abi fn read8_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                fault_pc: u32,
+            ) -> u64 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
                 };
-                if let Some(phys) = phys
-                    && ctx.ram_len > 0
-                {
-                    let off = phys.wrapping_sub(ctx.ram_base);
-                    if off < ctx.ram_len {
-                        let page = (off >> 12) as usize;
-                        // SAFETY: `code_pages_ptr` points to `SmcBitmap::code_pages` (4097 bytes)
-                        // and `off < ctx.ram_len <= 16 MiB`, so `page < 4096`.
-                        let has_page = unsafe { *ctx.code_pages_ptr.add(page) != 0 };
-                        if has_page {
-                            ctx.smc_off = off;
-                            ctx.smc_size = 32;
-                            return 1;
-                        }
+                sync_in(ctx, cpu);
+                match cpu.bus_read_u8(bus, va) {
+                    Ok(v) => {
+                        populate_soft_tlb(ctx, cpu, va);
+                        u64::from(i32::from(v as i8) as u32)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        1u64 << 32
                     }
                 }
-                check_external_irq(ctx, cpu, bus)
             }
-            Err(fault) => {
-                handle_fault(ctx, cpu, fault, fault_pc);
-                2
+
+            unsafe extern $abi fn read16_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                fault_pc: u32,
+            ) -> u64 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_read_u16(bus, va) {
+                    Ok(v) => {
+                        populate_soft_tlb(ctx, cpu, va);
+                        u64::from(i32::from(v as i16) as u32)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        1u64 << 32
+                    }
+                }
             }
-        }
+
+            unsafe extern $abi fn read32_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                fault_pc: u32,
+            ) -> u64 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_read_u32(bus, va) {
+                    Ok(v) => {
+                        populate_soft_tlb(ctx, cpu, va);
+                        u64::from(v)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        1u64 << 32
+                    }
+                }
+            }
+
+            unsafe extern $abi fn read64_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                fault_pc: u32,
+            ) -> u32 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_read_u64(bus, va) {
+                    Ok(v) => {
+                        populate_soft_tlb(ctx, cpu, va);
+                        ctx.io_val64 = v;
+                        0
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        1
+                    }
+                }
+            }
+
+            unsafe extern $abi fn write8_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                val: u64,
+                fault_pc: u32,
+            ) -> u32 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_write_u8(bus, va, val as u8) {
+                    Ok(()) => {
+                        ctx.sr = cpu.sr;
+                        let known_phys = populate_soft_tlb(ctx, cpu, va);
+                        write_needs_exit(ctx, cpu, bus, va, 1, known_phys)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        2
+                    }
+                }
+            }
+
+            unsafe extern $abi fn write16_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                val: u64,
+                fault_pc: u32,
+            ) -> u32 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_write_u16(bus, va, val as u16) {
+                    Ok(()) => {
+                        ctx.sr = cpu.sr;
+                        let known_phys = populate_soft_tlb(ctx, cpu, va);
+                        write_needs_exit(ctx, cpu, bus, va, 2, known_phys)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        2
+                    }
+                }
+            }
+
+            unsafe extern $abi fn write32_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                val: u64,
+                fault_pc: u32,
+            ) -> u32 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_write_u32(bus, va, val as u32) {
+                    Ok(()) => {
+                        ctx.sr = cpu.sr;
+                        let known_phys = populate_soft_tlb(ctx, cpu, va);
+                        write_needs_exit(ctx, cpu, bus, va, 4, known_phys)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        2
+                    }
+                }
+            }
+
+            unsafe extern $abi fn write64_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                va: u32,
+                val: u64,
+                fault_pc: u32,
+            ) -> u32 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_write_u64(bus, va, val) {
+                    Ok(()) => {
+                        ctx.sr = cpu.sr;
+                        let known_phys = populate_soft_tlb(ctx, cpu, va);
+                        write_needs_exit(ctx, cpu, bus, va, 8, known_phys)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        2
+                    }
+                }
+            }
+
+            unsafe extern $abi fn pref_helper<B: Bus>(
+                ctx_ptr: *mut Sh4JitContext,
+                addr: u32,
+                fault_pc: u32,
+            ) -> u32 {
+                // SAFETY: Called synchronously from compiled code while `ctx`, `cpu`, and `bus`
+                // are exclusively borrowed by `Sh4Jit::run`.
+                let (ctx, cpu, bus) = unsafe {
+                    let ctx = &mut *ctx_ptr;
+                    let cpu = &mut *ctx.cpu_ptr;
+                    let bus = &mut *ctx.bus_ptr.cast::<B>();
+                    (ctx, cpu, bus)
+                };
+                sync_in(ctx, cpu);
+                match cpu.bus_pref(bus, addr) {
+                    Ok(()) => {
+                        // Check if the Store Queue burst targeted a compiled Main RAM page.
+                        let phys = if cpu.mmu.enabled() {
+                            let priv_mode = (cpu.sr & sr::MD) != 0;
+                            cpu.mmu.translate_sq(addr, priv_mode).ok()
+                        } else {
+                            let qacr = if (addr & 0x20) == 0 {
+                                cpu.cache.sq.qacr0
+                            } else {
+                                cpu.cache.sq.qacr1
+                            };
+                            Some(((qacr & 0x1C) << 24) | (addr & 0x03FF_FFE0))
+                        };
+                        if let Some(phys) = phys
+                            && ctx.ram_len > 0
+                        {
+                            let off = phys.wrapping_sub(ctx.ram_base);
+                            if off < ctx.ram_len {
+                                let page = (off >> 12) as usize;
+                                // SAFETY: `code_pages_ptr` points to `SmcBitmap::code_pages` (4097 bytes)
+                                // and `off < ctx.ram_len <= 16 MiB`, so `page < 4096`.
+                                let has_page = unsafe { *ctx.code_pages_ptr.add(page) != 0 };
+                                if has_page {
+                                    ctx.smc_off = off;
+                                    ctx.smc_size = 32;
+                                    return 1;
+                                }
+                            }
+                        }
+                        check_external_irq(ctx, cpu, bus)
+                    }
+                    Err(fault) => {
+                        handle_fault(ctx, cpu, fault, fault_pc);
+                        2
+                    }
+                }
+            }
+        };
     }
+
+    #[cfg(target_arch = "x86_64")]
+    define_io_helpers!("sysv64");
+    #[cfg(target_arch = "aarch64")]
+    define_io_helpers!("C");
 }
 
 // =============================================================================
-// Non-x86_64 Fallback Stub (Cleanly Delegates to `forge-sh4` Interpreter)
+// Fallback Stub for Other Architectures (Delegates to `forge-sh4` Interpreter)
 // =============================================================================
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod imp {
     use std::io;
 
@@ -1436,17 +1510,17 @@ mod imp {
 
     use crate::{JitDiff, JitStats};
 
-    /// Fallback stub on non-`x86_64` hosts delegating directly to [`Sh4::run`].
+    /// Fallback stub on unsupported host architectures delegating directly to [`Sh4::run`].
     pub struct Sh4Jit {
         stats: JitStats,
     }
 
     impl Sh4Jit {
-        /// Returns an [`io::ErrorKind::Unsupported`] error on non-`x86_64` targets.
+        /// Returns an [`io::ErrorKind::Unsupported`] error on targets without a native backend.
         pub fn new() -> io::Result<Self> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "SH-4 native JIT is currently implemented for x86_64 hosts only",
+                "SH-4 native JIT is implemented for x86_64 and aarch64 hosts only",
             ))
         }
 

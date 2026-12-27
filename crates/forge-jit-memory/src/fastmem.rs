@@ -25,6 +25,13 @@ use std::sync::Arc;
 
 /// Total size of the virtual address arena: 4 GiB plus a 64 KiB guard tail so
 /// multi-byte accesses near `0xFFFF_FFFF` always fault inside the arena.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 const ARENA_SIZE: usize = (1usize << 32) + 65536;
 
 /// Protection level for an alias window or page range inside a [`FastmemArena`].

@@ -24,9 +24,11 @@ use forge_disc::opened::{self, ReadAt};
 use serde_json::{Map, Value, json};
 
 use crate::Identity;
+#[cfg(unix)]
+use crate::ffi::{DmabufPictureC, SharedBufferC};
 use crate::ffi::{
-    DmabufPictureC, FilesC, INTERFACE, Input as CInput, Options, READS_FILES, ScreenHostC, Session,
-    SharedBufferC, SharedPictureC, SoundHostC,
+    FilesC, INTERFACE, Input as CInput, Options, READS_FILES, ScreenHostC, Session, SharedPictureC,
+    SoundHostC,
 };
 
 /// Function table resolved from a dynamic `emuforge_*` library (or an in-process core).

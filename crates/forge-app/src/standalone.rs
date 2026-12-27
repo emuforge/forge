@@ -2064,7 +2064,7 @@ impl App {
     }
 
     fn screenshot_name(&self) -> String {
-        format!("{}-{}-{:06}", self.session.emulator.name, &self.session.id[..8], self.frames)
+        format!("{}-{}-{:06}", self.session.emulator.name, self.session.short_id(), self.frames)
     }
 
     pub(crate) fn toggle_fullscreen(&mut self) {

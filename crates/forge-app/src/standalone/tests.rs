@@ -1660,3 +1660,95 @@ fn card_generation_skips_unchanged_periodic_saves_and_persists_when_bumped() {
     let retried = std::fs::read(&card_path).unwrap();
     assert_eq!(&retried[0..4], b"RTRY");
 }
+
+#[test]
+fn short_six_character_canonical_game_id_opens_and_names_screenshots_without_panicking() {
+    struct ShortIdConsole;
+    impl Console for ShortIdConsole {
+        fn data(&self) -> Vec<u8> {
+            b"gc-disc".to_vec()
+        }
+        fn about(&self) -> (&'static str, String) {
+            ("GameCube", "GM4E01".to_owned())
+        }
+        fn step(&mut self, _: &[Input; PLAYERS]) -> Result<(), String> {
+            Ok(())
+        }
+        fn present(&mut self, _: &mut Screen<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn square(&self) -> f64 {
+            4.0 / 3.0
+        }
+        fn sound(&self) -> &[i16] {
+            &[]
+        }
+        fn sound_rate(&self) -> f64 {
+            48_000.0
+        }
+        fn frame_rate(&self) -> f64 {
+            60.0
+        }
+        fn set(&mut self, _: usize, _: i32) {}
+        fn save(&mut self) -> Result<Vec<u8>, String> {
+            Ok(vec![1])
+        }
+        fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn battery(&self) -> Option<&[u8]> {
+            None
+        }
+        fn game_id(&self) -> Option<String> {
+            Some("gm4e01".to_owned())
+        }
+        fn title(&self) -> Option<String> {
+            Some("Mario Kart Double Dash!".to_owned())
+        }
+    }
+
+    static SHORT_ID_EMU: Emulator = Emulator {
+        name: "gcemu",
+        version: "0.1.0",
+        commit: None,
+        files: &["bin"],
+        buttons: &[Button { name: "a", pad: "south" }],
+        own_screen: false,
+        settings: &[],
+        help: "",
+        load: |_, _| Ok(Box::new(ShortIdConsole)),
+    };
+
+    let folder = folder("short-id");
+    let rom = folder.join("game.bin");
+    let data = folder.join("data");
+    std::fs::write(&rom, b"gc-disc").unwrap();
+
+    // 1. Disk-backed standalone session must open without slicing past length 6.
+    let session = Session::open(
+        Core { emulator: &SHORT_ID_EMU, opens: Opens::Files },
+        &rom,
+        &data,
+        false,
+        &[],
+        Waker::none(),
+    )
+    .unwrap();
+    assert_eq!(session.id(), "gm4e01");
+    assert_eq!(session.short_id(), "gm4e01");
+
+    // 2. In-memory session must also open cleanly with a 6-character id.
+    let mem_session = Session::open_bytes(
+        Core { emulator: &SHORT_ID_EMU, opens: Opens::Files },
+        b"gc-disc",
+        "game.bin",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(mem_session.short_id(), "gm4e01");
+
+    // 3. Standalone App screenshot_name and control Control::screenshot_file must not panic.
+    let app = app_of(&SHORT_ID_EMU, &folder, "gc-disc", &[]).unwrap();
+    assert_eq!(app.screenshot_name(), "gcemu-gm4e01-000000");
+    assert!(control::Control::screenshot_file(&app).ends_with("gcemu-gm4e01-000000.png"));
+}

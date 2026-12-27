@@ -437,7 +437,7 @@ impl Control for Library {
     fn screenshot_file(&self) -> PathBuf {
         let session = &self.session;
         let name =
-            format!("{}-{}-{:06}.png", session.emulator().name, &session.id()[..8], self.frames);
+            format!("{}-{}-{:06}.png", session.emulator().name, session.short_id(), self.frames);
         session.paths().screenshots.join(name)
     }
 

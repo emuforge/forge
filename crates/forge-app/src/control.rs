@@ -377,7 +377,7 @@ pub trait Control {
     /// Where a screenshot goes when no path is given.
     fn screenshot_file(&self) -> PathBuf {
         let session = self.session();
-        let name = format!("{}-{}-{:06}.png", session.emulator().name, &session.id()[..8], {
+        let name = format!("{}-{}-{:06}.png", session.emulator().name, session.short_id(), {
             self.frame()
         });
         session.paths().screenshots.join(name)

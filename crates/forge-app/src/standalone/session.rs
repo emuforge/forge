@@ -549,7 +549,7 @@ impl Session {
             touch_override: None,
         };
         session.plug([true, false, false, false], true);
-        log::info!(target: "core", "running '{}' ({})", session.name, &session.id[..8]);
+        log::info!(target: "core", "running '{}' ({})", session.name, session.short_id());
         Ok(session)
     }
 
@@ -722,7 +722,7 @@ impl Session {
             touch_override: None,
         };
         session.plug([true, false, false, false], true);
-        log::info!(target: "core", "running '{}' ({})", session.name, &session.id[..8]);
+        log::info!(target: "core", "running '{}' ({})", session.name, session.short_id());
         Ok(session)
     }
 
@@ -784,10 +784,21 @@ impl Session {
         &self.name
     }
 
-    /// The game's id: the SHA-1 of its data, as the lab has it.
+    /// The game's id: the SHA-1 of its data or a console's canonical game id.
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Up to 8 bytes of [`Session::id`] on a valid UTF-8 boundary, safe for short canonical ids
+    /// (such as 6-character GameCube disc ids like `"gm4e01"`).
+    #[must_use]
+    pub fn short_id(&self) -> &str {
+        let mut end = self.id.len().min(8);
+        while end > 0 && !self.id.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self.id[..end]
     }
 
     /// The discs of a game that was opened by a playlist (`.m3u`), or nothing.
@@ -840,7 +851,7 @@ impl Session {
         {
             self.slots = Slots::new(&self.data_dir, self.emulator.name, &self.id);
         }
-        log::info!(target: "core", "its disc is {}", &self.id[..self.id.len().min(8)]);
+        log::info!(target: "core", "its disc is {}", self.short_id());
     }
 
     /// The game's file, or the disc that was put in since.

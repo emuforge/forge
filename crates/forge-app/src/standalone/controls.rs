@@ -590,6 +590,11 @@ impl Controls {
 
     /// What a gamepad gives, using explicit per-port stick `deadzone` (0.0..=0.9) and outer
     /// `range` (0.5..=1.5) tuning.
+    ///
+    /// Analog triggers (`LeftTrigger2` and `RightTrigger2`) evaluate their digital press bit
+    /// against `self.trigger_pct` whenever the gamepad reports continuous trigger pressure, while
+    /// preserving the exact analog pressure in [`Input::pressure`]. Digital-only triggers (which
+    /// report `pressure == 0.0` while held) fall back to [`PadRead::is_pressed`].
     pub fn gamepad_tuned(&self, pad: &(impl PadRead + ?Sized), deadzone: f32, range: f32) -> Input {
         let mut sticks = [0.0; 4];
         for ((stick, axis), read) in sticks.iter_mut().zip(STICK_AXES).zip(self.read) {
@@ -597,7 +602,15 @@ impl Controls {
                 *stick = pad.value(axis);
             }
         }
-        let mut input = self.held_tuned(|b| pad.is_pressed(b), sticks, deadzone, range);
+        let trigger_thresh = f32::from(self.trigger_pct) / 100.0;
+        let is_pressed = |b: PadButton| match b {
+            PadButton::LeftTrigger2 | PadButton::RightTrigger2 => {
+                let p = pad.pressure(b);
+                if p > 0.0 { p >= trigger_thresh } else { pad.is_pressed(b) }
+            }
+            _ => pad.is_pressed(b),
+        };
+        let mut input = self.held_tuned(is_pressed, sticks, deadzone, range);
         if !self.analog.is_empty() {
             let value = |b| pad.pressure(b);
             self.press(&mut input, value, sticks);
@@ -606,8 +619,9 @@ impl Controls {
     }
 
     /// How far each of the buttons in [`Controls::with_analog`] is pressed, from the gamepad's
-    /// buttons' values (from 0 to 1: a trigger gives all of them) and its sticks. A button that
-    /// is held is pressed at least past the middle.
+    /// buttons' values (from 0 to 1: a trigger gives all of them) and its sticks. A purely digital
+    /// button that is held is pressed at least past the middle, whereas a thresholded analog
+    /// trigger keeps its exact continuous pressure.
     pub fn press(&self, input: &mut Input, value: impl Fn(PadButton) -> f32, sticks: Sticks) {
         let amount = |source: &Source| match *source {
             B(PadButton::Unknown) => 0.0,
@@ -620,7 +634,17 @@ impl Controls {
         for (pressure, &button) in input.pressure.iter_mut().zip(self.analog) {
             let most = self.pad[button].iter().map(amount).fold(0.0, f32::max).clamp(0.0, 1.0);
             let mut at = (most * f32::from(u8::MAX)).round() as u8;
-            if input.buttons >> button & 1 != 0 {
+            let trigger_most = self.pad[button]
+                .iter()
+                .filter_map(|source| match *source {
+                    B(b @ (PadButton::LeftTrigger2 | PadButton::RightTrigger2)) => {
+                        Some(value(b).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                })
+                .fold(0.0, f32::max);
+            let from_analog_trigger = trigger_most > 0.0 && trigger_most >= most;
+            if input.buttons >> button & 1 != 0 && !from_analog_trigger {
                 at = at.max(u8::MAX / 2 + 1);
             }
             *pressure = at;
@@ -847,6 +871,92 @@ mod tests {
         assert_eq!(input.pressure[..3], [64, 128, 0], "c up is under half, a is not analog");
         let keys = controls.keyboard(&[KeyCode::KeyI, KeyCode::KeyQ]);
         assert_eq!(keys.pressure[..2], [0, 255]);
+    }
+
+    struct MockPad {
+        l2_pressed: bool,
+        l2_pressure: f32,
+        r2_pressed: bool,
+        r2_pressure: f32,
+        south_pressed: bool,
+    }
+
+    impl PadRead for MockPad {
+        fn is_pressed(&self, button: PadButton) -> bool {
+            match button {
+                PadButton::LeftTrigger2 => self.l2_pressed,
+                PadButton::RightTrigger2 => self.r2_pressed,
+                PadButton::South => self.south_pressed,
+                _ => false,
+            }
+        }
+
+        fn value(&self, _axis: PadAxis) -> f32 {
+            0.0
+        }
+
+        fn pressure(&self, button: PadButton) -> f32 {
+            match button {
+                PadButton::LeftTrigger2 => self.l2_pressure,
+                PadButton::RightTrigger2 => self.r2_pressure,
+                _ => 0.0,
+            }
+        }
+    }
+
+    #[test]
+    fn analog_triggers_respect_trigger_pct_without_clamping_pressure() {
+        static GC_TRIGGERS: [Button; 3] = [
+            Button { name: "l", pad: "l2" },
+            Button { name: "r", pad: "r2" },
+            Button { name: "a", pad: "south" },
+        ];
+        let mut controls = Controls::new("gcemu", &GC_TRIGGERS, &[]).with_analog(&[0, 1, 2]);
+        controls.set_trigger_threshold(90);
+
+        // Partial analog pull (60%): gilrs may report is_pressed=true at 50%, but trigger_pct=90
+        // keeps the digital click bit clear while preserving smooth analog pressure (153).
+        let partial = MockPad {
+            l2_pressed: true,
+            l2_pressure: 0.60,
+            r2_pressed: true,
+            r2_pressure: 0.92,
+            south_pressed: false,
+        };
+        let input = controls.gamepad(&partial);
+        assert_eq!(input.buttons & 1, 0, "L at 60% must not click at 90% threshold");
+        assert_eq!(input.pressure[0], 153);
+        assert_eq!(input.buttons & 2, 2, "R at 92% must click at 90% threshold");
+        assert_eq!(input.pressure[1], 235);
+
+        // Low trigger threshold (20%) with 25% pull: clicks digitally without forcing pressure up
+        // to 128.
+        controls.set_trigger_threshold(20);
+        let light = MockPad {
+            l2_pressed: false,
+            l2_pressure: 0.25,
+            r2_pressed: false,
+            r2_pressure: 0.0,
+            south_pressed: true,
+        };
+        let input = controls.gamepad(&light);
+        assert_eq!(input.buttons & 1, 1, "L at 25% must click at 20% threshold");
+        assert_eq!(input.pressure[0], 64, "analog trigger pressure must stay exact (not 128)");
+        assert_eq!(input.buttons & 4, 4, "digital A button must still register");
+        assert_eq!(input.pressure[2], 128, "digital button without pressure gets >= 128");
+
+        // Digital-only trigger (pressure == 0.0 while is_pressed == true) still works.
+        controls.set_trigger_threshold(90);
+        let digital = MockPad {
+            l2_pressed: true,
+            l2_pressure: 0.0,
+            r2_pressed: false,
+            r2_pressure: 0.0,
+            south_pressed: false,
+        };
+        let input = controls.gamepad(&digital);
+        assert_eq!(input.buttons & 1, 1, "digital-only trigger must fall back to is_pressed");
+        assert_eq!(input.pressure[0], 128);
     }
 
     fn controls() -> Controls {

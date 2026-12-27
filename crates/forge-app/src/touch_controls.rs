@@ -377,6 +377,7 @@ pub fn canonical_system(id: &str) -> &'static str {
         "snes" | "snesemu" | "sfc" => "snes",
         "md" | "mdemu" | "genesis" | "megadrive" => "md",
         "n64" | "n64emu" => "n64",
+        "gc" | "gamecube" | "gcemu" => "gc",
         "xbox" | "xbemu" => "xbox",
         "gb" | "gbc" | "gbemu" => "gb",
         "gba" | "gbaemu" => "gba",
@@ -428,6 +429,12 @@ pub fn console_theme(system: &str) -> ConsoleTheme {
             shell: [34, 37, 44],
             panel: [48, 52, 62],
             accent: [46, 128, 230],
+            aspect: 4.0 / 3.0,
+        },
+        "gc" => ConsoleTheme {
+            shell: [42, 36, 82],
+            panel: [60, 52, 112],
+            accent: [112, 92, 214],
             aspect: 4.0 / 3.0,
         },
         "psx" => ConsoleTheme {
@@ -1184,6 +1191,57 @@ fn playstation(dualshock: bool) -> (Vec<ControlPlacement>, Vec<ControlPlacement>
 
 /// The Xbox controller. Its thumbs have what the DualShock's have, so it is laid out as that is: the
 /// left stick and the four buttons first, and the directions and the right stick below them.
+/// GameCube controller layout: octagonal main stick + C-stick, D-pad, L/R analog triggers + Z
+/// shoulder, A/B/X/Y face cluster, and centered Start pill in indigo tones.
+fn gamecube() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
+    const GREY: [u8; 3] = [132, 136, 148];
+    const INDIGO: [u8; 3] = [94, 72, 192];
+    const TEAL: [u8; 3] = [36, 178, 134];
+    const CRIMSON: [u8; 3] = [214, 54, 62];
+    let sized = |mut control: ControlPlacement, scale: f32| {
+        control.scale = scale;
+        control
+    };
+    let face = |x: f32, y: f32, dx: f32, dy: f32, scale: f32| {
+        [
+            c_btn("y", "Y", PadButton::North, GREY, x, y - dy, scale),
+            c_btn("b", "B", PadButton::West, CRIMSON, x - dx, y, scale),
+            c_btn("x", "X", PadButton::East, GREY, x + dx, y, scale),
+            c_btn("a", "A", PadButton::South, TEAL, x, y + dy, scale * 1.06),
+        ]
+    };
+    let start = |x, y| c_pill("start", "START", PadButton::Start, GREY, x, y);
+
+    let mut portrait = vec![
+        c_sh("l", "L", PadButton::LeftTrigger2, GREY, 0.125, 0.585),
+        c_menu(0.50, 0.585),
+        c_sh("z", "Z", PadButton::RightTrigger, INDIGO, 0.68, 0.585),
+        c_sh("r", "R", PadButton::RightTrigger2, GREY, 0.885, 0.585),
+    ];
+    portrait.extend(face(0.79, 0.712, 0.125, 0.059, 0.90));
+    portrait.extend([
+        c_stick("stick_l", StickId::Left, true, 0.21, 0.715),
+        sized(c_dpad(0.21, 0.89), 0.78),
+        sized(c_stick("stick_r", StickId::Right, true, 0.79, 0.89), 0.82),
+        start(0.50, 0.89),
+    ]);
+
+    let mut landscape = vec![
+        sized(c_sh("l", "L", PadButton::LeftTrigger2, GREY, 0.08, 0.09), 0.89),
+        c_menu(0.105, 0.225),
+        sized(c_sh("z", "Z", PadButton::RightTrigger, INDIGO, 0.837, 0.09), 0.89),
+        sized(c_sh("r", "R", PadButton::RightTrigger2, GREY, 0.945, 0.09), 0.89),
+    ];
+    landscape.extend(face(0.895, 0.43, 0.054, 0.12, 0.88));
+    landscape.extend([
+        c_stick("stick_l", StickId::Left, true, 0.105, 0.46),
+        sized(c_dpad(0.105, 0.79), 0.72),
+        sized(c_stick("stick_r", StickId::Right, true, 0.895, 0.79), 0.76),
+        start(0.92, 0.955),
+    ]);
+    (portrait, landscape)
+}
+
 fn xbox() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
     const GREY: [u8; 3] = [76, 86, 82];
     let sized = |mut control: ControlPlacement, scale: f32| {
@@ -1629,6 +1687,7 @@ impl PadMap {
                     c_menu(0.08, 0.365),
                 ],
             ),
+            "gc" => gamecube(),
             "xbox" => xbox(),
             "gb" | "ngp" | "pcengine" => {
                 let (b_lbl, a_lbl, col) = match system {
@@ -3863,11 +3922,12 @@ mod tests {
     }
 
     /// The systems with one controller, and the shape of their picture.
-    const ONE_PAD: [(&str, f32); 22] = [
+    const ONE_PAD: [(&str, f32); 23] = [
         ("nes", 4.0 / 3.0),
         ("snes", 4.0 / 3.0),
         ("md", 4.0 / 3.0),
         ("n64", 4.0 / 3.0),
+        ("gc", 4.0 / 3.0),
         ("xbox", 4.0 / 3.0),
         ("ps2", 4.0 / 3.0),
         ("nx2", 16.0 / 9.0),
@@ -4388,6 +4448,70 @@ mod tests {
         let mut expected = vec![0u8; 360 * 720 * 4];
         render_rgba(&mut expected, &layout, &vp, Some(&pad), None);
         assert_eq!(screen, expected, "incremental dirty-rect render must match full render");
+    }
+
+    #[test]
+    fn gc_controller_profile_maps_all_controls_stays_apart_and_round_trips() {
+        assert_eq!(canonical_system("gc"), "gc");
+        assert_eq!(canonical_system("gamecube"), "gc");
+        assert_eq!(canonical_system("gcemu"), "gc");
+        assert!(pads("gc").is_empty());
+
+        let layout = TouchLayout::default_for("gcemu");
+        assert_eq!(layout.system, "gc");
+        assert_eq!(layout.pad(), None);
+
+        let expected_ids =
+            ["l", "z", "r", "menu", "a", "b", "x", "y", "stick_l", "dpad", "stick_r", "start"];
+        for side in [TouchOrientation::Portrait, TouchOrientation::Landscape] {
+            let controls = layout.controls(side);
+            assert_eq!(controls.len(), expected_ids.len(), "{side:?} control count");
+            for id in expected_ids {
+                assert!(controls.iter().any(|c| c.id == id), "missing {id} in gc {side:?} layout");
+            }
+        }
+
+        let vp = compute_viewport_for((1080, 2400), [0.0, 80.0, 0.0, 60.0], 4.0 / 3.0, &layout);
+        let find = |id: &str| layout.portrait.iter().find(|c| c.id == id).expect("control");
+        let checks = [
+            ("a", PadButton::South),
+            ("b", PadButton::West),
+            ("x", PadButton::East),
+            ("y", PadButton::North),
+            ("l", PadButton::LeftTrigger2),
+            ("r", PadButton::RightTrigger2),
+            ("z", PadButton::RightTrigger),
+            ("start", PadButton::Start),
+        ];
+        for (id, expected_btn) in checks {
+            let mut pad = TouchPadState::default();
+            let (cx, cy, _, _) = TouchLayout::control_bounds(find(id), &vp);
+            assert!(!pad.pointer_down(1, (cx, cy), &layout, &vp));
+            assert!(pad.is_pressed(expected_btn), "{id} must trigger {expected_btn:?}");
+        }
+
+        let mut pad = TouchPadState::default();
+        let (lx, ly, lrx, _) = TouchLayout::control_bounds(find("stick_l"), &vp);
+        let (rx, ry, rrx, _) = TouchLayout::control_bounds(find("stick_r"), &vp);
+        pad.pointer_down(1, (lx, ly), &layout, &vp);
+        pad.pointer_move(1, (lx + lrx * 0.8, ly), &layout, &vp);
+        pad.pointer_down(2, (rx, ry), &layout, &vp);
+        pad.pointer_move(2, (rx, ry - rrx * 0.8), &layout, &vp);
+        assert!(pad.value(PadAxis::LeftStickX) > 0.5, "stick_l right must emit +LeftStickX");
+        assert!(pad.value(PadAxis::RightStickY) > 0.5, "stick_r up must emit +RightStickY");
+
+        let mut custom = layout.clone();
+        custom.mode = TouchMode::Bezel;
+        let reparsed = TouchLayout::parse("gcemu", &custom.to_text());
+        assert_eq!(reparsed.system, "gc");
+        assert_eq!(reparsed.mode, TouchMode::Bezel);
+        assert_eq!(reparsed.portrait.len(), custom.portrait.len());
+        assert_eq!(reparsed.landscape.len(), custom.landscape.len());
+
+        let mut rgba = vec![0u8; 360 * 720 * 4];
+        let small_vp = compute_viewport_for((360, 720), [0.0; 4], 4.0 / 3.0, &custom);
+        render_rgba(&mut rgba, &custom, &small_vp, None, None);
+        assert_eq!(rgba[(680 * 360 + 180) * 4 + 3], 255, "gc bezel deck must render opaque");
     }
 
     #[test]

@@ -153,6 +153,9 @@ pub struct CacheState {
     pub sq: StoreQueues,
     /// 8 KiB Operand Cache RAM mapped at `0x7C00_0000..=0x7FFF_FFFF` when `CCR.ORA == 1`.
     pub ocram: Vec<u8>,
+    /// Derived L1 4 KiB page filter: non-zero if any decoded instruction resides
+    /// in the corresponding 4 KiB physical RAM page.
+    pub(crate) code_pages: Vec<u8>,
     /// Derived per-32-byte-line halfword bitmask of decoded instructions in RAM
     /// (indexed by `(phys - ram_base) >> 5`, 16 halfwords per 32-byte line).
     pub(crate) code_lines: Vec<u16>,
@@ -172,6 +175,7 @@ impl CacheState {
             ccr: 0,
             sq: StoreQueues::default(),
             ocram: vec![0; OCRAM_LEN],
+            code_pages: Vec::new(),
             code_lines: Vec::new(),
         }
     }
@@ -181,6 +185,7 @@ impl CacheState {
         self.ccr = 0;
         self.sq.reset();
         self.ocram.fill(0);
+        self.code_pages.clear();
         self.code_lines.clear();
     }
 

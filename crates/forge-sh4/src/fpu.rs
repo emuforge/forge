@@ -6,6 +6,7 @@
 //! *SH-4 CPU Core Architecture* programming manual.
 
 use core::f64::consts::FRAC_PI_2;
+use std::sync::OnceLock;
 
 use crate::{Sh4, fpscr, sr};
 
@@ -111,6 +112,25 @@ pub fn fsca_sin_cos(angle: u16) -> (f32, f32) {
     let sin_f = if sin_v == 0.0 { 0.0f32 } else { sin_v as f32 };
     let cos_f = if cos_v == 0.0 { 0.0f32 } else { cos_v as f32 };
     (sin_f, cos_f)
+}
+
+/// Returns the shared 65,536-entry `FSCA` `(sin_bits, cos_bits)` lookup table
+/// indexed by the low 16 bits of `FPUL`.
+///
+/// Built lazily once (512 KiB) and shared by both the interpreter and
+/// `forge-sh4-jit` for bit-identical trigonometric results.
+#[inline]
+#[must_use]
+pub fn fsca_table() -> &'static [(u32, u32); 65_536] {
+    static TABLE: OnceLock<Box<[(u32, u32); 65_536]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v = Vec::with_capacity(65_536);
+        for angle in 0..=u16::MAX {
+            let (s, c) = fsca_sin_cos(angle);
+            v.push((s.to_bits(), c.to_bits()));
+        }
+        v.into_boxed_slice().try_into().expect("65536 FSCA entries")
+    })
 }
 
 impl Sh4 {
@@ -411,18 +431,14 @@ impl Sh4 {
     #[inline]
     pub(crate) fn fsca(&mut self, even_n: usize) {
         let idx = even_n & 14;
-        let (s, c) = fsca_sin_cos(self.fpul as u16);
-        self.fr[idx] = s.to_bits();
-        self.fr[idx + 1] = c.to_bits();
+        let (s, c) = fsca_table()[(self.fpul as u16) as usize];
+        self.fr[idx] = s;
+        self.fr[idx + 1] = c;
     }
 
-    /// Helper to update `SR.T`.
-    #[inline]
+    /// Branch-free update of `SR.T`.
+    #[inline(always)]
     pub(crate) fn set_t(&mut self, val: bool) {
-        if val {
-            self.sr |= sr::T;
-        } else {
-            self.sr &= !sr::T;
-        }
+        self.sr = (self.sr & !sr::T) | u32::from(val);
     }
 }

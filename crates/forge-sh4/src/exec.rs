@@ -204,10 +204,24 @@ pub enum K {
     DtBf,
     CmpEqBt,
     CmpEqBf,
+    CmpEqIBt,
+    CmpEqIBf,
     CmpGtBt,
     CmpGtBf,
+    CmpGeBt,
+    CmpGeBf,
     CmpHiBt,
     CmpHiBf,
+    CmpHsBt,
+    CmpHsBf,
+    CmpPzBt,
+    CmpPzBf,
+    CmpPlBt,
+    CmpPlBf,
+    FCmpEqSBt,
+    FCmpEqSBf,
+    FCmpGtSBt,
+    FCmpGtSBf,
     Jmp,
     JmpReg,
     JmpLatched,
@@ -286,14 +300,21 @@ const fn is_delayed(k: K) -> bool {
 impl Sh4 {
     /// Marks decoded code stale if a write to physical range `[phys, phys+size)`
     /// overlaps any decoded RAM halfword.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn invalidate_smc_phys<B: Bus>(&mut self, bus: &B, phys: u32, size: u32) {
-        if self.cache.code_lines.is_empty() {
+        if self.cache.code_pages.is_empty() {
             return;
         }
         let off = phys.wrapping_sub(bus.ram_base());
         let ram_len = bus.ram().len() as u32;
         if off >= ram_len {
+            return;
+        }
+        // Fast L1 4 KiB page check before touching the 32B line map.
+        let page = (off >> 12) as usize;
+        let end_off = off.saturating_add(size.saturating_sub(1));
+        let end_page = (end_off >> 12) as usize;
+        if page == end_page && self.cache.code_pages.get(page).copied().unwrap_or(0) == 0 {
             return;
         }
         let line = (off >> 5) as usize;
@@ -303,8 +324,6 @@ impl Sh4 {
             self.drop_code();
             return;
         }
-        // Handle accesses spanning a 32-byte line boundary (e.g., 32B DMA/SQ).
-        let end_off = off.saturating_add(size.saturating_sub(1));
         let end_line = (end_off >> 5) as usize;
         if end_line > line {
             for l in (line + 1)..=end_line {
@@ -321,13 +340,18 @@ impl Sh4 {
     // -------------------------------------------------------------------------
 
     #[inline(always)]
-    fn mem_read_u8<B: Bus>(&mut self, bus: &mut B, va: u32, at: u64) -> Result<u8, MmuFault> {
+    pub(crate) fn mem_read_u8<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        at: u64,
+    ) -> Result<u8, MmuFault> {
         #[cfg(test)]
         if self.flat_mem {
             return Ok(bus.read_u8(va, at));
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 return Ok(self.cache.read_ocram(va, 1) as u8);
             }
             let phys = va & 0x1FFF_FFFF;
@@ -346,13 +370,18 @@ impl Sh4 {
     }
 
     #[inline(always)]
-    fn mem_read_u16<B: Bus>(&mut self, bus: &mut B, va: u32, at: u64) -> Result<u16, MmuFault> {
+    pub(crate) fn mem_read_u16<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        at: u64,
+    ) -> Result<u16, MmuFault> {
         #[cfg(test)]
         if self.flat_mem {
             return Ok(bus.read_u16(va, at));
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 return Ok(self.cache.read_ocram(va, 2) as u16);
             }
             let phys = (va & 0x1FFF_FFFF) & !1;
@@ -371,13 +400,18 @@ impl Sh4 {
     }
 
     #[inline(always)]
-    fn mem_read_u32<B: Bus>(&mut self, bus: &mut B, va: u32, at: u64) -> Result<u32, MmuFault> {
+    pub(crate) fn mem_read_u32<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        at: u64,
+    ) -> Result<u32, MmuFault> {
         #[cfg(test)]
         if self.flat_mem {
             return Ok(bus.read_u32(va, at));
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 return Ok(self.cache.read_ocram(va, 4) as u32);
             }
             let phys = (va & 0x1FFF_FFFF) & !3;
@@ -396,13 +430,18 @@ impl Sh4 {
     }
 
     #[inline(always)]
-    fn mem_read_u64<B: Bus>(&mut self, bus: &mut B, va: u32, at: u64) -> Result<u64, MmuFault> {
+    pub(crate) fn mem_read_u64<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        at: u64,
+    ) -> Result<u64, MmuFault> {
         #[cfg(test)]
         if self.flat_mem {
             return Ok(bus.read_u64(va, at));
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 return Ok(self.cache.read_ocram(va, 8));
             }
             let phys = (va & 0x1FFF_FFFF) & !3;
@@ -489,7 +528,7 @@ impl Sh4 {
     }
 
     #[inline(always)]
-    fn mem_write_u8<B: Bus, M: Mode>(
+    pub(crate) fn mem_write_u8<B: Bus, M: Mode>(
         &mut self,
         bus: &mut B,
         va: u32,
@@ -502,7 +541,7 @@ impl Sh4 {
             return Ok(());
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 if M::TRIAL {
                     self.spin.changed = true;
                 }
@@ -532,7 +571,7 @@ impl Sh4 {
     }
 
     #[inline(always)]
-    fn mem_write_u16<B: Bus, M: Mode>(
+    pub(crate) fn mem_write_u16<B: Bus, M: Mode>(
         &mut self,
         bus: &mut B,
         va: u32,
@@ -545,7 +584,7 @@ impl Sh4 {
             return Ok(());
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 if M::TRIAL {
                     self.spin.changed = true;
                 }
@@ -576,7 +615,7 @@ impl Sh4 {
     }
 
     #[inline(always)]
-    fn mem_write_u32<B: Bus, M: Mode>(
+    pub(crate) fn mem_write_u32<B: Bus, M: Mode>(
         &mut self,
         bus: &mut B,
         va: u32,
@@ -589,7 +628,7 @@ impl Sh4 {
             return Ok(());
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 if M::TRIAL {
                     self.spin.changed = true;
                 }
@@ -620,7 +659,7 @@ impl Sh4 {
     }
 
     #[inline(always)]
-    fn mem_write_u64<B: Bus, M: Mode>(
+    pub(crate) fn mem_write_u64<B: Bus, M: Mode>(
         &mut self,
         bus: &mut B,
         va: u32,
@@ -633,7 +672,7 @@ impl Sh4 {
             return Ok(());
         }
         if !self.mmu.enabled() && va < 0xE000_0000 {
-            if self.cache.ocram_enabled() && (0x7C00_0000..0x8000_0000).contains(&va) {
+            if (va & 0xFC00_0000) == 0x7C00_0000 && self.cache.ocram_enabled() {
                 if M::TRIAL {
                     self.spin.changed = true;
                 }
@@ -749,7 +788,12 @@ impl Sh4 {
     /// Executes `PREF @addr`: flushes Store Queue 0 or 1 when `addr` is in
     /// `0xE000_0000..=0xE3FF_FFFF`; otherwise a no-op (never faults outside SQ).
     #[inline]
-    fn exec_pref<B: Bus>(&mut self, bus: &mut B, addr: u32, at: u64) -> Result<(), MmuFault> {
+    pub(crate) fn exec_pref<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        addr: u32,
+        at: u64,
+    ) -> Result<(), MmuFault> {
         if !(0xE000_0000..0xE400_0000).contains(&addr) {
             return Ok(());
         }
@@ -972,7 +1016,12 @@ impl Sh4 {
                 let cond = $cond;
                 self.set_t(cond);
                 if cond == $taken {
-                    return self.leave($o.imm, u32::from($o.cyc) + 3, Exit::Loop);
+                    let target = $o.imm;
+                    return self.leave(
+                        target & !1,
+                        u32::from($o.cyc) + 2 + (target & 1),
+                        Exit::Loop,
+                    );
                 }
             }};
         }
@@ -1533,10 +1582,44 @@ impl Sh4 {
                 }
                 K::CmpEqBt => fused!(o, self.r[n] == self.r[m], true),
                 K::CmpEqBf => fused!(o, self.r[n] == self.r[m], false),
+                K::CmpEqIBt => fused!(o, self.r[0] == i32::from(o.n as i8) as u32, true),
+                K::CmpEqIBf => fused!(o, self.r[0] == i32::from(o.n as i8) as u32, false),
                 K::CmpGtBt => fused!(o, (self.r[n] as i32) > (self.r[m] as i32), true),
                 K::CmpGtBf => fused!(o, (self.r[n] as i32) > (self.r[m] as i32), false),
+                K::CmpGeBt => fused!(o, (self.r[n] as i32) >= (self.r[m] as i32), true),
+                K::CmpGeBf => fused!(o, (self.r[n] as i32) >= (self.r[m] as i32), false),
                 K::CmpHiBt => fused!(o, self.r[n] > self.r[m], true),
                 K::CmpHiBf => fused!(o, self.r[n] > self.r[m], false),
+                K::CmpHsBt => fused!(o, self.r[n] >= self.r[m], true),
+                K::CmpHsBf => fused!(o, self.r[n] >= self.r[m], false),
+                K::CmpPzBt => fused!(o, (self.r[n] as i32) >= 0, true),
+                K::CmpPzBf => fused!(o, (self.r[n] as i32) >= 0, false),
+                K::CmpPlBt => fused!(o, (self.r[n] as i32) > 0, true),
+                K::CmpPlBf => fused!(o, (self.r[n] as i32) > 0, false),
+                K::FCmpEqSBt => {
+                    let dn = self.fpu_dn();
+                    let a = crate::fpu::flush_f32(f32::from_bits(self.fr[n]), dn);
+                    let b = crate::fpu::flush_f32(f32::from_bits(self.fr[m]), dn);
+                    fused!(o, a == b, true);
+                }
+                K::FCmpEqSBf => {
+                    let dn = self.fpu_dn();
+                    let a = crate::fpu::flush_f32(f32::from_bits(self.fr[n]), dn);
+                    let b = crate::fpu::flush_f32(f32::from_bits(self.fr[m]), dn);
+                    fused!(o, a == b, false);
+                }
+                K::FCmpGtSBt => {
+                    let dn = self.fpu_dn();
+                    let a = crate::fpu::flush_f32(f32::from_bits(self.fr[n]), dn);
+                    let b = crate::fpu::flush_f32(f32::from_bits(self.fr[m]), dn);
+                    fused!(o, a > b, true);
+                }
+                K::FCmpGtSBf => {
+                    let dn = self.fpu_dn();
+                    let a = crate::fpu::flush_f32(f32::from_bits(self.fr[n]), dn);
+                    let b = crate::fpu::flush_f32(f32::from_bits(self.fr[m]), dn);
+                    fused!(o, a > b, false);
+                }
                 K::BtLatched => {
                     if self.latch != 0 {
                         return self.leave(i, u32::from(o.cyc) + u32::from(o.n), Exit::Loop);

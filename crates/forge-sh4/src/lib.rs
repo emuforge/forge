@@ -494,6 +494,7 @@ impl Sh4 {
         if self.code_stale {
             self.code_stale = false;
             code.clear();
+            self.cache.code_pages.fill(0);
             self.cache.code_lines.fill(0);
         }
         self.attention = false;
@@ -561,7 +562,9 @@ impl Sh4 {
             }
         }
 
-        self.onchip.sync_tmu(self.cycles);
+        if (self.onchip.tmu_tstr & 7) != 0 {
+            self.onchip.sync_tmu(self.cycles);
+        }
         self.code = code;
         self.cycles.wrapping_sub(start)
     }
@@ -598,7 +601,9 @@ impl Sh4 {
             self.run_block::<_, exec::Trace>(bus, &mut code, line);
         }
 
-        self.onchip.sync_tmu(self.cycles);
+        if (self.onchip.tmu_tstr & 7) != 0 {
+            self.onchip.sync_tmu(self.cycles);
+        }
         self.drop_code();
         self.cycles.wrapping_sub(start)
     }
@@ -607,5 +612,117 @@ impl Sh4 {
     #[must_use]
     pub fn trace_line(&self) -> TraceLine {
         TraceLine { pc: self.pc, sr: self.sr, r: self.r, pr: self.pr, cycles: self.cycles }
+    }
+
+    /// Next scheduled on-chip timer event cycle (`u64::MAX` when no timer is active).
+    #[inline]
+    #[must_use]
+    pub const fn onchip_next_event(&self) -> u64 {
+        self.onchip.next_event
+    }
+
+    /// Synchronizes active on-chip TMU channels to `self.cycles`.
+    #[inline]
+    pub fn sync_tmu(&mut self) {
+        if (self.onchip.tmu_tstr & 7) != 0 {
+            self.onchip.sync_tmu(self.cycles);
+        }
+    }
+
+    /// Checks and accepts any pending unmasked external or on-chip interrupt.
+    #[inline]
+    pub fn poll_interrupt<B: Bus>(&mut self, bus: &B) -> bool {
+        if self.cycles >= self.onchip.next_event {
+            self.onchip.sync_tmu(self.cycles);
+        }
+        self.take_interrupt(bus)
+    }
+
+    /// Reads 1 byte from virtual address `va` through SH-4 address routing
+    /// (OCRAM, Store Queues, MMU, on-chip peripherals, RAM, or `bus`).
+    #[inline]
+    pub fn bus_read_u8<B: Bus>(&mut self, bus: &mut B, va: u32) -> Result<u8, mmu::MmuFault> {
+        self.mem_read_u8(bus, va, self.cycles)
+    }
+
+    /// Reads 2 little-endian bytes from virtual address `va`.
+    #[inline]
+    pub fn bus_read_u16<B: Bus>(&mut self, bus: &mut B, va: u32) -> Result<u16, mmu::MmuFault> {
+        self.mem_read_u16(bus, va, self.cycles)
+    }
+
+    /// Reads 4 little-endian bytes from virtual address `va`.
+    #[inline]
+    pub fn bus_read_u32<B: Bus>(&mut self, bus: &mut B, va: u32) -> Result<u32, mmu::MmuFault> {
+        self.mem_read_u32(bus, va, self.cycles)
+    }
+
+    /// Reads 8 little-endian bytes from virtual address `va`.
+    #[inline]
+    pub fn bus_read_u64<B: Bus>(&mut self, bus: &mut B, va: u32) -> Result<u64, mmu::MmuFault> {
+        self.mem_read_u64(bus, va, self.cycles)
+    }
+
+    /// Writes 1 byte to virtual address `va` through SH-4 address routing.
+    #[inline]
+    pub fn bus_write_u8<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u8,
+    ) -> Result<(), mmu::MmuFault> {
+        self.mem_write_u8::<B, exec::Plain>(bus, va, val, self.cycles)
+    }
+
+    /// Writes 2 little-endian bytes to virtual address `va`.
+    #[inline]
+    pub fn bus_write_u16<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u16,
+    ) -> Result<(), mmu::MmuFault> {
+        self.mem_write_u16::<B, exec::Plain>(bus, va, val, self.cycles)
+    }
+
+    /// Writes 4 little-endian bytes to virtual address `va`.
+    #[inline]
+    pub fn bus_write_u32<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u32,
+    ) -> Result<(), mmu::MmuFault> {
+        self.mem_write_u32::<B, exec::Plain>(bus, va, val, self.cycles)
+    }
+
+    /// Writes 8 little-endian bytes to virtual address `va`.
+    #[inline]
+    pub fn bus_write_u64<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u64,
+    ) -> Result<(), mmu::MmuFault> {
+        self.mem_write_u64::<B, exec::Plain>(bus, va, val, self.cycles)
+    }
+
+    /// Executes `PREF @addr` (Store Queue 32-byte burst trigger when `addr` is
+    /// in `0xE000_0000..=0xE3FF_FFFF`).
+    #[inline]
+    pub fn bus_pref<B: Bus>(&mut self, bus: &mut B, addr: u32) -> Result<(), mmu::MmuFault> {
+        self.exec_pref(bus, addr, self.cycles)
+    }
+
+    /// Delivers an [`mmu::MmuFault`] as an architectural SH-4 exception at `fault_pc`.
+    #[inline]
+    pub fn raise_mmu_fault(&mut self, fault: mmu::MmuFault, fault_pc: u32) {
+        self.raise_exception(fault.expevt, fault.vector, fault_pc);
+    }
+
+    /// Delivers a general exception (`VBR + 0x100`) with event code `expevt` at `fault_pc`.
+    #[inline]
+    pub fn raise_general_exception(&mut self, expevt: u32, fault_pc: u32) {
+        self.raise_exception(expevt, 0x100, fault_pc);
     }
 }

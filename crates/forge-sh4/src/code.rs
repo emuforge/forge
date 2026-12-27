@@ -187,9 +187,9 @@ impl Builder {
         use K::*;
         if !self.apart
             && let Some(last) = self.ops.last_mut()
-            && matches!(k, Bt | Bf)
+            && matches!(k, Bt | Bf | Bts | Bfs)
         {
-            let on_true = k == Bt;
+            let on_true = matches!(k, Bt | Bts);
             let joined = match (last.k, on_true) {
                 (Tst, true) => TstBt,
                 (Tst, false) => TstBf,
@@ -198,19 +198,34 @@ impl Builder {
                 (Dt, false) => DtBf,
                 (CmpEq, true) => CmpEqBt,
                 (CmpEq, false) => CmpEqBf,
+                (CmpEqI, true) => CmpEqIBt,
+                (CmpEqI, false) => CmpEqIBf,
                 (CmpGt, true) => CmpGtBt,
                 (CmpGt, false) => CmpGtBf,
+                (CmpGe, true) => CmpGeBt,
+                (CmpGe, false) => CmpGeBf,
                 (CmpHi, true) => CmpHiBt,
                 (CmpHi, false) => CmpHiBf,
+                (CmpHs, true) => CmpHsBt,
+                (CmpHs, false) => CmpHsBf,
+                (CmpPz, true) => CmpPzBt,
+                (CmpPz, false) => CmpPzBf,
+                (CmpPl, true) => CmpPlBt,
+                (CmpPl, false) => CmpPlBf,
+                (FCmpEqS, true) => FCmpEqSBt,
+                (FCmpEqS, false) => FCmpEqSBf,
+                (FCmpGtS, true) => FCmpGtSBt,
+                (FCmpGtS, false) => FCmpGtSBf,
                 _ => End,
             };
             if joined != End {
                 last.k = joined;
-                if matches!(joined, TstIBt | TstIBf) {
+                if matches!(joined, TstIBt | TstIBf | CmpEqIBt | CmpEqIBf) {
                     last.n = last.imm as u8;
                 }
                 last.cyc = self.cyc.min(255) as u8;
-                last.imm = target;
+                // Bit 0 encodes whether the branch had no delay slot (3 cycles) vs delayed (2 cycles).
+                last.imm = target | u32::from(taken == 3);
                 self.cyc += 1;
                 return;
             }
@@ -383,7 +398,11 @@ impl Sh4 {
                     b.pc = pc;
                     b.fault_pc = pc;
                     if matches!(bk, K::Bts | K::Bfs | K::BtLatched | K::BfLatched) {
-                        b.push(bk, 2, 0, imm, 1);
+                        if sk == K::Nop && !b.apart {
+                            b.branch(bk, 2, imm);
+                        } else {
+                            b.push(bk, 2, 0, imm, 1);
+                        }
                         pc = pc.wrapping_add(4);
                         count += 1;
                         if ends_block(sk) {
@@ -406,16 +425,20 @@ impl Sh4 {
             }
         }
 
-        // Register all fetched RAM halfwords in the 32-byte line SMC map.
+        // Register all fetched RAM halfwords in the L1 4 KiB page filter and 32B line SMC map.
         let ram_base = bus.ram_base();
         let ram_len = bus.ram().len();
         if ram_len > 0 {
+            if self.cache.code_pages.len() < ram_len / 4096 {
+                self.cache.code_pages.resize(ram_len / 4096, 0);
+            }
             if self.cache.code_lines.len() < ram_len / 32 {
                 self.cache.code_lines.resize(ram_len / 32, 0);
             }
             for &phys in &phys_fetched {
                 let off = phys.wrapping_sub(ram_base) as usize;
                 if off < ram_len {
+                    self.cache.code_pages[off >> 12] = 1;
                     self.cache.code_lines[off >> 5] |= 1 << ((off >> 1) & 15);
                 }
             }
@@ -778,7 +801,7 @@ pub(crate) fn decode(op: u16, pc: u32, mode: u8) -> Dec {
                 imm: branch8,
                 needs: Needs::T,
                 sets_pr: false,
-                extra: 1,
+                extra: 2,
             },
             0xF => Dec::Delayed {
                 k: Bfs,
@@ -786,7 +809,7 @@ pub(crate) fn decode(op: u16, pc: u32, mode: u8) -> Dec {
                 imm: branch8,
                 needs: Needs::T,
                 sets_pr: false,
-                extra: 1,
+                extra: 2,
             },
             _ => illegal,
         },

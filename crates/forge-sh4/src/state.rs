@@ -23,6 +23,7 @@ impl Stateful for CacheState {
         self.sq.state(io);
         self.ocram.state(io);
         if io.loading() {
+            self.code_pages.clear();
             self.code_lines.clear();
         }
     }
@@ -200,6 +201,7 @@ impl Stateful for Sh4 {
         if io.loading() {
             self.latch = 0;
             self.code.clear();
+            self.cache.code_pages.clear();
             self.cache.code_lines.clear();
             self.spin.reset();
             self.onchip.update_pclk_div();

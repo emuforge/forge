@@ -31,6 +31,8 @@ const ISO9660_PVD_SECTOR: u32 = 16;
 pub enum DiscKind {
     /// A compact disc (ECMA-130), up to 99 tracks of 2,352-byte sectors.
     Cd,
+    /// A Sega GD-ROM (single-density area + high-density area starting at LBA 45,000).
+    GdRom,
     /// A single-layer DVD-ROM (ECMA-267), one data track of 2,048-byte sectors.
     DvdSingleLayer,
     /// A dual-layer DVD-ROM (ECMA-267), with layer 1 beginning at `layer1_start`.
@@ -47,12 +49,18 @@ impl DiscKind {
         matches!(self, Self::DvdSingleLayer | Self::DvdDualLayer { .. })
     }
 
+    /// Whether this medium is a Sega GD-ROM.
+    #[must_use]
+    pub const fn is_gdrom(self) -> bool {
+        matches!(self, Self::GdRom)
+    }
+
     /// The first logical sector of layer 1 for a dual-layer DVD, if any.
     #[must_use]
     pub const fn layer_break(self) -> Option<u32> {
         match self {
             Self::DvdDualLayer { layer1_start } => Some(layer1_start),
-            Self::Cd | Self::DvdSingleLayer => None,
+            Self::Cd | Self::GdRom | Self::DvdSingleLayer => None,
         }
     }
 }

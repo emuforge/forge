@@ -9,12 +9,17 @@
 
 use crate::dvd;
 use crate::{
-    DVD_SECTOR, Disc, Files, Format, Layout, MAX_DVD_DUAL_LAYER_SECTORS, MAX_SECTORS, Place,
-    SECTOR, Source, Subchannel, Track, TrackKind,
+    DVD_SECTOR, Disc, DiscKind, Files, Format, GD_HD_START_LBA, Layout, MAX_DVD_DUAL_LAYER_SECTORS,
+    MAX_SECTORS, Place, SECTOR, Session, Source, Subchannel, Track, TrackKind,
 };
 use ::chd::Chd;
 use ::chd::metadata::{KnownMetadata, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
+
+/// MAME CHD GD-ROM track metadata tag (`CHGD`).
+const GDROM_TRACK_TAG: u32 = u32::from_be_bytes(*b"CHGD");
+/// Legacy MAME CHD GD-ROM track metadata tag (`CHGT`).
+const GDROM_OLD_TAG: u32 = u32::from_be_bytes(*b"CHGT");
 
 /// A CD sector with its subcode.
 const STRIDE: u64 = SECTOR as u64 + 96;
@@ -273,21 +278,120 @@ pub fn read(mut file: Box<dyn Source>) -> Result<Disc, String> {
 
     let all = read_metadata(&mut chd, MAX_METADATA)?;
 
-    let mut layout = Layout::default();
-    let mut sector = 0;
-    let mut tracks: Vec<_> = all
+    let gd_entries: Vec<_> = all
         .iter()
-        .filter(|entry| {
-            entry.metatag == KnownMetadata::CdRomTrack as u32
-                || entry.metatag == KnownMetadata::CdRomTrack2 as u32
-        })
-        .map(|entry| Entry::new(&String::from_utf8_lossy(&entry.value)))
-        .collect::<Option<_>>()
-        .ok_or("the CHD has a track that cannot be read")?;
+        .filter(|entry| entry.metatag == GDROM_TRACK_TAG || entry.metatag == GDROM_OLD_TAG)
+        .collect();
+    let is_gdrom = !gd_entries.is_empty();
+
+    let mut tracks: Vec<_> = if is_gdrom {
+        gd_entries
+            .into_iter()
+            .map(|entry| Entry::new(&String::from_utf8_lossy(&entry.value)))
+            .collect::<Option<_>>()
+            .ok_or("the CHD has a GD-ROM track that cannot be read")?
+    } else {
+        all.iter()
+            .filter(|entry| {
+                entry.metatag == KnownMetadata::CdRomTrack as u32
+                    || entry.metatag == KnownMetadata::CdRomTrack2 as u32
+            })
+            .map(|entry| Entry::new(&String::from_utf8_lossy(&entry.value)))
+            .collect::<Option<_>>()
+            .ok_or("the CHD has a track that cannot be read")?
+    };
     if tracks.is_empty() {
         return Err("the CHD is not of a CD".into());
     }
     tracks.sort_by_key(|track| track.number);
+
+    if is_gdrom {
+        let mut layout = Layout::for_kind(DiscKind::GdRom);
+        let mut sector = 0u64;
+        let mut entered_hd = false;
+        let mut sd_first_adjusted = false;
+        for track in &tracks {
+            let end = (sector + u64::from(track.frames)) * STRIDE;
+            if end > bytes || (track.pregap_is_there && track.pregap > track.frames) {
+                return Err(format!("track {} is not all in the CHD", track.number));
+            }
+            if track.number >= 3 && !entered_hd {
+                if !sd_first_adjusted && !layout.tracks.is_empty() {
+                    skip_first_pause(&mut layout, &tracks[0]);
+                    sd_first_adjusted = true;
+                }
+                if let (Some(first_sd), Some(last_sd)) =
+                    (layout.tracks.first(), layout.tracks.last())
+                {
+                    layout.sessions.push(Session {
+                        number: 1,
+                        first_track: first_sd.number,
+                        last_track: last_sd.number,
+                        start: first_sd.pause,
+                        end: last_sd.end,
+                    });
+                }
+                // High-Density Track 3 Index 1 is anchored at LBA 45,000 (FAD 45,150).
+                // CHD hunk offset continues seamlessly without storing the SD-to-HD gap.
+                let anchor = if track.pregap_is_there {
+                    GD_HD_START_LBA.saturating_sub(track.pregap)
+                } else {
+                    GD_HD_START_LBA
+                };
+                layout.advance_to(anchor)?;
+                entered_hd = true;
+            }
+            let pause = layout.next;
+            let pregap = if track.number == 3 && !track.pregap_is_there {
+                // Lead-in pregap before Track 3 is outside the High-Density data start.
+                0
+            } else {
+                track.pregap
+            };
+            if !track.pregap_is_there {
+                layout.add(pregap, Place::Silence)?;
+            }
+            let start =
+                pause.saturating_add(if track.pregap_is_there { track.pregap } else { pregap });
+            let place = Place::File {
+                file: 0,
+                offset: sector * STRIDE,
+                stride: STRIDE,
+                format: track.format,
+                subchannel: track.subchannel,
+            };
+            layout.add(track.frames, place)?;
+            layout.add(track.postgap, Place::Silence)?;
+            layout.tracks.push(Track {
+                number: track.number,
+                kind: track.kind,
+                pause,
+                start,
+                end: layout.next,
+            });
+            sector += u64::from(track.frames).next_multiple_of(FILL.into());
+        }
+        if !sd_first_adjusted && !tracks.is_empty() {
+            skip_first_pause(&mut layout, &tracks[0]);
+        }
+        if entered_hd
+            && let Some(first_hd) = layout.tracks.iter().find(|t| t.number >= 3)
+            && let Some(last_hd) = layout.tracks.last()
+        {
+            layout.sessions.push(Session {
+                number: (layout.sessions.len() + 1) as u8,
+                first_track: first_hd.number,
+                last_track: last_hd.number,
+                start: first_hd.pause,
+                end: last_hd.end,
+            });
+        }
+        let hunks = Hunks::new(chd);
+        return Ok(layout.disc(Box::new(hunks)));
+    }
+
+    let mut layout = Layout::default();
+    let mut sector = 0;
 
     if let [track] = tracks.as_slice()
         && is_cd_stride_dvd_track(track)
@@ -414,7 +518,8 @@ impl Entry {
             "MODE1_RAW" | "MODE1/2352" | "MODE2_RAW" | "MODE2/2352" => {
                 (TrackKind::Data, Format::Raw)
             }
-            "MODE1" | "MODE1/2048" => (TrackKind::Data, Format::Data),
+            "MODE1" | "MODE1/2048" | "MODE2_FORM1" => (TrackKind::Data, Format::Data),
+            "MODE2_FORM_MIX" | "MODE2/2336" => (TrackKind::Data, Format::Mode2_2336),
             _ => return None,
         };
         let subchannel = match value("SUBTYPE").unwrap_or("NONE") {

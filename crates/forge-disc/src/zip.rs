@@ -7,7 +7,7 @@
 //! What only looks at a disc's start ([`Disc::open_start`]) does not need that, and only unpacks what
 //! it reads.
 
-use crate::{Disc, MAX_SECTORS, SECTOR, Source, subq};
+use crate::{Disc, MAX_GDROM_SECTORS, SECTOR, Source, subq};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
@@ -28,8 +28,8 @@ const WINDOW: usize = 1 << 15;
 /// No cue sheet is longer.
 const LONGEST_SHEET: u64 = 1 << 20;
 
-/// More than all files of a disc have.
-const LARGEST: u64 = MAX_SECTORS as u64 * SECTOR as u64;
+/// More than all files of a CD or GD-ROM disc have.
+const LARGEST: u64 = MAX_GDROM_SECTORS as u64 * SECTOR as u64;
 
 /// A file in a zip, as its directory says it, and where it starts once that was looked up.
 #[derive(Clone)]
@@ -86,7 +86,11 @@ impl Zip {
             let these = entries.iter().enumerate().filter(|(_, entry)| ends_with(&entry.name, end));
             these.min_by(|(_, a), (_, b)| a.name.cmp(&b.name)).map(|(i, _)| i)
         };
-        let disc = first("cue").or_else(|| first("chd")).or_else(|| first("iso"));
+        let disc = first("gdi")
+            .or_else(|| first("cue"))
+            .or_else(|| first("chd"))
+            .or_else(|| first("cdi"))
+            .or_else(|| first("iso"));
         Ok(Self { path: path.into(), entries, disc })
     }
 
@@ -138,13 +142,38 @@ fn find_sbi<'a>(zip: &'a Zip, disc: &Entry) -> Option<&'a Entry> {
 /// With `whole`, the disc's files are checked. Without it, only its start is to be read.
 pub fn read(path: &Path, whole: bool) -> Result<Disc, String> {
     let zip = Zip::open(path).map_err(|e| e.to_string())?;
-    let disc_entry = &zip.entries[zip.disc.ok_or("there is no .cue, .chd or .iso in it")?];
+    let disc_entry =
+        &zip.entries[zip.disc.ok_or("there is no .gdi, .cue, .chd, .cdi or .iso in it")?];
     let mut disc = if ends_with(&disc_entry.name, "chd") {
         // Its index can be at its end, and a packed file has to be unpacked to get there
         let whole = whole || disc_entry.method != AS_IT_IS;
         Disc::from_chd(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
+    } else if ends_with(&disc_entry.name, "cdi") {
+        // Its footer is at EOF, so a deflated .cdi has to be indexed through once
+        let whole = whole || disc_entry.method != AS_IT_IS;
+        Disc::from_cdi(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
     } else if ends_with(&disc_entry.name, "iso") {
         Disc::from_iso(zip.source(disc_entry, whole).map_err(|e| e.to_string())?)?
+    } else if ends_with(&disc_entry.name, "gdi") {
+        let mut sheet = Vec::new();
+        if disc_entry.size > LONGEST_SHEET {
+            return Err("its .gdi sheet is too long".into());
+        }
+        zip.source(disc_entry, true)
+            .and_then(|source| source.take(LONGEST_SHEET).read_to_end(&mut sheet))
+            .map_err(|e| e.to_string())?;
+        let folder = disc_entry.name.rfind('/').map_or("", |at| &disc_entry.name[..=at]);
+        let mut left = LARGEST;
+        Disc::from_gdi(&String::from_utf8_lossy(&sheet), |name| {
+            let name = format!("{folder}{name}");
+            let same = |entry: &&Entry| entry.name == name;
+            let entry = zip.entries.iter().find(same).or_else(|| {
+                zip.entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(&name))
+            });
+            let entry = entry.ok_or(io::ErrorKind::NotFound)?;
+            left = left.checked_sub(entry.size).ok_or_else(|| wrong("it is larger than a disc"))?;
+            zip.source(entry, whole)
+        })?
     } else {
         let mut sheet = Vec::new();
         if disc_entry.size > LONGEST_SHEET {
@@ -679,5 +708,47 @@ mod tests {
         let mut user = [0u8; crate::DVD_SECTOR];
         disc.read_user_sector(7, &mut user).unwrap();
         assert_eq!(&user[..], &iso[7 * crate::DVD_SECTOR..8 * crate::DVD_SECTOR]);
+    }
+
+    #[test]
+    fn a_gdrom_gdi_and_redump_cue_in_a_zip_are_detected_and_read() {
+        let folder = Folder::new("gdrom-zip");
+        let t1 = made(4 * SECTOR, 21);
+        let t2 = made(4 * SECTOR, 22);
+        let t3 = made(6 * SECTOR, 23);
+
+        let gdi = b"3\n1 0 4 2352 track01.bin 0\n2 4 0 2352 track02.raw 0\n3 45000 4 2352 track03.bin 0\n";
+        let gdi_zip = folder.zip(
+            "game_gdi.zip",
+            &[
+                ("disc.gdi", gdi, PACKED),
+                ("TRACK01.BIN", &t1, PACKED),
+                ("track02.raw", &t2, STORED),
+                ("track03.bin", &t3, PACKED),
+            ],
+        );
+        assert!(Disc::is_in_zip(&gdi_zip));
+        let mut gdi_disc = Disc::open(&gdi_zip).unwrap();
+        assert!(gdi_disc.is_gdrom());
+        assert_eq!(gdi_disc.sessions().len(), 2);
+        let mut sec = [0u8; SECTOR];
+        gdi_disc.read(45_000, &mut sec).unwrap();
+        assert_eq!(&sec[..], &t3[..SECTOR]);
+
+        let redump_cue = b"REM SINGLE-DENSITY AREA\nFILE \"t1.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE \"t2.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\nREM HIGH-DENSITY AREA\nFILE \"t3.bin\" BINARY\n  TRACK 03 MODE1/2352\n    INDEX 01 00:00:00\n";
+        let cue_zip = folder.zip(
+            "game_redump.zip",
+            &[
+                ("game.cue", redump_cue, PACKED),
+                ("t1.bin", &t1, PACKED),
+                ("t2.bin", &t2, PACKED),
+                ("t3.bin", &t3, PACKED),
+            ],
+        );
+        assert!(Disc::is_in_zip(&cue_zip));
+        let mut cue_disc = Disc::open_start(&cue_zip).unwrap();
+        assert!(cue_disc.is_gdrom());
+        cue_disc.read(45_005, &mut sec).unwrap();
+        assert_eq!(&sec[..], &t3[5 * SECTOR..6 * SECTOR]);
     }
 }

@@ -1,7 +1,8 @@
 //! Cue sheets, as disc images have them.
 
 use crate::{
-    Disc, Format, Layout, Place, SECTORS_PER_SECOND, Source, Subchannel, Track, TrackKind,
+    Disc, DiscKind, Format, GD_HD_START_LBA, Layout, Place, SECTORS_PER_SECOND, Session, Source,
+    Subchannel, Track, TrackKind,
 };
 use std::io::{self, SeekFrom};
 
@@ -16,6 +17,7 @@ struct Entry {
     index_0: Option<u32>,
     index_1: Option<u32>,
     postgap: u32,
+    high_density: bool,
 }
 
 impl Entry {
@@ -57,12 +59,21 @@ pub fn read(
 ) -> Result<Disc, String> {
     let mut files: Vec<Box<dyn Source>> = Vec::new();
     let mut entries: Vec<Entry> = Vec::new();
+    let mut in_high_density = false;
 
     for (i, line) in sheet.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let wrong = |what: &str| format!("line {} of the cue sheet: {what}", i + 1);
         let (command, rest) = word(line);
         let time = || sectors(rest).ok_or_else(|| wrong("that is not a time"));
         match command.to_ascii_uppercase().as_str() {
+            "REM" => {
+                let remark = rest.to_ascii_uppercase();
+                if remark.starts_with("HIGH-DENSITY AREA") {
+                    in_high_density = true;
+                } else if remark.starts_with("SINGLE-DENSITY AREA") {
+                    in_high_density = false;
+                }
+            }
             "FILE" => {
                 let (name, kind) = file(rest).ok_or_else(|| wrong("that is not a file"))?;
                 if !kind.eq_ignore_ascii_case("BINARY") {
@@ -90,6 +101,7 @@ pub fn read(
                     index_0: None,
                     index_1: None,
                     postgap: 0,
+                    high_density: in_high_density,
                 });
             }
             command @ ("INDEX" | "PREGAP" | "POSTGAP") => {
@@ -115,8 +127,10 @@ pub fn read(
         }
     }
 
-    let mut layout = Layout::default();
+    let is_gdrom = entries.iter().any(|entry| entry.high_density);
+    let mut layout = Layout::for_kind(if is_gdrom { DiscKind::GdRom } else { DiscKind::Cd });
     let mut offset = 0;
+    let mut entered_hd = false;
     for (i, entry) in entries.iter().enumerate() {
         let wrong = |what: &str| format!("track {} of the cue sheet {what}", entry.number);
         let index_1 = entry.index_1.ok_or_else(|| wrong("has no index 1"))?;
@@ -144,6 +158,20 @@ pub fn read(
         };
         let length = length.filter(|_| index_1 >= first).ok_or_else(|| wrong("has wrong times"))?;
 
+        if is_gdrom && entry.high_density && !entered_hd {
+            if let (Some(first_sd), Some(last_sd)) = (layout.tracks.first(), layout.tracks.last()) {
+                layout.sessions.push(Session {
+                    number: 1,
+                    first_track: first_sd.number,
+                    last_track: last_sd.number,
+                    start: first_sd.pause,
+                    end: last_sd.end,
+                });
+            }
+            layout.advance_to(GD_HD_START_LBA)?;
+            entered_hd = true;
+        }
+
         let pause = layout.next;
         layout.add(entry.pregap, Place::Silence)?;
         let start = layout.next.saturating_add(index_1 - first);
@@ -164,6 +192,19 @@ pub fn read(
             end: layout.next,
         });
         offset += u64::from(length) * entry.size;
+    }
+    if is_gdrom
+        && entered_hd
+        && let Some(first_hd) = layout.tracks.iter().find(|t| t.start >= GD_HD_START_LBA)
+        && let Some(last_hd) = layout.tracks.last()
+    {
+        layout.sessions.push(Session {
+            number: (layout.sessions.len() + 1) as u8,
+            first_track: first_hd.number,
+            last_track: last_hd.number,
+            start: first_hd.pause,
+            end: last_hd.end,
+        });
     }
     Ok(layout.disc(Box::new(files)))
 }

@@ -1196,3 +1196,292 @@ fn createcd_chd_rejects_oversized_and_invalid_tracks_over_cd_limit() {
     let err = Disc::from_chd_bytes(over_dvd_bytes).unwrap_err();
     assert!(err.contains("longer than a disc"), "unexpected error: {err}");
 }
+
+#[test]
+fn redump_gdrom_cue_anchors_high_density_area_at_lba_45000() {
+    let t1 = sectors(1, 10, SECTOR);
+    let t2 = sectors(2, 160, SECTOR);
+    let t3 = sectors(3, 20, SECTOR);
+    let t4 = sectors(4, 170, SECTOR);
+    let t5 = sectors(5, 250, SECTOR);
+    let sheet = "\
+REM SINGLE-DENSITY AREA
+FILE \"Game (Track 1).bin\" BINARY
+  TRACK 01 MODE1/2352
+    INDEX 01 00:00:00
+FILE \"Game (Track 2).bin\" BINARY
+  TRACK 02 AUDIO
+    INDEX 00 00:00:00
+    INDEX 01 00:02:00
+REM HIGH-DENSITY AREA
+FILE \"Game (Track 3).bin\" BINARY
+  TRACK 03 MODE1/2352
+    INDEX 01 00:00:00
+FILE \"Game (Track 4).bin\" BINARY
+  TRACK 04 AUDIO
+    INDEX 00 00:00:00
+    INDEX 01 00:02:00
+FILE \"Game (Track 5).bin\" BINARY
+  TRACK 05 MODE1/2352
+    INDEX 00 00:00:00
+    INDEX 01 00:03:00
+";
+    let files = [
+        ("Game (Track 1).bin", t1.clone()),
+        ("Game (Track 2).bin", t2.clone()),
+        ("Game (Track 3).bin", t3.clone()),
+        ("Game (Track 4).bin", t4.clone()),
+        ("Game (Track 5).bin", t5.clone()),
+    ];
+    let mut disc = cue(sheet, &files).unwrap();
+    assert_eq!(disc.kind(), DiscKind::GdRom);
+    assert!(disc.is_gdrom());
+    assert_eq!(disc.sessions().len(), 2);
+    assert_eq!(
+        disc.sessions()[0],
+        Session { number: 1, first_track: 1, last_track: 2, start: 0, end: 170 }
+    );
+    assert_eq!(
+        disc.sessions()[1],
+        Session { number: 2, first_track: 3, last_track: 5, start: 45_000, end: 45_440 }
+    );
+    assert_eq!(
+        places(&disc),
+        [
+            (1, 0, 0, 10),
+            (2, 10, 160, 170),
+            (3, 45_000, 45_000, 45_020),
+            (4, 45_020, 45_170, 45_190),
+            (5, 45_190, 45_415, 45_440),
+        ]
+    );
+    // Unmapped SD-to-HD gap returns None / error.
+    assert!(disc.track_at(20_000).is_none());
+    assert!(disc.read(20_000, &mut [0; SECTOR]).is_err());
+    // Track 3 sector 0 lives at LBA 45,000.
+    assert_eq!(&read(&mut disc, 45_000)[..], &t3[..SECTOR]);
+    // Track 5 Index 1 lives at LBA 45,415 (225 sectors into Track 5 file).
+    assert_eq!(&read(&mut disc, 45_415)[..], &t5[225 * SECTOR..226 * SECTOR]);
+}
+
+#[test]
+fn gdi_sheet_supports_2048_2352_quoted_names_offsets_and_hd_anchor() {
+    let t1 = sectors(1, 8, 2048);
+    let t2 = sectors(2, 10, SECTOR);
+    let mut t3_with_offset = vec![0xEE; 512];
+    let t3_body = sectors(3, 12, 2352);
+    t3_with_offset.extend_from_slice(&t3_body);
+
+    let gdi = "\u{FEFF}3\r\n\
+1 0 4 2048 track01.iso 0\r\n\
+2 158 0 2352 \"track 02.raw\" 0\r\n\
+3 45000 4 2352 C:\\dc\\track03.bin 512\r\n";
+
+    let files = [
+        ("track01.iso", t1.clone()),
+        ("track 02.raw", t2.clone()),
+        ("track03.bin", t3_with_offset),
+    ];
+    let mut disc = Disc::from_gdi(gdi, |name| match files.iter().find(|(n, _)| *n == name) {
+        Some((_, b)) => Ok(Box::new(Cursor::new(b.clone())) as Box<dyn Source>),
+        None => Err(io::ErrorKind::NotFound.into()),
+    })
+    .unwrap();
+
+    assert!(disc.is_gdrom());
+    assert_eq!(disc.sessions().len(), 2);
+    assert_eq!(places(&disc), [(1, 0, 0, 8), (2, 8, 158, 168), (3, 45_000, 45_000, 45_012)]);
+    assert_eq!(disc.tracks()[0].kind, TrackKind::Data);
+    assert_eq!(disc.tracks()[1].kind, TrackKind::Audio);
+    assert_eq!(disc.tracks()[2].kind, TrackKind::Data);
+
+    // 2048-byte Track 1 user data and raw synthesis.
+    let mut user = [0u8; DVD_SECTOR];
+    disc.read_user_sector(3, &mut user).unwrap();
+    assert_eq!(&user[..], &t1[3 * 2048..4 * 2048]);
+    let raw1 = read(&mut disc, 3);
+    assert_eq!(raw1[15], 1);
+    assert_eq!(&raw1[16..16 + 2048], &t1[3 * 2048..4 * 2048]);
+
+    // Intra-session pregap silence before Track 2.
+    assert_eq!(read(&mut disc, 50), [0; SECTOR]);
+    assert_eq!(&read(&mut disc, 158)[..], &t2[..SECTOR]);
+
+    // Track 3 at LBA 45,000 with 512-byte file offset.
+    assert_eq!(&read(&mut disc, 45_000)[..], &t3_body[..SECTOR]);
+    assert_eq!(&read(&mut disc, 45_011)[..], &t3_body[11 * SECTOR..12 * SECTOR]);
+}
+
+#[test]
+fn gdrom_chd_chgd_metadata_anchors_track_3_at_45000_without_gap_shift() {
+    use ::chd::write::{ChdWriteOptions, ChdWriter};
+
+    let t1 = sectors(1, 6, SECTOR);
+    let t2 = sectors(2, 5, SECTOR);
+    let t3 = sectors(3, 10, SECTOR);
+    let t4 = sectors(4, 7, SECTOR);
+
+    let stride = SECTOR + SUBCODE;
+    let mut raw_stream = Vec::new();
+    for (data, is_audio) in [(&t1, false), (&t2, true), (&t3, false), (&t4, false)] {
+        let payload = if is_audio { swapped(data) } else { data.clone() };
+        for sec in payload.chunks(SECTOR) {
+            raw_stream.extend_from_slice(sec);
+            raw_stream.resize(raw_stream.len().next_multiple_of(stride), 0);
+        }
+        // CHD pads every track to a 4-sector boundary.
+        raw_stream.resize(raw_stream.len().next_multiple_of(4 * stride), 0);
+    }
+
+    let length = raw_stream.len() as u64;
+    let options = ChdWriteOptions::cd().logical_bytes(length);
+    let hunk = options.sizes().0 as usize;
+    raw_stream.resize(raw_stream.len().next_multiple_of(hunk), 0);
+    let mut writer = ChdWriter::new(Cursor::new(Vec::new()), options).unwrap();
+    for chunk in raw_stream.chunks(hunk) {
+        writer.write_hunk(chunk).unwrap();
+    }
+    let chgd_tag = u32::from_be_bytes(*b"CHGD");
+    let metas = [
+        "TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:6 PAD:0 PREGAP:150 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0",
+        "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:5 PAD:0 PREGAP:150 PGTYPE:AUDIO PGSUB:NONE POSTGAP:0\0",
+        "TRACK:3 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:10 PAD:0 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0",
+        "TRACK:4 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:7 PAD:0 PREGAP:225 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0",
+    ];
+    for m in metas {
+        writer.add_metadata(chgd_tag, m.as_bytes(), true).unwrap();
+    }
+    let chd_bytes = writer.finish().unwrap().into_inner();
+
+    let mut disc = Disc::from_chd_bytes(chd_bytes).unwrap();
+    assert!(disc.is_gdrom());
+    assert_eq!(disc.sessions().len(), 2);
+    assert_eq!(
+        places(&disc),
+        [(1, 0, 0, 6), (2, 6, 156, 161), (3, 45_000, 45_000, 45_010), (4, 45_010, 45_235, 45_242),]
+    );
+    assert_eq!(&read(&mut disc, 0)[..], &t1[..SECTOR]);
+    assert_eq!(&read(&mut disc, 156)[..], &t2[..SECTOR]);
+    assert_eq!(&read(&mut disc, 45_000)[..], &t3[..SECTOR]);
+    assert_eq!(&read(&mut disc, 45_009)[..], &t3[9 * SECTOR..10 * SECTOR]);
+    assert_eq!(read(&mut disc, 45_015), [0; SECTOR]);
+    assert_eq!(&read(&mut disc, 45_235)[..], &t4[..SECTOR]);
+}
+
+/// `(mode, sector_size_code, start_lba, pregap_sectors, data_bytes)` for synthetic `.cdi` tests.
+type CdiTestTrack = (u32, u32, u32, u32, Vec<u8>);
+
+/// Builds a synthetic DiscJuggler `.cdi` (v2.0, v3.0, or v3.5) image for unit testing.
+fn build_synthetic_cdi(version: u32, sessions: &[&[CdiTestTrack]]) -> Vec<u8> {
+    // Each track tuple: (mode, sector_size_code, start_lba, pregap_sectors, data_bytes)
+    let mut out = Vec::new();
+    for sess in sessions {
+        for &(_, ss_code, _, pregap, ref data) in *sess {
+            let stride: usize = match ss_code {
+                0 => 2048,
+                1 => MODE2_2336,
+                2 => SECTOR,
+                _ => SECTOR + SUBCODE,
+            };
+            out.extend(std::iter::repeat_n(0u8, pregap as usize * stride));
+            out.extend_from_slice(data);
+        }
+    }
+
+    let header_start = out.len();
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(&(sessions.len() as u16).to_le_bytes());
+    let mark: [u8; 10] = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+    for sess in sessions {
+        hdr.extend_from_slice(&(sess.len() as u16).to_le_bytes());
+        for &(mode, ss_code, start_lba, pregap, ref data) in *sess {
+            let stride: usize = match ss_code {
+                0 => 2048,
+                1 => MODE2_2336,
+                2 => SECTOR,
+                _ => SECTOR + SUBCODE,
+            };
+            let length = (data.len() / stride) as u32;
+            let total_length = pregap + length;
+
+            hdr.extend_from_slice(&0u32.to_le_bytes()); // temp == 0
+            hdr.extend_from_slice(&mark);
+            hdr.extend_from_slice(&mark);
+            hdr.extend_from_slice(&[0u8; 4]);
+            hdr.push(4); // filename len
+            hdr.extend_from_slice(b"t.cd");
+            hdr.extend_from_slice(&[0u8; 11 + 4 + 4]);
+            hdr.extend_from_slice(&0u32.to_le_bytes()); // no cd-text
+            hdr.extend_from_slice(&[0u8; 2]);
+            hdr.extend_from_slice(&pregap.to_le_bytes());
+            hdr.extend_from_slice(&length.to_le_bytes());
+            hdr.extend_from_slice(&[0u8; 6]);
+            hdr.extend_from_slice(&mode.to_le_bytes());
+            hdr.extend_from_slice(&[0u8; 12]);
+            hdr.extend_from_slice(&start_lba.to_le_bytes());
+            hdr.extend_from_slice(&total_length.to_le_bytes());
+            hdr.extend_from_slice(&[0u8; 16]);
+            hdr.extend_from_slice(&ss_code.to_le_bytes());
+            hdr.extend_from_slice(&[0u8; 29]);
+            if version != 0x8000_0004 {
+                hdr.extend_from_slice(&[0u8; 5]);
+                hdr.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        let trailer = if version == 0x8000_0004 { 12 } else { 13 };
+        hdr.extend(std::iter::repeat_n(0u8, trailer));
+    }
+
+    out.extend_from_slice(&hdr);
+    let offset_field =
+        if version == 0x8000_0006 { (hdr.len() + 8) as u32 } else { header_start as u32 };
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&offset_field.to_le_bytes());
+    out
+}
+
+#[test]
+fn cdi_v2_v3_v35_multisession_and_mode2_2336_sectors_parse_and_read() {
+    let audio_s1 = sectors(1, 4, SECTOR);
+    let mut mode2_s2 = vec![0u8; 6 * MODE2_2336];
+    for s in 0..6 {
+        // 8-byte XA subheader + 2048-byte user data + 280-byte ECC
+        let base = s * MODE2_2336;
+        mode2_s2[base..base + 8].copy_from_slice(&[0, 0, 8, 0, 0, 0, 8, 0]);
+        for i in 0..DVD_SECTOR {
+            mode2_s2[base + 8 + i] = ((s * 17 + i) & 0xFF) as u8;
+        }
+    }
+
+    for version in [0x8000_0004u32, 0x8000_0005, 0x8000_0006] {
+        let bytes = build_synthetic_cdi(
+            version,
+            &[&[(0, 2, 0, 2, audio_s1.clone())], &[(2, 1, 11_702, 2, mode2_s2.clone())]],
+        );
+        let mut disc = Disc::from_cdi_bytes(bytes).unwrap();
+        assert_eq!(disc.kind(), DiscKind::Cd);
+        assert_eq!(disc.sessions().len(), 2);
+        assert_eq!(disc.sessions()[0].start, 0);
+        assert_eq!(disc.sessions()[1].start, 11_702);
+        assert_eq!(places(&disc), [(1, 0, 0, 4), (2, 11_702, 11_702, 11_708)]);
+
+        // Session 1 audio sector 1.
+        assert_eq!(&read(&mut disc, 1)[..], &audio_s1[SECTOR..2 * SECTOR]);
+
+        // Session 2 Mode 2 2336 user sector and synthesized raw 2352 sector.
+        let mut user = [0u8; DVD_SECTOR];
+        disc.read_user_sector(11_705, &mut user).unwrap();
+        assert_eq!(&user[..], &mode2_s2[3 * MODE2_2336 + 8..3 * MODE2_2336 + 8 + DVD_SECTOR]);
+
+        let raw = read(&mut disc, 11_705);
+        assert_eq!(raw[0], 0);
+        assert_eq!(&raw[1..11], &[0xFF; 10]);
+        assert_eq!(raw[11], 0);
+        assert_eq!(raw[15], 2);
+        assert_eq!(&raw[16..16 + MODE2_2336], &mode2_s2[3 * MODE2_2336..4 * MODE2_2336]);
+    }
+
+    // Invalid CDI footer errors cleanly.
+    assert!(Disc::from_cdi_bytes(vec![0u8; 32]).is_err());
+    assert!(Disc::from_cdi_bytes(vec![0u8; 4]).is_err());
+}

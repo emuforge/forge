@@ -13,9 +13,11 @@
 //! when only its 2,048 bytes are there. Their error correction is not, and is zeros.
 #![forbid(unsafe_code)]
 
+mod cdi;
 mod chd;
 mod cue;
 mod dvd;
+mod gdi;
 pub mod hdd;
 pub mod opened;
 mod subq;
@@ -41,11 +43,21 @@ use std::path::Path;
 /// The bytes of a raw sector.
 pub const SECTOR: usize = 2352;
 
+/// The bytes of a Mode 2 sector without its 16-byte sync and header (used by `.cdi` and Mode 2
+/// Form-Mix CHD tracks).
+pub const MODE2_2336: usize = 2336;
+
 /// How many sectors a second has.
 pub const SECTORS_PER_SECOND: u32 = 75;
 
-/// No disc has more: the time of a sector has two digits for its minutes.
+/// No standard CD has more: the time of a sector has two digits for its minutes.
 const MAX_SECTORS: u32 = 100 * 60 * SECTORS_PER_SECOND - LEAD_IN;
+
+/// First logical sector (LBA) of a Sega GD-ROM High-Density Area (`FAD 45,150`).
+pub const GD_HD_START_LBA: u32 = 45_000;
+
+/// Maximum logical sectors on a Sega GD-ROM (lead-out at `FAD 549,300`, `LBA 549,150`).
+pub const MAX_GDROM_SECTORS: u32 = 549_300;
 
 /// The sectors before the first one that is counted.
 const LEAD_IN: u32 = 2 * SECTORS_PER_SECOND;
@@ -79,6 +91,22 @@ pub struct Track {
     pub end: u32,
 }
 
+/// A session on an optical disc (such as GD-ROM Single-Density vs High-Density or multi-session
+/// MIL-CD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Session {
+    /// 1-based session number.
+    pub number: u8,
+    /// First track number belonging to this session.
+    pub first_track: u8,
+    /// Last track number belonging to this session.
+    pub last_track: u8,
+    /// First logical sector (LBA) of this session.
+    pub start: u32,
+    /// First logical sector (LBA) after this session (its lead-out).
+    pub end: u32,
+}
+
 /// How a file has its sectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -88,6 +116,8 @@ enum Format {
     Swapped,
     /// Only the 2,048 bytes of data of mode 1.
     Data,
+    /// 2,336-byte Mode 2 sector (8-byte subheader + 2,048-byte user data + 280-byte EDC/ECC).
+    Mode2_2336,
     /// 2,048 bytes of DVD-ROM main user data per sector (ECMA-267).
     Dvd,
 }
@@ -138,6 +168,7 @@ impl Files for Vec<Box<dyn Source>> {
 pub struct Disc {
     kind: DiscKind,
     tracks: Vec<Track>,
+    sessions: Vec<Session>,
     parts: Vec<Part>,
     files: Box<dyn Files>,
     sbi: Option<subq::Sbi>,
@@ -233,10 +264,23 @@ impl Disc {
                 let file = BufReader::new(opened::open_source(&opened::beside(folder, name))?);
                 Ok(Box::new(file) as Box<dyn Source>)
             })
+        } else if extension == "gdi" {
+            let mut sheet = Vec::new();
+            opened::open_source(path)
+                .and_then(|mut file| file.read_to_end(&mut sheet))
+                .map_err(|e| says(&e))?;
+            let folder = path.parent().unwrap_or(Path::new(""));
+            Self::from_gdi(&String::from_utf8_lossy(&sheet), |name| {
+                let file = BufReader::new(opened::open_source(&opened::beside(folder, name))?);
+                Ok(Box::new(file) as Box<dyn Source>)
+            })
+        } else if extension == "cdi" {
+            let file = opened::open_source(path).map_err(|e| says(&e))?;
+            Self::from_cdi(Box::new(BufReader::new(file)))
         } else if extension == "zip" {
             zip::read(path, whole)
         } else {
-            Err("it is not a .cue, an .iso, a .chd, a .zip or an .m3u".into())
+            Err("it is not a .cue, a .gdi, a .cdi, an .iso, a .chd, a .zip or an .m3u".into())
         };
         let mut disc = disc.map_err(|e| says(&e))?;
         if whole
@@ -265,6 +309,37 @@ impl Disc {
         open: impl FnMut(&str) -> io::Result<Box<dyn Source>>,
     ) -> Result<Self, String> {
         cue::read(sheet, open)?.checked()
+    }
+
+    /// Reads a Sega Dreamcast `.gdi` descriptor sheet. `open` is given the name of each track file
+    /// without any folder prefix.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn from_gdi(
+        sheet: &str,
+        open: impl FnMut(&str) -> io::Result<Box<dyn Source>>,
+    ) -> Result<Self, String> {
+        gdi::read(sheet, open)?.checked()
+    }
+
+    /// Reads a Padus DiscJuggler `.cdi` (v2.0, v3.0, or v3.5) image.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn from_cdi(file: Box<dyn Source>) -> Result<Self, String> {
+        cdi::read(file)?.checked()
+    }
+
+    /// Reads a Padus DiscJuggler `.cdi` image from an owned byte buffer in memory.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be read, in words for the player.
+    pub fn from_cdi_bytes(bytes: impl AsRef<[u8]> + Send + 'static) -> Result<Self, String> {
+        Self::from_cdi(Box::new(io::Cursor::new(bytes)))
     }
 
     /// Returns `true` when `bytes` starts with the MAME CHD magic header (`MComprHD`).
@@ -337,6 +412,18 @@ impl Disc {
         self.kind.is_dvd()
     }
 
+    /// Whether this disc is a Sega GD-ROM.
+    #[must_use]
+    pub const fn is_gdrom(&self) -> bool {
+        self.kind.is_gdrom()
+    }
+
+    /// Its sessions, in order (at least one).
+    #[must_use]
+    pub fn sessions(&self) -> &[Session] {
+        &self.sessions
+    }
+
     /// First logical sector of layer 1 for a dual-layer DVD, if any.
     #[must_use]
     pub const fn layer_break(&self) -> Option<u32> {
@@ -344,10 +431,11 @@ impl Disc {
     }
 
     /// What every disc has to have, so that nothing after this has to check it.
-    fn checked(self) -> Result<Self, String> {
+    fn checked(mut self) -> Result<Self, String> {
         if self.tracks.is_empty() || self.tracks.len() > 99 {
             return Err("a disc has from 1 to 99 tracks".into());
         }
+        let allow_gaps = self.kind.is_gdrom() || self.sessions.len() > 1;
         let mut end = 0;
         for (i, track) in self.tracks.iter().enumerate() {
             if usize::from(track.number) != usize::from(self.tracks[0].number) + i
@@ -355,15 +443,32 @@ impl Disc {
             {
                 return Err("its tracks are not in order".into());
             }
-            let follows = if i == 0 { track.pause == 0 } else { track.pause == end };
+            let follows = if allow_gaps {
+                if i == 0 { true } else { track.pause >= end }
+            } else if i == 0 {
+                track.pause == 0
+            } else {
+                track.pause == end
+            };
             if !follows || track.start < track.pause || track.end <= track.start {
                 return Err(format!("track {} is not where it can be", track.number));
             }
             end = track.end;
         }
-        let max_sectors = if self.kind.is_dvd() { MAX_DVD_DUAL_LAYER_SECTORS } else { MAX_SECTORS };
+        let max_sectors = max_sectors_for_kind(self.kind);
         if end > max_sectors {
             return Err("it is longer than a disc".into());
+        }
+        if self.sessions.is_empty() {
+            let first = self.tracks[0];
+            let last = *self.tracks.last().expect("non-empty tracks");
+            self.sessions.push(Session {
+                number: 1,
+                first_track: first.number,
+                last_track: last.number,
+                start: first.pause,
+                end: last.end,
+            });
         }
         Ok(self)
     }
@@ -476,6 +581,14 @@ impl Disc {
                 bytes[15] = 1;
                 self.files.read(file, offset, &mut bytes[16..16 + DVD_SECTOR])
             }
+            Format::Mode2_2336 => {
+                bytes[0] = 0;
+                bytes[1..11].fill(0xFF);
+                bytes[11] = 0;
+                bytes[12..15].copy_from_slice(&time(sector));
+                bytes[15] = 2;
+                self.files.read(file, offset, &mut bytes[16..16 + MODE2_2336])
+            }
         }
     }
 
@@ -502,6 +615,7 @@ impl Disc {
         let offset = offset + u64::from(sector - part.first) * stride;
         match format {
             Format::Data | Format::Dvd => self.files.read(file, offset, bytes),
+            Format::Mode2_2336 => self.files.read(file, offset + 8, bytes),
             Format::Raw | Format::Swapped => {
                 let mut raw = [0u8; SECTOR];
                 self.files.read(file, offset, &mut raw)?;
@@ -546,10 +660,19 @@ pub fn time(sector: u32) -> [u8; 3] {
     [digits(seconds / 60), digits(seconds % 60), digits(sector % SECTORS_PER_SECOND)]
 }
 
+const fn max_sectors_for_kind(kind: DiscKind) -> u32 {
+    match kind {
+        DiscKind::DvdSingleLayer | DiscKind::DvdDualLayer { .. } => MAX_DVD_DUAL_LAYER_SECTORS,
+        DiscKind::GdRom => MAX_GDROM_SECTORS,
+        DiscKind::Cd => MAX_SECTORS,
+    }
+}
+
 /// Puts tracks one after another, for every kind of image.
 struct Layout {
     kind: DiscKind,
     tracks: Vec<Track>,
+    sessions: Vec<Session>,
     parts: Vec<Part>,
     next: u32,
 }
@@ -562,11 +685,20 @@ impl Default for Layout {
 
 impl Layout {
     fn for_kind(kind: DiscKind) -> Self {
-        Self { kind, tracks: Vec::new(), parts: Vec::new(), next: 0 }
+        Self { kind, tracks: Vec::new(), sessions: Vec::new(), parts: Vec::new(), next: 0 }
+    }
+
+    fn advance_to(&mut self, lba: u32) -> Result<(), String> {
+        let max_sectors = max_sectors_for_kind(self.kind);
+        if lba < self.next || lba > max_sectors {
+            return Err("track is not where it can be".into());
+        }
+        self.next = lba;
+        Ok(())
     }
 
     fn add(&mut self, sectors: u32, place: Place) -> Result<(), String> {
-        let max_sectors = if self.kind.is_dvd() { MAX_DVD_DUAL_LAYER_SECTORS } else { MAX_SECTORS };
+        let max_sectors = max_sectors_for_kind(self.kind);
         if sectors != 0 {
             self.parts.push(Part { first: self.next, sectors, place });
         }
@@ -579,7 +711,14 @@ impl Layout {
     }
 
     fn disc(self, files: Box<dyn Files>) -> Disc {
-        Disc { kind: self.kind, tracks: self.tracks, parts: self.parts, files, sbi: None }
+        Disc {
+            kind: self.kind,
+            tracks: self.tracks,
+            sessions: self.sessions,
+            parts: self.parts,
+            files,
+            sbi: None,
+        }
     }
 }
 

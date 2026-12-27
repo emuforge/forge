@@ -586,6 +586,169 @@ fn lockstep_frchg_fpscr_fschg_tas_and_inline_smc() {
 }
 
 #[test]
+fn lockstep_soft_tlb_user_mode_isr_sysregs_and_spin_skip() {
+    let mut jit = Sh4Jit::new().unwrap();
+
+    // 1. User-mode (MD=0) P0 virtual code + inline 4 KiB soft-TLB loads/stores,
+    //    plus clean-page INITIAL_PAGE_WRITE fault enforcement (`write_tag == 0`).
+    let mut cpu = Sh4::new();
+    let mut bus = TestBus::new(0x1_0000);
+    cpu.pc = 0x0001_0000;
+    cpu.vbr = 0x8C00_5000;
+    cpu.set_sr(0); // User mode (MD=0, BL=0)
+    cpu.r[4] = 0x0002_0000; // Writable + dirty P0 4 KiB page -> 0x0C00_3000
+    cpu.r[5] = 0x0003_0000; // Clean (dirty=0) P0 4 KiB page -> 0x0C00_4000
+    cpu.r[6] = 4; // 4 iterations
+    cpu.mmu.mmucr = mmucr::AT;
+    // UTLB[0]: code page 0x0001_0000 -> 0x0C00_2000 (4 KiB, User RWX, dirty)
+    cpu.mmu.utlb[0].valid = true;
+    cpu.mmu.utlb[0].vpn = 0x0001_0000;
+    cpu.mmu.utlb[0].ppn = 0x0C00_2000;
+    cpu.mmu.utlb[0].size = 1;
+    cpu.mmu.utlb[0].pr = 3;
+    cpu.mmu.utlb[0].shared = true;
+    cpu.mmu.utlb[0].dirty = true;
+    // UTLB[1]: writable dirty data page 0x0002_0000 -> 0x0C00_3000
+    cpu.mmu.utlb[1].valid = true;
+    cpu.mmu.utlb[1].vpn = 0x0002_0000;
+    cpu.mmu.utlb[1].ppn = 0x0C00_3000;
+    cpu.mmu.utlb[1].size = 1;
+    cpu.mmu.utlb[1].pr = 3;
+    cpu.mmu.utlb[1].shared = true;
+    cpu.mmu.utlb[1].dirty = true;
+    // UTLB[2]: clean (dirty=0) data page 0x0003_0000 -> 0x0C00_4000
+    cpu.mmu.utlb[2].valid = true;
+    cpu.mmu.utlb[2].vpn = 0x0003_0000;
+    cpu.mmu.utlb[2].ppn = 0x0C00_4000;
+    cpu.mmu.utlb[2].size = 1;
+    cpu.mmu.utlb[2].pr = 3;
+    cpu.mmu.utlb[2].shared = true;
+    cpu.mmu.utlb[2].dirty = false;
+
+    bus.write_ram_u32(0x0C00_3000, 10);
+    bus.write_ram_u32(0x0C00_4000, 0x55AA_1234);
+    bus.load_program(
+        0x0C00_2000,
+        &[
+            0x6042, // MOV.L @R4, R0 (populates soft-TLB on iter 1, inline hit on iters 2..4!)
+            0x7001, // ADD #1, R0
+            0x2402, // MOV.L R0, @R4 (inline soft-TLB write + SMC check!)
+            0x4610, // DT R6
+            0x8BFA, // BF 0x0001_0000
+            0x6152, // MOV.L @R5, R1 (read clean page -> succeeds, populates read_tag only!)
+            0x2512, // MOV.L R1, @R5 (write clean page -> write_tag==0 -> INITIAL_PAGE_WRITE!)
+            0xAFFE, // BRA -4
+            0x0009, // NOP
+        ],
+    );
+    // General exception handler at VBR + 0x100: record R8 = 0x33 and spin
+    bus.load_program(0x0C00_5100, &[0xE833, 0xAFFE, 0x0009]);
+
+    jit.run_checked(&mut cpu, &mut bus, 60)
+        .expect("soft-TLB user-mode + clean-page fault lockstep");
+    assert_eq!(bus.read_ram_u32(0x0C00_3000), 14);
+    // Exception switched SR.RB=1, saving user R1 into R1_BANK!
+    assert_eq!(cpu.r_bank[1], 0x55AA_1234);
+    assert_eq!(cpu.r[8], 0x33);
+    assert_eq!(cpu.onchip.expevt, forge_sh4::exc::INITIAL_PAGE_WRITE);
+
+    // 2. Inline ISR system register ops (STC/LDC/STC.L/LDC.L VBR/SSR/SPC/SR/R0_BANK..R7_BANK)
+    let mut icpu = Sh4::new();
+    let mut ibus = TestBus::new(0x1_0000);
+    icpu.pc = 0x8C00_0000;
+    icpu.set_sr(sr::MD | sr::RB);
+    icpu.vbr = 0x8C00_8000;
+    icpu.ssr = 0x4000_00F0;
+    icpu.spc = 0x8C01_2344;
+    icpu.r_bank[2] = 0xDEAD_BEEF;
+    icpu.r[15] = 0x8C00_1000;
+    ibus.load_program(
+        0x0C00_0000,
+        &[
+            0x0022, // STC VBR, R0
+            0x0132, // STC SSR, R1
+            0x0242, // STC SPC, R2
+            0x4F03, // STC.L SR, @-R15
+            0x4F23, // STC.L VBR, @-R15
+            0x4F33, // STC.L SSR, @-R15
+            0x4F43, // STC.L SPC, @-R15
+            0x4FA3, // STC.L R2_BANK, @-R15
+            0x412E, // LDC R1, VBR
+            0x423E, // LDC R2, SSR
+            0x404E, // LDC R0, SPC
+            0x4FA7, // LDC.L @R15+, R2_BANK
+            0x4F47, // LDC.L @R15+, SPC
+            0x4F37, // LDC.L @R15+, SSR
+            0x4F27, // LDC.L @R15+, VBR
+            0xAFFE, // BRA -4
+            0x0009, // NOP
+        ],
+    );
+    jit.invalidate_all();
+    let fb_before = jit.stats().interp_fallbacks;
+    jit.run_checked(&mut icpu, &mut ibus, 30).expect("inline ISR sysregs lockstep");
+    assert_eq!(jit.stats().interp_fallbacks, fb_before, "ISR sysregs must stay inline");
+    assert_eq!(icpu.vbr, 0x8C00_8000);
+    assert_eq!(icpu.ssr, 0x4000_00F0);
+    assert_eq!(icpu.spc, 0x8C01_2344);
+    assert_eq!(icpu.r_bank[2], 0xDEAD_BEEF);
+
+    // 3. Exact JIT idle-loop fast-forwarding: pure RAM VBlank-wait loop advances
+    //    straight to `until` in O(1) while countdown loops still run every iteration!
+    let mut spcpu = Sh4::new();
+    let mut spbus = TestBus::new(0x1_0000);
+    spcpu.pc = 0x8C00_0000;
+    spcpu.r[4] = 0x8C00_2000;
+    spbus.write_ram_u32(0x0C00_2000, 0); // Flag == 0 -> spins!
+    spbus.load_program(
+        0x0C00_0000,
+        &[
+            0x6042, // MOV.L @R4, R0
+            0x2008, // TST R0, R0
+            0x89FC, // BT 0x8C00_0000 (disp = -4 -> -4*2+4 = -4)
+            0xE101, // MOV #1, R1 (never reached while flag == 0)
+            0xAFFE, // BRA -4
+            0x0009, // NOP
+        ],
+    );
+    jit.invalidate_all();
+    let ran = jit.run_budget(&mut spcpu, &mut spbus, 10_000_000);
+    assert!(ran >= 10_000_000);
+    assert_eq!(spcpu.r[1], 0);
+    assert_eq!(spcpu.pc, 0x8C00_0000);
+    // Now set the RAM flag to 1 -> must exit the spin loop immediately!
+    spbus.write_ram_u32(0x0C00_2000, 1);
+    jit.run_budget(&mut spcpu, &mut spbus, 20);
+    assert_eq!(spcpu.r[1], 1);
+
+    // 4. Inline 8 KiB OCRAM fast path (CCR.ORA == 1) with zero IO exits!
+    let mut ocpu = Sh4::new();
+    let mut obus = TestBus::new(0x1_0000);
+    ocpu.pc = 0x8C00_0000;
+    ocpu.cache.ccr = forge_sh4::cache::ccr::ORA;
+    ocpu.r[4] = 0x7C00_0100; // OCRAM base + 0x100
+    ocpu.r[5] = 0x1234_5678;
+    obus.load_program(
+        0x0C00_0000,
+        &[
+            0x2452, // MOV.L R5, @R4 (inline OCRAM 32-bit store)
+            0x6042, // MOV.L @R4, R0 (inline OCRAM 32-bit load)
+            0x6141, // MOV.W @R4, R1 (inline OCRAM 16-bit load)
+            0x6240, // MOV.B @R4, R2 (inline OCRAM 8-bit load)
+            0xAFFE, // BRA -4
+            0x0009, // NOP
+        ],
+    );
+    jit.invalidate_all();
+    let io_before = jit.stats().io_exits;
+    jit.run_checked(&mut ocpu, &mut obus, 16).expect("inline OCRAM lockstep");
+    assert_eq!(jit.stats().io_exits, io_before, "OCRAM must stay inline with zero IO exits");
+    assert_eq!(ocpu.r[0], 0x1234_5678);
+    assert_eq!(ocpu.r[1], 0x5678);
+    assert_eq!(ocpu.r[2], 0x78);
+}
+
+#[test]
 fn pc_hook_syscalls_intercepted_every_call() {
     let mut jit = Sh4Jit::new().unwrap();
     let mut cpu = Sh4::new();

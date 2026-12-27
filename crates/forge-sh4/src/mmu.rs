@@ -280,6 +280,8 @@ pub struct MmuState {
     pub ldtlb_old: (u32, u32),
     /// `(vpn & mask, mask)` of the new valid UTLB entry installed by the last `LDTLB`.
     pub ldtlb_new: (u32, u32),
+    /// Index (`0..64`) of the most recently matched UTLB entry (MRU fast path).
+    pub(crate) last_utlb_hit: u8,
 }
 
 impl Default for MmuState {
@@ -307,6 +309,7 @@ impl MmuState {
             full_epoch: 0,
             ldtlb_old: (0, 0),
             ldtlb_new: (0, 0),
+            last_utlb_hit: 0,
         }
     }
 
@@ -483,8 +486,30 @@ impl MmuState {
         let asid = self.asid();
         let ignore_asid = priv_mode && (self.mmucr & mmucr::SV) != 0;
 
-        for &u in &self.utlb {
+        // Check MRU UTLB slot first before scanning all 64 entries.
+        let mru = usize::from(self.last_utlb_hit & 63);
+        let u_mru = self.utlb[mru];
+        if u_mru.matches(va, asid, ignore_asid) {
+            if is_write {
+                let allowed = if priv_mode { (u_mru.pr & 1) != 0 } else { u_mru.pr == 3 };
+                if !allowed {
+                    return Err(self.record_fault(va, exc::TLB_PROT_WRITE, 0x100));
+                }
+                if !u_mru.dirty {
+                    return Err(self.record_fault(va, exc::INITIAL_PAGE_WRITE, 0x100));
+                }
+            } else {
+                let allowed = priv_mode || (u_mru.pr & 2) != 0;
+                if !allowed {
+                    return Err(self.record_fault(va, exc::TLB_PROT_READ, 0x100));
+                }
+            }
+            return Ok(u_mru.translate(va));
+        }
+
+        for (idx, &u) in self.utlb.iter().enumerate() {
             if u.matches(va, asid, ignore_asid) {
+                self.last_utlb_hit = idx as u8;
                 if is_write {
                     let allowed = if priv_mode { (u.pr & 1) != 0 } else { u.pr == 3 };
                     if !allowed {
@@ -506,6 +531,50 @@ impl MmuState {
         self.bump_urc();
         let expevt = if is_write { exc::TLB_MISS_WRITE } else { exc::TLB_MISS_READ };
         Err(self.record_fault(va, expevt, 0x400))
+    }
+
+    /// Read-only UTLB lookup for a 4 KiB-aligned Main RAM page (`size >= 1`, i.e.,
+    /// 4 KiB / 64 KiB / 1 MiB) suitable for caching in a 4 KiB-indexed software TLB.
+    ///
+    /// Returns `Some((phys_page_4k, can_write))` where `can_write` is `true` only if
+    /// the entry grants write permission in `priv_mode` AND has `dirty == true`.
+    /// Returns `None` for 1 KiB pages, TLB misses, or unreadable entries.
+    #[must_use]
+    pub fn lookup_ram_page_4k(&self, va: u32, priv_mode: bool) -> Option<(u32, bool)> {
+        if !priv_mode && va >= 0x8000_0000 {
+            return None;
+        }
+        if (0x8000_0000..0xC000_0000).contains(&va) || va >= 0xE000_0000 {
+            return None;
+        }
+        let asid = self.asid();
+        let ignore_asid = priv_mode && (self.mmucr & mmucr::SV) != 0;
+        let mru = self.utlb[usize::from(self.last_utlb_hit & 63)];
+        if mru.matches(va, asid, ignore_asid) {
+            if mru.size == 0 {
+                return None;
+            }
+            let can_read = priv_mode || (mru.pr & 2) != 0;
+            if !can_read {
+                return None;
+            }
+            let can_write = mru.dirty && if priv_mode { (mru.pr & 1) != 0 } else { mru.pr == 3 };
+            return Some((mru.translate(va) & !0xFFF, can_write));
+        }
+        for &u in &self.utlb {
+            if u.matches(va, asid, ignore_asid) {
+                if u.size == 0 {
+                    return None; // Never cache 1 KiB pages in a 4 KiB soft-TLB
+                }
+                let can_read = priv_mode || (u.pr & 2) != 0;
+                if !can_read {
+                    return None;
+                }
+                let can_write = u.dirty && if priv_mode { (u.pr & 1) != 0 } else { u.pr == 3 };
+                return Some((u.translate(va) & !0xFFF, can_write));
+            }
+        }
+        None
     }
 
     /// Translates a Store Queue `PREF @va` (`0xE000_0000..=0xE3FF_FFFF`) target

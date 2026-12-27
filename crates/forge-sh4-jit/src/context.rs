@@ -7,6 +7,24 @@ use forge_sh4::Sh4;
 pub const DISPATCH_LEN: usize = 1 << 18;
 /// Index mask for dispatch lookup.
 pub const DISPATCH_MASK: u32 = (DISPATCH_LEN as u32) - 1;
+/// Size of the direct-mapped 4 KiB inline software TLB (`4,096` slots = 16 MiB VA coverage).
+pub const SOFT_TLB_LEN: usize = 4096;
+/// Slot index mask for inline software TLB lookup.
+pub const SOFT_TLB_MASK: u32 = (SOFT_TLB_LEN as u32) - 1;
+
+/// Direct-mapped 16-byte inline software TLB entry for 4K/64K/1M P0/P3 Main RAM pages.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SoftTlbEntry {
+    /// Read hit tag: `(va & 0xFFFF_F000) | tlb_key`, or `0` if empty.
+    pub read_tag: u32,
+    /// Write hit tag: `(va & 0xFFFF_F000) | tlb_key` (only when writable & dirty), or `0`.
+    pub write_tag: u32,
+    /// Physical Main RAM page offset (`(phys & !0xFFF) - ram_base`, 4 KiB aligned).
+    pub ram_off_page: u32,
+    /// Padding to keep entry size 16 bytes (shift `<< 4`).
+    pub _pad: u32,
+}
 
 /// Exit reasons written to [`Sh4JitContext::exit_reason`] before returning to Rust.
 pub mod exit_reason {
@@ -146,6 +164,22 @@ pub struct Sh4JitContext {
     pub irq_pending: u32,
     /// Scratch slot preserving virtual address across slow-path pre-decrement stores.
     pub saved_va: u32,
+    /// Pointer to direct-mapped 4,096-entry [`SoftTlbEntry`] array for inline MMU fast path.
+    pub soft_tlb_ptr: *mut SoftTlbEntry,
+    /// Pointer to `Sh4::cache.ocram[0]` (8 KiB Operand Cache RAM) for inline OCRAM fast path.
+    pub ocram_ptr: *mut u8,
+    /// Active soft-TLB tag key: `asid | (priv << 8) | (sv << 9) | (1 << 10)` (never 0).
+    pub tlb_key: u32,
+    /// Set to `1` by slow-path read helpers so JIT idle-loop skip only fires on pure RAM loops.
+    pub spin_io_flag: u32,
+    /// Cached `Sh4::vbr`.
+    pub vbr: u32,
+    /// Cached `Sh4::ssr`.
+    pub ssr: u32,
+    /// Cached `Sh4::spc`.
+    pub spc: u32,
+    /// Explicit padding to keep SSE2 constant arrays 16-byte aligned.
+    pub _pad_sys: u32,
     /// Packed SSE2 constant `[0x7F80_0000; 4]` (exponent mask).
     pub xmm_exp_mask: [u32; 4],
     /// Packed SSE2 constant `[0x8000_0000; 4]` (sign mask).
@@ -204,6 +238,14 @@ impl Default for Sh4JitContext {
             halfword_bitmap_ptr: core::ptr::null(),
             irq_pending: 0,
             saved_va: 0,
+            soft_tlb_ptr: core::ptr::null_mut(),
+            ocram_ptr: core::ptr::null_mut(),
+            tlb_key: 1 << 10,
+            spin_io_flag: 0,
+            vbr: 0,
+            ssr: 0,
+            spc: 0,
+            _pad_sys: 0,
             xmm_exp_mask: [0x7F80_0000; 4],
             xmm_sign_mask: [0x8000_0000; 4],
             xmm_abs_mask: [0x7FFF_FFFF; 4],

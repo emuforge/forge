@@ -224,7 +224,10 @@ mod imp {
         CompileConfig, MAX_BLOCK_INSNS, compile_block_x64, emit_x64_trampolines,
     };
     use crate::code_parts::{CodeParts, DEFAULT_PART_BYTES, DEFAULT_PART_COUNT, Dropped};
-    use crate::context::{DISPATCH_LEN, DISPATCH_MASK, DispatchEntry, Sh4JitContext, exit_reason};
+    use crate::context::{
+        DISPATCH_LEN, DISPATCH_MASK, DispatchEntry, SOFT_TLB_LEN, SOFT_TLB_MASK, Sh4JitContext,
+        SoftTlbEntry, exit_reason,
+    };
     use crate::smc::SmcBitmap;
     use crate::x64::encode_jmp_rel32;
     use crate::{JitDiff, JitStats, compare_state};
@@ -294,7 +297,8 @@ mod imp {
         let at = u32::from(cpu.mmu.enabled()) << 6;
         let sv = u32::from((cpu.mmu.mmucr & forge_sh4::mmu::mmucr::SV) != 0) << 7;
         let asid = if cpu.mmu.enabled() { u32::from(cpu.mmu.asid()) << 8 } else { 0 };
-        pr | sz | dn | fd | md | fr | at | sv | asid
+        let ocram = u32::from(cpu.cache.ocram_enabled()) << 16;
+        pr | sz | dn | fd | md | fr | at | sv | asid | ocram
     }
 
     /// Native `x86_64` (+ SSE2) dynamic recompiler for [`Sh4`].
@@ -302,6 +306,7 @@ mod imp {
         parts: CodeParts,
         trampolines: Trampolines,
         dispatch: Vec<DispatchEntry>,
+        soft_tlb: Vec<SoftTlbEntry>,
         blocks: HashMap<u64, BlockMeta>,
         incoming: HashMap<u64, Vec<IncomingLink>>,
         mmu_blocks: Vec<u64>,
@@ -347,11 +352,13 @@ mod imp {
 
             let trampolines = Trampolines { enter, uncompiled };
             let dispatch = vec![DispatchEntry::empty(uncompiled); DISPATCH_LEN];
+            let mut soft_tlb = vec![SoftTlbEntry::default(); SOFT_TLB_LEN];
             let smc = SmcBitmap::new();
             let mut ctx = Box::new(Sh4JitContext::default());
             ctx.code_pages_ptr = smc.code_pages.as_ptr();
             ctx.halfword_bitmap_ptr = smc.halfword_bitmap.as_ptr();
             ctx.dispatch_ptr = dispatch.as_ptr();
+            ctx.soft_tlb_ptr = soft_tlb.as_mut_ptr();
             ctx.exit_trampoline = exit;
             ctx.dispatch_stub = dispatch_stub;
 
@@ -359,6 +366,7 @@ mod imp {
                 parts,
                 trampolines,
                 dispatch,
+                soft_tlb,
                 blocks: HashMap::with_capacity(4096),
                 incoming: HashMap::with_capacity(4096),
                 mmu_blocks: Vec::with_capacity(1024),
@@ -399,6 +407,7 @@ mod imp {
             self.blocks.clear();
             self.incoming.clear();
             self.mmu_blocks.clear();
+            self.soft_tlb.fill(SoftTlbEntry::default());
         }
 
         /// Returns a snapshot of runtime JIT statistics.
@@ -437,13 +446,29 @@ mod imp {
             self.blocks.clear();
             self.incoming.clear();
             self.mmu_blocks.clear();
+            self.soft_tlb.fill(SoftTlbEntry::default());
             self.smc.clear();
             self.dispatch.fill(DispatchEntry::empty(self.trampolines.uncompiled));
+        }
+
+        /// Clears inline soft-TLB entries covered by `(vpn, mask)`.
+        fn clear_soft_tlb_range(&mut self, range: (u32, u32)) {
+            let (vpn, mask) = range;
+            if mask == 0 {
+                return;
+            }
+            let size_bytes = (!mask).wrapping_add(1);
+            let pages_4k = (size_bytes >> 12).max(1) as usize;
+            let start_slot = ((vpn >> 12) & SOFT_TLB_MASK) as usize;
+            for i in 0..pages_4k {
+                self.soft_tlb[(start_slot + i) & (SOFT_TLB_LEN - 1)] = SoftTlbEntry::default();
+            }
         }
 
         /// Evicts only compiled P0/P3 virtual blocks when the SH-4 TLB changes,
         /// leaving all unmapped P1/P2 blocks compiled and directly linked.
         fn evict_mmu_blocks(&mut self) {
+            self.soft_tlb.fill(SoftTlbEntry::default());
             if self.mmu_blocks.is_empty() {
                 return;
             }
@@ -454,6 +479,8 @@ mod imp {
         /// Evicts only compiled P0/P3 blocks overlapping the old or new virtual page
         /// replaced by a single `LDTLB`, keeping all unaffected virtual blocks hot.
         fn evict_mmu_ranges(&mut self, old: (u32, u32), new: (u32, u32)) {
+            self.clear_soft_tlb_range(old);
+            self.clear_soft_tlb_range(new);
             if self.mmu_blocks.is_empty() {
                 return;
             }
@@ -695,12 +722,22 @@ mod imp {
             ctx.code_pages_ptr = self.smc.code_pages.as_ptr();
             ctx.halfword_bitmap_ptr = self.smc.halfword_bitmap.as_ptr();
             ctx.dispatch_ptr = self.dispatch.as_ptr();
+            ctx.soft_tlb_ptr = self.soft_tlb.as_mut_ptr();
+            ctx.ocram_ptr = cpu.cache.ocram.as_mut_ptr();
             ctx.sq0_ptr = cpu.cache.sq.sq0.as_mut_ptr();
             ctx.sq1_ptr = cpu.cache.sq.sq1.as_mut_ptr();
+
+            let priv_bit = u32::from((cpu.sr & sr::MD) != 0) << 8;
+            let sv_bit = u32::from((cpu.mmu.mmucr & forge_sh4::mmu::mmucr::SV) != 0) << 9;
+            ctx.tlb_key = u32::from(cpu.mmu.asid()) | priv_bit | sv_bit | (1 << 10);
+            ctx.spin_io_flag = 0;
 
             ctx.sr = cpu.sr;
             ctx.pr = cpu.pr;
             ctx.gbr = cpu.gbr;
+            ctx.vbr = cpu.vbr;
+            ctx.ssr = cpu.ssr;
+            ctx.spc = cpu.spc;
             ctx.mach = cpu.mach;
             ctx.macl = cpu.macl;
             ctx.fpul = cpu.fpul;
@@ -738,6 +775,9 @@ mod imp {
             cpu.sr = ctx.sr;
             cpu.pr = ctx.pr;
             cpu.gbr = ctx.gbr;
+            cpu.vbr = ctx.vbr;
+            cpu.ssr = ctx.ssr;
+            cpu.spc = ctx.spc;
             cpu.mach = ctx.mach;
             cpu.macl = ctx.macl;
             cpu.fpul = ctx.fpul;
@@ -786,6 +826,7 @@ mod imp {
                 fd: (cpu.sr & sr::FD) != 0,
                 priv_mode,
                 mmu_at,
+                ocram_en: cpu.cache.ocram_enabled(),
                 fast_ram,
                 ram_base,
                 ram_len,
@@ -972,11 +1013,70 @@ mod imp {
         cpu.sr = ctx.sr;
         cpu.pr = ctx.pr;
         cpu.gbr = ctx.gbr;
+        cpu.vbr = ctx.vbr;
+        cpu.ssr = ctx.ssr;
+        cpu.spc = ctx.spc;
         cpu.mach = ctx.mach;
         cpu.macl = ctx.macl;
         cpu.fpul = ctx.fpul;
         cpu.fpscr = ctx.fpscr;
         cpu.cycles = ctx.cycles;
+    }
+
+    /// Populates one direct-mapped 4 KiB inline software TLB entry after a successful
+    /// P0/P3 Main RAM translation so subsequent virtual accesses run natively inline.
+    /// Returns `Some(phys)` when the 4 KiB page resolved to Main RAM.
+    #[inline]
+    fn populate_soft_tlb(ctx: &mut Sh4JitContext, cpu: &Sh4, va: u32) -> Option<u32> {
+        if !cpu.mmu.enabled()
+            || ctx.ram_len == 0
+            || va >= 0xE000_0000
+            || (0x8000_0000..0xC000_0000).contains(&va)
+            || (va & 0xFC00_0000) == 0x7C00_0000
+        {
+            return None;
+        }
+        let priv_mode = (cpu.sr & sr::MD) != 0;
+        let (phys_page, can_write) = cpu.mmu.lookup_ram_page_4k(va, priv_mode)?;
+        let off = phys_page.wrapping_sub(ctx.ram_base);
+        if off < ctx.ram_len && ctx.ram_len - off >= 0x1000 {
+            let slot = ((va >> 12) & SOFT_TLB_MASK) as usize;
+            let tag = (va & 0xFFFF_F000) | ctx.tlb_key;
+            // SAFETY: `soft_tlb_ptr` points to `Sh4Jit::soft_tlb` (length `SOFT_TLB_LEN = 4096`),
+            // and `slot < SOFT_TLB_LEN`.
+            unsafe {
+                *ctx.soft_tlb_ptr.add(slot) = SoftTlbEntry {
+                    read_tag: tag,
+                    write_tag: if can_write { tag } else { 0 },
+                    ram_off_page: off,
+                    _pad: 0,
+                };
+            }
+            return Some(phys_page | (va & 0xFFF));
+        }
+        None
+    }
+
+    /// Fast external IRL / interrupt check for non-on-chip bus writes and `PREF`.
+    /// Avoids scanning on-chip TMU/DMAC/SCIF state on every VRAM/TA/AICA store.
+    #[inline]
+    fn check_external_irq<B: Bus>(ctx: &mut Sh4JitContext, cpu: &Sh4, bus: &B) -> u32 {
+        let irl = bus.irl_level();
+        if irl < 15 {
+            ctx.irq_pending = 1;
+            if (cpu.sr & sr::BL) == 0 {
+                if (cpu.onchip.icr & 0x0080) == 0 {
+                    if (15 - u32::from(irl)) > ((cpu.sr & sr::IMASK) >> 4) {
+                        return 1;
+                    }
+                } else if let Some((prio, _)) = cpu.onchip.pending_interrupt(irl)
+                    && prio > ((cpu.sr & sr::IMASK) >> 4)
+                {
+                    return 1;
+                }
+            }
+        }
+        0
     }
 
     /// Handles an [`forge_sh4::mmu::MmuFault`] inside an out-of-line helper.
@@ -989,6 +1089,8 @@ mod imp {
     ) {
         cpu.raise_mmu_fault(fault, fault_pc);
         ctx.sr = cpu.sr;
+        ctx.ssr = cpu.ssr;
+        ctx.spc = cpu.spc;
         ctx.pc = cpu.pc;
         ctx.cycles = cpu.cycles;
     }
@@ -1006,6 +1108,7 @@ mod imp {
         bus: &B,
         va: u32,
         size: u32,
+        known_phys: Option<u32>,
     ) -> u32 {
         // Any P4 on-chip/TLB/cache write (`0xE400_0000..`) or Area 7 P2 alias (`0x1F00_0000..`)
         // must return to Rust so MMUCR/PTEH/CCR/TMU/INTC/DMAC changes take effect immediately.
@@ -1018,7 +1121,9 @@ mod imp {
         }
 
         if va < 0xE000_0000 {
-            let phys = if cpu.mmu.enabled() {
+            let phys = if let Some(p) = known_phys {
+                p
+            } else if cpu.mmu.enabled() {
                 // Write just succeeded in `bus_write_*`, so translation is in UTLB.
                 match cpu.translate_va(va, true) {
                     Ok(p) => p,
@@ -1048,16 +1153,7 @@ mod imp {
             }
         }
 
-        let irl = bus.irl_level();
-        if let Some((prio, _)) = cpu.onchip.pending_interrupt(irl) {
-            ctx.irq_pending = 1;
-            if (cpu.sr & sr::BL) == 0 && prio > ((cpu.sr & sr::IMASK) >> 4) {
-                return 1;
-            }
-        } else {
-            ctx.irq_pending = 0;
-        }
-        0
+        check_external_irq(ctx, cpu, bus)
     }
 
     unsafe extern "sysv64" fn read8_helper<B: Bus>(
@@ -1075,7 +1171,10 @@ mod imp {
         };
         sync_in(ctx, cpu);
         match cpu.bus_read_u8(bus, va) {
-            Ok(v) => u64::from(i32::from(v as i8) as u32),
+            Ok(v) => {
+                populate_soft_tlb(ctx, cpu, va);
+                u64::from(i32::from(v as i8) as u32)
+            }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);
                 1u64 << 32
@@ -1098,7 +1197,10 @@ mod imp {
         };
         sync_in(ctx, cpu);
         match cpu.bus_read_u16(bus, va) {
-            Ok(v) => u64::from(i32::from(v as i16) as u32),
+            Ok(v) => {
+                populate_soft_tlb(ctx, cpu, va);
+                u64::from(i32::from(v as i16) as u32)
+            }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);
                 1u64 << 32
@@ -1121,7 +1223,10 @@ mod imp {
         };
         sync_in(ctx, cpu);
         match cpu.bus_read_u32(bus, va) {
-            Ok(v) => u64::from(v),
+            Ok(v) => {
+                populate_soft_tlb(ctx, cpu, va);
+                u64::from(v)
+            }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);
                 1u64 << 32
@@ -1145,6 +1250,7 @@ mod imp {
         sync_in(ctx, cpu);
         match cpu.bus_read_u64(bus, va) {
             Ok(v) => {
+                populate_soft_tlb(ctx, cpu, va);
                 ctx.io_val64 = v;
                 0
             }
@@ -1173,7 +1279,8 @@ mod imp {
         match cpu.bus_write_u8(bus, va, val as u8) {
             Ok(()) => {
                 ctx.sr = cpu.sr;
-                write_needs_exit(ctx, cpu, bus, va, 1)
+                let known_phys = populate_soft_tlb(ctx, cpu, va);
+                write_needs_exit(ctx, cpu, bus, va, 1, known_phys)
             }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);
@@ -1200,7 +1307,8 @@ mod imp {
         match cpu.bus_write_u16(bus, va, val as u16) {
             Ok(()) => {
                 ctx.sr = cpu.sr;
-                write_needs_exit(ctx, cpu, bus, va, 2)
+                let known_phys = populate_soft_tlb(ctx, cpu, va);
+                write_needs_exit(ctx, cpu, bus, va, 2, known_phys)
             }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);
@@ -1227,7 +1335,8 @@ mod imp {
         match cpu.bus_write_u32(bus, va, val as u32) {
             Ok(()) => {
                 ctx.sr = cpu.sr;
-                write_needs_exit(ctx, cpu, bus, va, 4)
+                let known_phys = populate_soft_tlb(ctx, cpu, va);
+                write_needs_exit(ctx, cpu, bus, va, 4, known_phys)
             }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);
@@ -1254,7 +1363,8 @@ mod imp {
         match cpu.bus_write_u64(bus, va, val) {
             Ok(()) => {
                 ctx.sr = cpu.sr;
-                write_needs_exit(ctx, cpu, bus, va, 8)
+                let known_phys = populate_soft_tlb(ctx, cpu, va);
+                write_needs_exit(ctx, cpu, bus, va, 8, known_phys)
             }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);
@@ -1304,16 +1414,7 @@ mod imp {
                         }
                     }
                 }
-                let irl = bus.irl_level();
-                if let Some((prio, _)) = cpu.onchip.pending_interrupt(irl) {
-                    ctx.irq_pending = 1;
-                    if (cpu.sr & sr::BL) == 0 && prio > ((cpu.sr & sr::IMASK) >> 4) {
-                        return 1;
-                    }
-                } else {
-                    ctx.irq_pending = 0;
-                }
-                0
+                check_external_irq(ctx, cpu, bus)
             }
             Err(fault) => {
                 handle_fault(ctx, cpu, fault, fault_pc);

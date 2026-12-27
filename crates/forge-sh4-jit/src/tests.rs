@@ -111,6 +111,8 @@ impl Bus for TestBus {
 
 #[test]
 fn availability_and_basic_init() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Sh4Jit>();
     assert!(is_available());
     let jit = Sh4Jit::new().expect("x86_64 SH-4 JIT init");
     assert_eq!(jit.stats().blocks_compiled, 0);

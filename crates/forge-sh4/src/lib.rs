@@ -725,4 +725,19 @@ impl Sh4 {
     pub fn raise_general_exception(&mut self, expevt: u32, fault_pc: u32) {
         self.raise_exception(expevt, 0x100, fault_pc);
     }
+
+    /// Translates virtual data address `va` to a 29-bit physical address using
+    /// the SH-4 MMU when `MMUCR.AT == 1` (or `va & 0x1FFF_FFFF` when disabled).
+    ///
+    /// Returns `Err(MmuFault)` on TLB miss or protection fault without modifying
+    /// `PC`, allowing HLE BIOS syscall hooks to deliver an architectural DTLB
+    /// miss via [`Self::raise_mmu_fault`] and retry the syscall on `RTE`.
+    #[inline]
+    pub fn translate_va(&mut self, va: u32, is_write: bool) -> Result<u32, mmu::MmuFault> {
+        if !self.mmu.enabled() {
+            return Ok(va & 0x1FFF_FFFF);
+        }
+        let priv_mode = (self.sr & sr::MD) != 0;
+        self.mmu.translate_data(va, is_write, priv_mode)
+    }
 }

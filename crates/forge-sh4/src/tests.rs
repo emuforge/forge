@@ -529,6 +529,74 @@ fn mmu_ldtlb_page_sizes_and_exceptions() {
     // Test associative UTLB invalidation via 0xF600_0080 (A bit = 0x80).
     cpu.mmu.write_array(0xF600_0080, 0x0010_0000 | 7); // V=0
     assert!(!cpu.mmu.utlb[0].valid);
+
+    // Verify Sh4::translate_va for HLE BIOS syscall virtual pointer resolution
+    // (WinCE P0 virtual addresses like 0x080D_F790 -> physical Main RAM).
+    cpu.mmu.pteh = 0x080D_F000 | 3;
+    cpu.mmu.ptel = 0x0C50_0000 | (1 << 8) | (1 << 4) | (3 << 5) | (1 << 2); // 4K, RW, D=1
+    cpu.mmu.mmucr = mmucr::AT;
+    cpu.mmu.ldtlb();
+    assert_eq!(cpu.translate_va(0x080D_F790, false), Ok(0x0C50_0790));
+    assert_eq!(cpu.translate_va(0x080D_F790, true), Ok(0x0C50_0790));
+    let saved_pc = cpu.pc;
+    let miss = cpu.translate_va(0x080E_0100, false).unwrap_err();
+    assert_eq!(miss.expevt, exc::TLB_MISS_READ);
+    assert_eq!(miss.vector, 0x400);
+    assert_eq!(cpu.pc, saved_pc);
+}
+
+#[test]
+fn mmu_cross_page_delay_slot_itlb_miss_saves_branch_spc() {
+    // Regression test for Windows CE cross-page delay slots (SH7750 section 5.4):
+    // `RTS` at 0x01E3_1FFE (last 2 bytes of mapped page 0x01E3_1000) with its
+    // delay slot `NOP` at 0x01E3_2000 (unmapped next page). The ITLB miss on
+    // 0x01E3_2000 MUST save `SPC = 0x01E3_1FFE` (branch PC) and `TEA = 0x01E3_2000`
+    // so that after the handler maps 0x01E3_2000 and executes `RTE`, the `RTS`
+    // re-executes and returns to `PR` instead of falling through into 0x01E3_2002.
+    let mut cpu = Sh4::new();
+    let mut bus = TestBus::new(0x0C00_0000, 0x2_0000);
+    cpu.vbr = 0x8C00_4000;
+    cpu.pc = 0x01E3_1FFC;
+    cpu.pr = 0x8C00_8000;
+    cpu.set_sr(sr::MD);
+
+    // Map ONLY page 0x01E3_1000 -> physical 0x0C00_1000 (4 KiB).
+    // Leave page 0x01E3_2000 unmapped so the delay slot faults!
+    cpu.mmu.pteh = 0x01E3_1000 | 1;
+    cpu.mmu.ptel = 0x0C00_1000 | (1 << 8) | (1 << 4) | (3 << 5) | (1 << 2);
+    cpu.mmu.mmucr = mmucr::AT;
+    cpu.mmu.ldtlb();
+
+    // 0x01E3_1FFC: MOV #7, R0; 0x01E3_1FFE: RTS
+    bus.load_program(0x0C00_1FFC, &[0xE007, 0x000B]);
+    // 0x01E3_2000 (physical 0x0C00_2000): NOP; 0x01E3_2002: 0x0000 (illegal!)
+    bus.load_program(0x0C00_2000, &[0x0009, 0x0000]);
+    // Return target at PR = 0x8C00_8000: MOV #42, R1; BRA -4; NOP
+    bus.load_program(0x0C00_8000, &[0xE12A, 0xAFFE, 0x0009]);
+    // TLB miss handler at VBR + 0x400 (0x8C00_4400): maps 0x01E3_2000 -> 0x0C00_2000 via LDTLB; RTE; NOP
+    bus.load_program(
+        0x0C00_4400,
+        &[
+            0xD202, // MOV.L @(pc+12), R2 -> 0xFF00_0004 (PTEL)
+            0xD303, // MOV.L @(pc+16), R3 -> PTEL value for 0x0C00_2000
+            0x2232, // MOV.L R3, @R2 (write PTEL; PTEH already has 0x01E3_2000 | 1!)
+            0x0038, // LDTLB
+            0x002B, // RTE
+            0x0009, // NOP
+            0x0004, 0xFF00, // 0xFF00_0004
+            0x0174, 0x0C00, // 0x0C00_2174 -> wait: 0x0C00_2000 | 0x174 = 0x0C00_2174
+        ],
+    );
+    // Patch the literal pool entry with exact 0x0C00_2174 (V|SZ0|PR=3|D).
+    let ptel_val: u32 = 0x0C00_2000 | (1 << 8) | (1 << 4) | (3 << 5) | (1 << 2);
+    bus.ram[0x4410..0x4414].copy_from_slice(&ptel_val.to_le_bytes());
+
+    // Run through the cross-page RTS -> ITLB miss -> LDTLB -> RTE -> RTS -> PR!
+    cpu.run(&mut bus, 30);
+    assert_eq!(cpu.r[0], 7);
+    assert_eq!(cpu.r[1], 42, "RTS after cross-page delay-slot ITLB miss must return to PR");
+    assert_eq!(cpu.spc, 0x01E3_1FFE, "ITLB miss in delay slot must save branch PC in SPC");
+    assert_eq!(cpu.mmu.tea, 0x01E3_2000);
 }
 
 #[test]

@@ -296,6 +296,13 @@ mod imp {
         force_slow_ram: bool,
     }
 
+    // SAFETY: `Sh4Jit` has exclusive ownership of its executable `CodeParts`,
+    // dispatch table, SMC bitmap, and `Sh4JitContext`. All internal raw pointers
+    // target either owned heap/code allocations or synchronous stack/borrow
+    // operands valid only for the duration of `Sh4Jit::run`, never shared across
+    // threads concurrently (`!Sync`).
+    unsafe impl Send for Sh4Jit {}
+
     impl Sh4Jit {
         /// Allocates the 16 MiB W^X code cache, permanent `x86_64` trampolines,
         /// dispatch table, and two-level SMC bitmap.
@@ -456,9 +463,18 @@ mod imp {
                     continue;
                 }
 
-                // Clean interpreter fallback when MMU translation is enabled,
-                // PC is misaligned, or PC is in P4/on-chip space.
-                if cpu.mmu.enabled() || (cpu.pc & 1) != 0 || cpu.pc >= 0xE000_0000 {
+                // Clean decoded-block interpreter fallback when MMU translation is
+                // active (`MMUCR.AT == 1`) so MMU titles run at full interpreter +
+                // idle-loop-skip speed instead of single-stepping instruction by instruction.
+                if cpu.mmu.enabled() {
+                    let slice = until.saturating_sub(cpu.cycles).clamp(1, 4096);
+                    self.stats.interp_fallbacks += 1;
+                    cpu.run(bus, slice);
+                    continue;
+                }
+
+                // Single-step fallback on misaligned PC or P4/on-chip fetch.
+                if (cpu.pc & 1) != 0 || cpu.pc >= 0xE000_0000 {
                     self.stats.interp_fallbacks += 1;
                     cpu.step(bus);
                     continue;

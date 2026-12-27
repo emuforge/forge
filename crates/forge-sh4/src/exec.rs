@@ -1738,7 +1738,7 @@ impl Sh4 {
         let was_in_slot = self.in_delay_slot;
         let fault_pc = if was_in_slot { pc.wrapping_sub(2) } else { pc };
 
-        let Some((word, _phys)) = self.fetch_code(bus, pc) else {
+        let Some((word, _phys)) = self.fetch_code(bus, pc, fault_pc, true) else {
             self.in_delay_slot = false;
             return self.cycles.wrapping_sub(start_cycles).max(1);
         };

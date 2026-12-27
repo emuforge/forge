@@ -281,7 +281,7 @@ impl Sh4 {
                 b.push(K::End, 0, 0, pc, 0);
                 break;
             }
-            let Some((op_word, phys)) = self.fetch_code(bus, pc) else {
+            let Some((op_word, phys)) = self.fetch_code(bus, pc, pc, count == 0) else {
                 if count == 0 {
                     // Exception already delivered for start_pc.
                     return None;
@@ -329,7 +329,9 @@ impl Sh4 {
                         b.push(K::StepFallback, 0, 0, pc, 0);
                         break;
                     }
-                    let Some((slot_word, slot_phys)) = self.fetch_code(bus, slot_pc) else {
+                    let Some((slot_word, slot_phys)) =
+                        self.fetch_code(bus, slot_pc, pc, count == 1)
+                    else {
                         if count == 1 {
                             return None;
                         }
@@ -459,25 +461,49 @@ impl Sh4 {
     }
 
     /// Fetches a 16-bit instruction at virtual `pc`, translating through ITLB
-    /// when `MMUCR.AT == 1`. Returns `(opcode, phys_addr)`, or `None` after
-    /// delivering an exception on fault.
-    pub(crate) fn fetch_code<B: Bus>(&mut self, bus: &mut B, pc: u32) -> Option<(u16, u32)> {
+    /// when `MMUCR.AT == 1`. Returns `(opcode, phys_addr)`, or `None` on fault.
+    ///
+    /// When `deliver_fault` is `true`, delivers the exception saving `fault_pc`
+    /// in `SPC` (for delay-slot fetches, `fault_pc` is the preceding branch PC
+    /// per Hitachi SH7750 Hardware Manual section 5.4).
+    pub(crate) fn fetch_code<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        pc: u32,
+        fault_pc: u32,
+        deliver_fault: bool,
+    ) -> Option<(u16, u32)> {
         #[cfg(test)]
         if self.flat_mem {
             return Some((bus.read_u16(pc, self.cycles), pc));
         }
         if (pc & 1) != 0 {
-            self.mmu.tea = pc;
-            self.raise_exception(crate::exc::ADDR_ERR_READ, 0x100, pc);
+            if deliver_fault {
+                self.mmu.tea = pc;
+                self.raise_exception(crate::exc::ADDR_ERR_READ, 0x100, fault_pc);
+            }
             return None;
         }
         let phys = if self.mmu.enabled() {
             let priv_mode = (self.sr & sr::MD) != 0;
-            match self.mmu.translate_fetch(pc, priv_mode) {
-                Ok(p) => p,
-                Err(fault) => {
-                    self.raise_exception(fault.expevt, fault.vector, pc);
-                    return None;
+            if deliver_fault {
+                match self.mmu.translate_fetch(pc, priv_mode) {
+                    Ok(p) => p,
+                    Err(fault) => {
+                        self.raise_exception(fault.expevt, fault.vector, fault_pc);
+                        return None;
+                    }
+                }
+            } else {
+                // Speculative lookahead inside a multi-op block: do not mutate MMU
+                // fault state (TEA/PTEH/URC) if this fetch misses.
+                let mut mmu_copy = self.mmu.clone();
+                match mmu_copy.translate_fetch(pc, priv_mode) {
+                    Ok(p) => {
+                        self.mmu = mmu_copy;
+                        p
+                    }
+                    Err(_) => return None,
                 }
             }
         } else {

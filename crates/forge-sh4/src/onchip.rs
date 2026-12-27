@@ -650,9 +650,11 @@ impl Sh4 {
             0x0000_000C => self.mmu.tea = val,
             0x0000_0010 => {
                 let old_at = self.mmu.enabled();
+                let old_sv = (self.mmu.mmucr & crate::mmu::mmucr::SV) != 0;
                 let ti = (val & crate::mmu::mmucr::TI) != 0;
                 self.mmu.write_mmucr(val);
-                if ti || old_at != self.mmu.enabled() {
+                let new_sv = (self.mmu.mmucr & crate::mmu::mmucr::SV) != 0;
+                if ti || old_at != self.mmu.enabled() || old_sv != new_sv {
                     self.drop_code();
                 }
             }

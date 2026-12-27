@@ -1,0 +1,428 @@
+//! SH-4 Floating-Point Unit (`0xFxxx`) operations.
+//!
+//! Implements single-precision (`PR=0`), double-precision (`PR=1`), vector dot
+//! product (`FIPR`), 4x4 matrix-vector transform (`FTRV`), trigonometric sine
+//! and cosine (`FSCA`), and reciprocal square root (`FSRRA`) per Hitachi's
+//! *SH-4 CPU Core Architecture* programming manual.
+
+use core::f64::consts::FRAC_PI_2;
+
+use crate::{Sh4, fpscr, sr};
+
+/// Canonical SH-4 single-precision quiet NaN.
+pub const QNAN_F32: u32 = 0x7FBF_FFFF;
+/// Canonical SH-4 double-precision quiet NaN.
+pub const QNAN_F64: u64 = 0x7FF7_FFFF_FFFF_FFFF;
+
+/// Flushes a single-precision subnormal to signed zero when `dn` is true.
+#[inline]
+pub fn flush_f32(v: f32, dn: bool) -> f32 {
+    let bits = v.to_bits();
+    if dn && (bits & 0x7F80_0000) == 0 && (bits & 0x007F_FFFF) != 0 {
+        f32::from_bits(bits & 0x8000_0000)
+    } else {
+        v
+    }
+}
+
+/// Flushes a double-precision subnormal to signed zero when `dn` is true.
+#[inline]
+pub fn flush_f64(v: f64, dn: bool) -> f64 {
+    let bits = v.to_bits();
+    if dn && (bits & 0x7FF0_0000_0000_0000) == 0 && (bits & 0x000F_FFFF_FFFF_FFFF) != 0 {
+        f64::from_bits(bits & 0x8000_0000_0000_0000)
+    } else {
+        v
+    }
+}
+
+/// Normalizes an `f32` result for SH-4: flushes denormals when `dn` is true,
+/// and canonicalizes NaN payloads.
+#[inline]
+pub fn finish_f32(v: f32, dn: bool) -> u32 {
+    if v.is_nan() { QNAN_F32 } else { flush_f32(v, dn).to_bits() }
+}
+
+/// Normalizes an `f64` result for SH-4: flushes denormals when `dn` is true,
+/// and canonicalizes NaN payloads.
+#[inline]
+pub fn finish_f64(v: f64, dn: bool) -> u64 {
+    if v.is_nan() { QNAN_F64 } else { flush_f64(v, dn).to_bits() }
+}
+
+/// Converts a single-precision float to signed 32-bit integer (`FTRC FRn, FPUL`),
+/// truncating toward zero with SH-4 overflow/NaN saturation.
+#[inline]
+pub fn ftrc_f32(v: f32, dn: bool) -> u32 {
+    let v = flush_f32(v, dn);
+    if v.is_nan() {
+        return 0x8000_0000;
+    }
+    if v >= 2_147_483_648.0f32 {
+        return 0x7FFF_FFFF;
+    }
+    if v <= -2_147_483_648.0f32 {
+        return 0x8000_0000;
+    }
+    (v as i32) as u32
+}
+
+/// Converts a double-precision float to signed 32-bit integer (`FTRC DRn, FPUL`),
+/// truncating toward zero with SH-4 overflow/NaN saturation.
+#[inline]
+pub fn ftrc_f64(v: f64, dn: bool) -> u32 {
+    let v = flush_f64(v, dn);
+    if v.is_nan() {
+        return 0x8000_0000;
+    }
+    if v >= 2_147_483_648.0f64 {
+        return 0x7FFF_FFFF;
+    }
+    if v <= -2_147_483_648.0f64 {
+        return 0x8000_0000;
+    }
+    (v as i32) as u32
+}
+
+/// Computes SH-4 `FSCA` sine and cosine from the 16-bit angle `angle`
+/// (`2 * pi * angle / 65536`).
+///
+/// Uses quadrant reduction so the four cardinal angles (`0x0000`, `0x4000`,
+/// `0x8000`, `0xC000`) yield exact `0.0`, `1.0`, and `-1.0`, while all other
+/// angles match SH-4's internal 16-bit trig table within its hardware precision.
+#[inline]
+#[must_use]
+pub fn fsca_sin_cos(angle: u16) -> (f32, f32) {
+    let quadrant = angle >> 14;
+    let offset = angle & 0x3FFF;
+    let (s, c) = if offset == 0 {
+        (0.0f64, 1.0f64)
+    } else {
+        let rad = (f64::from(offset) / 16_384.0) * FRAC_PI_2;
+        rad.sin_cos()
+    };
+    let (sin_v, cos_v) = match quadrant {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    };
+    // Avoid -0.0 on exact cardinal angles (SH-4 table returns +0.0).
+    let sin_f = if sin_v == 0.0 { 0.0f32 } else { sin_v as f32 };
+    let cos_f = if cos_v == 0.0 { 0.0f32 } else { cos_v as f32 };
+    (sin_f, cos_f)
+}
+
+impl Sh4 {
+    /// Whether `FPSCR.DN` (flush denormals to zero) is enabled.
+    #[inline]
+    pub(crate) const fn fpu_dn(&self) -> bool {
+        (self.fpscr & fpscr::DN) != 0
+    }
+
+    /// Reads double-precision register `DR(even_n)` as raw IEEE-754 `u64` bits.
+    ///
+    /// On SH-4, `DR(2k)` always holds the high 32 bits in `FR(2k)` and the low
+    /// 32 bits in `FR(2k + 1)`.
+    #[inline]
+    #[must_use]
+    pub fn dr_bits(&self, even_n: usize) -> u64 {
+        let idx = even_n & 14;
+        (u64::from(self.fr[idx]) << 32) | u64::from(self.fr[idx + 1])
+    }
+
+    /// Writes double-precision register `DR(even_n)` from raw IEEE-754 `u64` bits.
+    #[inline]
+    pub fn set_dr_bits(&mut self, even_n: usize, bits: u64) {
+        let idx = even_n & 14;
+        self.fr[idx] = (bits >> 32) as u32;
+        self.fr[idx + 1] = bits as u32;
+    }
+
+    /// Reads `DR(even_n)` as `f64`.
+    #[inline]
+    #[must_use]
+    pub fn dr_f64(&self, even_n: usize) -> f64 {
+        f64::from_bits(self.dr_bits(even_n))
+    }
+
+    /// Writes `DR(even_n)` from `f64`.
+    #[inline]
+    pub fn set_dr_f64(&mut self, even_n: usize, val: f64) {
+        self.set_dr_bits(even_n, val.to_bits());
+    }
+
+    /// Reads a 64-bit register pair in little-endian memory transfer order for
+    /// `FMOV` (`SZ=1`): low 32 bits (`addr + 0`) = `FR/XF[even]`, high 32 bits
+    /// (`addr + 4`) = `FR/XF[even + 1]`.
+    #[inline]
+    #[must_use]
+    pub fn pair_mem_bits(&self, reg: usize) -> u64 {
+        let idx = reg & 14;
+        if (reg & 1) == 0 {
+            u64::from(self.fr[idx]) | (u64::from(self.fr[idx + 1]) << 32)
+        } else {
+            u64::from(self.xf[idx]) | (u64::from(self.xf[idx + 1]) << 32)
+        }
+    }
+
+    /// Writes a 64-bit register pair from little-endian memory transfer order
+    /// for `FMOV` (`SZ=1`): `FR/XF[even]` = low 32 bits (`addr + 0`),
+    /// `FR/XF[even + 1]` = high 32 bits (`addr + 4`).
+    #[inline]
+    pub fn set_pair_mem_bits(&mut self, reg: usize, bits: u64) {
+        let idx = reg & 14;
+        let lo = bits as u32;
+        let hi = (bits >> 32) as u32;
+        if (reg & 1) == 0 {
+            self.fr[idx] = lo;
+            self.fr[idx + 1] = hi;
+        } else {
+            self.xf[idx] = lo;
+            self.xf[idx + 1] = hi;
+        }
+    }
+
+    /// `FADD FRm, FRn` (single precision).
+    #[inline]
+    pub(crate) fn fadd_s(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let b = flush_f32(f32::from_bits(self.fr[m]), dn);
+        self.fr[n] = finish_f32(a + b, dn);
+    }
+
+    /// `FADD DRm, DRn` (double precision).
+    #[inline]
+    pub(crate) fn fadd_d(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f64(self.dr_f64(n), dn);
+        let b = flush_f64(self.dr_f64(m), dn);
+        self.set_dr_bits(n, finish_f64(a + b, dn));
+    }
+
+    /// `FSUB FRm, FRn` (single precision).
+    #[inline]
+    pub(crate) fn fsub_s(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let b = flush_f32(f32::from_bits(self.fr[m]), dn);
+        self.fr[n] = finish_f32(a - b, dn);
+    }
+
+    /// `FSUB DRm, DRn` (double precision).
+    #[inline]
+    pub(crate) fn fsub_d(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f64(self.dr_f64(n), dn);
+        let b = flush_f64(self.dr_f64(m), dn);
+        self.set_dr_bits(n, finish_f64(a - b, dn));
+    }
+
+    /// `FMUL FRm, FRn` (single precision).
+    #[inline]
+    pub(crate) fn fmul_s(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let b = flush_f32(f32::from_bits(self.fr[m]), dn);
+        self.fr[n] = finish_f32(a * b, dn);
+    }
+
+    /// `FMUL DRm, DRn` (double precision).
+    #[inline]
+    pub(crate) fn fmul_d(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f64(self.dr_f64(n), dn);
+        let b = flush_f64(self.dr_f64(m), dn);
+        self.set_dr_bits(n, finish_f64(a * b, dn));
+    }
+
+    /// `FDIV FRm, FRn` (single precision).
+    #[inline]
+    pub(crate) fn fdiv_s(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let b = flush_f32(f32::from_bits(self.fr[m]), dn);
+        self.fr[n] = finish_f32(a / b, dn);
+    }
+
+    /// `FDIV DRm, DRn` (double precision).
+    #[inline]
+    pub(crate) fn fdiv_d(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f64(self.dr_f64(n), dn);
+        let b = flush_f64(self.dr_f64(m), dn);
+        self.set_dr_bits(n, finish_f64(a / b, dn));
+    }
+
+    /// `FSQRT FRn` (single precision).
+    #[inline]
+    pub(crate) fn fsqrt_s(&mut self, n: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        self.fr[n] = finish_f32(a.sqrt(), dn);
+    }
+
+    /// `FSQRT DRn` (double precision).
+    #[inline]
+    pub(crate) fn fsqrt_d(&mut self, n: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f64(self.dr_f64(n), dn);
+        self.set_dr_bits(n, finish_f64(a.sqrt(), dn));
+    }
+
+    /// `FSRRA FRn` (single-precision reciprocal square root: `1 / sqrt(FRn)`).
+    #[inline]
+    pub(crate) fn fsrra(&mut self, n: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let r = if a.is_nan() || a < 0.0 {
+            f32::NAN
+        } else if a == 0.0 {
+            if a.is_sign_negative() { f32::NEG_INFINITY } else { f32::INFINITY }
+        } else {
+            (1.0f64 / f64::from(a).sqrt()) as f32
+        };
+        self.fr[n] = finish_f32(r, dn);
+    }
+
+    /// `FMAC FR0, FRm, FRn`: `FRn = FR0 * FRm + FRn`.
+    #[inline]
+    pub(crate) fn fmac(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let f0 = flush_f32(f32::from_bits(self.fr[0]), dn);
+        let fm = flush_f32(f32::from_bits(self.fr[m]), dn);
+        let fn_v = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let prod = flush_f32(f0 * fm, dn);
+        self.fr[n] = finish_f32(prod + fn_v, dn);
+    }
+
+    /// `FCMP/EQ` (single precision).
+    #[inline]
+    pub(crate) fn fcmp_eq_s(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let b = flush_f32(f32::from_bits(self.fr[m]), dn);
+        self.set_t(a == b);
+    }
+
+    /// `FCMP/EQ` (double precision).
+    #[inline]
+    pub(crate) fn fcmp_eq_d(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f64(self.dr_f64(n), dn);
+        let b = flush_f64(self.dr_f64(m), dn);
+        self.set_t(a == b);
+    }
+
+    /// `FCMP/GT` (single precision).
+    #[inline]
+    pub(crate) fn fcmp_gt_s(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f32(f32::from_bits(self.fr[n]), dn);
+        let b = flush_f32(f32::from_bits(self.fr[m]), dn);
+        self.set_t(a > b);
+    }
+
+    /// `FCMP/GT` (double precision).
+    #[inline]
+    pub(crate) fn fcmp_gt_d(&mut self, n: usize, m: usize) {
+        let dn = self.fpu_dn();
+        let a = flush_f64(self.dr_f64(n), dn);
+        let b = flush_f64(self.dr_f64(m), dn);
+        self.set_t(a > b);
+    }
+
+    /// `FLOAT FPUL, FRn` (single precision).
+    #[inline]
+    pub(crate) fn float_s(&mut self, n: usize) {
+        self.fr[n] = ((self.fpul as i32) as f32).to_bits();
+    }
+
+    /// `FLOAT FPUL, DRn` (double precision).
+    #[inline]
+    pub(crate) fn float_d(&mut self, n: usize) {
+        self.set_dr_f64(n, f64::from(self.fpul as i32));
+    }
+
+    /// `FTRC FRn, FPUL` (single precision).
+    #[inline]
+    pub(crate) fn ftrc_s(&mut self, n: usize) {
+        self.fpul = ftrc_f32(f32::from_bits(self.fr[n]), self.fpu_dn());
+    }
+
+    /// `FTRC DRn, FPUL` (double precision).
+    #[inline]
+    pub(crate) fn ftrc_d(&mut self, n: usize) {
+        self.fpul = ftrc_f64(self.dr_f64(n), self.fpu_dn());
+    }
+
+    /// `FCNVSD FPUL, DRn` (single in `FPUL` -> double in `DRn`).
+    #[inline]
+    pub(crate) fn fcnvsd(&mut self, n: usize) {
+        let dn = self.fpu_dn();
+        let s = flush_f32(f32::from_bits(self.fpul), dn);
+        self.set_dr_bits(n, finish_f64(f64::from(s), dn));
+    }
+
+    /// `FCNVDS DRn, FPUL` (double in `DRn` -> single in `FPUL`).
+    #[inline]
+    pub(crate) fn fcnvds(&mut self, n: usize) {
+        let dn = self.fpu_dn();
+        let d = flush_f64(self.dr_f64(n), dn);
+        self.fpul = finish_f32(d as f32, dn);
+    }
+
+    /// `FIPR FVm, FVn`: 4-element inner product stored in `FR[vn + 3]`.
+    #[inline]
+    pub(crate) fn fipr(&mut self, vn_base: usize, vm_base: usize) {
+        let dn = self.fpu_dn();
+        let mut acc = 0.0f64;
+        for k in 0..4 {
+            let a = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + k]), dn));
+            let b = f64::from(flush_f32(f32::from_bits(self.fr[vm_base + k]), dn));
+            acc += a * b;
+        }
+        self.fr[vn_base + 3] = finish_f32(acc as f32, dn);
+    }
+
+    /// `FTRV XMTRX, FVn`: multiplies column-major 4x4 matrix `XF[0..16]` by
+    /// 4-element vector `FR[vn_base..vn_base+4]`.
+    #[inline]
+    pub(crate) fn ftrv(&mut self, vn_base: usize) {
+        let dn = self.fpu_dn();
+        let v0 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base]), dn));
+        let v1 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 1]), dn));
+        let v2 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 2]), dn));
+        let v3 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 3]), dn));
+        let mut out = [0u32; 4];
+        for row in 0..4 {
+            let m0 = f64::from(flush_f32(f32::from_bits(self.xf[row]), dn));
+            let m1 = f64::from(flush_f32(f32::from_bits(self.xf[4 + row]), dn));
+            let m2 = f64::from(flush_f32(f32::from_bits(self.xf[8 + row]), dn));
+            let m3 = f64::from(flush_f32(f32::from_bits(self.xf[12 + row]), dn));
+            let sum = m0 * v0 + m1 * v1 + m2 * v2 + m3 * v3;
+            out[row] = finish_f32(sum as f32, dn);
+        }
+        self.fr[vn_base..vn_base + 4].copy_from_slice(&out);
+    }
+
+    /// `FSCA FPUL, DRn`: computes `FR[n] = sin(angle)`, `FR[n+1] = cos(angle)`.
+    #[inline]
+    pub(crate) fn fsca(&mut self, even_n: usize) {
+        let idx = even_n & 14;
+        let (s, c) = fsca_sin_cos(self.fpul as u16);
+        self.fr[idx] = s.to_bits();
+        self.fr[idx + 1] = c.to_bits();
+    }
+
+    /// Helper to update `SR.T`.
+    #[inline]
+    pub(crate) fn set_t(&mut self, val: bool) {
+        if val {
+            self.sr |= sr::T;
+        } else {
+            self.sr &= !sr::T;
+        }
+    }
+}

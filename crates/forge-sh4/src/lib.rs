@@ -1,5 +1,5 @@
 //! Hitachi SH-4 (SH7091 / SH7750) 32-bit RISC CPU core with FPU, MMU, store
-//! queues, operand cache RAM, and on-chip peripherals.
+//! queues, operand cache RAM, decoded block cache, and on-chip peripherals.
 //!
 //! Written from scratch from Hitachi's public *SH-4 CPU Core Architecture*
 //! programming manual and *SH7750 Series Hardware Manual* so it can be shared
@@ -7,14 +7,24 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod code;
 pub mod exc;
+pub mod exec;
+pub mod fpu;
 pub mod mmu;
 pub mod onchip;
+pub mod spin;
 mod state;
+
+#[cfg(test)]
+mod tests;
 
 pub use cache::{CacheState, OCRAM_LEN, StoreQueues};
 pub use mmu::{ITLB_ENTRIES, ItlbEntry, MmuState, UTLB_ENTRIES, UtlbEntry};
 pub use onchip::{DmacChannel, OnChip, ScifState, TmuChannel};
+
+use code::{Code, block_mode};
+use spin::Spin;
 
 /// Status register (`SR`) bit definitions (Hitachi SH-4 Programming Manual,
 /// section 2.2).
@@ -71,7 +81,7 @@ pub mod fpscr {
 /// CPU execution mode selector.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExecMode {
-    /// Reference SH-4 interpreter.
+    /// Reference SH-4 interpreter with decoded block cache.
     #[default]
     Interpreter,
     /// Dynamic recompiler backed by `forge-jit-memory`.
@@ -83,8 +93,9 @@ pub enum ExecMode {
 /// Physical addresses passed to bus methods are 29-bit (`addr & 0x1FFF_FFFF`);
 /// on-chip peripheral registers (`0xFF00_0000..=0xFFFF_FFFF` / Area 7
 /// `0x1F00_0000..=0x1FFF_FFFF`), store queues (`0xE000_0000..=0xE3FF_FFFF`),
-/// and Operand Cache RAM (`0x7C00_0000..=0x7FFF_FFFF` when `CCR.ORA == 1`)
-/// are handled inside [`Sh4`] before calling out to the bus.
+/// cache/TLB arrays (`0xF000_0000..=0xF7FF_FFFF`), and Operand Cache RAM
+/// (`0x7C00_0000..=0x7FFF_FFFF` when `CCR.ORA == 1`) are handled inside [`Sh4`]
+/// before calling out to the bus.
 pub trait Bus {
     /// Reads 1 byte from physical address `addr` at CPU cycle `at`.
     fn read_u8(&mut self, addr: u32, at: u64) -> u8;
@@ -117,8 +128,27 @@ pub trait Bus {
         self.write_u32(addr.wrapping_add(4), (val >> 32) as u32, at);
     }
 
+    /// Optional physical base address of main RAM for direct slice fast-path.
+    ///
+    /// Leave at the default (`0` with empty [`Bus::ram`]) to route every access
+    /// through `read_u*` / `write_u*`.
+    fn ram_base(&self) -> u32 {
+        0
+    }
+
+    /// Optional read-only slice of main RAM (little-endian) starting at [`Bus::ram_base`].
+    fn ram(&self) -> &[u8] {
+        &[]
+    }
+
+    /// Optional mutable slice of main RAM (little-endian) starting at [`Bus::ram_base`].
+    fn ram_mut(&mut self) -> &mut [u8] {
+        &mut []
+    }
+
     /// Delivers a 32-byte Store Queue burst flushed by `PREF @Rn` to resolved
-    /// physical address `addr` (bits 28:26 come from `QACR0`/`QACR1`).
+    /// physical address `addr` (bits 28:26 come from `QACR0`/`QACR1`, or UTLB
+    /// when `MMUCR.AT == 1`).
     ///
     /// The default writes 8 consecutive `u32` words; boards with a PowerVR2 TA
     /// or burst DMA target override this for zero-overhead 32-byte submission.
@@ -140,6 +170,12 @@ pub trait Bus {
     /// (enables exact spin-loop skipping). Returning `0` or `<= at` disables skip.
     fn stable_until(&self, _addr: u32, _at: u64) -> u64 {
         0
+    }
+
+    /// Whether [`Bus::on_pc_hook`] may intercept PCs. Returning `false` lets
+    /// the fast block loop skip the hook check on block entry.
+    fn has_pc_hooks(&self) -> bool {
+        true
     }
 
     /// Optional HLE hook invoked before fetching an instruction at virtual `pc`.
@@ -229,6 +265,16 @@ pub struct Sh4 {
     pub cycles: u64,
     /// True while halted by `SLEEP` awaiting an unmasked interrupt.
     pub halted: bool,
+
+    // Derived execution caches (never serialized)
+    pub(crate) latch: u32,
+    pub(crate) irq_check: bool,
+    pub(crate) code_stale: bool,
+    pub(crate) attention: bool,
+    pub(crate) code: Code,
+    pub(crate) spin: Spin,
+    #[cfg(test)]
+    pub(crate) flat_mem: bool,
 }
 
 impl Default for Sh4 {
@@ -266,6 +312,14 @@ impl Sh4 {
             onchip: OnChip::new(),
             cycles: 0,
             halted: false,
+            latch: 0,
+            irq_check: true,
+            code_stale: false,
+            attention: true,
+            code: Code::new(),
+            spin: Spin::new(),
+            #[cfg(test)]
+            flat_mem: false,
         };
         cpu.reset();
         cpu
@@ -298,6 +352,41 @@ impl Sh4 {
         self.onchip.reset();
         self.cycles = 0;
         self.halted = false;
+        self.latch = 0;
+        self.code.clear();
+        self.spin.reset();
+        self.code_stale = false;
+        self.irq_check = true;
+        self.attention = true;
+    }
+
+    /// Enables or disables exact idle-loop skipping (enabled by default).
+    pub fn set_idle_skip(&mut self, enabled: bool) {
+        self.spin.enabled = enabled;
+    }
+
+    /// Enables or disables `apart` mode in the decoded block cache (keeps every
+    /// instruction separate without NOP elision or comparison-branch fusion).
+    pub fn set_apart(&mut self, apart: bool) {
+        if self.code.apart != apart {
+            self.code.apart = apart;
+            self.drop_code();
+        }
+    }
+
+    /// Forces the decoded block cache to be flushed before the next block
+    /// (e.g., after external DMA loads new code into RAM).
+    #[inline]
+    pub fn drop_code(&mut self) {
+        self.code_stale = true;
+        self.attention = true;
+    }
+
+    /// Requests an interrupt priority check before the next block.
+    #[inline]
+    pub fn check_interrupts(&mut self) {
+        self.irq_check = true;
+        self.attention = true;
     }
 
     /// Writes `SR`, swapping `R0..R7` with `R0_BANK..R7_BANK` whenever the
@@ -311,6 +400,7 @@ impl Sh4 {
                 core::mem::swap(&mut self.r[i], &mut self.r_bank[i]);
             }
         }
+        self.check_interrupts();
     }
 
     /// Writes `FPSCR`, swapping `FR0..FR15` with `XF0..XF15` whenever `FPSCR.FR` toggles.
@@ -336,33 +426,180 @@ impl Sh4 {
         self.fr[n & 15] = val.to_bits();
     }
 
-    /// Executes a single SH-4 instruction and returns the cycles consumed.
-    ///
-    /// Milestone 1 scaffold: checks `on_pc_hook`, advances `cycles` by 1, and
-    /// awaits the full SH-4 decoder and execution loop implementation.
-    pub fn step(&mut self, bus: &mut impl Bus) -> u64 {
-        if self.halted {
-            self.cycles = self.cycles.wrapping_add(1);
-            return 1;
-        }
-        if bus.on_pc_hook(self.pc, self) {
-            self.cycles = self.cycles.wrapping_add(1);
-            return 1;
-        }
-        // Scaffold placeholder: advance by 1 cycle until Milestone 2 ISA decoder lands.
-        let _opcode = bus.read_u16(self.pc & 0x1FFF_FFFF, self.cycles);
-        self.pc = self.pc.wrapping_add(2);
-        self.cycles = self.cycles.wrapping_add(1);
-        1
+    /// Delivers an architectural SH-4 exception or interrupt to `VBR + vector_offset`,
+    /// saving `SPC = return_pc`, `SSR = SR`, `SGR = R15`, and setting `MD | RB | BL`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter_vector(&mut self, vector_offset: u32, return_pc: u32) {
+        self.spc = return_pc;
+        self.ssr = self.sr;
+        self.sgr = self.r[15];
+        self.set_sr(self.ssr | sr::MD | sr::RB | sr::BL);
+        self.pc = self.vbr.wrapping_add(vector_offset);
+        self.in_delay_slot = false;
+        self.halted = false;
+        self.cycles = self.cycles.wrapping_add(7);
     }
 
-    /// Runs the SH-4 for at least `budget` cycles, returning the actual cycles run.
+    /// Raises an exception with event code `expevt` at `VBR + vector` (`0x100`
+    /// for general exceptions, `0x400` for TLB misses).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn raise_exception(&mut self, expevt: u32, vector: u32, return_pc: u32) {
+        self.onchip.expevt = expevt;
+        self.enter_vector(vector, return_pc);
+    }
+
+    /// Takes the highest-priority pending interrupt above `SR.IMASK` when
+    /// `SR.BL == 0`. Returns `true` if an interrupt was accepted.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_interrupt<B: Bus>(&mut self, bus: &B) -> bool {
+        if (self.sr & sr::BL) != 0 {
+            self.irq_check = false;
+            return false;
+        }
+        let irl = bus.irl_level();
+        let Some((prio, intevt)) = self.onchip.pending_interrupt(irl) else {
+            self.irq_check = false;
+            return false;
+        };
+        let imask = (self.sr & sr::IMASK) >> 4;
+        if prio <= imask {
+            self.irq_check = false;
+            return false;
+        }
+        self.onchip.intevt = intevt;
+        self.enter_vector(0x600, self.pc);
+        true
+    }
+
+    /// Prepares the CPU before executing the next decoded block: syncs timers,
+    /// checks pending interrupts, advances `SLEEP`, and flushes stale code.
+    #[inline(never)]
+    fn prepare<B: Bus>(&mut self, bus: &B, code: &mut Code, until: u64) -> bool {
+        if self.cycles >= self.onchip.next_event {
+            self.onchip.sync_tmu(self.cycles);
+            self.irq_check = true;
+        }
+        if self.irq_check && self.take_interrupt(bus) {
+            return false;
+        }
+        if self.halted {
+            let next = until.min(self.onchip.next_event);
+            self.cycles = next.max(self.cycles.wrapping_add(1));
+            self.irq_check = true;
+            return false;
+        }
+        if self.code_stale {
+            self.code_stale = false;
+            code.clear();
+            self.cache.code_lines.fill(0);
+        }
+        self.attention = false;
+        true
+    }
+
+    /// Looks up or translates the block at `self.pc` and runs it under `Mode`.
+    #[inline(always)]
+    pub(crate) fn run_block<B: Bus, M: exec::Mode>(
+        &mut self,
+        bus: &mut B,
+        code: &mut Code,
+        line: &mut dyn FnMut(TraceLine),
+    ) -> exec::Exit {
+        let mode = block_mode(self.sr, self.fpscr);
+        let asid = if self.mmu.enabled() { self.mmu.asid() } else { 0 };
+        let block = match code.find(self.pc, mode, asid) {
+            Some(b) => b,
+            None => match self.translate(bus, code) {
+                Some(b) => b,
+                None => return exec::Exit::Other,
+            },
+        };
+        if M::TRACE || M::TRIAL {
+            self.exec_apart::<B, M>(bus, code, block, line)
+        } else {
+            self.exec::<B, M>(bus, code, block, line)
+        }
+    }
+
+    /// Executes a single SH-4 instruction and returns the cycles consumed.
+    pub fn step(&mut self, bus: &mut impl Bus) -> u64 {
+        self.step_one(bus)
+    }
+
+    /// Runs the SH-4 for at least `budget` cycles using the decoded block cache
+    /// and exact idle-loop skipping, returning the actual cycles run.
     pub fn run(&mut self, bus: &mut impl Bus, budget: u64) -> u64 {
         let start = self.cycles;
-        let target = start.wrapping_add(budget);
-        while self.cycles < target {
-            self.step(bus);
+        let until = start.wrapping_add(budget);
+        let mut code = core::mem::take(&mut self.code);
+        self.irq_check = true;
+        self.attention = true;
+
+        while self.cycles < until {
+            if self.in_delay_slot {
+                self.step_one(bus);
+                continue;
+            }
+            if !self.prepare(bus, &mut code, until) {
+                continue;
+            }
+            let limit = until.min(self.onchip.next_event);
+            while self.cycles < limit && !self.attention && !self.in_delay_slot {
+                if bus.has_pc_hooks() && bus.on_pc_hook(self.pc, self) {
+                    self.cycles = self.cycles.wrapping_add(1);
+                    self.check_interrupts();
+                    break;
+                }
+                let pc = self.pc;
+                let exit = self.run_block::<_, exec::Plain>(bus, &mut code, &mut |_| {});
+                if exit == exec::Exit::Loop && self.pc <= pc && self.spin.enabled {
+                    self.try_spin(bus, &mut code, until);
+                }
+            }
         }
+
+        self.onchip.sync_tmu(self.cycles);
+        self.code = code;
+        self.cycles.wrapping_sub(start)
+    }
+
+    /// Runs for at least `budget` cycles in `apart` mode without idle-loop
+    /// skipping, invoking `line` before every architectural instruction.
+    pub fn run_traced(
+        &mut self,
+        bus: &mut impl Bus,
+        budget: u64,
+        line: &mut dyn FnMut(TraceLine),
+    ) -> u64 {
+        let start = self.cycles;
+        let until = start.wrapping_add(budget);
+        let mut code = Code::new();
+        code.apart = true;
+        self.irq_check = true;
+        self.attention = true;
+
+        while self.cycles < until {
+            if self.in_delay_slot {
+                line(self.trace_line());
+                self.step_one(bus);
+                continue;
+            }
+            if !self.prepare(bus, &mut code, until) {
+                continue;
+            }
+            if bus.has_pc_hooks() && bus.on_pc_hook(self.pc, self) {
+                self.cycles = self.cycles.wrapping_add(1);
+                self.check_interrupts();
+                continue;
+            }
+            self.run_block::<_, exec::Trace>(bus, &mut code, line);
+        }
+
+        self.onchip.sync_tmu(self.cycles);
+        self.drop_code();
         self.cycles.wrapping_sub(start)
     }
 
@@ -370,53 +607,5 @@ impl Sh4 {
     #[must_use]
     pub fn trace_line(&self) -> TraceLine {
         TraceLine { pc: self.pc, sr: self.sr, r: self.r, pr: self.pr, cycles: self.cycles }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use forge_state::{StateIo, Stateful};
-
-    #[test]
-    fn reset_and_bank_swap() {
-        let mut cpu = Sh4::new();
-        assert_eq!(cpu.pc, 0xA000_0000);
-        assert_eq!(cpu.sr, sr::RESET_VALUE);
-        assert_eq!(cpu.fpscr, fpscr::RESET_VALUE);
-
-        cpu.r[0] = 0x1111_2222;
-        cpu.r_bank[0] = 0xAAAA_BBBB;
-        // Clear RB while staying in MD=1 -> banks swap.
-        cpu.set_sr(cpu.sr & !sr::RB);
-        assert_eq!(cpu.r[0], 0xAAAA_BBBB);
-        assert_eq!(cpu.r_bank[0], 0x1111_2222);
-
-        // Toggle FPSCR.FR -> FR and XF swap.
-        cpu.fr[0] = 0x3F80_0000;
-        cpu.xf[0] = 0x4000_0000;
-        cpu.set_fpscr(cpu.fpscr | fpscr::FR);
-        assert_eq!(cpu.fr[0], 0x4000_0000);
-        assert_eq!(cpu.xf[0], 0x3F80_0000);
-    }
-
-    #[test]
-    fn savestate_roundtrip() {
-        let mut cpu = Sh4::new();
-        cpu.pc = 0x8C01_0000;
-        cpu.r[15] = 0x8CFF_FF00;
-        cpu.cycles = 42_000;
-
-        let mut io = StateIo::save();
-        cpu.state(&mut io);
-        let bytes = io.into_bytes();
-
-        let mut restored = Sh4::new();
-        let mut load = StateIo::load(bytes);
-        restored.state(&mut load);
-        assert!(load.failed().is_none());
-        assert_eq!(restored.pc, 0x8C01_0000);
-        assert_eq!(restored.r[15], 0x8CFF_FF00);
-        assert_eq!(restored.cycles, 42_000);
     }
 }

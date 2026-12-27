@@ -23,6 +23,8 @@ pub const ADDR_ERR_READ: u32 = 0x0E0;
 pub const ADDR_ERR_WRITE: u32 = 0x100;
 /// Floating-point exception.
 pub const FPU_EXCEPTION: u32 = 0x120;
+/// TLB multiple-hit exception.
+pub const TLB_MULTI_HIT: u32 = 0x140;
 /// Unconditional trap (`TRAPA #imm`).
 pub const TRAP: u32 = 0x160;
 /// General illegal instruction.

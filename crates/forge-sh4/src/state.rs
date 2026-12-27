@@ -1,4 +1,5 @@
-//! Versioned `forge-state` serialization (`SH4\0`, version 1) for [`Sh4`].
+//! Versioned `forge-state` serialization (`SH4\0`, version 2 with v1 load
+//! support) for [`Sh4`].
 
 use forge_state::{StateIo, Stateful};
 
@@ -21,6 +22,9 @@ impl Stateful for CacheState {
         self.ccr.state(io);
         self.sq.state(io);
         self.ocram.state(io);
+        if io.loading() {
+            self.code_lines.clear();
+        }
     }
 }
 
@@ -138,7 +142,10 @@ impl Stateful for OnChip {
 
 impl Stateful for Sh4 {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"SH4\0", 1, |io, _version| {
+        if !io.loading() {
+            self.onchip.sync_tmu(self.cycles);
+        }
+        io.section(*b"SH4\0", 2, |io, version| {
             self.r.state(io);
             self.r_bank.state(io);
             self.pc.state(io);
@@ -163,6 +170,44 @@ impl Stateful for Sh4 {
             self.onchip.state(io);
             self.cycles.state(io);
             self.halted.state(io);
+            if version >= 2 {
+                self.mmu.itlb_ptea.state(io);
+                self.mmu.itlb_next.state(io);
+                self.onchip.frqcr.state(io);
+                self.onchip.stbcr.state(io);
+                self.onchip.stbcr2.state(io);
+                self.onchip.wtcnt.state(io);
+                self.onchip.wtcsr.state(io);
+                self.onchip.pcr.state(io);
+                self.onchip.rtcsr.state(io);
+                self.onchip.rtcnt.state(io);
+                self.onchip.rtcor.state(io);
+                self.onchip.gpioic.state(io);
+                self.onchip.basra.state(io);
+                self.onchip.basrb.state(io);
+                self.onchip.ubc_bara.state(io);
+                self.onchip.ubc_bamra.state(io);
+                self.onchip.ubc_bbra.state(io);
+                self.onchip.ubc_barb.state(io);
+                self.onchip.ubc_bamrb.state(io);
+                self.onchip.ubc_bbrb.state(io);
+                self.onchip.ubc_bdrb.state(io);
+                self.onchip.ubc_bdmrb.state(io);
+                self.onchip.ubc_brcr.state(io);
+                self.onchip.rtc_regs.state(io);
+            }
         });
+        if io.loading() {
+            self.latch = 0;
+            self.code.clear();
+            self.cache.code_lines.clear();
+            self.spin.reset();
+            self.onchip.update_pclk_div();
+            self.onchip.tmu_last_sync = self.cycles;
+            self.onchip.recompute_next_event(self.cycles);
+            self.code_stale = false;
+            self.irq_check = true;
+            self.attention = true;
+        }
     }
 }

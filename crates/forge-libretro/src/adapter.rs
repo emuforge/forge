@@ -29,7 +29,8 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::time::Duration;
 
 use forge_app::audio::SoundSink;
 use forge_app::basics::PadRead;
@@ -37,7 +38,7 @@ use forge_app::files::{self, Battery};
 use forge_app::screen::Screen;
 use forge_app::standalone::{
     CompanionFiles, Console, Controls, Core, Emulator, Input, LoadDisc, LoadPath, LoadPaths, Opens,
-    PLAYERS, Pace, Pointer, Setting, SoundFeed, Start, Values,
+    PLAYERS, Pace, Pointer, Setting, SoundFeed, Start, Values, Waker,
 };
 use forge_disc::Disc;
 use gilrs::{Axis as PadAxis, Button as PadButton};
@@ -1120,6 +1121,40 @@ impl SoundSink for LiveSoundSink {
     }
 }
 
+/// Waker gate for a live (`Pace::Own`) core so `retro_run` can wait up to one frame period for
+/// the core's worker thread to signal a fresh picture instead of returning immediate duplicates.
+struct LiveFrameGate {
+    seq: Mutex<u64>,
+    cvar: Condvar,
+}
+
+impl LiveFrameGate {
+    fn new() -> Self {
+        Self { seq: Mutex::new(0), cvar: Condvar::new() }
+    }
+
+    fn notify(&self) {
+        let mut seq = lock(&self.seq);
+        *seq = seq.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+
+    fn current(&self) -> u64 {
+        *lock(&self.seq)
+    }
+
+    fn wait_next(&self, seen: u64, timeout: Duration) {
+        let seq = lock(&self.seq);
+        if *seq != seen {
+            return;
+        }
+        let _ = self
+            .cvar
+            .wait_timeout_while(seq, timeout, |current| *current == seen)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
 /// A game that is played.
 struct Playing {
     console: Box<dyn Console>,
@@ -1135,8 +1170,9 @@ struct Playing {
     /// Where the console puts its picture, and what its older `draw` writes into.
     memory: Vec<u8>,
     scratch: Vec<u8>,
-    /// Live (`Pace::Own`) sound sink and reusable drain buffer.
+    /// Live (`Pace::Own`) sound sink, frame wake gate, and reusable drain buffer.
     live_sound: Option<Arc<LiveSoundSink>>,
+    live_wake: Option<Arc<LiveFrameGate>>,
     audio_scratch: Vec<i16>,
     kept: Vec<Kept>,
     frames: u64,
@@ -1166,20 +1202,24 @@ impl Playing {
         let data_dir = data_dir(emulator);
         let options = options(emulator);
         let values = options.read();
+        let wake_gate = Arc::new(LiveFrameGate::new());
+        let wake_for_core = Arc::clone(&wake_gate);
+        let waker = Waker::from_fn(move || wake_for_core.notify());
         let mut start = Start::in_folder(&values, &data_dir)
             .with_settings(emulator.settings)
-            .with_companions(companions.clone());
+            .with_companions(companions.clone())
+            .with_waker(waker);
         if let Some(name) = &game_name {
             start = start.with_game_name(name.clone());
         }
         let mut console = source.turn_on(emulator, &start)?;
         let is_live = console.pace() == Pace::Own;
-        let live_sound = if is_live {
+        let (live_sound, live_wake) = if is_live {
             let sink = Arc::new(LiveSoundSink::new(console.sound_rate(), console.frame_rate()));
             console.sound_feed(SoundFeed::from_sink(sink.clone()));
-            Some(sink)
+            (Some(sink), Some(wake_gate))
         } else {
-            None
+            (None, None)
         };
         let kept = keep_saves(&mut *console, &start, &data_dir)?;
         let mut format = sys::PIXEL_FORMAT_XRGB8888;
@@ -1205,6 +1245,7 @@ impl Playing {
             memory: Vec::new(),
             scratch: Vec::new(),
             live_sound,
+            live_wake,
             audio_scratch: Vec::new(),
             kept,
             frames: 0,
@@ -1296,7 +1337,24 @@ impl Playing {
             }
         }
         if let Some(video) = front.video {
-            let shown = if self.stopped.is_some() { None } else { self.present() };
+            let shown = if self.stopped.is_some() {
+                None
+            } else if let Some(gate) = self.live_wake.clone() {
+                let seen = gate.current();
+                if let Some(size) = self.present() {
+                    Some(size)
+                } else {
+                    let fps = self.console.frame_rate().max(1.0);
+                    // Wait slightly longer than one nominal frame period so OS timer slack on a
+                    // wall-clock paced live core does not cause spurious duplicate frames, while
+                    // staying bounded if the core is stalled.
+                    let timeout = Duration::from_secs_f64((1.25 / fps).clamp(0.005, 0.035));
+                    gate.wait_next(seen, timeout);
+                    self.present()
+                }
+            } else {
+                self.present()
+            };
             match shown {
                 Some((width, height)) => {
                     let pitch = width as usize * 4;
@@ -1574,9 +1632,13 @@ impl Playing {
             self.console.run(false);
             self.console.turn_off();
         }
+        let wake_gate = Arc::new(LiveFrameGate::new());
+        let wake_for_core = Arc::clone(&wake_gate);
+        let waker = Waker::from_fn(move || wake_for_core.notify());
         let mut start = Start::in_folder(&self.values, &self.data_dir)
             .with_settings(self.emulator.settings)
-            .with_companions(self.companions.clone());
+            .with_companions(self.companions.clone())
+            .with_waker(waker);
         if let Some(name) = &self.game_name {
             start = start.with_game_name(name.clone());
         }
@@ -1590,12 +1652,12 @@ impl Playing {
             }
         };
         let is_live = console.pace() == Pace::Own;
-        let live_sound = if is_live {
+        let (live_sound, live_wake) = if is_live {
             let sink = Arc::new(LiveSoundSink::new(console.sound_rate(), console.frame_rate()));
             console.sound_feed(SoundFeed::from_sink(sink.clone()));
-            Some(sink)
+            (Some(sink), Some(wake_gate))
         } else {
-            None
+            (None, None)
         };
         let kept = match keep_saves(&mut *console, &start, &self.data_dir) {
             Ok(kept) => kept,
@@ -1605,6 +1667,7 @@ impl Playing {
         console.set_rumble(rumbles);
         drop(std::mem::replace(&mut self.console, console));
         self.live_sound = live_sound;
+        self.live_wake = live_wake;
         self.kept = kept;
         self.turned_on_with.clone_from(&self.values);
         self.stopped = None;
@@ -1775,6 +1838,8 @@ mod tests {
 
         struct MockLive {
             feed: Option<SoundFeed>,
+            waker: Waker,
+            async_ready: Arc<AtomicBool>,
             step_count: usize,
         }
 
@@ -1799,18 +1864,37 @@ mod tests {
             }
             fn step(&mut self, _input: &[Input; PLAYERS]) -> Result<(), String> {
                 self.step_count += 1;
-                if let Some(feed) = &self.feed {
-                    feed.push(&[11, 22, 33, 44]);
+                if self.step_count == 1 {
+                    if let Some(feed) = &self.feed {
+                        feed.push(&[11, 22, 33, 44]);
+                    }
+                } else if self.step_count == 2 {
+                    self.async_ready.store(false, Ordering::Release);
+                    let ready = Arc::clone(&self.async_ready);
+                    let waker = self.waker.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(2));
+                        ready.store(true, Ordering::Release);
+                        waker.wake();
+                    });
                 }
                 Ok(())
             }
             fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-                // First present (during load) has no frame yet; after step 1 emits 320x180.
+                // First present (during load) has no frame yet; after step 1 emits 320x180;
+                // after step 2 waits for background worker wake and emits 640x480.
                 if self.step_count == 0 {
                     return Ok(());
                 }
-                let px = screen.pixels(320, 180);
-                px.fill(0x7f);
+                if self.step_count == 1 {
+                    let px = screen.pixels(320, 180);
+                    px.fill(0x7f);
+                    return Ok(());
+                }
+                if self.async_ready.swap(false, Ordering::AcqRel) {
+                    let px = screen.pixels(640, 480);
+                    px.fill(0x3f);
+                }
                 Ok(())
             }
             fn square(&self) -> f64 {
@@ -1837,8 +1921,13 @@ mod tests {
             }
         }
 
-        fn load_mock(_: &[u8], _: &Start) -> Result<Box<dyn Console>, String> {
-            Ok(Box::new(MockLive { feed: None, step_count: 0 }))
+        fn load_mock(_: &[u8], start: &Start) -> Result<Box<dyn Console>, String> {
+            Ok(Box::new(MockLive {
+                feed: None,
+                waker: start.waker(),
+                async_ready: Arc::new(AtomicBool::new(false)),
+                step_count: 0,
+            }))
         }
 
         static LIVE_EMU: Emulator = Emulator {
@@ -1894,9 +1983,25 @@ mod tests {
         assert_eq!(*lock(&LAST_SIZE), (320, 180));
         assert_eq!(lock(&AUDIO_SAMPLES).as_slice(), &[11, 22, 33, 44]);
 
+        // Second `retro_run` waits on `LiveFrameGate` until the background thread wakes it and
+        // presents the 640x480 picture rather than immediately reporting a duplicate frame.
+        run();
+        assert_eq!(VIDEO_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(*lock(&LAST_SIZE), (640, 480));
+
         // Unload stops and turns off the live console cleanly.
         unload_game();
         assert!(!LIVE_RUNNING.load(Ordering::Relaxed));
         assert!(LIVE_OFF.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn live_frame_gate_wakes_immediately_when_notified() {
+        let gate = Arc::new(LiveFrameGate::new());
+        let seen = gate.current();
+        gate.notify();
+        assert_ne!(gate.current(), seen);
+        // Already newer than `seen`: returns without sleeping.
+        gate.wait_next(seen, Duration::from_secs(5));
     }
 }

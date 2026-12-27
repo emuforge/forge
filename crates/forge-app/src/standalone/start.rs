@@ -307,6 +307,13 @@ impl Start {
         Self { own, ..self }
     }
 
+    /// Sets the [`Waker`] used by a live (`Pace::Own`) console to signal that a new picture is
+    /// ready.
+    #[must_use]
+    pub fn with_waker(self, waker: Waker) -> Self {
+        Self { waker, ..self }
+    }
+
     /// **The choices and the player's files of a setting of files** ([`Values::Files`]), by its
     /// place in the console's list: [`Files::path`] says which file a value is. A console keeps
     /// it, to know the file when the setting changes. None for any other setting.

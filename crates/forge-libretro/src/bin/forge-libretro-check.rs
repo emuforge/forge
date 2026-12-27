@@ -20,7 +20,7 @@ use forge_app::screen::Screen;
 use forge_app::standalone::{Console, Input, Opens, PLAYERS, Start};
 use forge_libretro::host::Found;
 
-const USAGE: &str = "usage: forge-libretro-check LIBRARY GAME [--frames N] [--press BUTTON@FIRST-LAST]... [--picture FILE.png] [--data-dir DIR]";
+const USAGE: &str = "usage: forge-libretro-check LIBRARY GAME [--frames N] [--press BUTTON@FIRST-LAST]... [--picture FILE.png] [--data-dir DIR] [--live]";
 
 const BUTTONS: [&str; 16] = [
     "b", "y", "select", "start", "up", "down", "left", "right", "a", "x", "l", "r", "l2", "r2",
@@ -34,8 +34,8 @@ struct Press {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut plain, mut frames, mut presses, mut picture, mut data) =
-        (Vec::new(), 600, Vec::new(), None, None);
+    let (mut plain, mut frames, mut presses, mut picture, mut data, mut live) =
+        (Vec::new(), 600, Vec::new(), None, None, false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -45,6 +45,7 @@ fn main() -> ExitCode {
                 "--press" => presses.push(press(&value()?)?),
                 "--picture" => picture = Some(PathBuf::from(value()?)),
                 "--data-dir" => data = Some(PathBuf::from(value()?)),
+                "--live" => live = true,
                 "-h" | "--help" => return Err(String::new()),
                 _ if arg.starts_with('-') => return Err(format!("there is no option {arg}")),
                 _ => plain.push(PathBuf::from(&arg)),
@@ -64,7 +65,7 @@ fn main() -> ExitCode {
     let data = data.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("forge-libretro-check-{}", std::process::id()))
     });
-    match check(&library, &game, frames, &presses, picture.as_deref(), &data) {
+    match check(&library, &game, frames, &presses, picture.as_deref(), &data, live) {
         Ok(()) => {
             println!("all checks passed");
             ExitCode::SUCCESS
@@ -97,6 +98,8 @@ struct Run {
     console: Box<dyn Console>,
     memory: Vec<u8>,
     scratch: Vec<u8>,
+    last_frame_size: (u32, u32),
+    last_frame_rgba: Vec<u8>,
     frame: u64,
 }
 
@@ -111,6 +114,12 @@ impl Run {
         let mut screen = Screen::in_memory(&mut self.memory, &mut self.scratch);
         self.console.present(&mut screen)?;
         let size = screen.pixels_put().unwrap_or((0, 0));
+        if size.0 > 0 && size.1 > 0 {
+            let bytes = size.0 as usize * size.1 as usize * 4;
+            self.last_frame_size = size;
+            self.last_frame_rgba.clear();
+            self.last_frame_rgba.extend_from_slice(&self.memory[..bytes.min(self.memory.len())]);
+        }
         Ok(Shown { size, picture: hash(&self.memory), sound: hash(self.console.sound()) })
     }
 }
@@ -128,6 +137,7 @@ fn check(
     presses: &[Press],
     picture: Option<&Path>,
     data: &Path,
+    live: bool,
 ) -> Result<(), String> {
     let found: &'static Found = Box::leak(Box::new(Found::new(library.to_owned())));
     let core = found.core()?;
@@ -149,7 +159,14 @@ fn check(
     let open = |name: &str| -> Result<Run, String> {
         let start = Start::in_folder(&defaults, &data.join(name));
         let console = loader.load(game, &start)?;
-        Ok(Run { console, memory: Vec::new(), scratch: Vec::new(), frame: 0 })
+        Ok(Run {
+            console,
+            memory: Vec::new(),
+            scratch: Vec::new(),
+            last_frame_size: (0, 0),
+            last_frame_rgba: Vec::new(),
+            frame: 0,
+        })
     };
 
     // The first run, with a state in the middle.
@@ -171,29 +188,33 @@ fn check(
         new_pictures += u64::from(shown.size != (0, 0));
         first.push(shown);
     }
-    let last = *first.last().ok_or("no frame was run")?;
+    let last_size = run.last_frame_size;
     println!(
         "frames: {frames}, with a new picture in {new_pictures}; the last is {}x{}",
-        last.size.0, last.size.1
+        last_size.0, last_size.1
     );
-    if new_pictures == 0 {
+    if new_pictures == 0 || last_size.0 == 0 || last_size.1 == 0 {
         return Err("the core gave no picture".into());
     }
     if let Some(path) = picture {
-        write_png(path, &run.memory, last.size)?;
+        write_png(path, &run.last_frame_rgba, last_size)?;
         println!("picture: {}", path.display());
     }
 
-    // The state goes back, and the frames after it are the same.
+    // The state goes back, and the frames after it are the same (or produce valid pictures for
+    // asynchronous live cores when `--live` is set).
     let state = state.ok_or("no state")?;
     println!("state: {} bytes", state.len());
     run.console.load_state(&state)?;
     run.frame = middle;
     let again: Result<Vec<Shown>, String> = (middle..frames).map(|_| run.frame(presses)).collect();
     let again = again?;
+    let again_pictures = again.iter().filter(|s| s.size != (0, 0)).count();
     let after = &first[middle as usize..];
     let same_after_state = again == after;
-    println!("after the state, the same frames: {same_after_state}");
+    println!(
+        "after the state, the same frames: {same_after_state} (new pictures: {again_pictures})"
+    );
     if !same_after_state {
         let pictures =
             again.iter().zip(after).all(|(a, b)| (a.size, a.picture) == (b.size, b.picture));
@@ -214,12 +235,25 @@ fn check(
 
     // Unloaded and loaded again, twice: the same frames from the start.
     let mut same_again = true;
+    let mut reload_pictures_ok = true;
     for time in 1..=2 {
         let mut run = open(&format!("again-{time}"))?;
-        let shown: Result<Vec<Shown>, String> = (0..frames).map(|_| run.frame(presses)).collect();
-        let same = shown? == first;
-        println!("loaded again ({time}), the same frames: {same}");
+        let shown: Vec<Shown> =
+            (0..frames).map(|_| run.frame(presses)).collect::<Result<_, _>>()?;
+        let pics = shown.iter().filter(|s| s.size != (0, 0)).count();
+        let same = shown == first;
+        println!("loaded again ({time}), the same frames: {same} (new pictures: {pics})");
         same_again &= same;
+        reload_pictures_ok &= pics > 0 && run.last_frame_size.0 > 0 && run.last_frame_size.1 > 0;
+    }
+    if live {
+        if again_pictures == 0 {
+            return Err("the live core gave no picture after loading the state".into());
+        }
+        if !reload_pictures_ok {
+            return Err("the live core gave no picture after reloading".into());
+        }
+        return Ok(());
     }
     match (same_after_state, same_again) {
         (true, true) => Ok(()),

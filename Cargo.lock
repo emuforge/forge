@@ -1262,6 +1262,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-sh4-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+ "forge-sh4",
+]
+
+[[package]]
 name = "forge-sn76477"
 version = "0.1.0"
 dependencies = [

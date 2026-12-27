@@ -385,6 +385,7 @@ pub fn canonical_system(id: &str) -> &'static str {
         "sg1000" | "sgemu" => "sg1000",
         "psx" | "ps1" | "ps1emu" | "playstation" => "psx",
         "ps2" | "ps2emu" | "playstation2" => "ps2",
+        "dc" | "dcemu" | "dreamcast" => "dc",
         "nx2" | "nx2emu" | "switch2" => "nx2",
         "arcade" | "cabemu" => "arcade",
         "pcengine" | "pce" | "pcemu" | "tg16" => "pcengine",
@@ -439,6 +440,12 @@ pub fn console_theme(system: &str) -> ConsoleTheme {
             shell: [18, 22, 32],
             panel: [30, 36, 52],
             accent: [46, 114, 232],
+            aspect: 4.0 / 3.0,
+        },
+        "dc" => ConsoleTheme {
+            shell: [22, 26, 36],
+            panel: [36, 42, 56],
+            accent: [249, 115, 22],
             aspect: 4.0 / 3.0,
         },
         "nx2" => ConsoleTheme {
@@ -1288,6 +1295,47 @@ fn playstation2() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
     (portrait, landscape)
 }
 
+/// Dreamcast controller layout: left analog thumbstick + D-pad + analog L/R triggers (L2/R2) +
+/// A(South)/B(East)/X(West)/Y(North) diamond + Start in cool slate with Dreamcast orange accents.
+fn dreamcast() -> (Vec<ControlPlacement>, Vec<ControlPlacement>) {
+    const TRIGGER: [u8; 3] = [88, 96, 114];
+    const START_ORANGE: [u8; 3] = [232, 108, 36];
+    let face = |x: f32, y: f32, dx: f32, dy: f32, scale: f32| {
+        [
+            c_btn("y", "Y", PadButton::North, [48, 168, 88], x, y - dy, scale),
+            c_btn("x", "X", PadButton::West, [222, 174, 42], x - dx, y, scale),
+            c_btn("b", "B", PadButton::East, [46, 120, 224], x + dx, y, scale),
+            c_btn("a", "A", PadButton::South, [214, 62, 54], x, y + dy, scale),
+        ]
+    };
+    let sized = |mut control: ControlPlacement, scale: f32| {
+        control.scale = scale;
+        control
+    };
+    let l_trig = |x, y| c_sh("l", "L", PadButton::LeftTrigger2, TRIGGER, x, y);
+    let r_trig = |x, y| c_sh("r", "R", PadButton::RightTrigger2, TRIGGER, x, y);
+    let start = |x, y| c_pill("start", "START", PadButton::Start, START_ORANGE, x, y);
+
+    let mut portrait = vec![l_trig(0.15, 0.585), c_menu(0.50, 0.585), r_trig(0.85, 0.585)];
+    portrait.extend(face(0.79, 0.74, 0.125, 0.062, 0.96));
+    portrait.extend([
+        c_stick("stick_l", StickId::Left, false, 0.21, 0.72),
+        sized(c_dpad(0.21, 0.89), 0.80),
+        start(0.50, 0.89),
+    ]);
+
+    let mut landscape = vec![
+        l_trig(0.095, 0.12),
+        r_trig(0.905, 0.12),
+        c_menu(0.105, 0.255),
+        c_stick("stick_l", StickId::Left, false, 0.105, 0.48),
+        sized(c_dpad(0.105, 0.80), 0.74),
+        start(0.905, 0.89),
+    ];
+    landscape.extend(face(0.895, 0.50, 0.056, 0.13, 0.94));
+    (portrait, landscape)
+}
+
 /// Switch 2 Pro-style layout: dual sticks, D-pad, L/ZL/R/ZR shoulders, L3/R3 stick clicks,
 /// A(East)/B(South)/X(North)/Y(West) face diamond, and -/+ center pills in matte charcoal with
 /// cyan and coral-red accents.
@@ -1401,6 +1449,7 @@ impl PadMap {
         let (portrait, landscape) = match system {
             "psx" => playstation(pad == "dualshock"),
             "ps2" => playstation2(),
+            "dc" => dreamcast(),
             "nx2" => nx2(),
             "arcade" => arcade(pad, tall),
             "nes" => (
@@ -4533,5 +4582,67 @@ mod tests {
         let small_vp = compute_viewport_for((360, 720), [0.0; 4], 16.0 / 9.0, &custom);
         render_rgba(&mut rgba, &custom, &small_vp, None, None);
         assert_eq!(rgba[(680 * 360 + 180) * 4 + 3], 255, "nx2 bezel deck must render opaque");
+    }
+
+    #[test]
+    fn dreamcast_layout_maps_controls_and_sticks_cleanly() {
+        assert_eq!(canonical_system("dcemu"), "dc");
+        assert_eq!(canonical_system("dreamcast"), "dc");
+        assert_eq!(canonical_system("dc"), "dc");
+        let theme = console_theme("dcemu");
+        assert!((theme.aspect - 4.0 / 3.0).abs() < 0.001, "dc default aspect must be 4:3");
+
+        let layout = TouchLayout::default_for("dcemu");
+        assert_eq!(layout.system, "dc");
+        assert_eq!(layout.pad(), None);
+
+        let expected_ids = ["l", "r", "menu", "a", "b", "x", "y", "stick_l", "dpad", "start"];
+        for side in [TouchOrientation::Portrait, TouchOrientation::Landscape] {
+            let controls = layout.controls(side);
+            assert_eq!(controls.len(), expected_ids.len(), "{side:?} control count");
+            for id in expected_ids {
+                assert!(controls.iter().any(|c| c.id == id), "missing {id} in dc {side:?} layout");
+            }
+        }
+
+        // Verify touch presses map to dcemu's exact PadButtons (A=South, B=East, X=West, Y=North, L=L2, R=R2).
+        let vp = compute_viewport_for((1080, 2400), [0.0, 80.0, 0.0, 60.0], 4.0 / 3.0, &layout);
+        let find = |id: &str| layout.portrait.iter().find(|c| c.id == id).expect("control");
+        let checks = [
+            ("a", PadButton::South),
+            ("b", PadButton::East),
+            ("x", PadButton::West),
+            ("y", PadButton::North),
+            ("l", PadButton::LeftTrigger2),
+            ("r", PadButton::RightTrigger2),
+            ("start", PadButton::Start),
+        ];
+        for (id, expected_btn) in checks {
+            let mut pad = TouchPadState::default();
+            let (cx, cy, _, _) = TouchLayout::control_bounds(find(id), &vp);
+            assert!(!pad.pointer_down(1, (cx, cy), &layout, &vp));
+            assert!(pad.is_pressed(expected_btn), "{id} must trigger {expected_btn:?}");
+        }
+
+        // Verify left analog thumbstick emits horizontal/vertical axes cleanly.
+        let mut pad = TouchPadState::default();
+        let (lx, ly, lrx, _) = TouchLayout::control_bounds(find("stick_l"), &vp);
+        pad.pointer_down(1, (lx, ly), &layout, &vp);
+        pad.pointer_move(1, (lx + lrx * 0.8, ly), &layout, &vp);
+        assert!(pad.value(PadAxis::LeftStickX) > 0.5, "stick_l right must emit +LeftStickX");
+
+        // Verify serialization round-trip and Bezel rendering.
+        let mut custom = layout.clone();
+        custom.mode = TouchMode::Bezel;
+        let reparsed = TouchLayout::parse("dcemu", &custom.to_text());
+        assert_eq!(reparsed.system, "dc");
+        assert_eq!(reparsed.mode, TouchMode::Bezel);
+        assert_eq!(reparsed.portrait.len(), custom.portrait.len());
+        assert_eq!(reparsed.landscape.len(), custom.landscape.len());
+
+        let mut rgba = vec![0u8; 360 * 720 * 4];
+        let small_vp = compute_viewport_for((360, 720), [0.0; 4], 4.0 / 3.0, &custom);
+        render_rgba(&mut rgba, &custom, &small_vp, None, None);
+        assert_eq!(rgba[(680 * 360 + 180) * 4 + 3], 255, "dc bezel deck must render opaque");
     }
 }

@@ -36,6 +36,8 @@ use objc2_app_kit::{NSView, NSWindowStyleMask};
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::NSString;
+#[cfg(target_os = "macos")]
+use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
@@ -60,7 +62,7 @@ use crate::place::{
     Place, bytes, dot_at, place, place_in_bounds, place_integer, place_overlay, top,
 };
 #[cfg(target_os = "macos")]
-use crate::screen::{MetalSharedBuffer, MetalSharedPicture};
+use crate::screen::{IosurfacePicture, MetalSharedBuffer, MetalSharedPicture};
 use crate::screen::{SharedBuffer, SharedPicture, Sharing};
 use crate::ui_gpu::{UiFrame, env_forces_software_ui};
 use crate::ui_metal::UiMetal;
@@ -140,6 +142,35 @@ fragment float4 picture(Covered in [[stage_in]], constant Picture &picture [[buf
     }
     return float4(sum / max(total, 1e-6), 1.0);
 }
+
+// Same area-weighted filter reading directly from a zero-copy IOSurface-backed RGBA8 texture.
+fragment float4 picture_texture(Covered in [[stage_in]], constant Picture &picture [[buffer(0)]],
+                                texture2d<float> dots [[texture(0)]]) {
+    float2 per_pixel = float2(picture.size) / picture.place.zw;
+    float2 centre = (in.position.xy - picture.place.xy) * per_pixel;
+    float2 low = centre - 0.5 * per_pixel;
+    float2 high = centre + 0.5 * per_pixel;
+    int2 first = int2(floor(low));
+    int2 last = min(int2(floor(high)), first + (MOST - 1));
+    if (all(first == last)) {
+        int2 at = clamp(first, int2(0), picture.size - 1);
+        return float4(dots.read(uint2(at)).rgb, 1.0);
+    }
+    float3 sum = float3(0.0);
+    float total = 0.0;
+    for (int y = first.y; y <= last.y; y++) {
+        float cover_y = min(high.y, float(y + 1)) - max(low.y, float(y));
+        if (cover_y <= 0.0) continue;
+        for (int x = first.x; x <= last.x; x++) {
+            float weight = (min(high.x, float(x + 1)) - max(low.x, float(x))) * cover_y;
+            if (weight <= 0.0) continue;
+            int2 at = clamp(int2(x, y), int2(0), picture.size - 1);
+            sum += weight * dots.read(uint2(at)).rgb;
+            total += weight;
+        }
+    }
+    return float4(sum / max(total, 1e-6), 1.0);
+}
 ";
 
 /// [`SHADERS`]' `Picture`.
@@ -208,12 +239,33 @@ struct PendingMetalRelease {
     value: u64,
 }
 
+/// A cached Metal texture wrapping a shared macOS `IOSurfaceRef`, with GPU completion tracking.
+#[cfg(target_os = "macos")]
+struct IosurfaceSlot {
+    id: u64,
+    raw_ptr: usize,
+    size: (u32, u32),
+    texture: Retained<Texture>,
+    read_by: RefCell<Option<Retained<Commands>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl IosurfaceSlot {
+    fn wait(&mut self) {
+        if let Some(commands) = self.read_by.get_mut().take() {
+            commands.waitUntilCompleted();
+        }
+    }
+}
+
 /// A window with a picture, and perhaps something over it.
 pub struct Video {
     device: Retained<Device>,
     queue: Retained<Queue>,
     layer: Retained<CAMetalLayer>,
     picture_pipeline: Retained<Pipeline>,
+    #[cfg(target_os = "macos")]
+    picture_texture_pipeline: Retained<Pipeline>,
     overlay_pipeline: Retained<Pipeline>,
     layer_pipeline: Retained<Pipeline>,
     /// Draws a view's display list. None where the CPU draws the interface.
@@ -232,6 +284,12 @@ pub struct Video {
     shown: usize,
     /// The buffer that the console writes into now, and the size of its picture.
     writing: Option<(usize, (u32, u32))>,
+    /// Cached Metal textures wrapping zero-copy macOS `IOSurface` frames.
+    #[cfg(target_os = "macos")]
+    iosurfaces: Vec<IosurfaceSlot>,
+    /// Index into `iosurfaces` when the active picture comes from a zero-copy `IOSurface`.
+    #[cfg(target_os = "macos")]
+    shown_iosurface: Option<usize>,
     /// Where a picture without dots, or one that the GPU had no memory for, is written.
     spare: Vec<u8>,
     /// The textures of the image over the picture, and the one that is shown.
@@ -322,9 +380,17 @@ impl Video {
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| format!("the shaders have no {name}"))
         };
-        let (cover, picture, overlay) =
-            (function("cover")?, function("picture")?, function("overlay")?);
+        let (cover, picture, overlay) = (
+            function("cover")?,
+            function("picture")?,
+            function("overlay")?,
+        );
         let picture_pipeline = pipeline(&device, &cover, &picture, false)?;
+        #[cfg(target_os = "macos")]
+        let picture_texture_pipeline = {
+            let picture_texture = function("picture_texture")?;
+            pipeline(&device, &cover, &picture_texture, false)?
+        };
         let overlay_pipeline = pipeline(&device, &cover, &overlay, true)?;
         let layer_pipeline = pipeline(&device, &cover, &overlay, false)?;
         let ui = if env_forces_software_ui() {
@@ -382,6 +448,8 @@ impl Video {
             queue,
             layer,
             picture_pipeline,
+            #[cfg(target_os = "macos")]
+            picture_texture_pipeline,
             overlay_pipeline,
             layer_pipeline,
             ui,
@@ -394,6 +462,10 @@ impl Video {
             pixels: std::array::from_fn(|_| (Slot::empty(), (0, 0))),
             shown: 0,
             writing: None,
+            #[cfg(target_os = "macos")]
+            iosurfaces: Vec::new(),
+            #[cfg(target_os = "macos")]
+            shown_iosurface: None,
             spare: Vec::new(),
             overlays: std::array::from_fn(|_| Slot::empty()),
             overlay_at: 0,
@@ -788,6 +860,10 @@ impl Video {
         }
         self.pixels[at].1 = size;
         self.shown = at;
+        #[cfg(target_os = "macos")]
+        {
+            self.shown_iosurface = None;
+        }
         self.size = size;
     }
 
@@ -898,6 +974,7 @@ impl Video {
         {
             self.queue_metal_release(prev);
         }
+        self.shown_iosurface = None;
         self.metal_shown = Some(picture);
         self.metal_pending_wait.set(Some((picture.id, picture.ready_value)));
         self.size = picture.size;
@@ -959,6 +1036,108 @@ impl Video {
         self.metal_pending_wait.set(None);
         self.flush_metal_releases();
         self.metal_shared.clear();
+    }
+
+    /// Shows a zero-copy macOS `IOSurface` frame by wrapping it once into a Metal `MTLTexture`
+    /// (`newTextureWithDescriptor:iosurface:plane:`) with zero CPU pixel copies.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show_iosurface(
+        &mut self,
+        id: u64,
+        picture: IosurfacePicture,
+    ) -> Result<(), String> {
+        let (width, height) = picture.size;
+        if width == 0 || height == 0 {
+            return Err("IOSurface picture has zero dimensions".into());
+        }
+        let Some(non_null) = NonNull::new(picture.iosurface.cast::<IOSurfaceRef>()) else {
+            return Err("IOSurface picture has null IOSurfaceRef".into());
+        };
+        let raw_ptr = non_null.as_ptr() as usize;
+
+        if let Some(prev) = self.metal_shown.take() {
+            self.metal_pending_wait.set(None);
+            self.queue_metal_release(prev);
+            self.flush_metal_releases();
+        }
+
+        if let Some(idx) = self.iosurfaces.iter().position(|slot| {
+            slot.id == id && slot.raw_ptr == raw_ptr && slot.size == (width, height)
+        }) {
+            self.shown_iosurface = Some(idx);
+            self.size = (width, height);
+            return Ok(());
+        }
+
+        // SAFETY: `width` and `height` are positive, and `RGBA` is a valid 2D Metal pixel format.
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                RGBA,
+                width as usize,
+                height as usize,
+                false,
+            )
+        };
+        descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        #[cfg(target_arch = "aarch64")]
+        descriptor.setStorageMode(MTLStorageMode::Shared);
+        #[cfg(not(target_arch = "aarch64"))]
+        descriptor.setStorageMode(MTLStorageMode::Managed);
+
+        // SAFETY: Caller guarantees `picture.iosurface` is a live `IOSurfaceRef` valid until
+        // `wait_iosurface(id)` returns (or until `show_iosurface` returns when `id == 0`).
+        let surface_ref: &IOSurfaceRef = unsafe { non_null.as_ref() };
+        let texture = self
+            .device
+            .newTextureWithDescriptor_iosurface_plane(&descriptor, surface_ref, 0)
+            .ok_or_else(|| "Metal failed to wrap IOSurface as MTLTexture".to_owned())?;
+
+        if let Some(idx) = self.iosurfaces.iter().position(|slot| slot.id == id) {
+            self.iosurfaces[idx].wait();
+            self.iosurfaces[idx] = IosurfaceSlot {
+                id,
+                raw_ptr,
+                size: (width, height),
+                texture,
+                read_by: RefCell::new(None),
+            };
+            self.shown_iosurface = Some(idx);
+        } else {
+            // Keep cache bounded if a core rotates non-zero slot IDs after resizing.
+            if self.iosurfaces.len() >= 8 {
+                for slot in &mut self.iosurfaces {
+                    slot.wait();
+                }
+                self.iosurfaces.clear();
+            }
+            self.iosurfaces.push(IosurfaceSlot {
+                id,
+                raw_ptr,
+                size: (width, height),
+                texture,
+                read_by: RefCell::new(None),
+            });
+            self.shown_iosurface = Some(self.iosurfaces.len() - 1);
+        }
+        self.size = (width, height);
+        Ok(())
+    }
+
+    /// Waits for Metal to finish sampling `IOSurface` slot `id` (or all slots when `id == 0`,
+    /// also releasing cached `MTLTexture` wrappers so the core can destroy/resize its ring).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn wait_iosurface(&mut self, id: u64) {
+        if id == 0 {
+            for slot in &mut self.iosurfaces {
+                slot.wait();
+            }
+            self.iosurfaces.clear();
+            self.shown_iosurface = None;
+            return;
+        }
+        if let Some(slot) = self.iosurfaces.iter_mut().find(|s| s.id == id) {
+            slot.wait();
+        }
     }
 
     /// **Keeps a view's display list, which every picture of the game has over it** from now on, in
@@ -1301,6 +1480,41 @@ impl Video {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(idx) = self.shown_iosurface
+            && let Some(slot) = self.iosurfaces.get(idx)
+        {
+            let (width, height) = slot.size;
+            if width == 0 || height == 0 {
+                return;
+            }
+            let y = top(place, size.1);
+            let uniforms = PictureUniforms {
+                size: [width as i32, height as i32],
+                stride: width as i32,
+                _pad: 0,
+                place: [x as f32, y as f32, w as f32, h as f32],
+            };
+            encoder.setRenderPipelineState(&self.picture_texture_pipeline);
+            encoder.setViewport(viewport([x, y, w, h]));
+            // SAFETY: `uniforms` matches `Picture` in `SHADERS`; `slot.texture` wraps a live
+            // `IOSurfaceRef` kept valid by the caller until `wait_iosurface` completes (`read_by`).
+            unsafe {
+                encoder.setFragmentBytes_length_atIndex(
+                    NonNull::from(&uniforms).cast::<c_void>(),
+                    size_of::<PictureUniforms>(),
+                    0,
+                );
+                encoder.setFragmentTexture_atIndex(Some(&slot.texture), 0);
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
+            slot.read_by.replace(Some(commands.retain()));
+            return;
+        }
         let (pixels, (width, height)) = &self.pixels[self.shown];
         let Some(dots) = &pixels.item else { return };
         if *width == 0 || *height == 0 {
@@ -1520,7 +1734,7 @@ mod tests {
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&options()))
             .expect("the shaders compile");
-        for name in ["cover", "picture", "overlay"] {
+        for name in ["cover", "picture", "picture_texture", "overlay"] {
             assert!(library.newFunctionWithName(&NSString::from_str(name)).is_some(), "{name}");
         }
     }

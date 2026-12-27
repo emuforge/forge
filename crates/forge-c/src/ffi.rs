@@ -27,7 +27,7 @@ use crate::{Assets, Identity};
 
 /// The version of the interface: major version in the upper 16 bits, minor in the lower 16
 /// (`EMUFORGE_INTERFACE`).
-pub const INTERFACE: u32 = 5;
+pub const INTERFACE: u32 = 6;
 
 /// The first minor version whose cores read their game through [`FilesC`].
 pub const READS_FILES: u32 = 3;
@@ -247,6 +247,26 @@ pub struct DmabufPictureC {
     pub modifier: u64,
 }
 
+/// `emuforge_iosurface_picture` (macOS zero-copy IOSurface presentation, since 0.6).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IosurfacePictureC {
+    /// `sizeof(emuforge_iosurface_picture)`.
+    pub size: u32,
+    /// Borrowed `IOSurfaceRef` pointer (`*mut c_void`).
+    pub iosurface: *mut c_void,
+    /// Optional global `IOSurfaceID` (`IOSurfaceGetID`), or `0`.
+    pub iosurface_id: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Row stride in bytes.
+    pub bytes_per_row: u32,
+    /// FourCC pixel format (`0x52474241` = `'RGBA'` / `kCVPixelFormatType_32RGBA`).
+    pub pixel_format: u32,
+}
+
 /// `emuforge_screen_host`.
 #[repr(C)]
 pub struct ScreenHostC {
@@ -279,6 +299,23 @@ pub struct ScreenHostC {
     /// Optional async DMA-BUF slot barrier (since 0.5). Blocks until slot `id` (or all in-flight
     /// slots when `id == 0`) is no longer read by the host.
     pub wait_dmabuf: Option<unsafe extern "C" fn(*mut c_void, u64)>,
+    /// Optional macOS IOSurface capability query (since 0.6). Returns non-zero if
+    /// `show_iosurface` is active.
+    pub accepts_iosurface: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    /// Optional macOS IOSurface picture consumer (since 0.6). Returns 0 on success.
+    pub show_iosurface:
+        Option<unsafe extern "C" fn(*mut c_void, *const IosurfacePictureC) -> c_int>,
+    /// Optional async macOS IOSurface ring capability query (since 0.6). Returns non-zero if
+    /// `show_iosurface_async` and `wait_iosurface` are active.
+    pub accepts_iosurface_ring: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    /// Optional async macOS IOSurface picture producer (since 0.6). Hands ring slot `id`
+    /// (non-zero) to the host without waiting for presentation/encoding to finish. Returns 0 on
+    /// success.
+    pub show_iosurface_async:
+        Option<unsafe extern "C" fn(*mut c_void, u64, *const IosurfacePictureC) -> c_int>,
+    /// Optional async macOS IOSurface slot barrier (since 0.6). Blocks until slot `id` (or all
+    /// in-flight slots when `id == 0`) is no longer read by the host.
+    pub wait_iosurface: Option<unsafe extern "C" fn(*mut c_void, u64)>,
 }
 
 /// `emuforge_sound_host` for zero-copy live (`Pace::Own`) core audio.
@@ -1157,6 +1194,91 @@ impl ScreenHost for CScreenHost<'_> {
     fn dmabuf_wait(&mut self, id: u64) {
         if self.has(offset_of!(ScreenHostC, wait_dmabuf) + size_of::<usize>())
             && let Some(func) = self.host.wait_dmabuf
+        {
+            // SAFETY: caller keeps to emuforge.h.
+            unsafe { func(self.host.ctx, id) };
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn accepts_iosurface(&self) -> bool {
+        if self.has(offset_of!(ScreenHostC, accepts_iosurface) + size_of::<usize>())
+            && let Some(func) = self.host.accepts_iosurface
+        {
+            // SAFETY: caller keeps to emuforge.h.
+            return unsafe { func(self.host.ctx) } != 0;
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn iosurface(&mut self, picture: forge_app::screen::IosurfacePicture) -> Result<(), String> {
+        if !self.has(offset_of!(ScreenHostC, show_iosurface) + size_of::<usize>()) {
+            return Err("host does not support IOSurface pictures".into());
+        }
+        let Some(func) = self.host.show_iosurface else {
+            return Err("host does not support IOSurface pictures".into());
+        };
+        let c_pic = IosurfacePictureC {
+            size: size_of::<IosurfacePictureC>() as u32,
+            iosurface: picture.iosurface,
+            iosurface_id: picture.iosurface_id,
+            width: picture.size.0,
+            height: picture.size.1,
+            bytes_per_row: picture.bytes_per_row,
+            pixel_format: picture.pixel_format,
+        };
+        // SAFETY: caller keeps to emuforge.h.
+        if unsafe { func(self.host.ctx, &raw const c_pic) } == 0 {
+            Ok(())
+        } else {
+            Err("host rejected IOSurface picture".into())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn accepts_iosurface_ring(&self) -> bool {
+        if self.has(offset_of!(ScreenHostC, accepts_iosurface_ring) + size_of::<usize>())
+            && let Some(func) = self.host.accepts_iosurface_ring
+        {
+            // SAFETY: caller keeps to emuforge.h.
+            return unsafe { func(self.host.ctx) } != 0;
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn iosurface_push(
+        &mut self,
+        id: u64,
+        picture: forge_app::screen::IosurfacePicture,
+    ) -> Result<(), String> {
+        if self.has(offset_of!(ScreenHostC, show_iosurface_async) + size_of::<usize>())
+            && let Some(func) = self.host.show_iosurface_async
+        {
+            let c_pic = IosurfacePictureC {
+                size: size_of::<IosurfacePictureC>() as u32,
+                iosurface: picture.iosurface,
+                iosurface_id: picture.iosurface_id,
+                width: picture.size.0,
+                height: picture.size.1,
+                bytes_per_row: picture.bytes_per_row,
+                pixel_format: picture.pixel_format,
+            };
+            // SAFETY: caller keeps to emuforge.h.
+            return if unsafe { func(self.host.ctx, id, &raw const c_pic) } == 0 {
+                Ok(())
+            } else {
+                Err("host rejected async IOSurface picture".into())
+            };
+        }
+        self.iosurface(picture)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn iosurface_wait(&mut self, id: u64) {
+        if self.has(offset_of!(ScreenHostC, wait_iosurface) + size_of::<usize>())
+            && let Some(func) = self.host.wait_iosurface
         {
             // SAFETY: caller keeps to emuforge.h.
             unsafe { func(self.host.ctx, id) };

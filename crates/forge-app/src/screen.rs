@@ -77,6 +77,29 @@ pub struct DmabufPicture {
     pub modifier: u64,
 }
 
+/// FourCC `RGBA` (`kCVPixelFormatType_32RGBA`): R,G,B,A bytes in memory, matching
+/// `MTLPixelFormatRGBA8Unorm` and `Screen::pixels`.
+#[cfg(target_os = "macos")]
+pub const IOSURFACE_FORMAT_RGBA8: u32 = 0x5247_4241;
+
+/// One frame in macOS GPU memory backed by a shared `IOSurfaceRef` (for example exported from
+/// MoltenVK via `VK_EXT_metal_objects`), for zero-copy Metal presentation or hardware encoding.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IosurfacePicture {
+    /// Borrowed `IOSurfaceRef` pointer (`*mut c_void`) valid for the duration of
+    /// [`ScreenHost::iosurface`] or until [`ScreenHost::iosurface_wait`] returns for its ring slot.
+    pub iosurface: *mut std::ffi::c_void,
+    /// Optional global `IOSurfaceID` (`IOSurfaceGetID`), or `0` if local-only.
+    pub iosurface_id: u32,
+    /// Picture dimensions `(width, height)` in pixels.
+    pub size: (u32, u32),
+    /// Row stride in bytes (`IOSurfaceGetBytesPerRow`).
+    pub bytes_per_row: u32,
+    /// FourCC pixel format (for example [`IOSURFACE_FORMAT_RGBA8`]).
+    pub pixel_format: u32,
+}
+
 /// **One picture in Android's shared graphics memory** (an `AHardwareBuffer`), such as a hardware
 /// video decoder or Vulkan renderer makes: the GPU draws it from where it is. By default it is
 /// BT.709 YUV in the layout of whoever made it; set `rgba: true` for an RGBA8 buffer.
@@ -270,6 +293,9 @@ pub(crate) enum Shown {
     /// A zero-copy Linux DMA-BUF picture.
     #[cfg(all(unix, not(target_family = "wasm")))]
     Dmabuf(DmabufPicture),
+    /// A zero-copy macOS IOSurface picture.
+    #[cfg(target_os = "macos")]
+    Iosurface((u32, u32)),
     /// A picture of this size in Android's shared graphics memory.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     Hardware((u32, u32)),
@@ -285,6 +311,8 @@ impl Shown {
             Shown::MetalShared(picture) => picture.size,
             #[cfg(all(unix, not(target_family = "wasm")))]
             Shown::Dmabuf(picture) => picture.size,
+            #[cfg(target_os = "macos")]
+            Shown::Iosurface(size) => size,
             #[cfg(any(target_os = "android", target_os = "linux"))]
             Shown::Hardware(size) => size,
         }
@@ -363,6 +391,43 @@ pub trait ScreenHost {
     /// `id == 0`). No-op for synchronous hosts.
     #[cfg(unix)]
     fn dmabuf_wait(&mut self, _id: u64) {}
+
+    /// Whether this host accepts zero-copy macOS `IOSurface` pictures via [`Self::iosurface`].
+    #[cfg(target_os = "macos")]
+    fn accepts_iosurface(&self) -> bool {
+        false
+    }
+
+    /// Consumes one zero-copy macOS `IOSurface` picture before returning.
+    ///
+    /// # Errors
+    /// The host cannot import or encode the `IOSurface`.
+    #[cfg(target_os = "macos")]
+    fn iosurface(&mut self, _picture: IosurfacePicture) -> Result<(), String> {
+        Err("this host does not support IOSurface pictures".into())
+    }
+
+    /// Whether this host accepts asynchronous macOS `IOSurface` ring submissions via
+    /// [`Self::iosurface_push`] and [`Self::iosurface_wait`].
+    #[cfg(target_os = "macos")]
+    fn accepts_iosurface_ring(&self) -> bool {
+        false
+    }
+
+    /// Submits one macOS `IOSurface` picture from ring slot `id` (non-zero) for asynchronous
+    /// presentation or encoding. Defaults to synchronous [`Self::iosurface`].
+    ///
+    /// # Errors
+    /// The host cannot accept the `IOSurface`.
+    #[cfg(target_os = "macos")]
+    fn iosurface_push(&mut self, _id: u64, picture: IosurfacePicture) -> Result<(), String> {
+        self.iosurface(picture)
+    }
+
+    /// Blocks until the host has finished reading macOS `IOSurface` slot `id` (or all in-flight
+    /// slots when `id == 0`). No-op for synchronous hosts.
+    #[cfg(target_os = "macos")]
+    fn iosurface_wait(&mut self, _id: u64) {}
 }
 
 /// Where a console puts the picture of the frame that it ran, in [`Console::present`]
@@ -647,6 +712,79 @@ impl<'a> Screen<'a> {
     pub fn dmabuf_wait(&mut self, id: u64) {
         if let Some(host) = &mut self.host {
             host.dmabuf_wait(id);
+        }
+    }
+
+    /// Whether the active window or host accepts zero-copy macOS `IOSurface` pictures.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn accepts_iosurface(&self) -> bool {
+        if let Some(host) = &self.host {
+            return host.accepts_iosurface();
+        }
+        self.video.is_some()
+    }
+
+    /// Hands a zero-copy macOS `IOSurface` picture to the active host or Metal window.
+    ///
+    /// # Errors
+    /// Neither a Metal window nor an IOSurface-capable host is active, or import failed.
+    #[cfg(target_os = "macos")]
+    pub fn iosurface(&mut self, picture: IosurfacePicture) -> Result<(), String> {
+        if let Some(host) = &mut self.host {
+            host.iosurface(picture)?;
+            self.shown = Some(Shown::Iosurface(picture.size));
+            return Ok(());
+        }
+        if let Some(video) = &mut self.video {
+            video.show_iosurface(0, picture)?;
+            self.shown = Some(Shown::Iosurface(picture.size));
+            return Ok(());
+        }
+        Err("this host does not support IOSurface pictures".into())
+    }
+
+    /// Whether the active window or host supports asynchronous macOS `IOSurface` ring
+    /// submissions via [`Self::iosurface_push`] and [`Self::iosurface_wait`].
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn accepts_iosurface_ring(&self) -> bool {
+        if let Some(host) = &self.host {
+            return host.accepts_iosurface_ring();
+        }
+        self.video.is_some()
+    }
+
+    /// Submits one macOS `IOSurface` picture from ring slot `id` (non-zero) for asynchronous
+    /// zero-copy presentation or encoding.
+    ///
+    /// # Errors
+    /// Neither a Metal window nor an IOSurface-capable host is active, or import failed.
+    #[cfg(target_os = "macos")]
+    pub fn iosurface_push(&mut self, id: u64, picture: IosurfacePicture) -> Result<(), String> {
+        if let Some(host) = &mut self.host {
+            host.iosurface_push(id, picture)?;
+            self.shown = Some(Shown::Iosurface(picture.size));
+            return Ok(());
+        }
+        if let Some(video) = &mut self.video {
+            video.show_iosurface(id, picture)?;
+            self.shown = Some(Shown::Iosurface(picture.size));
+            return Ok(());
+        }
+        Err("this host does not support IOSurface pictures".into())
+    }
+
+    /// Blocks until the active Metal window or async host has finished reading macOS `IOSurface`
+    /// slot `id` (or all in-flight slots when `id == 0`).
+    #[cfg(target_os = "macos")]
+    pub fn iosurface_wait(&mut self, id: u64) {
+        if let Some(host) = &mut self.host {
+            host.iosurface_wait(id);
+            return;
+        }
+        if let Some(video) = &mut self.video {
+            video.wait_iosurface(id);
         }
     }
 

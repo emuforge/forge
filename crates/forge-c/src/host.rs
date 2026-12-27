@@ -24,6 +24,8 @@ use forge_disc::opened::{self, ReadAt};
 use serde_json::{Map, Value, json};
 
 use crate::Identity;
+#[cfg(target_os = "macos")]
+use crate::ffi::IosurfacePictureC;
 #[cfg(unix)]
 use crate::ffi::{DmabufPictureC, SharedBufferC};
 use crate::ffi::{
@@ -1110,6 +1112,63 @@ unsafe extern "C" fn host_wait_dmabuf(ctx: *mut c_void, id: u64) {
     screen.dmabuf_wait(id);
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn host_accepts_iosurface(ctx: *mut c_void) -> c_int {
+    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    c_int::from(screen.accepts_iosurface())
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn host_show_iosurface(ctx: *mut c_void, pic: *const IosurfacePictureC) -> c_int {
+    // SAFETY: `pic` is a valid pointer per `emuforge.h`.
+    let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
+    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    let ip = forge_app::screen::IosurfacePicture {
+        iosurface: pic.iosurface,
+        iosurface_id: pic.iosurface_id,
+        size: (pic.width, pic.height),
+        bytes_per_row: pic.bytes_per_row,
+        pixel_format: pic.pixel_format,
+    };
+    if screen.iosurface(ip).is_ok() { 0 } else { -1 }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn host_accepts_iosurface_ring(ctx: *mut c_void) -> c_int {
+    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    c_int::from(screen.accepts_iosurface_ring())
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn host_show_iosurface_async(
+    ctx: *mut c_void,
+    id: u64,
+    pic: *const IosurfacePictureC,
+) -> c_int {
+    // SAFETY: `pic` is a valid pointer per `emuforge.h`.
+    let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
+    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    let ip = forge_app::screen::IosurfacePicture {
+        iosurface: pic.iosurface,
+        iosurface_id: pic.iosurface_id,
+        size: (pic.width, pic.height),
+        bytes_per_row: pic.bytes_per_row,
+        pixel_format: pic.pixel_format,
+    };
+    if screen.iosurface_push(id, ip).is_ok() { 0 } else { -1 }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn host_wait_iosurface(ctx: *mut c_void, id: u64) {
+    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    screen.iosurface_wait(id);
+}
+
 // --- Zero-copy SoundHostC trampolines forwarding straight into `SoundFeed` ---
 
 unsafe extern "C" fn host_sound_push(ctx: *mut c_void, samples: *const i16, len: usize) {
@@ -1407,6 +1466,26 @@ impl Console for DynamicConsole {
                 wait_dmabuf: Some(host_wait_dmabuf),
                 #[cfg(not(unix))]
                 wait_dmabuf: None,
+                #[cfg(target_os = "macos")]
+                accepts_iosurface: Some(host_accepts_iosurface),
+                #[cfg(not(target_os = "macos"))]
+                accepts_iosurface: None,
+                #[cfg(target_os = "macos")]
+                show_iosurface: Some(host_show_iosurface),
+                #[cfg(not(target_os = "macos"))]
+                show_iosurface: None,
+                #[cfg(target_os = "macos")]
+                accepts_iosurface_ring: Some(host_accepts_iosurface_ring),
+                #[cfg(not(target_os = "macos"))]
+                accepts_iosurface_ring: None,
+                #[cfg(target_os = "macos")]
+                show_iosurface_async: Some(host_show_iosurface_async),
+                #[cfg(not(target_os = "macos"))]
+                show_iosurface_async: None,
+                #[cfg(target_os = "macos")]
+                wait_iosurface: Some(host_wait_iosurface),
+                #[cfg(not(target_os = "macos"))]
+                wait_iosurface: None,
             };
             // SAFETY: `session` is live and `screen` stays valid for the duration of `present_fn`.
             let rc = unsafe { present_fn(self.session, &raw const host) };

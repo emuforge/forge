@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 /* The version of this interface: major version in the upper 16 bits, minor in the lower 16. */
-#define EMUFORGE_INTERFACE ((0u << 16) | 5u)
+#define EMUFORGE_INTERFACE ((0u << 16) | 6u)
 
 /* How many players a session has input for. */
 #define EMUFORGE_PLAYERS 4
@@ -119,6 +119,17 @@ typedef struct emuforge_dmabuf_picture {
     uint64_t modifier;    /* DRM format modifier (0 = DRM_FORMAT_MOD_LINEAR) */
 } emuforge_dmabuf_picture;
 
+/* One picture exported as a macOS IOSurfaceRef (macOS, since 0.6). */
+typedef struct emuforge_iosurface_picture {
+    uint32_t size;          /* sizeof(emuforge_iosurface_picture) */
+    void *iosurface;        /* borrowed IOSurfaceRef, valid until show_iosurface/wait_iosurface */
+    uint32_t iosurface_id;  /* optional IOSurfaceGetID(), or 0 */
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes_per_row; /* row stride in bytes */
+    uint32_t pixel_format;  /* FourCC (0x52474241 = 'RGBA' / kCVPixelFormatType_32RGBA) */
+} emuforge_iosurface_picture;
+
 /* Host presentation callbacks for zero-copy emuforge_present(). */
 typedef struct emuforge_screen_host {
     uint32_t size; /* sizeof(emuforge_screen_host) */
@@ -149,6 +160,21 @@ typedef struct emuforge_screen_host {
     /* Optional (Unix async DMA-BUF ring, since 0.5): blocks until slot `id` (or all in-flight
      * slots when `id == 0`) is no longer read by the host. */
     void (*wait_dmabuf)(void *ctx, uint64_t id);
+    /* Optional (macOS IOSurface zero-copy, since 0.6): returns non-zero if show_iosurface is
+     * supported. */
+    int (*accepts_iosurface)(void *ctx);
+    /* Optional (macOS IOSurface zero-copy, since 0.6): consumes one IOSurface picture before
+     * returning. Returns 0 on success. */
+    int (*show_iosurface)(void *ctx, const emuforge_iosurface_picture *picture);
+    /* Optional (macOS async IOSurface ring, since 0.6): returns non-zero if show_iosurface_async
+     * and wait_iosurface are supported. */
+    int (*accepts_iosurface_ring)(void *ctx);
+    /* Optional (macOS async IOSurface ring, since 0.6): submits ring slot `id` (non-zero) for
+     * asynchronous presentation or encoding. Returns 0 on success. */
+    int (*show_iosurface_async)(void *ctx, uint64_t id, const emuforge_iosurface_picture *picture);
+    /* Optional (macOS async IOSurface ring, since 0.6): blocks until slot `id` (or all in-flight
+     * slots when `id == 0`) is no longer read by the host. */
+    void (*wait_iosurface)(void *ctx, uint64_t id);
 } emuforge_screen_host;
 
 /* Host sound sink callbacks for zero-copy live (EMUFORGE_PACE_OWN) core audio. */

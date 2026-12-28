@@ -77,6 +77,10 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std",
 [target.'cfg(target_os = "linux")'.dependencies]
 forge-pulse = { path = "../forge-pulse" }
 
+# A Vulkan core's pictures, shown from where they are (gpu_picture.rs).
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+forge-gpu-picture = { path = "../forge-gpu-picture" }
+
 # Android: the app runs in a NativeActivity, which it drives itself (`standalone/android.rs`):
 # winit's event loop there gives no gamepad sticks or triggers. MIT OR Apache-2.0, each.
 [target.'cfg(target_os = "android")'.dependencies]

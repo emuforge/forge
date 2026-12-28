@@ -21,6 +21,8 @@ pub mod control;
 pub(crate) mod dbus;
 pub mod desktop;
 pub mod files;
+#[cfg(any(target_os = "android", target_os = "macos"))]
+pub mod gpu_picture;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod home_button;
 pub mod hotkeys;

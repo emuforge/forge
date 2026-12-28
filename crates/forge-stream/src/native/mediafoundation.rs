@@ -11,6 +11,8 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
+use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WinLibrary};
+
 use super::h264::Sps;
 use super::{Chroma, Decoder, Picture};
 use crate::selkies::VideoFrame;
@@ -92,6 +94,7 @@ const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x0000_0100;
 
 struct MfLibs {
     co_initialize_ex: unsafe extern "system" fn(Ptr, u32) -> HResult,
+    co_uninitialize: unsafe extern "system" fn(),
     co_create_instance:
         unsafe extern "system" fn(*const Guid, Ptr, u32, *const Guid, *mut Ptr) -> HResult,
     mf_startup: unsafe extern "system" fn(u32, u32) -> HResult,
@@ -105,11 +108,15 @@ struct MfLibs {
 
 impl MfLibs {
     fn load() -> Result<Self, String> {
-        // SAFETY: standard Windows system DLLs.
-        let ole32 = unsafe { libloading::Library::new("ole32.dll") }
-            .map_err(|e| format!("no ole32.dll: {e}"))?;
-        let mfplat = unsafe { libloading::Library::new("mfplat.dll") }
-            .map_err(|e| format!("no mfplat.dll: {e}"))?;
+        // SAFETY: load only Windows' own system DLLs from System32.
+        let ole32 =
+            unsafe { WinLibrary::load_with_flags("ole32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map(libloading::Library::from)
+                .map_err(|e| format!("no ole32.dll: {e}"))?;
+        let mfplat =
+            unsafe { WinLibrary::load_with_flags("mfplat.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map(libloading::Library::from)
+                .map_err(|e| format!("no mfplat.dll: {e}"))?;
         macro_rules! get {
             ($lib:expr, $name:literal) => {
                 // SAFETY: symbol matches Windows SDK declaration; libs remain loaded.
@@ -119,6 +126,7 @@ impl MfLibs {
         }
         Ok(Self {
             co_initialize_ex: get!(ole32, "CoInitializeEx"),
+            co_uninitialize: get!(ole32, "CoUninitialize"),
             co_create_instance: get!(ole32, "CoCreateInstance"),
             mf_startup: get!(mfplat, "MFStartup"),
             mf_shutdown: get!(mfplat, "MFShutdown"),
@@ -216,6 +224,8 @@ pub struct MediaFoundation {
     mf: &'static MfLibs,
     /// Null until the first frame.
     mft: Ptr,
+    /// Whether this instance initialized COM on the decoding thread and must uninitialize it.
+    co_owned: bool,
     width: u32,
     height: u32,
     coded_height: u32,
@@ -239,6 +249,7 @@ impl MediaFoundation {
         Ok(Self {
             mf: mf()?,
             mft: ptr::null_mut(),
+            co_owned: false,
             width: 0,
             height: 0,
             coded_height: 0,
@@ -259,8 +270,12 @@ impl MediaFoundation {
             if co < 0 && co != RPC_E_CHANGED_MODE {
                 return Err(format!("CoInitializeEx failed (0x{co:08x})"));
             }
+            let co_owned = co >= 0;
             let started = (libs.mf_startup)(MF_VERSION, MFSTARTUP_LITE);
             if started < 0 {
+                if co_owned {
+                    (libs.co_uninitialize)();
+                }
                 return Err(format!("MFStartup failed (0x{started:08x})"));
             }
             let mut mft: Ptr = ptr::null_mut();
@@ -273,21 +288,31 @@ impl MediaFoundation {
             );
             if hr < 0 || mft.is_null() {
                 let _ = (libs.mf_shutdown)();
+                if co_owned {
+                    (libs.co_uninitialize)();
+                }
                 return Err(format!("CoCreateInstance(CMSH264DecoderMFT) failed (0x{hr:08x})"));
             }
             self.mft = mft;
+            self.co_owned = co_owned;
         }
         self.configure().inspect_err(|_| self.close())
     }
 
     fn close(&mut self) {
         if !self.mft.is_null() {
-            // SAFETY: the decoder is this one's own, and MFShutdown is for the MFStartup of `open`.
+            // SAFETY: the decoder is this one's own, and MFShutdown/CoUninitialize pair `open`.
             unsafe {
                 release(self.mft);
                 let _ = (self.mf.mf_shutdown)();
+                if self.co_owned {
+                    (self.mf.co_uninitialize)();
+                }
             }
             self.mft = ptr::null_mut();
+            self.co_owned = false;
+            self.provides_samples = false;
+            self.out_size = 0;
         }
     }
 
@@ -531,7 +556,17 @@ impl Decoder for MediaFoundation {
         if frame.header.key
             && let Some(sps) = Sps::find(data)
         {
-            self.shown = Some((sps.width, sps.height));
+            let next = Some((sps.width, sps.height));
+            if self.shown.is_some() && self.shown != next {
+                // Reopen CMSH264DecoderMFT cleanly when stream dimensions change so the new
+                // key frame is never copied using the previous size or stride.
+                self.close();
+                self.width = 0;
+                self.height = 0;
+                self.coded_height = 0;
+                self.stride = 0;
+            }
+            self.shown = next;
         }
         if self.mft.is_null() {
             self.open()?;

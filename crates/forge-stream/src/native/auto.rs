@@ -208,6 +208,10 @@ fn open(kind: Kind, codec: Codec, gpu: bool) -> Result<Box<dyn Decoder>, String>
     }
 }
 
+/// Optional custom reopener type used by unit tests.
+#[cfg(test)]
+type TestReopener = Box<dyn FnMut() -> Result<Box<dyn Decoder>, String> + Send>;
+
 /// **The decoder to use**: the first of the system's that opens, watched, with openh264 to take
 /// over from it ([module docs](self)).
 pub struct Auto {
@@ -218,6 +222,15 @@ pub struct Auto {
     /// Whether nothing here decodes it, until a key frame says another shape.
     refused: bool,
     system: Option<Box<dyn Decoder>>,
+    /// Which platform kind opened `system`, used to reopen cleanly on resize or first-frame retry.
+    active_kind: Option<Kind>,
+    /// Optional custom reopener used by unit tests to exercise first-frame retry cleanly.
+    #[cfg(test)]
+    reopen_test: Option<TestReopener>,
+    /// Whether the current `system` session has produced a valid picture (or queued async output).
+    decoded_any: bool,
+    /// Whether `system` already received a one-shot fresh-session retry on its first key frame.
+    retried_first: bool,
     software: OpenH264,
     /// What the last key frame said, which each picture has to be like.
     shape: Option<Shape>,
@@ -267,6 +280,11 @@ impl Auto {
             opened: false,
             refused: false,
             system: None,
+            active_kind: None,
+            #[cfg(test)]
+            reopen_test: None,
+            decoded_any: false,
+            retried_first: false,
             software: OpenH264::new()?,
             shape: None,
             missed: 0,
@@ -283,6 +301,36 @@ impl Auto {
     /// openh264 did not start.
     pub fn watching(decoder: Box<dyn Decoder>) -> Result<Self, String> {
         Ok(Self { system: Some(decoder), opened: true, ..Self::trying(&[])? })
+    }
+
+    /// Whether `self.system` can be reopened for a fresh-session retry.
+    fn can_reopen(&self) -> bool {
+        #[cfg(test)]
+        if self.reopen_test.is_some() {
+            return true;
+        }
+        self.active_kind.is_some()
+    }
+
+    /// Reopens the active system decoder with a fresh session for a one-shot first-frame retry.
+    /// Callers drop the previous `self.system` first so hardware sessions are freed before opening.
+    fn reopen_active(&mut self) -> Option<Box<dyn Decoder>> {
+        #[cfg(test)]
+        if let Some(reopen) = &mut self.reopen_test {
+            let mut decoder = reopen().ok()?;
+            if let Some(later) = &self.later {
+                decoder.deliver(Later::clone(later));
+            }
+            decoder.start();
+            return Some(decoder);
+        }
+        let kind = self.active_kind?;
+        let mut decoder = open(kind, self.codec, self.gpu).ok()?;
+        if let Some(later) = &self.later {
+            decoder.deliver(Later::clone(later));
+        }
+        decoder.start();
+        Some(decoder)
     }
 
     /// Whether it decodes with one of the system's decoders, and not with openh264.
@@ -334,6 +382,9 @@ impl Auto {
 impl Decoder for Auto {
     fn start(&mut self) {
         self.opened = true;
+        self.active_kind = None;
+        self.decoded_any = false;
+        self.retried_first = false;
         let codec = encoder_named(self.codec.name());
         let mut why = Vec::new();
         for &kind in &self.kinds {
@@ -345,6 +396,7 @@ impl Decoder for Auto {
                     decoder.start();
                     eprintln!("[stream] decoding {codec} with {}", decoder.name());
                     self.system = Some(decoder);
+                    self.active_kind = Some(kind);
                     return;
                 }
                 Err(e) => why.push(e),
@@ -366,20 +418,32 @@ impl Decoder for Auto {
                 return Err(format!("{} starts with a key frame", codec.name()));
             }
             (self.codec, self.opened, self.refused) = (codec, false, false);
-            (self.system, self.shape, self.missed, self.lost) = (None, None, 0, (0, 0));
+            (self.system, self.active_kind, self.shape, self.missed, self.lost) =
+                (None, None, None, 0, (0, 0));
+            (self.decoded_any, self.retried_first) = (false, false);
         }
         if frame.header.key
             && let Some(shape) = Shape::find(codec, frame.data())
-            && self.shape.replace(shape) != Some(shape)
         {
-            if self.refused {
-                // What it refused was another picture.
-                (self.opened, self.missed, self.lost) = (false, 0, (0, 0));
-            }
-            self.refused = shape.full_color;
-            if self.refused {
-                eprintln!("[stream] nothing decodes {} at 4:4:4 here", encoder_named(codec.name()));
-                (self.system, self.opened) = (None, false);
+            let previous = self.shape.replace(shape);
+            if previous != Some(shape) {
+                if self.refused {
+                    // What it refused was another picture.
+                    (self.opened, self.missed, self.lost) = (false, 0, (0, 0));
+                }
+                self.refused = shape.full_color;
+                if self.refused {
+                    eprintln!(
+                        "[stream] nothing decodes {} at 4:4:4 here",
+                        encoder_named(codec.name())
+                    );
+                    (self.system, self.active_kind, self.opened) = (None, None, false);
+                } else if self.active_kind == Some(Kind::MediaFoundation)
+                    && previous.is_some_and(|p| (p.width, p.height) != (shape.width, shape.height))
+                {
+                    // Windows' system decoder is opened per size; reopen cleanly on resize.
+                    (self.system, self.active_kind, self.opened) = (None, None, false);
+                }
             }
         }
         if !self.opened && !self.refused {
@@ -393,8 +457,8 @@ impl Decoder for Auto {
             return Ok(None);
         }
         let Some(system) = &mut self.system else { return self.software(frame) };
-        let answer = system.decode(frame);
-        let (name, pending) = (system.name(), system.pending());
+        let mut answer = system.decode(frame);
+        let (mut name, mut pending) = (system.name(), system.pending());
         self.lost.1 += 1;
         // It lost what it had (an app that was in the background): it goes on from a key frame.
         if system.started_over() {
@@ -402,15 +466,34 @@ impl Decoder for Auto {
             self.lost = (if again { self.lost.0 + 1 } else { 1 }, 0);
             self.started_over = true;
         }
-        let Some(why) = self.wrong(&answer, name, pending) else {
+        let mut wrong = self.wrong(&answer, name, pending);
+        // A system/hardware decoder can transiently reject its very first key frame on a busy
+        // host; drop it and give it one fresh session before falling back (Selkies c5e0fac39).
+        if wrong.is_some()
+            && frame.header.key
+            && !self.decoded_any
+            && !self.retried_first
+            && self.can_reopen()
+        {
+            self.retried_first = true;
+            self.system = None;
+            if let Some(mut fresh) = self.reopen_active() {
+                answer = fresh.decode(frame);
+                (name, pending) = (fresh.name(), fresh.pending());
+                wrong = self.wrong(&answer, name, pending);
+                self.system = Some(fresh);
+            }
+        }
+        let Some(why) = wrong else {
             self.missed = 0;
+            self.decoded_any = true;
             return self.ranged(answer);
         };
         if frame.header.key && codec == Codec::H264 {
             // Where openh264 cannot decode it either, it is the frame that is damaged.
             if let Ok(Some(picture)) = self.software(frame) {
                 eprintln!("[stream] {why}; openh264 decodes from this key frame");
-                self.system = None;
+                (self.system, self.active_kind) = (None, None);
                 self.started_over = false;
                 return Ok(Some(picture));
             }
@@ -420,10 +503,11 @@ impl Decoder for Auto {
         let gives_way = self.missed >= PATIENCE || self.lost.0 >= LOSSES;
         if gives_way && codec != Codec::H264 {
             eprintln!("[stream] {why}; nothing else decodes {} here", encoder_named(codec.name()));
-            (self.system, self.refused, self.started_over) = (None, true, false);
+            (self.system, self.active_kind, self.refused, self.started_over) =
+                (None, None, true, false);
         } else if gives_way {
             eprintln!("[stream] {why}; openh264 decodes from the next key frame");
-            self.system = None;
+            (self.system, self.active_kind) = (None, None);
             self.started_over = true;
         }
         Err(why)
@@ -910,6 +994,40 @@ mod tests {
             assert_eq!(auto.name(), "openh264");
             assert!(!auto.started_over());
         }
+    }
+
+    /// A system decoder that fails on its first key frame gets one fresh retry before falling back
+    /// to openh264; one that fails twice falls back cleanly on the same key frame.
+    #[test]
+    fn a_first_key_frame_failure_retries_a_fresh_session_once() {
+        let frames = coded(160, 96, 3);
+        let opens = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let opens_ok = std::sync::Arc::clone(&opens);
+        let mut auto = watching(|_| Err("transient busy failure".into()));
+        auto.reopen_test = Some(Box::new(move || {
+            opens_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Box::new(Fake { does: Box::new(|_| Ok(Some(blank(160, 96)))), lost: false }))
+        }));
+        for frame in &frames {
+            let picture = auto.decode(frame).unwrap().expect("a picture");
+            assert_eq!((picture.width, picture.height), (160, 96));
+        }
+        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(auto.on_system(), "fresh session recovered without falling back to openh264");
+
+        // A decoder that fails on both the initial session and the retry falls back to openh264.
+        let opens2 = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let opens_fail = std::sync::Arc::clone(&opens2);
+        let mut auto_fail = watching(|_| Err("still failing".into()));
+        auto_fail.reopen_test = Some(Box::new(move || {
+            opens_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Box::new(Fake { does: Box::new(|_| Err("failed twice".into())), lost: false }))
+        }));
+        let picture = auto_fail.decode(&frames[0]).unwrap().expect("openh264 fallback picture");
+        assert_eq!((picture.width, picture.height), (160, 96));
+        assert_eq!(opens2.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(auto_fail.name(), "openh264");
+        assert!(!auto_fail.started_over());
     }
 
     /// A stream of no size, of a codec that is not decoded here, or of nothing gives no picture, and

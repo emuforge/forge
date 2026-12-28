@@ -1489,6 +1489,7 @@ impl App {
             self.memory = pixels;
         }
         self.running = false;
+        self.hints.rest();
         self.session.console.run(false);
         if let Some(audio) = &self.audio {
             audio.pause(true);

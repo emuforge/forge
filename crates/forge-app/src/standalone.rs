@@ -958,6 +958,9 @@ pub(crate) struct App {
     failed: bool,
     /// Keeps the screen awake while the game runs.
     pub(crate) awake: crate::awake::Awake,
+    /// What Android is told about the frames of a console that is stepped.
+    #[cfg(target_os = "android")]
+    hints: crate::android_perf::Stepped,
     /// What happened, for those that are told ([`App::listened`]).
     events: Vec<Event>,
     /// Whether anybody is told what happens.
@@ -1077,6 +1080,8 @@ impl App {
         if self.session.stopped.is_some() {
             return;
         }
+        #[cfg(target_os = "android")]
+        let began = Instant::now();
         self.expire_control_input(Instant::now());
         let seen = self.seen();
         let dot = self.mouse.at.zip(self.video.as_ref()).map(|(at, video)| video.dot_at(at));
@@ -1127,6 +1132,10 @@ impl App {
         if self.rate.frame(Instant::now()) {
             // For timing runs where nobody sees the picture (`--log debug`).
             log::debug!(target: "video", "{} FPS, {} frames", self.rate.fps, self.frames);
+            #[cfg(target_os = "android")]
+            if !own {
+                log::debug!(target: "video", "{:?} of work a frame", self.hints.work());
+            }
             if let Some(video) = &self.video {
                 let title = basics::window_title(
                     self.session.emulator.name,
@@ -1137,6 +1146,12 @@ impl App {
             }
         }
         self.update_overlay();
+        // Showing the picture can wait for the screen, which is no work.
+        #[cfg(target_os = "android")]
+        if !own {
+            let frame = Duration::from_secs_f64(1.0 / self.session.console.frame_rate());
+            self.hints.frame(began.elapsed(), frame);
+        }
         self.show();
         if self.options.screenshot_at == Some(self.frames) {
             self.screenshot();
@@ -1220,6 +1235,8 @@ impl App {
         }
         if !run {
             self.rumble.stop();
+            #[cfg(target_os = "android")]
+            self.hints.rest();
         }
         if run != self.running {
             self.running = run;
@@ -2961,6 +2978,8 @@ pub(crate) fn open(
         quit: false,
         failed: false,
         awake: crate::awake::Awake::new(emulator.name, "Playing a game"),
+        #[cfg(target_os = "android")]
+        hints: crate::android_perf::Stepped::default(),
         events: Vec::new(),
         listened,
         control_input: [ControlInput::default(); PLAYERS],

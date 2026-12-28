@@ -29,6 +29,11 @@ jobs:
         run: tools/check.sh clippy
       - name: Tests
         run: tools/check.sh tests
+      - name: Binaries
+        run: |
+          if grep -q '^bins()' tools/check.sh; then
+            tools/check.sh bins
+          fi
       - name: Markdown for the site
         run: |
           set -euo pipefail

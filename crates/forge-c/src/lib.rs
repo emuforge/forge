@@ -158,6 +158,19 @@ macro_rules! export {
             unsafe { $crate::ffi::identify(__forge_c_core, __forge_c_assets, path) }
         }
 
+        /// Identifies a game that the host reads (free with `emuforge_free`).
+        ///
+        /// # Safety
+        /// As `emuforge.h` says.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_identify_through(
+            path: *const ::std::ffi::c_char,
+            files: *const $crate::ffi::FilesC,
+        ) -> *mut ::std::ffi::c_char {
+            // SAFETY: the caller keeps to emuforge.h.
+            unsafe { $crate::ffi::identify_through(__forge_c_core, __forge_c_assets, path, files) }
+        }
+
         /// Opens a game.
         ///
         /// # Safety

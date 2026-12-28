@@ -15,6 +15,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use forge_app::files::BridgedPath;
 use forge_app::screen::{Screen, SharedPicture};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Files, Input, LoadPaths, Memory, Opens, PLAYERS, Pace,
@@ -24,6 +25,8 @@ use forge_disc::opened::{self, ReadAt};
 use serde_json::{Map, Value, json};
 
 use crate::Identity;
+#[cfg(target_os = "android")]
+use crate::ffi::HardwarePictureC;
 #[cfg(target_os = "macos")]
 use crate::ffi::IosurfacePictureC;
 #[cfg(unix)]
@@ -43,6 +46,7 @@ pub struct Table {
     pub controller_layout: Option<unsafe extern "C" fn() -> *const c_char>,
     pub icon_png: Option<unsafe extern "C" fn(*mut usize) -> *const u8>,
     pub identify: Option<unsafe extern "C" fn(*const c_char) -> *mut c_char>,
+    pub identify_through: Option<unsafe extern "C" fn(*const c_char, *const FilesC) -> *mut c_char>,
     pub open: unsafe extern "C" fn(*const Options, *mut *mut c_char) -> *mut Session,
     pub close: unsafe extern "C" fn(*mut Session),
     pub pace: Option<unsafe extern "C" fn(*mut Session) -> u32>,
@@ -92,6 +96,7 @@ macro_rules! table {
             controller_layout: Some(emuforge_controller_layout),
             icon_png: Some(emuforge_icon_png),
             identify: Some(emuforge_identify),
+            identify_through: Some(emuforge_identify_through),
             open: emuforge_open,
             close: emuforge_close,
             pace: Some(emuforge_pace),
@@ -171,6 +176,7 @@ impl LoadedLib {
             controller_layout: opt!("emuforge_controller_layout"),
             icon_png: opt!("emuforge_icon_png"),
             identify: opt!("emuforge_identify"),
+            identify_through: opt!("emuforge_identify_through"),
             open: req!("emuforge_open"),
             close: req!("emuforge_close"),
             pace: opt!("emuforge_pace"),
@@ -428,18 +434,29 @@ impl Found {
     /// Asks the core to identify `path`, returning its canonical emuforge id and header metadata.
     ///
     /// # Errors
-    /// The core does not export `emuforge_identify` or could not identify the file.
+    /// The core does not export `emuforge_identify` or could not identify the file, or the file is
+    /// a picked disc's and the core is older than `emuforge_identify_through`.
     pub fn identify(&self, path: &Path) -> Result<Identity, String> {
-        let func = self
-            .loaded
-            .table
-            .identify
-            .ok_or_else(|| format!("{} does not export emuforge_identify", self.name))?;
-        let bridged = forge_app::files::BridgedPath::open(path, None)?;
-        let c_path = CString::new(bridged.path().to_string_lossy().as_bytes())
-            .map_err(|_| "path contains NUL byte".to_owned())?;
-        // SAFETY: `c_path` is a valid C string; returned string must be freed with `emuforge_free`.
-        let raw = unsafe { func(c_path.as_ptr()) };
+        let table = &self.loaded.table;
+        let nul = |_| "path contains NUL byte".to_owned();
+        let raw = if BridgedPath::is_costly(path) {
+            let func = table
+                .identify_through
+                .ok_or_else(|| format!("{} is too old to identify this game", self.name))?;
+            let c_path = CString::new(path.to_string_lossy().as_bytes()).map_err(nul)?;
+            let files = OpenFiles::default();
+            let lent = files.table();
+            // SAFETY: `c_path` and `files` are valid for the call, which closes what it opened.
+            unsafe { func(c_path.as_ptr(), &raw const lent) }
+        } else {
+            let func = table
+                .identify
+                .ok_or_else(|| format!("{} does not export emuforge_identify", self.name))?;
+            let bridged = BridgedPath::open(path, None)?;
+            let c_path = CString::new(bridged.path().to_string_lossy().as_bytes()).map_err(nul)?;
+            // SAFETY: `c_path` is a valid C string.
+            unsafe { func(c_path.as_ptr()) }
+        };
         if raw.is_null() {
             return Err("emuforge_identify returned null".into());
         }
@@ -676,7 +693,25 @@ unsafe extern "C" fn waker_trampoline(ctx: *mut c_void) {
 
 impl LoadPaths for DynamicLoader {
     fn load(&self, path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
-        let bridged = forge_app::files::BridgedPath::open(path, Some(start.data_dir()))?;
+        if self.loaded.reads_files() && BridgedPath::is_costly(path) {
+            match self.open(BridgedPath::as_is(path), true, start) {
+                Ok(console) => return Ok(console),
+                Err(why) => log::warn!(target: "core", "the game is copied for its core: {why}"),
+            }
+        }
+        let bridged = BridgedPath::open(path, Some(start.data_dir()))?;
+        self.open(bridged, opened::has_source(path), start)
+    }
+}
+
+impl DynamicLoader {
+    /// Opens a game, which the core reads through this program when it is `lent`.
+    fn open(
+        &self,
+        bridged: BridgedPath,
+        lent: bool,
+        start: &Start,
+    ) -> Result<Box<dyn Console>, String> {
         let c_game = CString::new(bridged.path().to_string_lossy().as_bytes())
             .map_err(|_| "game path contains NUL byte".to_owned())?;
         let c_data = CString::new(start.data_dir().to_string_lossy().as_bytes())
@@ -709,7 +744,7 @@ impl LoadPaths for DynamicLoader {
             files: std::ptr::null(),
         };
         let mut error_ptr: *mut c_char = std::ptr::null_mut();
-        let files = opened::has_source(path).then(Box::<OpenFiles>::default);
+        let files = lent.then(Box::<OpenFiles>::default);
         if files.is_some() && !self.loaded.reads_files() {
             return Err("this build of the core is too old to play a game from a server".into());
         }
@@ -770,7 +805,7 @@ struct DynamicConsole {
     plugged_mask: u32,
     _waker: Box<Waker>,
     /// The game and each disc that was put in since, where the core reads it.
-    bridges: Vec<forge_app::files::BridgedPath>,
+    bridges: Vec<BridgedPath>,
     /// What the core reads its game through, until it closed.
     files: Option<Box<OpenFiles>>,
     sound_feed: Option<Box<HostSound>>,
@@ -781,7 +816,7 @@ impl DynamicConsole {
         loaded: Arc<LoadedLib>,
         session: *mut Session,
         waker: Box<Waker>,
-        bridge: forge_app::files::BridgedPath,
+        bridge: BridgedPath,
         files: Option<Box<OpenFiles>>,
     ) -> Self {
         let t = loaded.table;
@@ -933,14 +968,21 @@ impl Drop for DynamicConsole {
 
 // --- Zero-copy ScreenHostC trampolines forwarding straight into `forge_app::screen::Screen` ---
 
+/// What a [`ScreenHostC`]'s context points to, for as long as `emuforge_present` runs.
+struct HostScreen<'a, 'b> {
+    screen: &'a mut Screen<'b>,
+    #[cfg_attr(not(target_os = "android"), expect(dead_code, reason = "held by Android pictures"))]
+    loaded: &'a Arc<LoadedLib>,
+}
+
 unsafe extern "C" fn host_map_pixels(
     ctx: *mut c_void,
     width: u32,
     height: u32,
     out_len: *mut usize,
 ) -> *mut u8 {
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let buf = screen.pixels(width, height);
     // SAFETY: `out_len` is writable or null.
     if let Some(out) = unsafe { out_len.as_mut() } {
@@ -950,8 +992,8 @@ unsafe extern "C" fn host_map_pixels(
 }
 
 unsafe extern "C" fn host_viewport(ctx: *mut c_void, width: *mut u32, height: *mut u32) -> c_int {
-    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     match screen.viewport() {
         Some((w, h)) => {
             // SAFETY: caller provides writable pointers.
@@ -975,8 +1017,8 @@ unsafe extern "C" fn host_sharing(
     max_devices: usize,
     driver: *mut u8,
 ) -> usize {
-    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let Some(sharing) = screen.sharing() else {
         return 0;
     };
@@ -1004,8 +1046,8 @@ unsafe extern "C" fn host_share_buffers(
     if buffers.is_null() && count > 0 {
         return -1;
     }
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let slice = if count == 0 {
         &[]
     } else {
@@ -1042,8 +1084,8 @@ unsafe extern "C" fn host_share_buffers(
 unsafe extern "C" fn host_show_shared(ctx: *mut c_void, pic: *const SharedPictureC) -> c_int {
     // SAFETY: `pic` is a valid pointer per `emuforge.h`.
     let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let sp = SharedPicture {
         id: pic.id,
         size: (pic.width, pic.height),
@@ -1055,8 +1097,8 @@ unsafe extern "C" fn host_show_shared(ctx: *mut c_void, pic: *const SharedPictur
 
 #[cfg(unix)]
 unsafe extern "C" fn host_accepts_dmabuf(ctx: *mut c_void) -> c_int {
-    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     c_int::from(screen.accepts_dmabuf())
 }
 
@@ -1064,8 +1106,8 @@ unsafe extern "C" fn host_accepts_dmabuf(ctx: *mut c_void) -> c_int {
 unsafe extern "C" fn host_show_dmabuf(ctx: *mut c_void, pic: *const DmabufPictureC) -> c_int {
     // SAFETY: `pic` is a valid pointer per `emuforge.h`.
     let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let dp = forge_app::screen::DmabufPicture {
         fd: pic.fd,
         size: (pic.width, pic.height),
@@ -1079,8 +1121,8 @@ unsafe extern "C" fn host_show_dmabuf(ctx: *mut c_void, pic: *const DmabufPictur
 
 #[cfg(unix)]
 unsafe extern "C" fn host_accepts_dmabuf_ring(ctx: *mut c_void) -> c_int {
-    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     c_int::from(screen.accepts_dmabuf_ring())
 }
 
@@ -1092,8 +1134,8 @@ unsafe extern "C" fn host_show_dmabuf_async(
 ) -> c_int {
     // SAFETY: `pic` is a valid pointer per `emuforge.h`.
     let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let dp = forge_app::screen::DmabufPicture {
         fd: pic.fd,
         size: (pic.width, pic.height),
@@ -1107,15 +1149,15 @@ unsafe extern "C" fn host_show_dmabuf_async(
 
 #[cfg(unix)]
 unsafe extern "C" fn host_wait_dmabuf(ctx: *mut c_void, id: u64) {
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     screen.dmabuf_wait(id);
 }
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn host_accepts_iosurface(ctx: *mut c_void) -> c_int {
-    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     c_int::from(screen.accepts_iosurface())
 }
 
@@ -1123,8 +1165,8 @@ unsafe extern "C" fn host_accepts_iosurface(ctx: *mut c_void) -> c_int {
 unsafe extern "C" fn host_show_iosurface(ctx: *mut c_void, pic: *const IosurfacePictureC) -> c_int {
     // SAFETY: `pic` is a valid pointer per `emuforge.h`.
     let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let ip = forge_app::screen::IosurfacePicture {
         iosurface: pic.iosurface,
         iosurface_id: pic.iosurface_id,
@@ -1137,8 +1179,8 @@ unsafe extern "C" fn host_show_iosurface(ctx: *mut c_void, pic: *const Iosurface
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn host_accepts_iosurface_ring(ctx: *mut c_void) -> c_int {
-    // SAFETY: `ctx` is `&Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &*(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     c_int::from(screen.accepts_iosurface_ring())
 }
 
@@ -1150,8 +1192,8 @@ unsafe extern "C" fn host_show_iosurface_async(
 ) -> c_int {
     // SAFETY: `pic` is a valid pointer per `emuforge.h`.
     let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     let ip = forge_app::screen::IosurfacePicture {
         iosurface: pic.iosurface,
         iosurface_id: pic.iosurface_id,
@@ -1164,9 +1206,78 @@ unsafe extern "C" fn host_show_iosurface_async(
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn host_wait_iosurface(ctx: *mut c_void, id: u64) {
-    // SAFETY: `ctx` is `&mut Screen<'_>` valid for the duration of `emuforge_present`.
-    let screen = unsafe { &mut *(ctx.cast::<Screen<'_>>()) };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &mut *(*ctx.cast::<HostScreen<'_, '_>>()).screen };
     screen.iosurface_wait(id);
+}
+
+#[cfg(target_os = "android")]
+unsafe extern "C" fn host_accepts_hardware(ctx: *mut c_void) -> c_int {
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let screen = unsafe { &*(*ctx.cast::<HostScreen<'_, '_>>()).screen };
+    if screen.awaits_window() { 2 } else { c_int::from(screen.has_window()) }
+}
+
+/// A core's picture until it is given back, once. It holds the core's library, as the app gives the
+/// last picture back after the core closed.
+#[cfg(any(target_os = "android", all(test, unix)))]
+struct Lent {
+    give_back: crate::ffi::GiveBackFn,
+    ctx: *mut c_void,
+    _loaded: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+// SAFETY: `emuforge.h` lets the host give a picture back on any thread.
+#[cfg(any(target_os = "android", all(test, unix)))]
+unsafe impl Send for Lent {}
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+impl Lent {
+    fn give(self, released: Option<std::os::fd::OwnedFd>) {
+        let lent = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `lent` is not dropped, so its library is taken out of it once.
+        let _loaded = unsafe { std::ptr::read(&raw const lent._loaded) };
+        let fd = released.map_or(-1, std::os::fd::IntoRawFd::into_raw_fd);
+        // SAFETY: the core's own function and context, called once, with its library loaded.
+        unsafe { (lent.give_back)(lent.ctx, fd) };
+    }
+}
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // SAFETY: as in `give`, which leaves nothing to drop.
+        unsafe { (self.give_back)(self.ctx, -1) };
+    }
+}
+
+#[cfg(target_os = "android")]
+unsafe extern "C" fn host_show_hardware(ctx: *mut c_void, pic: *const HardwarePictureC) -> c_int {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: `pic` is a valid pointer per `emuforge.h`.
+    let Some(pic) = (unsafe { pic.as_ref() }) else { return -1 };
+    // SAFETY: the core hands over a sync file of its own, or a negative number.
+    let ready = (pic.ready_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(pic.ready_fd) });
+    let Some(give_back) = pic.give_back else { return -1 };
+    // SAFETY: `ctx` is a `HostScreen` valid for the duration of `emuforge_present`.
+    let host = unsafe { &mut *ctx.cast::<HostScreen<'_, '_>>() };
+    let lent = Lent { give_back, ctx: pic.give_back_ctx, _loaded: host.loaded.clone() };
+    let Some(buffer) = std::ptr::NonNull::new(pic.buffer) else { return -1 };
+    let size = (pic.width, pic.height);
+    // SAFETY: the core lends a live `AHardwareBuffer*` for this call, and leaves its memory alone
+    // until it is given back.
+    let mut picture = unsafe {
+        forge_app::screen::HardwarePicture::rgba_from_raw(
+            buffer,
+            size,
+            ready,
+            Box::new(move |released| lent.give(released)),
+        )
+    };
+    picture.corner = (pic.left, pic.top);
+    picture.rgba = pic.rgba != 0;
+    picture.full_range = pic.full_range != 0;
+    if host.screen.hardware(picture).is_ok() { 0 } else { -1 }
 }
 
 // --- Zero-copy SoundHostC trampolines forwarding straight into `SoundFeed` ---
@@ -1303,7 +1414,11 @@ impl Console for DynamicConsole {
         if opened::has_source(path) && self.files.is_none() {
             return Err("the game was not started from the server".into());
         }
-        let bridged = forge_app::files::BridgedPath::open(path, None)?;
+        let bridged = if self.files.is_some() && BridgedPath::is_costly(path) {
+            BridgedPath::as_is(path)
+        } else {
+            BridgedPath::open(path, None)?
+        };
         let at = bridged.path().to_string_lossy().into_owned();
         self.bridges.push(bridged);
         let done = self.call_json(json!({ "call": "insert_disc", "path": at }))?;
@@ -1435,9 +1550,10 @@ impl Console for DynamicConsole {
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         if let Some(present_fn) = self.loaded.table.present {
+            let mut on = HostScreen { screen, loaded: &self.loaded };
             let host = ScreenHostC {
                 size: size_of::<ScreenHostC>() as u32,
-                ctx: (&raw mut *screen).cast(),
+                ctx: (&raw mut on).cast(),
                 map_pixels: Some(host_map_pixels),
                 viewport: Some(host_viewport),
                 sharing: Some(host_sharing),
@@ -1486,8 +1602,16 @@ impl Console for DynamicConsole {
                 wait_iosurface: Some(host_wait_iosurface),
                 #[cfg(not(target_os = "macos"))]
                 wait_iosurface: None,
+                #[cfg(target_os = "android")]
+                accepts_hardware: Some(host_accepts_hardware),
+                #[cfg(not(target_os = "android"))]
+                accepts_hardware: None,
+                #[cfg(target_os = "android")]
+                show_hardware: Some(host_show_hardware),
+                #[cfg(not(target_os = "android"))]
+                show_hardware: None,
             };
-            // SAFETY: `session` is live and `screen` stays valid for the duration of `present_fn`.
+            // SAFETY: `session` is live and `on` stays valid for the duration of `present_fn`.
             let rc = unsafe { present_fn(self.session, &raw const host) };
             if rc < 0 {
                 return Err("core presentation failed".into());
@@ -1719,6 +1843,33 @@ fn decode_hex(hex: &str, into: &mut [u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_is_given_back_once_while_its_core_is_loaded() {
+        use std::os::fd::OwnedFd;
+        use std::sync::Mutex;
+        let library: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let given = Arc::new(Mutex::new(Vec::new()));
+        let lend = || {
+            let (given, loaded) = (Arc::clone(&given), Arc::downgrade(&library));
+            let back: crate::ffi::GiveBack = Box::new(move |fd: Option<OwnedFd>| {
+                given.lock().expect("a list").push((fd.is_some(), loaded.strong_count()));
+            });
+            Lent {
+                give_back: crate::ffi::give_back,
+                ctx: Box::into_raw(Box::new(back)).cast(),
+                _loaded: Arc::clone(&library),
+            }
+        };
+        let (shown, dropped) = (lend(), lend());
+        let fence = std::fs::File::open("/dev/null").expect("a file");
+        std::thread::spawn(move || shown.give(Some(fence.into()))).join().expect("given back");
+        drop(dropped);
+        // The host's own hold is one, and the picture's is the other.
+        assert_eq!(*given.lock().expect("a list"), [(true, 3), (false, 2)]);
+        assert_eq!(Arc::strong_count(&library), 1);
+    }
 
     #[test]
     fn a_core_reads_the_hosts_files_through_the_c_interface() {

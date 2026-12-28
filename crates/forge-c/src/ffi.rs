@@ -27,7 +27,7 @@ use crate::{Assets, Identity};
 
 /// The version of the interface: major version in the upper 16 bits, minor in the lower 16
 /// (`EMUFORGE_INTERFACE`).
-pub const INTERFACE: u32 = 6;
+pub const INTERFACE: u32 = 7;
 
 /// The first minor version whose cores read their game through [`FilesC`].
 pub const READS_FILES: u32 = 3;
@@ -267,6 +267,52 @@ pub struct IosurfacePictureC {
     pub pixel_format: u32,
 }
 
+/// `emuforge_hardware_picture` (Android zero-copy presentation, since 0.7).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HardwarePictureC {
+    /// `sizeof(emuforge_hardware_picture)`.
+    pub size: u32,
+    /// Borrowed `AHardwareBuffer*`, of which the host acquires its own reference.
+    pub buffer: *mut c_void,
+    /// Width of the shown part in pixels.
+    pub width: u32,
+    /// Height of the shown part in pixels.
+    pub height: u32,
+    /// Column of the buffer where the shown part starts.
+    pub left: u32,
+    /// Row of the buffer where the shown part starts.
+    pub top: u32,
+    /// Non-zero for RGBA8, `0` for BT.709 YUV.
+    pub rgba: c_int,
+    /// Non-zero if YUV luma takes the whole byte.
+    pub full_range: c_int,
+    /// Sync file to wait for before reading, or `-1`. The host owns it.
+    pub ready_fd: i32,
+    /// Passed to `give_back`.
+    pub give_back_ctx: *mut c_void,
+    /// Called exactly once with the host's sync file (or `-1`), which the core owns.
+    pub give_back: Option<GiveBackFn>,
+}
+
+/// `emuforge_hardware_picture.give_back`.
+pub type GiveBackFn = unsafe extern "C" fn(*mut c_void, i32);
+
+/// What a console does with a picture that the host does not show any more.
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub(crate) type GiveBack = Box<dyn FnOnce(Option<std::os::fd::OwnedFd>) + Send>;
+
+/// `give_back`, whose context is a boxed [`GiveBack`].
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub(crate) unsafe extern "C" fn give_back(ctx: *mut c_void, released_fd: i32) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: the host calls this once with the context of its picture.
+    let give_back = unsafe { Box::from_raw(ctx.cast::<GiveBack>()) };
+    // SAFETY: the host hands over a sync file of its own, or a negative number.
+    let fd = (released_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(released_fd) });
+    guarded((), || give_back(fd));
+}
+
 /// `emuforge_screen_host`.
 #[repr(C)]
 pub struct ScreenHostC {
@@ -316,6 +362,12 @@ pub struct ScreenHostC {
     /// Optional async macOS IOSurface slot barrier (since 0.6). Blocks until slot `id` (or all
     /// in-flight slots when `id == 0`) is no longer read by the host.
     pub wait_iosurface: Option<unsafe extern "C" fn(*mut c_void, u64)>,
+    /// Optional Android hardware picture query (since 0.7): `1` if `show_hardware` shows pictures
+    /// now, `2` if it will once the app has its window, or `0`.
+    pub accepts_hardware: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    /// Optional Android hardware picture consumer (since 0.7). Returns 0 on success, and gives the
+    /// picture back whatever it returns.
+    pub show_hardware: Option<unsafe extern "C" fn(*mut c_void, *const HardwarePictureC) -> c_int>,
 }
 
 /// `emuforge_sound_host` for zero-copy live (`Pace::Own`) core audio.
@@ -721,6 +773,30 @@ pub unsafe fn identify(
     })
 }
 
+/// `emuforge_identify_through`.
+///
+/// # Safety
+/// As `emuforge.h` says.
+pub unsafe fn identify_through(
+    core: fn() -> Core,
+    assets: fn() -> Assets,
+    path: *const c_char,
+    files: *const FilesC,
+) -> *mut c_char {
+    // SAFETY: the caller gives null or an `emuforge_files`, which starts with its size.
+    let files = unsafe { files.as_ref() }
+        .filter(|files| files.size as usize >= size_of::<FilesC>())
+        .map(|files| HostFiles(*files));
+    // SAFETY: the caller says `path` is a C string or null.
+    let game = unsafe { text(path) }.map(Path::new);
+    let _provided = files
+        .zip(game)
+        .filter(|(_, game)| !opened::has_source(game))
+        .map(|(files, game)| Provided::new(game, files));
+    // SAFETY: as above.
+    unsafe { identify(core, assets, path) }
+}
+
 fn error_json(error: &Error) -> String {
     json!({"code": error.code.name(), "text": error.text}).to_string()
 }
@@ -1013,6 +1089,17 @@ impl CScreenHost<'_> {
     fn has(&self, end: usize) -> bool {
         self.host.size as usize >= end
     }
+
+    #[cfg(target_os = "android")]
+    fn hardware_answer(&self) -> c_int {
+        if self.has(offset_of!(ScreenHostC, accepts_hardware) + size_of::<usize>())
+            && let Some(func) = self.host.accepts_hardware
+        {
+            // SAFETY: caller keeps to emuforge.h.
+            return unsafe { func(self.host.ctx) };
+        }
+        0
+    }
 }
 
 impl ScreenHost for CScreenHost<'_> {
@@ -1282,6 +1369,46 @@ impl ScreenHost for CScreenHost<'_> {
         {
             // SAFETY: caller keeps to emuforge.h.
             unsafe { func(self.host.ctx, id) };
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn accepts_hardware(&self) -> bool {
+        self.hardware_answer() == 1
+    }
+
+    #[cfg(target_os = "android")]
+    fn awaits_window(&self) -> bool {
+        self.hardware_answer() == 2
+    }
+
+    #[cfg(target_os = "android")]
+    fn hardware(&mut self, picture: forge_app::screen::HardwarePicture) -> Result<(), String> {
+        use std::os::fd::IntoRawFd;
+        if !self.has(offset_of!(ScreenHostC, show_hardware) + size_of::<usize>()) {
+            return Err("host does not support hardware pictures".into());
+        }
+        let Some(func) = self.host.show_hardware else {
+            return Err("host does not support hardware pictures".into());
+        };
+        let c_pic = HardwarePictureC {
+            size: size_of::<HardwarePictureC>() as u32,
+            buffer: picture.buffer.as_ptr().cast(),
+            width: picture.size.0,
+            height: picture.size.1,
+            left: picture.corner.0,
+            top: picture.corner.1,
+            rgba: c_int::from(picture.rgba),
+            full_range: c_int::from(picture.full_range),
+            ready_fd: picture.ready.map_or(-1, IntoRawFd::into_raw_fd),
+            give_back_ctx: Box::into_raw(Box::new(picture.give_back)).cast(),
+            give_back: Some(give_back),
+        };
+        // SAFETY: caller keeps to emuforge.h, and `picture.buffer` is held until this returns.
+        if unsafe { func(self.host.ctx, &raw const c_pic) } == 0 {
+            Ok(())
+        } else {
+            Err("host rejected hardware picture".into())
         }
     }
 }

@@ -87,6 +87,24 @@ impl BridgedPath {
         Ok(Self { path: dest, cleanup_dir: Some(run_dir), _backing: None })
     }
 
+    /// The path itself, for a core that reads its game through the host
+    /// ([`forge_disc::opened::open_at`]).
+    #[must_use]
+    pub fn as_is(path: &Path) -> Self {
+        Self { path: path.to_path_buf(), cleanup_dir: None, _backing: None }
+    }
+
+    /// Whether [`Self::open`] may copy a game that is too large for that: a disc's image that the
+    /// player picked, whose path only this app can open.
+    #[must_use]
+    pub fn is_costly(path: &Path) -> bool {
+        !path.exists()
+            && !forge_disc::opened::has_source(path)
+            && forge_disc::opened::open(path)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|file| file.len() > LARGEST)
+    }
+
     /// The OS-openable path to pass into a dynamic core.
     #[must_use]
     pub fn path(&self) -> &Path {

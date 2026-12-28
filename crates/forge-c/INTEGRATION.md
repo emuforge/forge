@@ -29,6 +29,8 @@ UX without libretro's constraints**:
   - `emuforge_icon_png()` returns the emulator's PNG icon.
   - `emuforge_identify(path)` computes the canonical emuforge game ID (matching the compatibility
     database and lab) and parses internal cartridge/disc headers without linking any emulator code.
+  - `emuforge_identify_through(path, files)` (since 0.7) does the same for a game that the host
+    reads, such as a disc's image that only the host's app can open.
 - **Panic safety & ABI stability:** No Rust panic ever unwinds across C. Every input/options/host
   struct starts with `uint32_t size = sizeof(...)` so new fields remain forward-compatible.
 

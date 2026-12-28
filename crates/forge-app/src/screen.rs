@@ -392,6 +392,28 @@ pub trait ScreenHost {
     #[cfg(unix)]
     fn dmabuf_wait(&mut self, _id: u64) {}
 
+    /// Whether this host shows Android hardware pictures via [`Self::hardware`] now.
+    #[cfg(target_os = "android")]
+    fn accepts_hardware(&self) -> bool {
+        false
+    }
+
+    /// Whether this host shows Android hardware pictures, and its window is still to come or is
+    /// away while the app is behind another.
+    #[cfg(target_os = "android")]
+    fn awaits_window(&self) -> bool {
+        false
+    }
+
+    /// Shows one Android hardware picture until another is shown.
+    ///
+    /// # Errors
+    /// The host has no window, or cannot draw such pictures.
+    #[cfg(target_os = "android")]
+    fn hardware(&mut self, _picture: HardwarePicture) -> Result<(), String> {
+        Err("this host does not support hardware pictures".into())
+    }
+
     /// Whether this host accepts zero-copy macOS `IOSurface` pictures via [`Self::iosurface`].
     #[cfg(target_os = "macos")]
     fn accepts_iosurface(&self) -> bool {
@@ -632,17 +654,17 @@ impl<'a> Screen<'a> {
     /// start, and takes it while the app is behind another: a picture in the GPU's memory waits.
     #[cfg(target_os = "android")]
     #[must_use]
-    pub const fn has_window(&self) -> bool {
-        self.video.is_some()
+    pub fn has_window(&self) -> bool {
+        self.host.as_ref().map_or(self.video.is_some(), |host| host.accepts_hardware())
     }
 
     /// Whether the window is still to come, or is away while the app is behind another: a console
     /// drops its picture for [`Self::hardware`] then, and gives the next one. It is `false` for a
-    /// [`ScreenHost`], which takes no such pictures at all.
+    /// [`ScreenHost`] that takes no such pictures at all.
     #[cfg(target_os = "android")]
     #[must_use]
-    pub const fn awaits_window(&self) -> bool {
-        self.video.is_none() && self.host.is_none()
+    pub fn awaits_window(&self) -> bool {
+        self.host.as_ref().map_or(self.video.is_none(), |host| host.awaits_window())
     }
 
     /// Shows a picture that a decoder left in the GPU's memory, which is drawn from where it is until
@@ -652,6 +674,13 @@ impl<'a> Screen<'a> {
     /// There is no window, or its OpenGL cannot draw such pictures: they have to be pixels.
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub fn hardware(&mut self, picture: HardwarePicture) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        if let Some(host) = &mut self.host {
+            let size = picture.size;
+            host.hardware(picture)?;
+            self.shown = Some(Shown::Hardware(size));
+            return Ok(());
+        }
         let Some(video) = &mut self.video else {
             return Err("there is no window to draw the picture in".into());
         };

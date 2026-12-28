@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 /* The version of this interface: major version in the upper 16 bits, minor in the lower 16. */
-#define EMUFORGE_INTERFACE ((0u << 16) | 6u)
+#define EMUFORGE_INTERFACE ((0u << 16) | 7u)
 
 /* How many players a session has input for. */
 #define EMUFORGE_PLAYERS 4
@@ -130,6 +130,25 @@ typedef struct emuforge_iosurface_picture {
     uint32_t pixel_format;  /* FourCC (0x52474241 = 'RGBA' / kCVPixelFormatType_32RGBA) */
 } emuforge_iosurface_picture;
 
+/* One picture in an Android AHardwareBuffer (Android, since 0.7). */
+typedef struct emuforge_hardware_picture {
+    uint32_t size;          /* sizeof(emuforge_hardware_picture) */
+    void *buffer;           /* borrowed AHardwareBuffer*; the host acquires its own reference */
+    uint32_t width;         /* the shown part */
+    uint32_t height;
+    uint32_t left;          /* where the shown part starts in the buffer */
+    uint32_t top;
+    int rgba;               /* non-zero: RGBA8. 0: BT.709 YUV */
+    int full_range;         /* whether YUV luma takes the whole byte */
+    int32_t ready_fd;       /* sync file to wait for before reading, or -1; the host owns it */
+    void *give_back_ctx;
+    /* Called exactly once, on any thread, whether or not show_hardware() returned 0: when the host
+     * does not show the picture any more, with a sync file after which it does not read the buffer
+     * (or -1), which the core owns. It can come after emuforge_close(), so the host keeps the
+     * core's library loaded until then. */
+    void (*give_back)(void *give_back_ctx, int32_t released_fd);
+} emuforge_hardware_picture;
+
 /* Host presentation callbacks for zero-copy emuforge_present(). */
 typedef struct emuforge_screen_host {
     uint32_t size; /* sizeof(emuforge_screen_host) */
@@ -175,6 +194,12 @@ typedef struct emuforge_screen_host {
     /* Optional (macOS async IOSurface ring, since 0.6): blocks until slot `id` (or all in-flight
      * slots when `id == 0`) is no longer read by the host. */
     void (*wait_iosurface)(void *ctx, uint64_t id);
+    /* Optional (Android zero-copy, since 0.7): returns 1 if show_hardware shows pictures now, 2 if
+     * it will once the app has its window (drop the picture and give the next one), or 0. */
+    int (*accepts_hardware)(void *ctx);
+    /* Optional (Android zero-copy, since 0.7): shows a picture until another is shown. Returns 0
+     * on success. The host takes ready_fd and calls give_back whatever it returns. */
+    int (*show_hardware)(void *ctx, const emuforge_hardware_picture *picture);
 } emuforge_screen_host;
 
 /* Host sound sink callbacks for zero-copy live (EMUFORGE_PACE_OWN) core audio. */
@@ -198,6 +223,9 @@ const char *emuforge_controller_svg(void);
 const char *emuforge_controller_layout(void);
 const uint8_t *emuforge_icon_png(size_t *size);
 char *emuforge_identify(const char *path);
+/* As emuforge_identify(), for a game that the host reads (since 0.7): `files` may be NULL, and is
+ * not used after this returns. */
+char *emuforge_identify_through(const char *path, const emuforge_files *files);
 
 /* --- Session Lifecycle --- */
 

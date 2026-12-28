@@ -3,6 +3,8 @@
 // MPL-2.0, as forge is.
 package org.emuforge.app;
 
+import android.app.GameManager;
+import android.app.GameState;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -12,6 +14,7 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
@@ -393,6 +396,37 @@ public class ForgeActivity extends NativeActivity {
         super.onRequestPermissionsResult(request, names, results);
         if (request == ALLOW) {
             answered();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateGameState(true);
+    }
+
+    @Override
+    protected void onPause() {
+        updateGameState(false);
+        super.onPause();
+    }
+
+    /** Tells Android GameManager (API 33+) when active uninterruptible gameplay is running so
+     *  PowerHAL holds sustained CPU/GPU clocks instead of parking emulator threads on low MHz. */
+    private void updateGameState(boolean active) {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        try {
+            GameManager gm = getSystemService(GameManager.class);
+            if (gm != null) {
+                int mode = active
+                        ? GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE
+                        : GameState.MODE_NONE;
+                gm.setGameState(new GameState(false, mode));
+            }
+        } catch (Exception e) {
+            // GameManager may be unavailable on custom or restricted builds.
         }
     }
 

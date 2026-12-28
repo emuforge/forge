@@ -125,6 +125,8 @@ pub extern "C" fn fs_text(len: usize) {
         let text = String::from_utf8_lossy(&state.inbox[..len.min(state.inbox.len())]).into_owned();
         let event = state.client.text(&text);
         state.take(event);
+        let replies = state.client.take_outbox();
+        state.texts(replies);
     });
 }
 

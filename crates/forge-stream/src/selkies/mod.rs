@@ -18,9 +18,11 @@
 //!
 //! A client joins as a shared viewer would: it sends no `SETTINGS`, so the stream's size, codec
 //! and rate stay what the application serving it set, and any number of clients take the one
-//! encode. What it advertises at open is what it handles: pieces (`_frag,1`), which it joins
-//! back ([`wire::Joiner`]), and padding (`_pad,1`), which it drops. It acks the newest frame it
-//! received every [`ACK_INTERVAL_MS`] while frames arrive, and once a stream has been still for
+//! encode. What it advertises at open is what it handles: page-level RTT pings (`_ping,1`),
+//! pieces (`_frag,1`), which it joins back ([`wire::Joiner`]), and padding (`_pad,1`), which it
+//! drops. It answers `_ping,<n>` with `_pong,<n>` immediately so reverse proxies terminating
+//! WebSockets do not distort Selkies' RTT floor. It acks the newest frame it received every
+//! [`ACK_INTERVAL_MS`] while frames arrive, and once a stream has been still for
 //! [`ACK_HEARTBEAT_MS`] only every [`ACK_HEARTBEAT_MS`], as the liveness signal a still stream
 //! otherwise lacks, as the web core does. A delta frame before
 //! the first key frame, or after a reset, is dropped and a key frame asked for, at most once per
@@ -111,7 +113,10 @@ impl Client {
     #[must_use]
     pub fn opened(&mut self) -> Vec<String> {
         *self = Self::default();
-        ["_pad,1", "_frag,1", "START_VIDEO", "START_AUDIO"].into_iter().map(str::to_owned).collect()
+        ["_ping,1", "_pad,1", "_frag,1", "START_VIDEO", "START_AUDIO"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Takes one binary message, at `now_ms` on the player's clock in milliseconds since the Unix
@@ -159,6 +164,10 @@ impl Client {
 
     /// Takes one text message, and returns what it means for the player.
     pub fn text(&mut self, message: &str) -> Option<Event> {
+        if let Some(id) = message.strip_prefix("_ping,") {
+            self.outbox.push(format!("_pong,{id}"));
+            return None;
+        }
         if message.starts_with("PIPELINE_RESETTING") {
             self.keyed = false;
             self.joiner.reset();
@@ -169,6 +178,12 @@ impl Client {
             return None;
         }
         Some(Event::Text(message.to_owned()))
+    }
+
+    /// Drains immediate control replies queued by [`Client::text`], [`Client::lost_frame`], or
+    /// [`Client::need_keyframe`] without advancing the periodic ACK timer.
+    pub fn take_outbox(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.outbox)
     }
 
     /// The decoder could not decode the frame `id`: the server takes it out of the encoder's
@@ -245,7 +260,17 @@ mod tests {
     #[test]
     fn the_open_handshake_advertises_what_the_client_handles() {
         let sent = Client::new().opened();
-        assert_eq!(sent, ["_pad,1", "_frag,1", "START_VIDEO", "START_AUDIO"]);
+        assert_eq!(sent, ["_ping,1", "_pad,1", "_frag,1", "START_VIDEO", "START_AUDIO"]);
+    }
+
+    #[test]
+    fn a_ping_is_answered_at_once_with_a_pong() {
+        let mut client = Client::new();
+        assert!(client.text("_ping,42").is_none());
+        assert_eq!(client.next_poll(), 0.0);
+        assert_eq!(client.take_outbox(), ["_pong,42"]);
+        assert!(client.text("_ping,99").is_none());
+        assert_eq!(client.poll(0.0), ["_pong,99"]);
     }
 
     #[test]

@@ -504,7 +504,7 @@ impl Activity {
                         let edges = [left, top, right, bottom.max(bar_inset as f32)];
                         let vp_key = (win, edges.map(f32::to_bits), aspect.to_bits());
                         let (vp, vp_changed) = if touch_vp_key == Some(vp_key)
-                            && let Some(cached) = touch_vp.clone()
+                            && let Some(cached) = touch_vp
                         {
                             (cached, false)
                         } else {

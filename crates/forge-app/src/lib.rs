@@ -7,6 +7,8 @@
 
 #[cfg(not(target_family = "wasm"))]
 pub mod agent;
+#[cfg(target_os = "android")]
+pub mod android_perf;
 #[cfg(not(target_family = "wasm"))]
 pub mod audio;
 #[cfg(not(target_family = "wasm"))]

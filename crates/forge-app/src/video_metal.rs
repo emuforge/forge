@@ -115,10 +115,25 @@ struct Picture {
 constant int MOST = 6;
 
 // Each pixel is the average of the dots under it, weighed by how much of the pixel each covers.
+// When downscaling (per_pixel > 1.0), uses a fast 2x2 bilinear fetch instead of a 36-tap loop so
+// 4x 3D frames stay fast on Retina windows even without IOSurface.
 fragment float4 picture(Covered in [[stage_in]], constant Picture &picture [[buffer(0)]],
                         device const uchar4 *dots [[buffer(1)]]) {
-    float2 per_pixel = float2(picture.size) / picture.place.zw;
+    float2 fsize = float2(picture.size);
+    float2 per_pixel = fsize / picture.place.zw;
     float2 centre = (in.position.xy - picture.place.xy) * per_pixel;
+    if (per_pixel.x > 1.0 || per_pixel.y > 1.0) {
+        float2 p = centre - 0.5;
+        int2 i0 = clamp(int2(floor(p)), int2(0), picture.size - 1);
+        int2 i1 = min(i0 + 1, picture.size - 1);
+        float2 f = saturate(p - float2(i0));
+        float3 c00 = float3(dots[i0.y * picture.stride + i0.x].rgb);
+        float3 c10 = float3(dots[i0.y * picture.stride + i1.x].rgb);
+        float3 c01 = float3(dots[i1.y * picture.stride + i0.x].rgb);
+        float3 c11 = float3(dots[i1.y * picture.stride + i1.x].rgb);
+        float3 c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y) / 255.0;
+        return float4(c, 1.0);
+    }
     float2 low = centre - 0.5 * per_pixel;
     float2 high = centre + 0.5 * per_pixel;
     int2 first = int2(floor(low));
@@ -143,33 +158,23 @@ fragment float4 picture(Covered in [[stage_in]], constant Picture &picture [[buf
     return float4(sum / max(total, 1e-6), 1.0);
 }
 
-// Same area-weighted filter reading directly from a zero-copy IOSurface-backed RGBA8 texture.
+// Single-sample hardware bilinear filter reading directly from a zero-copy IOSurface-backed RGBA8
+// texture: exact area-weighted sharp-bilinear when upscaling (per_pixel <= 1.0) and direct
+// hardware bilinear when downscaling (e.g. 4x 3D output into a Retina window).
 fragment float4 picture_texture(Covered in [[stage_in]], constant Picture &picture [[buffer(0)]],
-                                texture2d<float> dots [[texture(0)]]) {
-    float2 per_pixel = float2(picture.size) / picture.place.zw;
+                                texture2d<float> dots [[texture(0)]],
+                                sampler smooth [[sampler(0)]]) {
+    float2 fsize = float2(picture.size);
+    float2 per_pixel = fsize / picture.place.zw;
     float2 centre = (in.position.xy - picture.place.xy) * per_pixel;
     float2 low = centre - 0.5 * per_pixel;
     float2 high = centre + 0.5 * per_pixel;
-    int2 first = int2(floor(low));
-    int2 last = min(int2(floor(high)), first + (MOST - 1));
-    if (all(first == last)) {
-        int2 at = clamp(first, int2(0), picture.size - 1);
-        return float4(dots.read(uint2(at)).rgb, 1.0);
-    }
-    float3 sum = float3(0.0);
-    float total = 0.0;
-    for (int y = first.y; y <= last.y; y++) {
-        float cover_y = min(high.y, float(y + 1)) - max(low.y, float(y));
-        if (cover_y <= 0.0) continue;
-        for (int x = first.x; x <= last.x; x++) {
-            float weight = (min(high.x, float(x + 1)) - max(low.x, float(x))) * cover_y;
-            if (weight <= 0.0) continue;
-            int2 at = clamp(int2(x, y), int2(0), picture.size - 1);
-            sum += weight * dots.read(uint2(at)).rgb;
-            total += weight;
-        }
-    }
-    return float4(sum / max(total, 1e-6), 1.0);
+    float2 f = floor(low);
+    float2 w1 = clamp((high - (f + 1.0)) / max(per_pixel, float2(1e-6)), 0.0, 1.0);
+    float2 sharp_pos = f + 0.5 + w1;
+    float2 sample_pos = select(sharp_pos, centre, per_pixel > 1.0);
+    float2 uv = clamp(sample_pos / fsize, 0.5 / fsize, 1.0 - 0.5 / fsize);
+    return float4(dots.sample(smooth, uv).rgb, 1.0);
 }
 ";
 
@@ -380,11 +385,8 @@ impl Video {
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| format!("the shaders have no {name}"))
         };
-        let (cover, picture, overlay) = (
-            function("cover")?,
-            function("picture")?,
-            function("overlay")?,
-        );
+        let (cover, picture, overlay) =
+            (function("cover")?, function("picture")?, function("overlay")?);
         let picture_pipeline = pipeline(&device, &cover, &picture, false)?;
         #[cfg(target_os = "macos")]
         let picture_texture_pipeline = {
@@ -1506,6 +1508,7 @@ impl Video {
                     0,
                 );
                 encoder.setFragmentTexture_atIndex(Some(&slot.texture), 0);
+                encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
                 encoder.drawPrimitives_vertexStart_vertexCount(
                     MTLPrimitiveType::TriangleStrip,
                     0,

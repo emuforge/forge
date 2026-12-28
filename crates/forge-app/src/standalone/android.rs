@@ -293,6 +293,8 @@ impl Activity {
         state.suit(&mut touch_layout);
         let mut last_asked = Instant::now();
         let mut touch_vp: Option<ViewportLayout> = None;
+        let mut touch_vp_key: Option<((u32, u32), [u32; 4], u32)> = None;
+        let mut last_touch_upload = Instant::now() - Duration::from_secs(1);
         let mut touch_renderer = TouchOverlayRenderer::default();
         let mut touch_overlay_on = false;
         let mut using_touch = true;
@@ -341,6 +343,7 @@ impl Activity {
                         menu.display_metrics(metrics);
                     }
                     touch_vp = None;
+                    touch_vp_key = None;
                     touch_renderer.invalidate();
                     state.touch_pad.mark_dirty();
                     if state.host_menu {
@@ -353,6 +356,7 @@ impl Activity {
                         bar.away(true);
                     }
                     touch_vp = None;
+                    touch_vp_key = None;
                     touch_renderer.invalidate();
                 }
                 PollEvent::Main(
@@ -369,6 +373,7 @@ impl Activity {
                         menu.display_metrics(metrics);
                     }
                     touch_vp = None;
+                    touch_vp_key = None;
                     state.touch_pad.mark_dirty();
                     if state.host_menu {
                         host.drawn = (0, 0);
@@ -413,6 +418,7 @@ impl Activity {
                         menu.display_metrics(m);
                     }
                     touch_vp = None;
+                    touch_vp_key = None;
                     state.touch_pad.mark_dirty();
                 }
             }
@@ -439,6 +445,7 @@ impl Activity {
                     .unwrap_or_else(|| TouchLayout::read(&self.home, core.emulator.name));
                 state.suit(&mut touch_layout);
                 touch_vp = None;
+                touch_vp_key = None;
                 touch_renderer.invalidate();
                 touch_overlay_on = false;
                 state.touch_pad.mark_dirty();
@@ -460,6 +467,7 @@ impl Activity {
             if bar.inset() != bar_inset {
                 bar_inset = bar.inset();
                 touch_vp = None;
+                touch_vp_key = None;
                 state.set_host_inset(bar_inset);
             }
             // A game that goes over to another controller gets its controls.
@@ -469,6 +477,7 @@ impl Activity {
                     state.touch_pad.clear();
                     state.touch_pad.mark_dirty();
                     touch_vp = None;
+                    touch_vp_key = None;
                 }
             }
             // Hide touch controls only when the player actively uses a physical gamepad during
@@ -486,17 +495,31 @@ impl Activity {
                     Some(shape) if shape.is_finite() && shape > 0.2 && shape < 5.0 => shape as f32,
                     _ => console_theme(&touch_layout.system).aspect,
                 };
-                let frame_due = state.halted() || state.woken || Instant::now() >= state.next;
+                let is_halted = state.halted();
+                let frame_due = is_halted || state.woken || Instant::now() >= state.next;
                 if let Some(video) = &mut state.video {
                     let win = video.window_pixels();
                     if win.0 > 0 && win.1 > 0 {
                         let [left, top, right, bottom] = metrics.insets;
                         let edges = [left, top, right, bottom.max(bar_inset as f32)];
-                        let vp = compute_viewport_for(win, edges, aspect, &touch_layout);
-                        let vp_changed = touch_vp != Some(vp);
+                        let vp_key = (win, edges.map(f32::to_bits), aspect.to_bits());
+                        let (vp, vp_changed) = if touch_vp_key == Some(vp_key)
+                            && let Some(cached) = touch_vp.clone()
+                        {
+                            (cached, false)
+                        } else {
+                            let computed = compute_viewport_for(win, edges, aspect, &touch_layout);
+                            let changed = touch_vp.as_ref() != Some(&computed);
+                            touch_vp_key = Some(vp_key);
+                            (computed, changed)
+                        };
+                        let now_touch = Instant::now();
+                        let upload_due = is_halted
+                            || now_touch.saturating_duration_since(last_touch_upload)
+                                >= Duration::from_millis(16);
                         let need_sync = vp_changed
                             || !touch_overlay_on
-                            || (frame_due && state.touch_pad.is_dirty());
+                            || (frame_due && upload_due && state.touch_pad.is_dirty());
                         if need_sync {
                             let _ = state.touch_pad.take_dirty();
                             let was_off = !touch_overlay_on;
@@ -526,6 +549,9 @@ impl Activity {
                                         true
                                     }
                                 };
+                            if uploaded {
+                                last_touch_upload = now_touch;
+                            }
                             touch_vp = Some(vp);
                             touch_overlay_on = true;
                             state.touch_overlay = true;

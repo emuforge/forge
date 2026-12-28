@@ -636,6 +636,15 @@ impl<'a> Screen<'a> {
         self.video.is_some()
     }
 
+    /// Whether the window is still to come, or is away while the app is behind another: a console
+    /// drops its picture for [`Self::hardware`] then, and gives the next one. It is `false` for a
+    /// [`ScreenHost`], which takes no such pictures at all.
+    #[cfg(target_os = "android")]
+    #[must_use]
+    pub const fn awaits_window(&self) -> bool {
+        self.video.is_none() && self.host.is_none()
+    }
+
     /// Shows a picture that a decoder left in the GPU's memory, which is drawn from where it is until
     /// another is shown.
     ///

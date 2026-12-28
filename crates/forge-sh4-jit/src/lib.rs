@@ -307,6 +307,7 @@ mod imp {
     #[derive(Clone, Copy)]
     struct OutgoingLink {
         patch_addr: *const u8,
+        fallback_addr: *const u8,
         target_key: u64,
     }
 
@@ -321,6 +322,8 @@ mod imp {
     struct BlockMeta {
         pc: u32,
         mode: u32,
+        /// Translated physical 1 KiB page (`start_phys & !0x3FF`) for P0/P3 virtual blocks.
+        phys_page: u32,
         code: *const u8,
         outgoing: Vec<OutgoingLink>,
     }
@@ -371,8 +374,15 @@ mod imp {
         dispatch: Vec<DispatchEntry>,
         soft_tlb: Vec<SoftTlbEntry>,
         blocks: HashMap<u64, BlockMeta>,
+        /// Compiled P0/P3 virtual blocks deactivated by `LDTLB` / `MMUCR.TI`
+        /// whose physical RAM code is still intact in `parts` and tracked by `smc`.
+        /// Reactivated lazily in O(1) when the same `(pc, mode) -> phys_page`
+        /// mapping is reloaded into the TLB, eliminating WinCE recompilation thrash.
+        dormant_mmu: HashMap<u64, BlockMeta>,
         incoming: HashMap<u64, Vec<IncomingLink>>,
-        mmu_blocks: Vec<u64>,
+        /// Active P0/P3 virtual block keys indexed by 4 KiB virtual page (`pc >> 12`)
+        /// for O(1) `LDTLB` page deactivation.
+        mmu_pages: HashMap<u32, Vec<u64>>,
         smc: SmcBitmap,
         ctx: Box<Sh4JitContext>,
         stats: JitStats,
@@ -431,8 +441,9 @@ mod imp {
                 dispatch,
                 soft_tlb,
                 blocks: HashMap::with_capacity(4096),
+                dormant_mmu: HashMap::with_capacity(4096),
                 incoming: HashMap::with_capacity(4096),
-                mmu_blocks: Vec::with_capacity(1024),
+                mmu_pages: HashMap::with_capacity(512),
                 smc,
                 ctx,
                 stats: JitStats::default(),
@@ -468,8 +479,9 @@ mod imp {
             }
             self.parts.clear_blocks();
             self.blocks.clear();
+            self.dormant_mmu.clear();
             self.incoming.clear();
-            self.mmu_blocks.clear();
+            self.mmu_pages.clear();
             self.soft_tlb.fill(SoftTlbEntry::default());
         }
 
@@ -507,8 +519,9 @@ mod imp {
         pub fn invalidate_all(&mut self) {
             self.parts.clear_blocks();
             self.blocks.clear();
+            self.dormant_mmu.clear();
             self.incoming.clear();
-            self.mmu_blocks.clear();
+            self.mmu_pages.clear();
             self.soft_tlb.fill(SoftTlbEntry::default());
             self.smc.clear();
             self.dispatch.fill(DispatchEntry::empty(self.trampolines.uncompiled));
@@ -528,44 +541,159 @@ mod imp {
             }
         }
 
-        /// Evicts only compiled P0/P3 virtual blocks when the SH-4 TLB changes,
-        /// leaving all unmapped P1/P2 blocks compiled and directly linked.
-        fn evict_mmu_blocks(&mut self) {
-            self.soft_tlb.fill(SoftTlbEntry::default());
-            if self.mmu_blocks.is_empty() {
-                return;
+        /// Deactivates P0/P3 virtual blocks into `self.dormant_mmu` (unlinking
+        /// dispatch slots and direct jumps while preserving their compiled code
+        /// in `parts` for instant reactivation if the same `phys_page` returns).
+        fn deactivate_mmu_keys(&mut self, keys: &[u64]) {
+            for &key in keys {
+                let Some(meta) = self.blocks.remove(&key) else {
+                    continue;
+                };
+                let slot = dispatch_index(meta.pc, meta.mode);
+                if self.dispatch[slot].code == meta.code {
+                    self.dispatch[slot] = DispatchEntry::empty(self.trampolines.uncompiled);
+                }
+                if let Some(waiters) = self.incoming.get(&key) {
+                    for link in waiters {
+                        // SAFETY: No compiled code is running; `link.patch_addr` is a
+                        // valid direct-branch site inside `self.parts`.
+                        unsafe {
+                            patch_direct_branch(
+                                &mut self.parts,
+                                link.patch_addr,
+                                link.fallback_addr,
+                            );
+                        }
+                    }
+                }
+                for out in &meta.outgoing {
+                    // Reset this block's own outgoing branch back to its fallback stub
+                    // so reactivation starts clean and cannot jump into stale targets.
+                    // SAFETY: No compiled code is running; `out.patch_addr` belongs to `meta`.
+                    unsafe {
+                        patch_direct_branch(&mut self.parts, out.patch_addr, out.fallback_addr);
+                    }
+                    if let Some(waiters) = self.incoming.get_mut(&out.target_key) {
+                        waiters.retain(|w| w.patch_addr != out.patch_addr);
+                        if waiters.is_empty() {
+                            self.incoming.remove(&out.target_key);
+                        }
+                    }
+                }
+                self.dormant_mmu.insert(key, meta);
             }
-            let doomed = core::mem::take(&mut self.mmu_blocks);
-            self.evict_keys(&doomed);
         }
 
-        /// Evicts only compiled P0/P3 blocks overlapping the old or new virtual page
-        /// replaced by a single `LDTLB`, keeping all unaffected virtual blocks hot.
+        /// Reactivates one previously compiled P0/P3 virtual block from `dormant_mmu`
+        /// into `self.blocks`, re-linking direct branches and dispatch slot in O(1).
+        fn reactivate_mmu_block(&mut self, key: u64, meta: BlockMeta) -> *const u8 {
+            let pc = meta.pc;
+            let mode = meta.mode;
+            let code_ptr = meta.code;
+            for out in &meta.outgoing {
+                self.incoming.entry(out.target_key).or_default().push(IncomingLink {
+                    patch_addr: out.patch_addr,
+                    fallback_addr: out.fallback_addr,
+                });
+                if let Some(target_meta) = self.blocks.get(&out.target_key) {
+                    // SAFETY: No compiled code is running; `out.patch_addr` is a
+                    // live direct-branch site inside `self.parts`.
+                    unsafe {
+                        patch_direct_branch(&mut self.parts, out.patch_addr, target_meta.code);
+                    }
+                }
+            }
+            if let Some(waiters) = self.incoming.get(&key) {
+                for link in waiters {
+                    // SAFETY: No compiled code is running; `link.patch_addr` is a
+                    // live direct-branch site inside `self.parts`.
+                    unsafe {
+                        patch_direct_branch(&mut self.parts, link.patch_addr, code_ptr);
+                    }
+                }
+            }
+            self.mmu_pages.entry(pc >> 12).or_default().push(key);
+            self.blocks.insert(key, meta);
+            let slot = dispatch_index(pc, mode);
+            self.dispatch[slot] = DispatchEntry { pc, mode, code: code_ptr };
+            code_ptr
+        }
+
+        /// Deactivates all active P0/P3 virtual blocks when the SH-4 TLB is
+        /// bulk-invalidated (`MMUCR.TI` / array write), leaving all unmapped
+        /// P1/P2 blocks active and keeping P0/P3 code cached in `dormant_mmu`.
+        fn evict_mmu_blocks(&mut self) {
+            self.soft_tlb.fill(SoftTlbEntry::default());
+            if self.mmu_pages.is_empty() {
+                return;
+            }
+            let pages = core::mem::take(&mut self.mmu_pages);
+            for (_, keys) in pages {
+                self.deactivate_mmu_keys(&keys);
+            }
+        }
+
+        /// Deactivates only active P0/P3 blocks overlapping the old or new virtual
+        /// page replaced by a single `LDTLB` in O(1) for 4 KiB pages.
         fn evict_mmu_ranges(&mut self, old: (u32, u32), new: (u32, u32)) {
             self.clear_soft_tlb_range(old);
             self.clear_soft_tlb_range(new);
-            if self.mmu_blocks.is_empty() {
+            if self.mmu_pages.is_empty() {
                 return;
             }
-            let (old_vpn, old_mask) = old;
-            let (new_vpn, new_mask) = new;
-            if old_mask == 0 && new_mask == 0 {
-                return;
-            }
-            let mut doomed = Vec::new();
-            self.mmu_blocks.retain(|&key| {
-                let pc = key as u32;
-                let hit = (old_mask != 0 && (pc & old_mask) == old_vpn)
-                    || (new_mask != 0 && (pc & new_mask) == new_vpn);
-                if hit {
-                    doomed.push(key);
-                    false
-                } else {
-                    true
+            for &(vpn, mask) in &[old, new] {
+                if mask == 0 {
+                    continue;
                 }
-            });
-            if !doomed.is_empty() {
-                self.evict_keys(&doomed);
+                if mask == 0xFFFF_F000 {
+                    if let Some(keys) = self.mmu_pages.remove(&(vpn >> 12)) {
+                        self.deactivate_mmu_keys(&keys);
+                    }
+                } else if mask == 0xFFFF_FC00 {
+                    let page4k = vpn >> 12;
+                    let mut doomed = Vec::new();
+                    let mut empty = false;
+                    if let Some(keys) = self.mmu_pages.get_mut(&page4k) {
+                        keys.retain(|&k| {
+                            if ((k as u32) & mask) == vpn {
+                                doomed.push(k);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        empty = keys.is_empty();
+                    }
+                    if empty {
+                        self.mmu_pages.remove(&page4k);
+                    }
+                    if !doomed.is_empty() {
+                        self.deactivate_mmu_keys(&doomed);
+                    }
+                } else {
+                    let size_bytes = (!mask).wrapping_add(1);
+                    let pages_4k = (size_bytes >> 12).max(1);
+                    let start_page = vpn >> 12;
+                    if pages_4k <= 64 {
+                        for i in 0..pages_4k {
+                            if let Some(keys) = self.mmu_pages.remove(&start_page.wrapping_add(i)) {
+                                self.deactivate_mmu_keys(&keys);
+                            }
+                        }
+                    } else {
+                        let mut doomed_pages = Vec::new();
+                        for &p4k in self.mmu_pages.keys() {
+                            if ((p4k << 12) & mask) == vpn {
+                                doomed_pages.push(p4k);
+                            }
+                        }
+                        for p4k in doomed_pages {
+                            if let Some(keys) = self.mmu_pages.remove(&p4k) {
+                                self.deactivate_mmu_keys(&keys);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -868,19 +996,24 @@ mod imp {
             // Translate the starting virtual page once; if it misses/faults, return None
             // so `cpu.step(bus)` delivers the exact architectural ITLB miss / fault!
             let start_phys = if translated_region {
-                let mut mmu_probe = cpu.mmu.clone();
-                match mmu_probe.translate_fetch(pc, priv_mode) {
-                    Ok(p) => {
-                        cpu.mmu = mmu_probe;
-                        p
-                    }
-                    Err(_) => return None,
-                }
+                cpu.mmu.probe_fetch(pc, priv_mode)?
             } else {
                 pc & 0x1FFF_FFFF
             };
             let phys_page_base = start_phys & !0x3FF;
             let va_page_base = pc & !0x3FF;
+            let key = block_key(pc, mode);
+
+            // Fast-path lazy reactivation: if this virtual block was previously
+            // compiled for the exact same physical 1 KiB page and deactivated by
+            // `LDTLB` / `MMUCR.TI` (with no intervening SMC/DMA invalidation),
+            // reactivate it in O(1) without recompiling or allocating code cache.
+            if translated_region
+                && let Some(meta) = self.dormant_mmu.remove(&key)
+                && meta.phys_page == phys_page_base
+            {
+                return Some(self.reactivate_mmu_block(key, meta));
+            }
 
             let cfg = CompileConfig {
                 pr: (cpu.fpscr & fpscr::PR) != 0,
@@ -926,7 +1059,6 @@ mod imp {
             }
 
             let code_ptr = self.parts.push(&compiled.code)?;
-            let key = block_key(pc, mode);
 
             // Track outgoing static branches and link any already-compiled targets.
             let mut outgoing = Vec::with_capacity(compiled.patches.len());
@@ -934,7 +1066,7 @@ mod imp {
                 let target_key = block_key(patch.target_pc, mode);
                 let patch_addr = code_ptr.wrapping_add(patch.patch_off);
                 let fallback_addr = code_ptr.wrapping_add(patch.fallback_off);
-                outgoing.push(OutgoingLink { patch_addr, target_key });
+                outgoing.push(OutgoingLink { patch_addr, fallback_addr, target_key });
 
                 self.incoming
                     .entry(target_key)
@@ -967,11 +1099,14 @@ mod imp {
                 self.smc.mark_block(ram_off, compiled.byte_len, key);
             }
             if translated_region {
-                self.mmu_blocks.push(key);
+                self.mmu_pages.entry(pc >> 12).or_default().push(key);
             }
 
             self.parts.note(key, code_ptr, outgoing.iter().map(|o| o.target_key));
-            self.blocks.insert(key, BlockMeta { pc, mode, code: code_ptr, outgoing });
+            self.blocks.insert(
+                key,
+                BlockMeta { pc, mode, phys_page: phys_page_base, code: code_ptr, outgoing },
+            );
             let slot = dispatch_index(pc, mode);
             self.dispatch[slot] = DispatchEntry { pc, mode, code: code_ptr };
             self.stats.blocks_compiled += 1;
@@ -1017,11 +1152,18 @@ mod imp {
                             }
                         }
                     }
+                } else if let Some(meta) = self.dormant_mmu.get(&key)
+                    && meta.code == code_ptr
+                {
+                    self.dormant_mmu.remove(&key);
                 }
             }
-            if !self.mmu_blocks.is_empty() {
+            if !self.mmu_pages.is_empty() {
                 let blocks = &self.blocks;
-                self.mmu_blocks.retain(|k| blocks.contains_key(k));
+                self.mmu_pages.retain(|_, keys| {
+                    keys.retain(|k| blocks.contains_key(k));
+                    !keys.is_empty()
+                });
             }
         }
 
@@ -1029,9 +1171,17 @@ mod imp {
         /// and unlinks all direct jumps targeting them.
         fn evict_keys(&mut self, keys: &[u64]) {
             for &key in keys {
+                self.dormant_mmu.remove(&key);
                 let Some(meta) = self.blocks.remove(&key) else {
                     continue;
                 };
+                let page4k = meta.pc >> 12;
+                if let Some(pkeys) = self.mmu_pages.get_mut(&page4k) {
+                    pkeys.retain(|&k| k != key);
+                    if pkeys.is_empty() {
+                        self.mmu_pages.remove(&page4k);
+                    }
+                }
                 let slot = dispatch_index(meta.pc, meta.mode);
                 if self.dispatch[slot].code == meta.code {
                     self.dispatch[slot] = DispatchEntry::empty(self.trampolines.uncompiled);
@@ -1172,9 +1322,29 @@ mod imp {
         size: u32,
         known_phys: Option<u32>,
     ) -> u32 {
-        // Any P4 on-chip/TLB/cache write (`0xE400_0000..`) or Area 7 P2 alias (`0x1F00_0000..`)
-        // must return to Rust so MMUCR/PTEH/CCR/TMU/INTC/DMAC changes take effect immediately.
+        // P4 on-chip/TLB/cache writes (`0xE400_0000..`) generally return to Rust so
+        // MMUCR/CCR/TMU/INTC/DMAC changes take effect immediately.
+        // Fast path: pure-data CCN registers (`PTEL`, `TTB`, `TEA`, `PTEA`, `QACR0`,
+        // `QACR1`, and `PTEH` when `ASID` did not change) cannot alter active TLB
+        // mappings or interrupts until `LDTLB` / `PREF`, so stay in native JIT code!
         if va >= 0xE400_0000 {
+            if va >= 0xFF00_0000 {
+                let off = va & 0x00FF_FFFF;
+                if matches!(
+                    off,
+                    0x0000_0004
+                        | 0x0000_0008
+                        | 0x0000_000C
+                        | 0x0000_0034
+                        | 0x0000_0038
+                        | 0x0000_003C
+                ) {
+                    return 0;
+                }
+                if off == 0x0000_0000 && u32::from(cpu.mmu.asid()) == (ctx.tlb_key & 0xFF) {
+                    return 0;
+                }
+            }
             return 1;
         }
         // OCRAM (`0x7C00_0000..0x8000_0000`) never contains Main RAM code or MMIO.

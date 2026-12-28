@@ -796,6 +796,75 @@ fn lockstep_soft_tlb_user_mode_isr_sysregs_and_spin_skip() {
 }
 
 #[test]
+fn lockstep_dormant_mmu_reactivation_remap_and_smc() {
+    let mut jit = Sh4Jit::new().unwrap();
+    let mut cpu = Sh4::new();
+    let mut bus = TestBus::new(0x1_0000);
+
+    // Physical page A (0x0C00_2000): R0 += 7; RTS; NOP
+    bus.load_program(0x0C00_2000, &[0x7007, 0x000B, 0x0009]);
+    // Physical page B (0x0C00_3000): R0 += 31; RTS; NOP
+    bus.load_program(0x0C00_3000, &[0x701F, 0x000B, 0x0009]);
+
+    // P1 driver at 0x8C00_0000 calls virtual function at 0x0001_0000 via JSR @R4, then loops.
+    bus.load_program(0x0C00_0000, &[0x440B, 0x0009, 0xAFFE, 0x0009]);
+
+    let map_4k = |c: &mut Sh4, urc: u32, va: u32, phys: u32| {
+        c.mmu.mmucr = mmucr::AT | ((urc & 0x3F) << 10);
+        c.mmu.pteh = (va & 0xFFFF_FC00) | 1; // ASID=1
+        // V=1 (1<<8), SZ0=1 (1<<4, 4 KiB), PR=3 (3<<5), D=1 (1<<2)
+        c.mmu.ptel = (phys & 0x1FFF_FC00) | (1 << 8) | (1 << 4) | (3 << 5) | (1 << 2);
+        c.mmu.ldtlb();
+    };
+
+    // 1. Initial compile & run of VA 0x0001_0000 -> PA 0x0C00_2000.
+    map_4k(&mut cpu, 0, 0x0001_0000, 0x0C00_2000);
+    cpu.pc = 0x8C00_0000;
+    cpu.r[0] = 0;
+    cpu.r[4] = 0x0001_0000;
+    jit.run_checked(&mut cpu, &mut bus, 12).expect("initial MMU page A run");
+    assert_eq!(cpu.r[0], 7);
+    let compiled_after_first = jit.stats().blocks_compiled;
+
+    // 2. Evict VA 0x0001_0000 via MMUCR.TI and reload the EXACT SAME PA 0x0C00_2000:
+    //    must reactivate from dormant_mmu with ZERO new blocks compiled!
+    cpu.mmu.write_mmucr(mmucr::AT | mmucr::TI);
+    map_4k(&mut cpu, 0, 0x0001_0000, 0x0C00_2000);
+    cpu.pc = 0x8C00_0000;
+    let cyc = cpu.cycles;
+    jit.run_checked(&mut cpu, &mut bus, cyc + 12).expect("dormant MMU reactivation");
+    assert_eq!(cpu.r[0], 14);
+    assert_eq!(
+        jit.stats().blocks_compiled,
+        compiled_after_first,
+        "reloading same VA->PA mapping must reactivate dormant code without recompiling"
+    );
+
+    // 3. Flush ITLB/UTLB and remap VA 0x0001_0000 to DIFFERENT PA 0x0C00_3000:
+    //    must discard stale dormant page A entry and compile & run page B (+31)!
+    cpu.mmu.write_mmucr(mmucr::AT | mmucr::TI);
+    map_4k(&mut cpu, 0, 0x0001_0000, 0x0C00_3000);
+    cpu.pc = 0x8C00_0000;
+    let cyc = cpu.cycles;
+    jit.run_checked(&mut cpu, &mut bus, cyc + 12).expect("MMU VA remapped to page B");
+    assert_eq!(cpu.r[0], 45);
+    assert!(jit.stats().blocks_compiled > compiled_after_first);
+
+    // 4. Deactivate page B via TI, modify PA 0x0C00_3000 via DMA invalidation (SMC while dormant),
+    //    reload PA 0x0C00_3000: must NOT reactivate stale code; must run new opcode (+10)!
+    cpu.mmu.write_mmucr(mmucr::AT | mmucr::TI);
+    let cyc_ti = cpu.cycles + 1;
+    jit.run(&mut cpu, &mut bus, cyc_ti); // process full_epoch -> moves page B to dormant_mmu
+    bus.load_program(0x0C00_3000, &[0x700A, 0x000B, 0x0009]);
+    jit.invalidate_range(0x0C00_3000, 6);
+    map_4k(&mut cpu, 0, 0x0001_0000, 0x0C00_3000);
+    cpu.pc = 0x8C00_0000;
+    let cyc = cpu.cycles;
+    jit.run_checked(&mut cpu, &mut bus, cyc + 12).expect("dormant block invalidated by DMA/SMC");
+    assert_eq!(cpu.r[0], 55);
+}
+
+#[test]
 fn pc_hook_syscalls_intercepted_every_call() {
     let mut jit = Sh4Jit::new().unwrap();
     let mut cpu = Sh4::new();

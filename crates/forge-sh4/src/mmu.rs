@@ -465,6 +465,47 @@ impl MmuState {
         Err(self.record_fault(va, exc::TLB_MISS_READ, 0x400))
     }
 
+    /// Probes instruction fetch translation for `va` without mutating `TEA`,
+    /// `PTEH`, or `MMUCR.URC` on miss/fault (refilling ITLB from UTLB on hit).
+    ///
+    /// Used by `forge-sh4-jit` to avoid cloning [`MmuState`] on every block lookup.
+    pub fn probe_fetch(&mut self, va: u32, priv_mode: bool) -> Option<u32> {
+        if !priv_mode && va >= 0x8000_0000 {
+            return None;
+        }
+        if (0x8000_0000..0xC000_0000).contains(&va) {
+            return Some(va & 0x1FFF_FFFF);
+        }
+        if va >= 0xE000_0000 {
+            return None;
+        }
+        let asid = self.asid();
+        let ignore_asid = priv_mode && (self.mmucr & mmucr::SV) != 0;
+
+        for &entry in &self.itlb {
+            if entry.matches(va, asid, ignore_asid) {
+                if !priv_mode && entry.pr == 0 {
+                    return None;
+                }
+                return Some(entry.translate(va));
+            }
+        }
+        for &u in &self.utlb {
+            if u.matches(va, asid, ignore_asid) {
+                let it = ItlbEntry::from_utlb(u);
+                let slot = usize::from(self.itlb_next) & (ITLB_ENTRIES - 1);
+                self.itlb[slot] = it;
+                self.itlb_ptea[slot] = u.ptea;
+                self.itlb_next = self.itlb_next.wrapping_add(1) & 3;
+                if !priv_mode && it.pr == 0 {
+                    return None;
+                }
+                return Some(it.translate(va));
+            }
+        }
+        None
+    }
+
     /// Translates a data read or write virtual address `va` when `MMUCR.AT == 1`.
     ///
     /// Caller has already handled P4 (`>= 0xE000_0000`) and OCRAM (`0x7C00_0000..=0x7FFF_FFFF`

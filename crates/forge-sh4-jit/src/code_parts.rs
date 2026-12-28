@@ -12,9 +12,9 @@ use forge_jit_memory::CodeMemory;
 
 /// Maximum native bytes emitted for a single compiled SH-4 basic block.
 pub const MAX_BLOCK_BYTES: usize = 32 * 1024;
-/// Default number of ring partitions in the code cache.
-pub const DEFAULT_PART_COUNT: usize = 8;
-/// Default size of each ring partition (2 MiB; 8 x 2 MiB = 16 MiB total).
+/// Default number of ring partitions in the code cache (16 x 2 MiB = 32 MiB).
+pub const DEFAULT_PART_COUNT: usize = 16;
+/// Default size of each ring partition (2 MiB; 16 x 2 MiB = 32 MiB total).
 pub const DEFAULT_PART_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]

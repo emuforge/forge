@@ -8,6 +8,8 @@ import { loadCore, EmuforgeError, FileReader, mapGamepad } from "./emuforge-wasm
 import {
   parseVec1Header,
   decodeOvrOverlay,
+  registerGpuRenderer,
+  registeredGpuFormats,
   VEC1_HEADER_BYTES,
   VEC1_SEGMENT_BYTES,
   VEC1_FLAG_CLEAR_PERSISTENCE,
@@ -296,6 +298,13 @@ session.close();
   assert.equal(decoded.width, 540);
   assert.equal(decoded.height, 2);
   assert.deepEqual([...decoded.rgba.slice(0, 4)], [34, 68, 136, 255]);
+
+  // Plugin registry supports built-in VEC1 plus per-core custom formats.
+  assert.ok(registeredGpuFormats("webgpu").includes("VEC1"));
+  assert.ok(registeredGpuFormats("webgl2").includes("VEC1"));
+  registerGpuRenderer("TST1", { webgpu: () => ({ present() {} }) });
+  assert.ok(registeredGpuFormats("webgpu").includes("TST1"));
+  assert.ok(!registeredGpuFormats("webgl2").includes("TST1"));
 }
 
 console.log(`forge-wasm conformance OK (${(bytes.length / 1024).toFixed(1)} KiB, 0 imports)`);

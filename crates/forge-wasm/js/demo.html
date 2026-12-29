@@ -204,9 +204,9 @@
       <div class="card">
         <h2>Game</h2>
         <div id="rom-drop" class="drop">
-          Drop ROM here or click to pick<br />
+          Drop ROM / disc files here or click to pick<br />
           <span id="rom-exts" class="hint"></span>
-          <input id="rom-input" type="file" hidden />
+          <input id="rom-input" type="file" multiple hidden />
         </div>
         <div class="btn-row">
           <button id="btn-test-cart" class="primary" hidden>Built-in Test Cart</button>
@@ -290,8 +290,8 @@
   </div>
 
   <script type="module">
-    import { loadCore, mapGamepad, createAudioPlayer } from "./emuforge-wasm.mjs";
-    import { createGpuPresenter, decodeOverlayFile } from "./emuforge-gpu.mjs";
+    import { loadCore, FileReader, mapGamepad, createAudioPlayer } from "./emuforge-wasm.mjs";
+    import { createGpuPresenter, decodeOverlayFile, registerGpuRenderer } from "./emuforge-gpu.mjs";
 
     const params = new URLSearchParams(location.search);
     const coreName = params.get("core") || "vexemu";
@@ -308,6 +308,7 @@
     const elRomDrop = document.getElementById("rom-drop");
     const elRomInput = document.getElementById("rom-input");
     const elOvDrop = document.getElementById("ov-drop");
+    const elOvCard = document.getElementById("overlay-card");
     const elOvInput = document.getElementById("ov-input");
     const elOvOpacity = document.getElementById("ov-opacity");
     const elOvOpacityVal = document.getElementById("ov-opacity-val");
@@ -499,7 +500,24 @@
         } else if (session.supportsGpuPackets) {
           session.setGpuFormats([]);
         }
+        syncScaleToCore();
         renderCurrentFrame();
+      }
+    }
+
+    function syncScaleToCore() {
+      if (!session || !core) return;
+      const scaleSetting = (core.hello.settings || []).find((s) => s.id === "render_scale");
+      if (!scaleSetting || !scaleSetting.choices) return;
+      const want = elScale.value === "native" ? "4x" : `${elScale.value}x`;
+      const match = scaleSetting.choices.find((c) => c === want || c.startsWith(`${want} `));
+      if (!match) return;
+      try {
+        session.set("render_scale", match);
+        const sel = elSettings.querySelector('select[data-setting-id="render_scale"]');
+        if (sel) sel.value = match;
+      } catch {
+        // Ignore if unsupported by active mode.
       }
     }
 
@@ -526,6 +544,7 @@
 
         if (s.kind === "choice") {
           const sel = document.createElement("select");
+          sel.dataset.settingId = s.id;
           (s.choices || []).forEach((ch) => {
             const opt = document.createElement("option");
             opt.value = ch;
@@ -621,14 +640,31 @@
       const t0 = performance.now();
       const pkt = presenter && session.supportsGpuPackets ? session.gpuPacket() : null;
       if (pkt && presenter) {
+        if (pkt.width > 0 && pkt.height > 0 && (pkt.width !== logicalW || pkt.height !== logicalH)) {
+          logicalW = pkt.width;
+          logicalH = pkt.height;
+        }
+        const asp = session.aspect();
+        if (asp > 0 && Math.abs(asp - lastAspect) > 1e-3) {
+          lastAspect = asp;
+          applyCanvasAspect();
+        }
         const [w, h] = targetResolution();
         presenter.resize(w, h);
         session.setViewport(w, h);
-        const hdr = presenter.present(pkt);
+        const info = presenter.present(pkt);
         const dt = performance.now() - t0;
         gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.9 + dt * 0.1 : dt;
-        stRes.textContent = `${w}x${h}`;
-        lastPktLabel = `${pkt.format}: ${hdr.segmentCount} segs (${(pkt.bytes.byteLength / 1024).toFixed(1)} KiB)`;
+        const outW = info?.outWidth || w;
+        const outH = info?.outHeight || h;
+        stRes.textContent = `${outW}x${outH}`;
+        if (info?.summary) {
+          lastPktLabel = `${pkt.format}: ${info.summary} (${(pkt.bytes.byteLength / 1024).toFixed(1)} KiB)`;
+        } else if (typeof info?.segmentCount === "number") {
+          lastPktLabel = `${pkt.format}: ${info.segmentCount} segs (${(pkt.bytes.byteLength / 1024).toFixed(1)} KiB)`;
+        } else {
+          lastPktLabel = `${pkt.format} (${(pkt.bytes.byteLength / 1024).toFixed(1)} KiB)`;
+        }
       } else {
         const pic = session.picture();
         if (ctx2d && pic.width > 0 && pic.height > 0) {
@@ -655,7 +691,33 @@
       await audioPlayer.resume();
     }
 
+    async function openFilesList(fileList) {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      const isDiscExt = (n) => /\.(chd|cue|iso|m3u)$/i.test(n);
+      const primary = files.find((f) => /\.m3u$/i.test(f.name))
+        || files.find((f) => /\.cue$/i.test(f.name))
+        || files.find((f) => /\.chd$/i.test(f.name))
+        || files.find((f) => /\.iso$/i.test(f.name))
+        || files[0];
+
+      if (core.readsFiles && (files.length > 1 || isDiscExt(primary.name))) {
+        setStatus(`Reading ${files.length} disc file(s) into memory...`);
+        const entries = [];
+        for (const f of files) {
+          entries.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
+        }
+        await openSession((opts) => core.openFiles(new FileReader(entries), primary.name, opts), primary.name);
+        return;
+      }
+      await openRom(new Uint8Array(await primary.arrayBuffer()), primary.name);
+    }
+
     async function openRom(bytes, name) {
+      await openSession((opts) => core.open(bytes, { name, ...opts }), name);
+    }
+
+    async function openSession(opener, name) {
       try {
         if (session) {
           session.close();
@@ -664,13 +726,13 @@
         savedState = null;
         btnLoad.disabled = true;
         const [w, h] = targetResolution();
-        session = core.open(bytes, {
-          name,
+        session = opener({
           settings: readCurrentUiSettings(),
           viewport: [w, h],
           gpuFormats: presenter ? presenter.supportedFormats : [],
         });
-        lastAspect = session.aspect() || (3 / 4);
+        syncScaleToCore();
+        lastAspect = session.aspect() || (4 / 3);
         const pic0 = session.picture();
         if (pic0.width > 0 && pic0.height > 0) {
           logicalW = pic0.width;
@@ -753,15 +815,15 @@
 
     elBackend.addEventListener("change", () => rebuildRenderer());
     elScale.addEventListener("change", async () => {
+      syncScaleToCore();
       if (overlayRaw && presenter) await refreshOverlayTexture();
       if (session) renderCurrentFrame();
     });
 
     elRomDrop.addEventListener("click", () => elRomInput.click());
     elRomInput.addEventListener("change", async () => {
-      const f = elRomInput.files?.[0];
-      if (!f) return;
-      await openRom(new Uint8Array(await f.arrayBuffer()), f.name);
+      if (!elRomInput.files?.length) return;
+      await openFilesList(elRomInput.files);
     });
     for (const ev of ["dragenter", "dragover"]) {
       elRomDrop.addEventListener(ev, (e) => { e.preventDefault(); elRomDrop.classList.add("over"); });
@@ -770,9 +832,8 @@
       elRomDrop.addEventListener(ev, (e) => { e.preventDefault(); elRomDrop.classList.remove("over"); });
     }
     elRomDrop.addEventListener("drop", async (e) => {
-      const f = e.dataTransfer?.files?.[0];
-      if (!f) return;
-      await openRom(new Uint8Array(await f.arrayBuffer()), f.name);
+      if (!e.dataTransfer?.files?.length) return;
+      await openFilesList(e.dataTransfer.files);
     });
 
     elOvDrop.addEventListener("click", () => elOvInput.click());
@@ -882,6 +943,20 @@
         elExts.textContent = `Supported: ${(core.hello.emulator.files || []).map((f) => `.${f}`).join(", ")}`;
         if (core.hello.emulator.name === "vexemu") {
           btnTestCart.hidden = false;
+        } else {
+          elOvCard.hidden = true;
+          lastAspect = 4 / 3;
+          logicalW = 320;
+          logicalH = 240;
+        }
+        // Auto-load optional per-core GPU renderer plugin (`./<core>-gpu.mjs`).
+        try {
+          const plugin = await import(`./${coreName}-gpu.mjs`);
+          if (typeof plugin.register === "function") {
+            plugin.register(registerGpuRenderer);
+          }
+        } catch {
+          // Core uses built-in formats (e.g. VEC1) or CPU fallback.
         }
         buildCoreSettingsUi();
         await rebuildRenderer();

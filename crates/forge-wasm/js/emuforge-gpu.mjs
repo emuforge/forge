@@ -3,9 +3,41 @@
 // `Session.gpuPacket()` without requiring `wasm-bindgen` or Wasm host imports.
 //
 // Format registry:
-// - "VEC1": resolution-independent CRT vector beam list (decay, MAX-blended SDF capsules,
+// - "VEC1": built-in resolution-independent CRT vector beam list (decay, MAX-blended SDF capsules,
 //   optional 2-pass Gaussian CRT bloom, and physically based translucent overlay compositing).
-// Additional 3D console packet formats (e.g. PS1, DS, N64) plug into the same presenter shell.
+// - Per-console plugins (`<id>-gpu.mjs`, e.g. `ps1emu-gpu.mjs`, `dsemu-gpu.mjs`, `n64emu-gpu.mjs`)
+//   register their own 4-character packet formats via `registerGpuRenderer(format, factories)`.
+
+const RENDERER_REGISTRY = new Map();
+
+/**
+ * Registers WebGPU and/or WebGL2 renderer factories for a 4-character GPU packet format
+ * (such as `"VEC1"`, `"PS1G"`, `"DS3D"`, or `"N64R"`).
+ */
+export function registerGpuRenderer(format, factories) {
+  const tag = String(format);
+  if (tag.length !== 4) {
+    throw new Error(`GPU packet format "${tag}" must be 4 ASCII characters`);
+  }
+  const prev = RENDERER_REGISTRY.get(tag) || {};
+  RENDERER_REGISTRY.set(tag, {
+    webgpu: factories?.webgpu || prev.webgpu || null,
+    webgl2: factories?.webgl2 || prev.webgl2 || null,
+  });
+}
+
+/**
+ * Returns the 4-character GPU packet format tags registered for `backend` (`"webgpu"` or `"webgl2"`).
+ */
+export function registeredGpuFormats(backend) {
+  const out = [];
+  for (const [tag, factories] of RENDERER_REGISTRY.entries()) {
+    if (!backend || factories[backend]) {
+      out.push(tag);
+    }
+  }
+  return out;
+}
 
 export const VEC1_HEADER_BYTES = 48;
 export const VEC1_SEGMENT_BYTES = 32;
@@ -1215,6 +1247,84 @@ class WebGl2Presenter {
   }
 }
 
+registerGpuRenderer("VEC1", {
+  webgpu: ({ canvas, device, context, format }) => new WebGpuPresenter(canvas, device, context, format),
+  webgl2: ({ canvas, gl }) => new WebGl2Presenter(canvas, gl),
+});
+
+class GpuPresenterShell {
+  constructor(backend, ctx) {
+    this.backend = backend;
+    this._ctx = ctx;
+    this._canvas = ctx.canvas;
+    this._width = Math.max(1, ctx.canvas.width || 480);
+    this._height = Math.max(1, ctx.canvas.height || 640);
+    this._renderers = new Map();
+    this._overlayImage = null;
+    this._overlayOpacity = 1.0;
+  }
+
+  get supportedFormats() {
+    return registeredGpuFormats(this.backend);
+  }
+
+  _rendererFor(format) {
+    let r = this._renderers.get(format);
+    if (r) return r;
+    const entry = RENDERER_REGISTRY.get(format);
+    const factory = entry && entry[this.backend];
+    if (!factory) {
+      throw new Error(`no ${this.backend} renderer registered for packet format "${format}"`);
+    }
+    r = factory({ ...this._ctx, width: this._width, height: this._height });
+    r.resize?.(this._width, this._height);
+    if (this._overlayImage && typeof r.setOverlay === "function") {
+      r.setOverlay(this._overlayImage, this._overlayOpacity);
+    }
+    this._renderers.set(format, r);
+    return r;
+  }
+
+  resize(width, height) {
+    const w = Math.max(1, width | 0);
+    const h = Math.max(1, height | 0);
+    this._width = w;
+    this._height = h;
+    if (this._canvas.width !== w || this._canvas.height !== h) {
+      this._canvas.width = w;
+      this._canvas.height = h;
+    }
+    for (const r of this._renderers.values()) {
+      r.resize?.(w, h);
+    }
+  }
+
+  setOverlay(image, opacity = 1.0) {
+    this._overlayOpacity = Math.max(0.0, Math.min(1.0, opacity));
+    if (image !== undefined) {
+      this._overlayImage = image;
+    }
+    for (const r of this._renderers.values()) {
+      r.setOverlay?.(image, this._overlayOpacity);
+    }
+  }
+
+  present(packet) {
+    if (!packet || !packet.format) {
+      throw new Error("missing GPU packet");
+    }
+    const r = this._rendererFor(packet.format);
+    return r.present(packet);
+  }
+
+  destroy() {
+    for (const r of this._renderers.values()) {
+      r.destroy?.();
+    }
+    this._renderers.clear();
+  }
+}
+
 /**
  * Creates a hardware GPU presenter bound to `canvas` (`HTMLCanvasElement` or `OffscreenCanvas`).
  *
@@ -1235,7 +1345,7 @@ export async function createGpuPresenter(canvas, options = {}) {
         if (context) {
           const format = navigator.gpu.getPreferredCanvasFormat();
           context.configure({ device, format, alphaMode: "opaque" });
-          return new WebGpuPresenter(canvas, device, context, format);
+          return new GpuPresenterShell("webgpu", { canvas, device, context, format });
         }
       }
     } catch (err) {
@@ -1256,7 +1366,7 @@ export async function createGpuPresenter(canvas, options = {}) {
       powerPreference: options.powerPreference || "high-performance",
     });
     if (gl) {
-      return new WebGl2Presenter(canvas, gl);
+      return new GpuPresenterShell("webgl2", { canvas, gl });
     }
   }
 

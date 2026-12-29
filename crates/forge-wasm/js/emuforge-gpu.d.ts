@@ -30,12 +30,43 @@ export interface GpuPresenterOptions {
   preserveDrawingBuffer?: boolean;
 }
 
+export interface GpuFormatRenderer {
+  resize?(width: number, height: number): void;
+  setOverlay?(image: DecodedOverlay | null | undefined, opacity?: number): void;
+  present(packet: GpuPacketView): unknown;
+  destroy?(): void;
+}
+
+export interface WebGpuRendererContext {
+  canvas: HTMLCanvasElement | OffscreenCanvas;
+  device: GPUDevice;
+  context: GPUCanvasContext;
+  format: GPUTextureFormat;
+  width: number;
+  height: number;
+}
+
+export interface WebGl2RendererContext {
+  canvas: HTMLCanvasElement | OffscreenCanvas;
+  gl: WebGL2RenderingContext;
+  width: number;
+  height: number;
+}
+
+export interface GpuRendererFactories {
+  webgpu?: (ctx: WebGpuRendererContext) => GpuFormatRenderer;
+  webgl2?: (ctx: WebGl2RendererContext) => GpuFormatRenderer;
+}
+
+export function registerGpuRenderer(format: string, factories: GpuRendererFactories): void;
+export function registeredGpuFormats(backend?: "webgpu" | "webgl2"): string[];
+
 export interface GpuPresenter {
   readonly backend: "webgpu" | "webgl2";
   readonly supportedFormats: string[];
   resize(width: number, height: number): void;
   setOverlay(image: DecodedOverlay | null | undefined, opacity?: number): void;
-  present(packet: GpuPacketView): Vec1Header;
+  present(packet: GpuPacketView): unknown;
   destroy(): void;
 }
 

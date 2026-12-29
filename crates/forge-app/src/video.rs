@@ -10,6 +10,9 @@
 //! it changes. Every call to OpenGL is `unsafe`, so this module allows it. macOS has no OpenGL
 //! ES and has deprecated OpenGL, so it draws with Metal instead (`video_metal.rs`).
 #![allow(unsafe_code)]
+// On Android, `Backend` only has the `Gl` variant (`Soft` is desktop-only), so
+// `let Backend::Gl(...) = ... else { ... }` matches irrefutably there.
+#![cfg_attr(target_os = "android", allow(irrefutable_let_patterns))]
 
 #[cfg(not(target_os = "android"))]
 use std::cell::RefCell;

@@ -82,7 +82,7 @@ pub(crate) const PAD_TURN: Duration = Duration::from_millis(16);
 
 /// How often desktop/iOS checks for newly plugged-in gamepads while zero are connected (2 Hz
 /// instead of 62.5 Hz so idle CPU stays near 0%).
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub(crate) const PAD_HOTPLUG: Duration = Duration::from_millis(500);
 
 /// How far a finger moves before a touch is a drag and not a tap, in pixels.

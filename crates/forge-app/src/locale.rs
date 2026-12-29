@@ -185,7 +185,7 @@ fn platform_locales() -> Vec<String> {
 
 #[cfg(target_os = "android")]
 fn platform_locales() -> Vec<String> {
-    crate::standalone::android::documents::system_locale_tag()
+    crate::standalone::documents::system_locale_tag()
         .and_then(|raw| normalize_tag(&raw))
         .into_iter()
         .collect()

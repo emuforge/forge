@@ -75,12 +75,14 @@ impl BridgedPath {
 
         // Fall back to an ephemeral app-private copy deleted immediately on Drop (never modifies
         // the player's ROM storage).
-        let mut out = File::create(&dest).map_err(|e| {
-            let _ = fs::remove_dir_all(&run_dir);
-            wrong(&e)
-        })?;
-        if let Err(e) = io::copy(&mut src, &mut out) {
-            drop(out);
+        let copy = {
+            let mut out = File::create(&dest).map_err(|e| {
+                let _ = fs::remove_dir_all(&run_dir);
+                wrong(&e)
+            })?;
+            io::copy(&mut src, &mut out)
+        };
+        if let Err(e) = copy {
             let _ = fs::remove_dir_all(&run_dir);
             return Err(wrong(&e));
         }

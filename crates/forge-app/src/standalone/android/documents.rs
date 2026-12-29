@@ -166,7 +166,7 @@ pub fn release(tree: &str) {
 pub(crate) fn system_locale_tag() -> Option<String> {
     let vm = VM.get()?;
     let mut env = vm.attach_current_thread().ok()?;
-    let res = env.with_local_frame(8, |env| {
+    let res: jni::errors::Result<Option<String>> = env.with_local_frame(8, |env| {
         let locale = env
             .call_static_method("java/util/Locale", "getDefault", "()Ljava/util/Locale;", &[])?
             .l()?;

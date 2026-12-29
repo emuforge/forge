@@ -5,6 +5,21 @@
 frontend. Because every core and frontend inherits its CPU, GPU, audio, and idle
 behavior from here, keep these performance invariants intact across all changes.
 
+## 0. License boundary (`MPL-2.0`, strict)
+
+- **`forge` is strictly `MPL-2.0`.** Never port, copy, translate, or reimplement
+  code, data structures, or algorithms from `GPL-*` emulator repositories (such
+  as `gcemu`, `ps2emu`, `xbemu`, etc.) or upstream GPL codebases (such as
+  Dolphin, PCSX2, xemu, etc.) into `forge`.
+- **No agent-written "clean-room" reimplementations after reading GPL code.** An
+  agent or contributor that has read GPL source code cannot write a "clean-room"
+  MPL-2.0 reimplementation in `forge`.
+- **Format-specific GPL parsers stay inside the GPL emulator.** Keep shared
+  `forge` crates (such as `forge_disc::opened::ReadAt`) strictly format-agnostic
+  and built solely from permissive/public specifications and permissive
+  dependencies; GPL emulators layer their format-specific readers on top of
+  `forge_disc::opened::ReadAt` / `open_at`.
+
 ## 1. Idle sleep and event-loop efficiency
 
 - **No unnecessary idle polling.** On desktop and mobile, when zero gamepads are

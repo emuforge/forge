@@ -23,19 +23,22 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # Cross-check Apple (macOS/iOS Metal) code on Linux so Metal regressions cannot land untested.
+      # Cross-check Android, Apple (macOS/iOS Metal), and WebAssembly code on Linux so
+      # platform-gated regressions cannot land untested.
       - run: |
           for attempt in 1 2 3; do
-            rustup target add aarch64-apple-darwin aarch64-apple-ios && break
+            rustup target add aarch64-linux-android aarch64-apple-darwin aarch64-apple-ios wasm32-unknown-unknown && break
             [ "$attempt" -eq 3 ] && exit 1
             sleep 5
           done
+      - run: cargo clippy -p forge-app --lib --target aarch64-linux-android --locked -- -D warnings
+      - run: cargo clippy -p forge-app --lib --target aarch64-linux-android --features scan --locked -- -D warnings
       - run: cargo clippy -p forge-app -p forge-jit-memory --lib --tests --target aarch64-apple-darwin --locked -- -D warnings
       - run: cargo clippy -p forge-app --lib --tests --target aarch64-apple-ios --locked -- -D warnings
+      - run: cargo clippy -p forge-app --lib --target wasm32-unknown-unknown --locked -- -D warnings
       # The API's OpenAPI document, which only the hub builds
       - run: cargo test -p forge-lab --features schema --locked api::tests
       # The core interface from a program, in Rust, in C and in WebAssembly, with the test core.
       - run: cargo run -p forge-testcore --example step --locked -- "$RUNNER_TEMP/rust-example"
       - run: tools/c-example.sh
-      - run: rustup target add wasm32-unknown-unknown
       - run: tools/wasm-example.sh

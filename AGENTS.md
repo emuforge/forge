@@ -120,6 +120,17 @@ cargo clippy -p forge-app -p forge-c --all-targets -- -D warnings
 cargo test -p forge-app -p forge-c
 ```
 
+Also cross-check platform-gated `forge-app` code on Linux (no NDK or Xcode SDK
+required) before committing any change to `forge-app`:
+
+```sh
+cargo clippy -p forge-app --lib --target aarch64-linux-android -- -D warnings
+cargo clippy -p forge-app --lib --target aarch64-linux-android --features scan -- -D warnings
+cargo clippy -p forge-app -p forge-jit-memory --lib --tests --target aarch64-apple-darwin -- -D warnings
+cargo clippy -p forge-app --lib --tests --target aarch64-apple-ios -- -D warnings
+cargo clippy -p forge-app --lib --target wasm32-unknown-unknown -- -D warnings
+```
+
 See also [crates/forge-c/AGENTS.md](crates/forge-c/AGENTS.md) for C API and core
 integration details.
 

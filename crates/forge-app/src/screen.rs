@@ -583,6 +583,12 @@ impl<'a> Screen<'a> {
 
     /// Shows a picture in a buffer that was shared.
     ///
+    /// OpenGL waits on the buffer's `ready` semaphore when this succeeds, and only signals its
+    /// `released` semaphore once a later [`Self::shared`] or [`Self::pixels`] call replaces it.
+    /// Cores that queue shared frames before presenting them must never treat a discarded,
+    /// unpresented buffer as released by OpenGL (consume its signaled `ready` semaphore on the
+    /// producer queue or recreate the ring instead).
+    ///
     /// # Errors
     /// No buffer has its id, or it is too small for the picture.
     pub fn shared(&mut self, picture: SharedPicture) -> Result<(), String> {

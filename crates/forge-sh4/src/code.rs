@@ -629,6 +629,11 @@ pub(crate) fn decode(op: u16, pc: u32, mode: u8) -> Dec {
 
     match op >> 12 {
         0x0 => match op & 15 {
+            // On Hitachi SH7091 (Dreamcast) silicon, opcode 0x0000 executes as a
+            // 1-cycle no-op in both normal and delay-slot execution rather than
+            // trapping (relied upon by Metrowerks CodeWarrior `__ptmf_scall`
+            // `jmp @r3; .word 0x0000` stubs in retail Dreamcast titles).
+            0x0 if op == 0x0000 => one(Nop),
             0x2 => {
                 let s = match m {
                     0 => sys::SR,

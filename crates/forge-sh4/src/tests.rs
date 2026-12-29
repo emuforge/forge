@@ -1294,3 +1294,21 @@ fn rte_kernel_to_user_delay_slot_step_matches_run() {
     assert_eq!(run_cpu.r[0], step_cpu.r[0]);
     assert_eq!(run_cpu.sr, step_cpu.sr);
 }
+
+#[test]
+fn opcode_0000_executes_as_nop_including_in_delay_slot() {
+    let mut cpu = Sh4::new();
+    let mut bus = TestBus::new(0x0C00_0000, 0x1_0000);
+    cpu.pc = 0x8C00_0000;
+    cpu.vbr = 0x8C00_4000;
+    cpu.r[3] = 0x8C00_0020;
+
+    // 0x8C00_0000: 0x0000 (no-op); JMP @R3 (0x432B); 0x0000 (delay-slot no-op)
+    bus.load_program(0x0C00_0000, &[0x0000, 0x432B, 0x0000]);
+    // Target at 0x8C00_0020: MOV #42, R0; BRA -4; NOP
+    bus.load_program(0x0C00_0020, &[0xE02A, 0xAFFE, 0x0009]);
+
+    cpu.run(&mut bus, 10);
+    assert_eq!(cpu.r[0], 42, "JMP @R3 with 0x0000 delay slot must jump cleanly without trapping");
+    assert_eq!(cpu.onchip.expevt, 0, "0x0000 must not raise EXPEVT 0x180 or 0x1A0");
+}

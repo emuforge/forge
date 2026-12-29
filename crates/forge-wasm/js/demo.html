@@ -650,8 +650,10 @@
           applyCanvasAspect();
         }
         const [w, h] = targetResolution();
-        presenter.resize(w, h);
-        session.setViewport(w, h);
+        if (pkt.format === "VEC1") {
+          presenter.resize(w, h);
+          session.setViewport(w, h);
+        }
         const info = presenter.present(pkt);
         const dt = performance.now() - t0;
         gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.9 + dt * 0.1 : dt;

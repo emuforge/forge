@@ -356,6 +356,7 @@
     let stepMsAvg = 0;
     let gpuMsAvg = 0;
     let lastPktLabel = "CPU RGBA";
+    let lastResLabel = "";
 
     const keysHeld = new Set();
 
@@ -659,7 +660,7 @@
         gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.9 + dt * 0.1 : dt;
         const outW = info?.outWidth || w;
         const outH = info?.outHeight || h;
-        stRes.textContent = `${outW}x${outH}`;
+        lastResLabel = `${outW}x${outH}`;
         if (info?.summary) {
           lastPktLabel = `${pkt.format}: ${info.summary} (${(pkt.bytes.byteLength / 1024).toFixed(1)} KiB)`;
         } else if (typeof info?.segmentCount === "number") {
@@ -678,7 +679,7 @@
         }
         const dt = performance.now() - t0;
         gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.9 + dt * 0.1 : dt;
-        stRes.textContent = `${pic.width}x${pic.height}`;
+        lastResLabel = `${pic.width}x${pic.height}`;
         lastPktLabel = `CPU RGBA (${((pic.width * pic.height * 4) / 1024).toFixed(0)} KiB)`;
       }
     }
@@ -770,10 +771,14 @@
       lastTick = now;
       accumMs += dt;
 
+      // Small hysteresis lock so ~59.826 Hz NTSC locks cleanly 1:1 to a 60 Hz display without
+      // periodic beat-skipping while still pacing 50 Hz PAL/Vectrex accurately.
+      const snapSlackMs = 1.5;
       let stepped = false;
       let steps = 0;
-      while (accumMs >= frameMs && steps < 3) {
-        accumMs -= frameMs;
+      const statefulGpu = !!(presenter && session.supportsGpuPackets);
+      while ((accumMs >= frameMs || (steps === 0 && accumMs >= frameMs - snapSlackMs)) && steps < 3) {
+        accumMs = Math.max(0, accumMs - frameMs);
         const inp = pollInputs();
         session.setInput(0, inp.buttons, inp.axes);
         const s0 = performance.now();
@@ -783,16 +788,24 @@
         if (audioEnabled && audioPlayer) {
           audioPlayer.push(session.sound());
         }
+        // Submit every emitted GPU packet before stepping again so stateful delta packets (such as
+        // PS1G VRAM uploads/copies) are never overwritten by a catch-up step.
+        if (statefulGpu) {
+          renderCurrentFrame();
+        }
         stepped = true;
         steps++;
       }
 
       if (stepped) {
-        renderCurrentFrame();
+        if (!statefulGpu) {
+          renderCurrentFrame();
+        }
         fpsFrames++;
         if (now - fpsStart >= 500) {
           const fps = (fpsFrames * 1000) / (now - fpsStart);
           stFps.textContent = fps.toFixed(1);
+          if (stRes.textContent !== lastResLabel) stRes.textContent = lastResLabel;
           stStep.textContent = `${stepMsAvg.toFixed(3)} ms`;
           stGpu.textContent = `${gpuMsAvg.toFixed(3)} ms`;
           stPkt.textContent = lastPktLabel;

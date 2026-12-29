@@ -1,0 +1,896 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>emuforge WASM GPU Validator</title>
+  <style>
+    :root {
+      --bg: #0c0e13;
+      --panel: #151923;
+      --border: #262d3d;
+      --text: #e6ecf5;
+      --muted: #8b96ad;
+      --accent: #5cb8ff;
+      --ok: #4cd97b;
+      --warn: #f5b942;
+      --err: #ff6b6b;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 330px 1fr;
+      height: 100%;
+    }
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 16px;
+      letter-spacing: 0.02em;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      background: #232a3a;
+      color: var(--muted);
+    }
+    .badge.webgpu { background: rgba(76, 217, 123, 0.16); color: var(--ok); }
+    .badge.webgl2 { background: rgba(92, 184, 255, 0.16); color: var(--accent); }
+    .badge.cpu { background: rgba(245, 185, 66, 0.16); color: var(--warn); }
+    .card {
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+    }
+    label.row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+    select, input[type="range"], button {
+      font: inherit;
+      color: var(--text);
+    }
+    select {
+      background: #0f131b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      max-width: 170px;
+    }
+    button {
+      background: #1f2738;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 11px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    button:hover { background: #29344a; border-color: #3a4866; }
+    button.primary {
+      background: #1d4e7a;
+      border-color: #2f7ec4;
+    }
+    button.primary:hover { background: #246299; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .btn-row > button { flex: 1 1 auto; }
+    .drop {
+      border: 1.5px dashed #39455f;
+      border-radius: 9px;
+      padding: 12px;
+      text-align: center;
+      cursor: pointer;
+      color: var(--muted);
+      font-size: 12px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .drop.over, .drop:hover {
+      border-color: var(--accent);
+      background: rgba(92, 184, 255, 0.08);
+      color: var(--text);
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px 10px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-k { color: var(--muted); }
+    .stat-v { text-align: right; font-weight: 600; }
+    main {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      overflow: hidden;
+      background: radial-gradient(circle at center, #141925 0%, #07090d 100%);
+    }
+    #stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100%;
+    }
+    #stage canvas {
+      max-width: 100%;
+      max-height: 100%;
+      background: #000;
+      border-radius: 6px;
+      box-shadow: 0 18px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      image-rendering: auto;
+    }
+    #stage canvas.pixelated { image-rendering: pixelated; }
+    #status {
+      position: absolute;
+      bottom: 14px;
+      left: 18px;
+      right: 18px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+    #status.error { color: var(--err); }
+    .hint {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    code {
+      background: rgba(255, 255, 255, 0.07);
+      padding: 1px 4px;
+      border-radius: 4px;
+      font-size: 11.5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside>
+      <h1>
+        <span id="core-title">emuforge WASM</span>
+        <span id="backend-badge" class="badge">init</span>
+      </h1>
+
+      <div class="card">
+        <h2>Game</h2>
+        <div id="rom-drop" class="drop">
+          Drop ROM here or click to pick<br />
+          <span id="rom-exts" class="hint"></span>
+          <input id="rom-input" type="file" hidden />
+        </div>
+        <div class="btn-row">
+          <button id="btn-test-cart" class="primary" hidden>Built-in Test Cart</button>
+          <button id="btn-pause" disabled>Pause</button>
+          <button id="btn-reset" disabled>Reset</button>
+        </div>
+        <div class="btn-row">
+          <button id="btn-audio">Audio: Off</button>
+          <button id="btn-save" disabled>Save State</button>
+          <button id="btn-load" disabled>Load State</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Renderer &amp; Scaling</h2>
+        <label class="row">
+          <span>Backend</span>
+          <select id="sel-backend">
+            <option value="auto">Auto (WebGPU -&gt; WebGL2)</option>
+            <option value="webgpu">WebGPU</option>
+            <option value="webgl2">WebGL2</option>
+            <option value="cpu">CPU (Software RGBA)</option>
+          </select>
+        </label>
+        <label class="row">
+          <span>Render Scale</span>
+          <select id="sel-scale">
+            <option value="1">1x (Native)</option>
+            <option value="2">2x</option>
+            <option value="3">3x</option>
+            <option value="4" selected>4x</option>
+            <option value="native">Display DPR</option>
+          </select>
+        </label>
+        <div class="btn-row">
+          <button id="btn-fullscreen">Fullscreen</button>
+          <button id="btn-shot" disabled>Screenshot</button>
+        </div>
+      </div>
+
+      <div class="card" id="overlay-card">
+        <h2>Vector Overlay (Browser GPU)</h2>
+        <div id="ov-drop" class="drop">
+          Drop or pick <code>.svg</code>, <code>.png</code>, or <code>.ovr</code>
+          <input id="ov-input" type="file" accept=".svg,.png,.ovr,.webp,.jpg,.jpeg" hidden />
+        </div>
+        <label class="row">
+          <span>Opacity <strong id="ov-opacity-val">100%</strong></span>
+          <input id="ov-opacity" type="range" min="25" max="100" step="5" value="100" />
+        </label>
+        <button id="btn-ov-clear" disabled>Clear Overlay</button>
+      </div>
+
+      <div class="card">
+        <h2>Core Settings</h2>
+        <div id="core-settings" class="hint">Loading core...</div>
+      </div>
+
+      <div class="card">
+        <h2>Live Telemetry</h2>
+        <div class="stats">
+          <span class="stat-k">FPS</span><span class="stat-v" id="st-fps">-</span>
+          <span class="stat-k">Resolution</span><span class="stat-v" id="st-res">-</span>
+          <span class="stat-k">Core step()</span><span class="stat-v" id="st-step">-</span>
+          <span class="stat-k">GPU present()</span><span class="stat-v" id="st-gpu">-</span>
+          <span class="stat-k">Packet / Segs</span><span class="stat-v" id="st-pkt">-</span>
+          <span class="stat-k">WASM Size</span><span class="stat-v" id="st-size">-</span>
+        </div>
+      </div>
+
+      <div class="hint">
+        <strong>Keys:</strong> Arrows / WASD (stick), <code>Z X C V</code> or <code>J K L ;</code> (Buttons 1-4),
+        <code>Enter</code> (Start / Button 4). Standard W3C gamepads work automatically.
+      </div>
+    </aside>
+
+    <main>
+      <div id="stage"></div>
+      <div id="status">Loading core...</div>
+    </main>
+  </div>
+
+  <script type="module">
+    import { loadCore, mapGamepad, createAudioPlayer } from "./emuforge-wasm.mjs";
+    import { createGpuPresenter, decodeOverlayFile } from "./emuforge-gpu.mjs";
+
+    const params = new URLSearchParams(location.search);
+    const coreName = params.get("core") || "vexemu";
+    const wasmUrl = params.get("wasm") || `./${coreName}.wasm`;
+
+    const elTitle = document.getElementById("core-title");
+    const elBadge = document.getElementById("backend-badge");
+    const elExts = document.getElementById("rom-exts");
+    const elStage = document.getElementById("stage");
+    const elStatus = document.getElementById("status");
+    const elSettings = document.getElementById("core-settings");
+    const elBackend = document.getElementById("sel-backend");
+    const elScale = document.getElementById("sel-scale");
+    const elRomDrop = document.getElementById("rom-drop");
+    const elRomInput = document.getElementById("rom-input");
+    const elOvDrop = document.getElementById("ov-drop");
+    const elOvInput = document.getElementById("ov-input");
+    const elOvOpacity = document.getElementById("ov-opacity");
+    const elOvOpacityVal = document.getElementById("ov-opacity-val");
+    const btnOvClear = document.getElementById("btn-ov-clear");
+    const btnTestCart = document.getElementById("btn-test-cart");
+    const btnPause = document.getElementById("btn-pause");
+    const btnReset = document.getElementById("btn-reset");
+    const btnAudio = document.getElementById("btn-audio");
+    const btnSave = document.getElementById("btn-save");
+    const btnLoad = document.getElementById("btn-load");
+    const btnShot = document.getElementById("btn-shot");
+    const btnFullscreen = document.getElementById("btn-fullscreen");
+
+    const stFps = document.getElementById("st-fps");
+    const stRes = document.getElementById("st-res");
+    const stStep = document.getElementById("st-step");
+    const stGpu = document.getElementById("st-gpu");
+    const stPkt = document.getElementById("st-pkt");
+    const stSize = document.getElementById("st-size");
+
+    let core = null;
+    let session = null;
+    let canvas = null;
+    let ctx2d = null;
+    let presenter = null;
+    let activeMode = "cpu"; // "webgpu" | "webgl2" | "cpu"
+    let paused = false;
+    let savedState = null;
+    let audioCtx = null;
+    let audioPlayer = null;
+    let audioEnabled = false;
+    let overlayRaw = null;
+    let overlayName = "";
+    let overlayDecoded = null;
+    let lastAspect = 3 / 4;
+    let logicalW = 480;
+    let logicalH = 640;
+
+    // Telemetry smoothing
+    let rafId = 0;
+    let lastTick = 0;
+    let accumMs = 0;
+    let fpsFrames = 0;
+    let fpsStart = performance.now();
+    let stepMsAvg = 0;
+    let gpuMsAvg = 0;
+    let lastPktLabel = "CPU RGBA";
+
+    const keysHeld = new Set();
+
+    function setStatus(text, isError = false) {
+      elStatus.textContent = text;
+      elStatus.classList.toggle("error", isError);
+    }
+
+    function setBadge(mode) {
+      elBadge.className = `badge ${mode}`;
+      elBadge.textContent = mode.toUpperCase();
+    }
+
+    // Minimal clean-room Vectrex test ROM (draws text and an animated pulsing geometric figure via EXEC).
+    function makeBuiltInVectrexTestCart() {
+      const rom = new Uint8Array(4096).fill(0xff);
+      const header = [
+        // "g GCE 1982\x80"
+        0x67, 0x20, 0x47, 0x43, 0x45, 0x20, 0x31, 0x39, 0x38, 0x32, 0x80,
+        // Music pointer ($FD0D)
+        0xfd, 0x0d,
+        // Title block: height=-8, width=72, y=32, x=-48, "EMUFORGE GPU\x80", terminator 0
+        0xf8, 0x48, 0x20, 0xd0,
+        ...Array.from("EMUFORGE GPU").map((c) => c.charCodeAt(0)), 0x80, 0x00,
+      ];
+      const codeStart = header.length;
+      const msgAddr = codeStart + 64;
+      const boxAddr = codeStart + 96;
+      const code = [
+        0xbd, 0xf1, 0x92, // JSR Wait_Recal
+        0xbd, 0xf2, 0xa9, // JSR Intensity_7F
+        0xcc, 0x48, 0xb8, // LDD #$48B8 (y=+72, x=-72)
+        0xce, (msgAddr >> 8) & 0xff, msgAddr & 0xff, // LDU #msg
+        0xbd, 0xf3, 0x7a, // JSR Print_Str_d
+        0xbd, 0xf3, 0x54, // JSR Reset0Ref
+        0xbd, 0xf2, 0xa9, // JSR Intensity_7F
+        0xcc, 0xc8, 0xc8, // LDD #$C8C8 (y=-56, x=-56)
+        0xbd, 0xf3, 0x12, // JSR Moveto_d
+        0x7c, 0xc8, 0x80, // INC $C880
+        0xb6, 0xc8, 0x80, // LDA $C880
+        0x84, 0x1f, // ANDA #$1F
+        0x8b, 0x40, // ADDA #$40
+        0x1f, 0x89, // TFR A,B
+        0x86, 0x07, // LDA #7 (8 vectors)
+        0x8e, (boxAddr >> 8) & 0xff, boxAddr & 0xff, // LDX #box
+        0xbd, 0xf3, 0xd8, // JSR Draw_VL_ab
+        0x20, 0x00, // BRA loop (patched below)
+      ];
+      code[code.length - 1] = (256 - code.length) & 0xff;
+      const msg = [...Array.from("WEBGPU VEC1 OK!").map((c) => c.charCodeAt(0)), 0x80];
+      const box = [
+        0x00, 0x70,
+        0x70, 0x00,
+        0x00, 0x90,
+        0x90, 0x00,
+        0x70, 0x70,
+        0x90, 0x00,
+        0x70, 0x90,
+        0x90, 0x00,
+      ];
+      rom.set(header, 0);
+      rom.set(code, codeStart);
+      rom.set(msg, msgAddr);
+      rom.set(box, boxAddr);
+      return rom;
+    }
+
+    function targetResolution() {
+      const mode = elScale.value;
+      if (mode === "native") {
+        const rect = elStage.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 3);
+        const maxW = Math.max(240, Math.floor(rect.width * dpr));
+        const maxH = Math.max(240, Math.floor(rect.height * dpr));
+        let w = maxW;
+        let h = Math.round(w / lastAspect);
+        if (h > maxH) {
+          h = maxH;
+          w = Math.round(h * lastAspect);
+        }
+        return [Math.max(64, Math.min(4096, w)), Math.max(64, Math.min(4096, h))];
+      }
+      const scale = Math.max(1, Number(mode) || 1);
+      return [
+        Math.min(4096, logicalW * scale),
+        Math.min(4096, logicalH * scale),
+      ];
+    }
+
+    function applyCanvasAspect() {
+      if (!canvas) return;
+      canvas.style.aspectRatio = String(lastAspect);
+      canvas.classList.toggle("pixelated", activeMode === "cpu");
+    }
+
+    async function rebuildRenderer() {
+      if (presenter) {
+        presenter.destroy();
+        presenter = null;
+      }
+      ctx2d = null;
+      elStage.innerHTML = "";
+      canvas = document.createElement("canvas");
+      elStage.appendChild(canvas);
+
+      const prefer = elBackend.value;
+      const [w, h] = targetResolution();
+      canvas.width = w;
+      canvas.height = h;
+
+      if (prefer !== "cpu") {
+        try {
+          presenter = await createGpuPresenter(canvas, {
+            prefer,
+            preserveDrawingBuffer: true,
+          });
+        } catch (err) {
+          setStatus(`Requested ${prefer} failed (${err.message}); falling back to CPU.`, true);
+        }
+      }
+
+      if (presenter) {
+        activeMode = presenter.backend;
+        presenter.resize(w, h);
+        if (overlayRaw) {
+          await refreshOverlayTexture();
+        }
+      } else {
+        activeMode = "cpu";
+        canvas.width = logicalW;
+        canvas.height = logicalH;
+        ctx2d = canvas.getContext("2d", { alpha: false });
+      }
+
+      setBadge(activeMode);
+      applyCanvasAspect();
+
+      if (session) {
+        if (presenter && session.supportsGpuPackets) {
+          session.setViewport(w, h);
+          session.setGpuFormats(presenter.supportedFormats);
+        } else if (session.supportsGpuPackets) {
+          session.setGpuFormats([]);
+        }
+        renderCurrentFrame();
+      }
+    }
+
+    async function refreshOverlayTexture() {
+      if (!presenter || !overlayRaw) return;
+      const [w, h] = targetResolution();
+      overlayDecoded = await decodeOverlayFile(overlayRaw, overlayName, w, h);
+      presenter.setOverlay(overlayDecoded, Number(elOvOpacity.value) / 100);
+    }
+
+    function buildCoreSettingsUi() {
+      elSettings.innerHTML = "";
+      const list = core.hello.settings || [];
+      if (!list.length) {
+        elSettings.textContent = "No configurable settings.";
+        return;
+      }
+      for (const s of list) {
+        const row = document.createElement("label");
+        row.className = "row";
+        const span = document.createElement("span");
+        span.textContent = s.name;
+        row.appendChild(span);
+
+        if (s.kind === "choice") {
+          const sel = document.createElement("select");
+          (s.choices || []).forEach((ch) => {
+            const opt = document.createElement("option");
+            opt.value = ch;
+            opt.textContent = ch;
+            if (ch === s.default) opt.selected = true;
+            sel.appendChild(opt);
+          });
+          sel.addEventListener("change", () => {
+            if (!session) return;
+            try {
+              session.set(s.id, sel.value);
+            } catch (e) {
+              setStatus(e.message, true);
+            }
+          });
+          row.appendChild(sel);
+        } else if (s.kind === "toggle") {
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.checked = !!s.default;
+          chk.addEventListener("change", () => {
+            if (!session) return;
+            try {
+              session.set(s.id, chk.checked);
+            } catch (e) {
+              setStatus(e.message, true);
+            }
+          });
+          row.appendChild(chk);
+        } else if (s.kind === "range") {
+          const rng = document.createElement("input");
+          rng.type = "range";
+          rng.min = String(s.min ?? 0);
+          rng.max = String(s.max ?? 100);
+          rng.step = String(s.step ?? 1);
+          rng.value = String(s.default ?? 0);
+          rng.addEventListener("input", () => {
+            if (!session) return;
+            try {
+              session.set(s.id, Number(rng.value));
+            } catch (e) {
+              setStatus(e.message, true);
+            }
+          });
+          row.appendChild(rng);
+        }
+        elSettings.appendChild(row);
+      }
+    }
+
+    function readCurrentUiSettings() {
+      const out = {};
+      const list = core.hello.settings || [];
+      const rows = elSettings.querySelectorAll("label.row");
+      list.forEach((s, idx) => {
+        const ctrl = rows[idx]?.querySelector("select, input");
+        if (!ctrl) return;
+        if (s.kind === "toggle") out[s.id] = ctrl.checked;
+        else if (s.kind === "range") out[s.id] = Number(ctrl.value);
+        else out[s.id] = ctrl.value;
+      });
+      return out;
+    }
+
+    function pollInputs() {
+      if (!core) return { buttons: 0, axes: [0, 0, 0, 0] };
+      const gp = mapGamepad(core.hello);
+      let buttons = gp.buttons;
+      const axes = [...gp.axes];
+      const defs = core.hello.buttons || [];
+      const bitOf = (pad) => {
+        const i = defs.findIndex((b) => b.pad === pad);
+        return i >= 0 ? (1 << i) : 0;
+      };
+      const up = keysHeld.has("ArrowUp") || keysHeld.has("KeyW");
+      const down = keysHeld.has("ArrowDown") || keysHeld.has("KeyS");
+      const left = keysHeld.has("ArrowLeft") || keysHeld.has("KeyA");
+      const right = keysHeld.has("ArrowRight") || keysHeld.has("KeyD");
+      if (up) buttons |= bitOf("up");
+      if (down) buttons |= bitOf("down");
+      if (left) buttons |= bitOf("left");
+      if (right) buttons |= bitOf("right");
+      if (keysHeld.has("KeyZ") || keysHeld.has("KeyJ")) buttons |= bitOf("west");
+      if (keysHeld.has("KeyX") || keysHeld.has("KeyK")) buttons |= bitOf("north");
+      if (keysHeld.has("KeyC") || keysHeld.has("KeyL")) buttons |= bitOf("south");
+      if (keysHeld.has("KeyV") || keysHeld.has("Semicolon")) buttons |= bitOf("east");
+      if (keysHeld.has("Enter")) buttons |= bitOf("start");
+      return { buttons: buttons >>> 0, axes };
+    }
+
+    function renderCurrentFrame() {
+      if (!session) return;
+      const t0 = performance.now();
+      const pkt = presenter && session.supportsGpuPackets ? session.gpuPacket() : null;
+      if (pkt && presenter) {
+        const [w, h] = targetResolution();
+        presenter.resize(w, h);
+        session.setViewport(w, h);
+        const hdr = presenter.present(pkt);
+        const dt = performance.now() - t0;
+        gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.9 + dt * 0.1 : dt;
+        stRes.textContent = `${w}x${h}`;
+        lastPktLabel = `${pkt.format}: ${hdr.segmentCount} segs (${(pkt.bytes.byteLength / 1024).toFixed(1)} KiB)`;
+      } else {
+        const pic = session.picture();
+        if (ctx2d && pic.width > 0 && pic.height > 0) {
+          if (canvas.width !== pic.width || canvas.height !== pic.height) {
+            canvas.width = pic.width;
+            canvas.height = pic.height;
+          }
+          ctx2d.putImageData(new ImageData(pic.rgba, pic.width, pic.height), 0, 0);
+        }
+        const dt = performance.now() - t0;
+        gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.9 + dt * 0.1 : dt;
+        stRes.textContent = `${pic.width}x${pic.height}`;
+        lastPktLabel = `CPU RGBA (${((pic.width * pic.height * 4) / 1024).toFixed(0)} KiB)`;
+      }
+    }
+
+    async function ensureAudio() {
+      if (audioPlayer) {
+        await audioPlayer.resume();
+        return;
+      }
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      audioPlayer = await createAudioPlayer(audioCtx, { volume: 0.7 });
+      await audioPlayer.resume();
+    }
+
+    async function openRom(bytes, name) {
+      try {
+        if (session) {
+          session.close();
+          session = null;
+        }
+        savedState = null;
+        btnLoad.disabled = true;
+        const [w, h] = targetResolution();
+        session = core.open(bytes, {
+          name,
+          settings: readCurrentUiSettings(),
+          viewport: [w, h],
+          gpuFormats: presenter ? presenter.supportedFormats : [],
+        });
+        lastAspect = session.aspect() || (3 / 4);
+        const pic0 = session.picture();
+        if (pic0.width > 0 && pic0.height > 0) {
+          logicalW = pic0.width;
+          logicalH = pic0.height;
+        }
+        applyCanvasAspect();
+        paused = false;
+        btnPause.textContent = "Pause";
+        btnPause.disabled = false;
+        btnReset.disabled = false;
+        btnSave.disabled = false;
+        btnShot.disabled = false;
+        stepMsAvg = 0;
+        gpuMsAvg = 0;
+        accumMs = 0;
+        lastTick = performance.now();
+        renderCurrentFrame();
+        setStatus(`Running "${name}" on ${activeMode.toUpperCase()} (${session.frameRate().toFixed(2)} Hz)`);
+        if (!rafId) rafId = requestAnimationFrame(loop);
+      } catch (err) {
+        setStatus(`Failed to open "${name}": ${err.message}`, true);
+      }
+    }
+
+    function loop(now) {
+      rafId = requestAnimationFrame(loop);
+      if (!session || paused) {
+        lastTick = now;
+        return;
+      }
+      const frameMs = 1000 / Math.max(1, session.frameRate() || 50);
+      const dt = Math.min(100, Math.max(0, now - lastTick));
+      lastTick = now;
+      accumMs += dt;
+
+      let stepped = false;
+      let steps = 0;
+      while (accumMs >= frameMs && steps < 3) {
+        accumMs -= frameMs;
+        const inp = pollInputs();
+        session.setInput(0, inp.buttons, inp.axes);
+        const s0 = performance.now();
+        session.step();
+        const sDt = performance.now() - s0;
+        stepMsAvg = stepMsAvg ? stepMsAvg * 0.9 + sDt * 0.1 : sDt;
+        if (audioEnabled && audioPlayer) {
+          audioPlayer.push(session.sound());
+        }
+        stepped = true;
+        steps++;
+      }
+
+      if (stepped) {
+        renderCurrentFrame();
+        fpsFrames++;
+        if (now - fpsStart >= 500) {
+          const fps = (fpsFrames * 1000) / (now - fpsStart);
+          stFps.textContent = fps.toFixed(1);
+          stStep.textContent = `${stepMsAvg.toFixed(3)} ms`;
+          stGpu.textContent = `${gpuMsAvg.toFixed(3)} ms`;
+          stPkt.textContent = lastPktLabel;
+          fpsFrames = 0;
+          fpsStart = now;
+        }
+      }
+    }
+
+    // Event wiring
+    window.addEventListener("keydown", (e) => {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
+        e.preventDefault();
+      }
+      keysHeld.add(e.code);
+    });
+    window.addEventListener("keyup", (e) => keysHeld.delete(e.code));
+    window.addEventListener("blur", () => keysHeld.clear());
+    window.addEventListener("resize", () => {
+      if (elScale.value === "native" && session) renderCurrentFrame();
+    });
+
+    elBackend.addEventListener("change", () => rebuildRenderer());
+    elScale.addEventListener("change", async () => {
+      if (overlayRaw && presenter) await refreshOverlayTexture();
+      if (session) renderCurrentFrame();
+    });
+
+    elRomDrop.addEventListener("click", () => elRomInput.click());
+    elRomInput.addEventListener("change", async () => {
+      const f = elRomInput.files?.[0];
+      if (!f) return;
+      await openRom(new Uint8Array(await f.arrayBuffer()), f.name);
+    });
+    for (const ev of ["dragenter", "dragover"]) {
+      elRomDrop.addEventListener(ev, (e) => { e.preventDefault(); elRomDrop.classList.add("over"); });
+    }
+    for (const ev of ["dragleave", "drop"]) {
+      elRomDrop.addEventListener(ev, (e) => { e.preventDefault(); elRomDrop.classList.remove("over"); });
+    }
+    elRomDrop.addEventListener("drop", async (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (!f) return;
+      await openRom(new Uint8Array(await f.arrayBuffer()), f.name);
+    });
+
+    elOvDrop.addEventListener("click", () => elOvInput.click());
+    elOvInput.addEventListener("change", async () => {
+      const f = elOvInput.files?.[0];
+      if (!f) return;
+      overlayRaw = new Uint8Array(await f.arrayBuffer());
+      overlayName = f.name;
+      btnOvClear.disabled = false;
+      await refreshOverlayTexture();
+      if (session) renderCurrentFrame();
+      setStatus(`Loaded overlay "${f.name}"`);
+    });
+    for (const ev of ["dragenter", "dragover"]) {
+      elOvDrop.addEventListener(ev, (e) => { e.preventDefault(); elOvDrop.classList.add("over"); });
+    }
+    for (const ev of ["dragleave", "drop"]) {
+      elOvDrop.addEventListener(ev, (e) => { e.preventDefault(); elOvDrop.classList.remove("over"); });
+    }
+    elOvDrop.addEventListener("drop", async (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (!f) return;
+      overlayRaw = new Uint8Array(await f.arrayBuffer());
+      overlayName = f.name;
+      btnOvClear.disabled = false;
+      await refreshOverlayTexture();
+      if (session) renderCurrentFrame();
+      setStatus(`Loaded overlay "${f.name}"`);
+    });
+    elOvOpacity.addEventListener("input", () => {
+      const pct = Number(elOvOpacity.value);
+      elOvOpacityVal.textContent = `${pct}%`;
+      if (presenter) {
+        presenter.setOverlay(undefined, pct / 100);
+        if (session) renderCurrentFrame();
+      }
+    });
+    btnOvClear.addEventListener("click", () => {
+      overlayRaw = null;
+      overlayName = "";
+      overlayDecoded = null;
+      btnOvClear.disabled = true;
+      if (presenter) presenter.setOverlay(null, 1.0);
+      if (session) renderCurrentFrame();
+    });
+
+    btnTestCart.addEventListener("click", () => {
+      openRom(makeBuiltInVectrexTestCart(), "builtin-test.vec");
+    });
+    btnPause.addEventListener("click", () => {
+      paused = !paused;
+      btnPause.textContent = paused ? "Resume" : "Pause";
+    });
+    btnReset.addEventListener("click", () => {
+      if (!session) return;
+      session.reset(false);
+      renderCurrentFrame();
+    });
+    btnAudio.addEventListener("click", async () => {
+      audioEnabled = !audioEnabled;
+      btnAudio.textContent = audioEnabled ? "Audio: On" : "Audio: Off";
+      if (audioEnabled) {
+        try {
+          await ensureAudio();
+        } catch (err) {
+          audioEnabled = false;
+          btnAudio.textContent = "Audio: Off";
+          setStatus(`Audio init failed: ${err.message}`, true);
+        }
+      } else if (audioPlayer) {
+        audioPlayer.clear();
+      }
+    });
+    btnSave.addEventListener("click", () => {
+      if (!session) return;
+      savedState = session.saveState();
+      btnLoad.disabled = false;
+      setStatus(`Saved state (${(savedState.byteLength / 1024).toFixed(1)} KiB)`);
+    });
+    btnLoad.addEventListener("click", () => {
+      if (!session || !savedState) return;
+      session.loadState(savedState);
+      renderCurrentFrame();
+      setStatus("Loaded savestate");
+    });
+    btnShot.addEventListener("click", () => {
+      if (!canvas) return;
+      const a = document.createElement("a");
+      a.download = `${coreName}-${activeMode}-${canvas.width}x${canvas.height}.png`;
+      a.href = canvas.toDataURL("image/png");
+      a.click();
+    });
+    btnFullscreen.addEventListener("click", () => {
+      if (!document.fullscreenElement) elStage.requestFullscreen?.();
+      else document.exitFullscreen?.();
+    });
+
+    // Boot
+    (async () => {
+      try {
+        const resp = await fetch(wasmUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${wasmUrl}`);
+        const wasmBytes = await resp.arrayBuffer();
+        stSize.textContent = `${(wasmBytes.byteLength / 1024).toFixed(1)} KiB`;
+        core = await loadCore(wasmBytes);
+        elTitle.textContent = `${core.hello.emulator.name} ${core.hello.emulator.version}`;
+        elExts.textContent = `Supported: ${(core.hello.emulator.files || []).map((f) => `.${f}`).join(", ")}`;
+        if (core.hello.emulator.name === "vexemu") {
+          btnTestCart.hidden = false;
+        }
+        buildCoreSettingsUi();
+        await rebuildRenderer();
+        setStatus(`Ready (${activeMode.toUpperCase()}). Drop a ROM or click Built-in Test Cart.`);
+      } catch (err) {
+        setStatus(`Init failed: ${err.message}`, true);
+        setBadge("cpu");
+      }
+    })();
+  </script>
+</body>
+</html>

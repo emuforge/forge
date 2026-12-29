@@ -148,9 +148,10 @@ pub fn classify_spin_op(op: u16) -> Option<(u16, u16, bool, bool)> {
     let rm = 1u16 << m;
     match op >> 12 {
         0x0 => match op & 15 {
+            0x0 if op == 0x0000 => Some((0, 0, false, false)), // SH7091 0x0000 no-op
             0x8 if ((op >> 4) & 0xFF) <= 1 => Some((0, 0, false, true)), // CLRT / SETT
             0x9 if ((op >> 4) & 0xFF) == 0 => Some((0, 0, false, false)), // NOP
-            0xC..=0xE => Some((1 | rm, rn, false, false)),               // MOV.{B,W,L} @(R0,Rm), Rn
+            0xC..=0xE => Some((1 | rm, rn, false, false)),     // MOV.{B,W,L} @(R0,Rm), Rn
             _ => None,
         },
         0x2 => match op & 15 {

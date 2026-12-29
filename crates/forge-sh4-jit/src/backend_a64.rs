@@ -924,6 +924,7 @@ impl CompilerA64 {
 
         match op >> 12 {
             0x0 => match op & 15 {
+                0x0 if op == 0x0000 => Some((1, false)), // SH7091 0x0000 no-op
                 0x2 => match m {
                     0 if self.cfg.priv_mode => {
                         self.a.ldr32(Reg::X0, CTX, OFF_SR);

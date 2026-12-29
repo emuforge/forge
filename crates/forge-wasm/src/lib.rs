@@ -302,6 +302,75 @@ macro_rules! export {
             unsafe { $crate::abi::picture_height(session) }
         }
 
+        /// Sets the 4-byte GPU command-packet formats accepted by the host (`count * 4` bytes at
+        /// `ptr`). Passing `count == 0` disables GPU packets and reverts to CPU RGBA8888 pixels.
+        /// Returns `0` on success, `-1` on error.
+        ///
+        /// # Safety
+        /// `session` must be live and `(ptr, count * 4)` must point to valid readable bytes when
+        /// `count > 0`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_set_gpu_formats(
+            session: *mut $crate::abi::Session,
+            ptr: *const u8,
+            count: usize,
+        ) -> i32 {
+            // SAFETY: caller guarantees `session` and `(ptr, count * 4)` are valid.
+            unsafe { $crate::abi::set_gpu_formats(session, ptr, count) }
+        }
+
+        /// Sets the host's physical viewport dimensions `(width, height)` for resolution-independent
+        /// renderers (`0` clears it).
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_set_viewport(
+            session: *mut $crate::abi::Session,
+            width: u32,
+            height: u32,
+        ) {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::set_viewport(session, width, height) }
+        }
+
+        /// Little-endian FourCC format tag of the latest binary GPU command packet, or `0` when
+        /// the latest frame produced CPU RGBA8888 pixels.
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_gpu_packet_format(
+            session: *mut $crate::abi::Session,
+        ) -> u32 {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::gpu_packet_format(session) }
+        }
+
+        /// Pointer to the latest binary GPU command packet in Wasm linear memory, or null when none.
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_gpu_packet_ptr(
+            session: *mut $crate::abi::Session,
+        ) -> *const u8 {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::gpu_packet_ptr(session) }
+        }
+
+        /// Byte length of the latest binary GPU command packet (`0` when none).
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_gpu_packet_len(
+            session: *mut $crate::abi::Session,
+        ) -> usize {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::gpu_packet_len(session) }
+        }
+
         /// Display aspect ratio (`width / height`), such as `4/3` for TV consoles or native ratio
         /// for handhelds.
         ///

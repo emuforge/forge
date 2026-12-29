@@ -284,6 +284,13 @@ impl Sharing {
 pub(crate) enum Shown {
     /// Pixels of this size.
     Pixels((u32, u32)),
+    /// A host-rendered binary GPU command packet with its 4-byte format tag and logical size.
+    GpuPacket {
+        /// FourCC format tag identifying the packet layout (for example `*b"VEC1"`).
+        format: [u8; 4],
+        /// Logical frame dimensions `(width, height)` for aspect ratio and pointer mapping.
+        size: (u32, u32),
+    },
     /// A shared picture.
     #[cfg(not(target_family = "wasm"))]
     Shared(SharedPicture),
@@ -304,7 +311,7 @@ pub(crate) enum Shown {
 impl Shown {
     pub(crate) fn size(self) -> (u32, u32) {
         match self {
-            Shown::Pixels(size) => size,
+            Shown::Pixels(size) | Shown::GpuPacket { size, .. } => size,
             #[cfg(not(target_family = "wasm"))]
             Shown::Shared(picture) => picture.size,
             #[cfg(target_os = "macos")]
@@ -328,6 +335,18 @@ pub trait ScreenHost {
 
     /// Optional native picture viewport `(width, height)` for resolution-independent renderers.
     fn viewport(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Whether this host accepts binary GPU command packets identified by the 4-byte `format`
+    /// tag (for example `*b"VEC1"`).
+    fn accepts_gpu_packet(&self, _format: [u8; 4]) -> bool {
+        false
+    }
+
+    /// Returns a reusable byte buffer into which the core writes one GPU command packet in
+    /// `format` with logical dimensions `size`, or `None` if unsupported.
+    fn gpu_packet_buf(&mut self, _format: [u8; 4], _size: (u32, u32)) -> Option<&mut Vec<u8>> {
         None
     }
 
@@ -545,6 +564,27 @@ impl<'a> Screen<'a> {
         {
             None
         }
+    }
+
+    /// Whether the active host accepts binary GPU command packets in this 4-byte format tag
+    /// (for example `*b"VEC1"` for resolution-independent vector frames).
+    #[must_use]
+    pub fn accepts_gpu_packet(&self, format: [u8; 4]) -> bool {
+        self.host.as_ref().is_some_and(|host| host.accepts_gpu_packet(format))
+    }
+
+    /// Requests the host's reusable buffer for one binary GPU command packet in `format` with
+    /// logical frame dimensions `size` (used for aspect ratio and pointer mapping).
+    ///
+    /// Returns `None` when the host does not accept `format`, allowing the core to fall back to
+    /// [`Self::pixels`]. When `Some`, the buffer is cleared while preserving capacity, and the
+    /// frame is marked as presented.
+    pub fn gpu_packet(&mut self, format: [u8; 4], size: (u32, u32)) -> Option<&mut Vec<u8>> {
+        let host = self.host.as_deref_mut()?;
+        let buf = host.gpu_packet_buf(format, size)?;
+        buf.clear();
+        self.shown = Some(Shown::GpuPacket { format, size });
+        Some(buf)
     }
 
     /// Which GPU the app draws with, if it can share buffers with a core on it: only in a
@@ -893,5 +933,46 @@ mod tests {
         let screen = Screen::new(None, &mut memory, &mut scratch);
         assert_eq!(screen.finish(), None);
         assert_eq!(memory, [7; 4]);
+    }
+
+    #[test]
+    fn host_accepting_gpu_packets_receives_reused_packet_buffer() {
+        struct PacketHost {
+            pixels: Vec<u8>,
+            packet: Vec<u8>,
+        }
+        impl ScreenHost for PacketHost {
+            fn map_pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
+                self.pixels.resize(width as usize * height as usize * 4, 0);
+                &mut self.pixels
+            }
+            fn viewport(&self) -> Option<(u32, u32)> {
+                Some((1920, 2560))
+            }
+            fn accepts_gpu_packet(&self, format: [u8; 4]) -> bool {
+                format == *b"VEC1"
+            }
+            fn gpu_packet_buf(
+                &mut self,
+                format: [u8; 4],
+                _size: (u32, u32),
+            ) -> Option<&mut Vec<u8>> {
+                (format == *b"VEC1").then_some(&mut self.packet)
+            }
+        }
+
+        let mut host = PacketHost { pixels: Vec::new(), packet: vec![9, 9, 9] };
+        let (mut unused, mut scratch) = (Vec::new(), Vec::new());
+        let mut screen = Screen::with_host(&mut host, &mut unused, &mut scratch);
+        assert_eq!(screen.viewport(), Some((1920, 2560)));
+        assert!(screen.accepts_gpu_packet(*b"VEC1"));
+        assert!(!screen.accepts_gpu_packet(*b"PS1G"));
+        assert!(screen.gpu_packet(*b"PS1G", (320, 240)).is_none());
+
+        let buf = screen.gpu_packet(*b"VEC1", (480, 640)).expect("VEC1 accepted");
+        assert!(buf.is_empty(), "previous frame bytes are cleared before writing");
+        buf.extend_from_slice(b"VEC1test");
+        assert_eq!(screen.finish(), Some(Shown::GpuPacket { format: *b"VEC1", size: (480, 640) }));
+        assert_eq!(host.packet, b"VEC1test");
     }
 }

@@ -492,6 +492,80 @@ pub unsafe fn picture_height(session: *mut Session) -> u32 {
     unsafe { session_mut(session) }.map_or(0, |s| s.library.picture().0.1)
 }
 
+/// Sets the list of 4-byte GPU command-packet formats accepted by the host (`count * 4` bytes at
+/// `ptr`). Passing `count == 0` disables GPU packets and reverts to CPU RGBA8888 pictures.
+/// Returns `0` on success, `-1` on error.
+///
+/// # Safety
+/// `session` must be live and `(ptr, count * 4)` must point to valid readable bytes when
+/// `count > 0`.
+pub unsafe fn set_gpu_formats(session: *mut Session, ptr: *const u8, count: usize) -> i32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return -1;
+    };
+    let Some(byte_len) = count.checked_mul(4) else {
+        set_error(&Error::new(Code::BadRequest, "too many GPU formats"));
+        return -1;
+    };
+    // SAFETY: caller guarantees `(ptr, byte_len)` is readable when `count > 0`.
+    let raw = unsafe { bytes(ptr, byte_len) };
+    let formats = raw.as_chunks::<4>().0;
+    match s.library.set_gpu_formats(formats) {
+        Ok(()) => 0,
+        Err(why) => {
+            set_error(&Error::new(Code::Failed, why));
+            -1
+        }
+    }
+}
+
+/// Sets the host's physical viewport dimensions `(width, height)` for resolution-independent
+/// renderers (`0` clears the viewport).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn set_viewport(session: *mut Session, width: u32, height: u32) {
+    // SAFETY: caller guarantees `session` is live.
+    if let Some(s) = unsafe { session_mut(session) } {
+        s.library.set_viewport(width, height);
+    }
+}
+
+/// Little-endian FourCC format tag of the latest GPU command packet, or `0` when the latest frame
+/// produced CPU RGBA8888 pixels.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn gpu_packet_format(session: *mut Session) -> u32 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }
+        .and_then(|s| s.library.gpu_packet())
+        .map_or(0, |(format, _)| u32::from_le_bytes(format))
+}
+
+/// Pointer to the latest binary GPU command packet in Wasm linear memory, or null when none.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn gpu_packet_ptr(session: *mut Session) -> *const u8 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }
+        .and_then(|s| s.library.gpu_packet())
+        .map_or(std::ptr::null(), |(_, bytes)| bytes.as_ptr())
+}
+
+/// Byte length of the latest binary GPU command packet (`0` when none).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn gpu_packet_len(session: *mut Session) -> usize {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }
+        .and_then(|s| s.library.gpu_packet())
+        .map_or(0, |(_, bytes)| bytes.len())
+}
+
 /// Display aspect ratio (`width / height`).
 ///
 /// # Safety

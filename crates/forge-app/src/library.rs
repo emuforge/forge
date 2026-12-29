@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::control::{self, Code, Control, Error, Event, Target};
-use crate::screen::Screen;
+use crate::screen::{Screen, ScreenHost, Shown};
 use crate::session::{NotOn, ResetHow, Session, describe};
 use crate::standalone::settings;
 use crate::standalone::{CompanionFiles, Core, Input, PLAYERS, Pace, Waker};
@@ -28,10 +28,46 @@ pub struct Library {
     memory: Vec<u8>,
     scratch: Vec<u8>,
     size: (u32, u32),
+    /// Binary GPU command-packet formats accepted by the host (4-byte FourCC tags).
+    gpu_formats: Vec<[u8; 4]>,
+    /// Optional host viewport dimensions `(width, height)` in physical pixels.
+    viewport: Option<(u32, u32)>,
+    /// Format tag of the latest GPU packet, or `None` when the latest frame produced CPU pixels.
+    gpu_packet_format: Option<[u8; 4]>,
+    /// Reusable buffer holding the latest binary GPU command packet.
+    gpu_packet: Vec<u8>,
     events: VecDeque<Event>,
     paused: bool,
     frames: u64,
     ended: bool,
+}
+
+/// Internal [`ScreenHost`] connecting [`Library`] to [`Screen`] for zero-copy CPU pixels,
+/// viewport reporting, and host-rendered binary GPU command packets.
+struct LibraryHost<'a> {
+    memory: &'a mut Vec<u8>,
+    viewport: Option<(u32, u32)>,
+    gpu_formats: &'a [[u8; 4]],
+    gpu_packet: &'a mut Vec<u8>,
+}
+
+impl ScreenHost for LibraryHost<'_> {
+    fn map_pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
+        self.memory.resize(width as usize * height as usize * 4, 0);
+        &mut self.memory[..]
+    }
+
+    fn viewport(&self) -> Option<(u32, u32)> {
+        self.viewport
+    }
+
+    fn accepts_gpu_packet(&self, format: [u8; 4]) -> bool {
+        self.gpu_formats.contains(&format)
+    }
+
+    fn gpu_packet_buf(&mut self, format: [u8; 4], _size: (u32, u32)) -> Option<&mut Vec<u8>> {
+        self.gpu_formats.contains(&format).then_some(self.gpu_packet)
+    }
 }
 
 /// The values of settings by their ids and as a player sees them (`{"region": "Europe"}`), as
@@ -85,6 +121,10 @@ impl Library {
             memory: Vec::new(),
             scratch: Vec::new(),
             size: (0, 0),
+            gpu_formats: Vec::new(),
+            viewport: None,
+            gpu_packet_format: None,
+            gpu_packet: Vec::new(),
             events: VecDeque::new(),
             paused: false,
             frames: 0,
@@ -157,6 +197,10 @@ impl Library {
             memory: Vec::new(),
             scratch: Vec::new(),
             size: (0, 0),
+            gpu_formats: Vec::new(),
+            viewport: None,
+            gpu_packet_format: None,
+            gpu_packet: Vec::new(),
             events: VecDeque::new(),
             paused: false,
             frames: 0,
@@ -183,14 +227,61 @@ impl Library {
 
     /// Takes the console's picture.
     fn present(&mut self) -> Result<(), String> {
-        let mut screen = Screen::in_memory(&mut self.memory, &mut self.scratch);
+        let mut unused = Vec::new();
+        let mut host = LibraryHost {
+            memory: &mut self.memory,
+            viewport: self.viewport,
+            gpu_formats: &self.gpu_formats,
+            gpu_packet: &mut self.gpu_packet,
+        };
+        let mut screen = Screen::with_host(&mut host, &mut unused, &mut self.scratch);
         let presented = self.session.console().present(&mut screen);
         let shown = screen.finish();
         presented?;
         if let Some(shown) = shown {
             self.size = shown.size();
+            match shown {
+                Shown::GpuPacket { format, .. } => {
+                    self.gpu_packet_format = Some(format);
+                }
+                _ => {
+                    self.gpu_packet_format = None;
+                    self.gpu_packet.clear();
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Sets the list of binary GPU command-packet formats (4-byte FourCC tags) accepted by the
+    /// host, and re-presents the current frame so the core can switch immediately between GPU
+    /// packets and CPU RGBA pixels.
+    ///
+    /// # Errors
+    /// Re-presenting the current frame failed.
+    pub fn set_gpu_formats(&mut self, formats: &[[u8; 4]]) -> Result<(), String> {
+        self.gpu_formats.clear();
+        self.gpu_formats.extend_from_slice(formats);
+        if let Some(fmt) = self.gpu_packet_format
+            && !self.gpu_formats.contains(&fmt)
+        {
+            self.gpu_packet_format = None;
+            self.gpu_packet.clear();
+        }
+        self.present()
+    }
+
+    /// Sets the host's physical viewport dimensions `(width, height)` for resolution-independent
+    /// renderers (`0` in either axis clears it).
+    pub fn set_viewport(&mut self, width: u32, height: u32) {
+        self.viewport = (width > 0 && height > 0).then_some((width, height));
+    }
+
+    /// The latest binary GPU command packet (`(format, bytes)`), or `None` when the latest frame
+    /// produced CPU RGBA8888 pixels.
+    #[must_use]
+    pub fn gpu_packet(&self) -> Option<([u8; 4], &[u8])> {
+        self.gpu_packet_format.map(|format| (format, self.gpu_packet.as_slice()))
     }
 
     /// **Runs one frame** with what each player holds, and takes its picture. A paused game

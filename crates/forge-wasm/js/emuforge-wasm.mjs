@@ -291,7 +291,14 @@ export class Core {
     if (!handle) {
       throw this._readLastError();
     }
-    return new Session(this, handle);
+    const session = new Session(this, handle);
+    if (options.viewport) {
+      session.setViewport(options.viewport[0], options.viewport[1]);
+    }
+    if (options.gpuFormats) {
+      session.setGpuFormats(options.gpuFormats);
+    }
+    return session;
   }
 
   /** Whether `openFiles()` can be used: a core built before it only opens bytes. */
@@ -325,7 +332,14 @@ export class Core {
       }
     });
     if (!handle) throw this._readLastError();
-    return new Session(this, handle);
+    const session = new Session(this, handle);
+    if (options.viewport) {
+      session.setViewport(options.viewport[0], options.viewport[1]);
+    }
+    if (options.gpuFormats) {
+      session.setGpuFormats(options.gpuFormats);
+    }
+    return session;
   }
 
   // Gives `call` the files' list, the reader's place in the function table, and the game's name.
@@ -465,6 +479,68 @@ export class Session {
     const ptr = this._w.emuforge_picture_ptr(h);
     const rgba = new Uint8ClampedArray(this._w.memory.buffer, ptr, width * height * 4);
     return { width, height, rgba };
+  }
+
+  /** Whether this core build supports host-rendered binary GPU command packets. */
+  get supportsGpuPackets() {
+    return typeof this._w.emuforge_set_gpu_formats === "function";
+  }
+
+  /**
+   * Declares which 4-character GPU command-packet formats (e.g. `["VEC1"]`) the host can render.
+   * Pass `[]` to disable GPU packets and return to CPU RGBA8888 pixels.
+   */
+  setGpuFormats(formats = []) {
+    const h = this._alive();
+    if (typeof this._w.emuforge_set_gpu_formats !== "function") return;
+    const list = Array.isArray(formats) ? formats : [];
+    const raw = new Uint8Array(list.length * 4);
+    for (let i = 0; i < list.length; i++) {
+      const tag = String(list[i]);
+      if (tag.length !== 4) {
+        throw new EmuforgeError("bad_request", `GPU format tag "${tag}" must be 4 ASCII characters`);
+      }
+      for (let j = 0; j < 4; j++) {
+        raw[i * 4 + j] = tag.charCodeAt(j) & 0xff;
+      }
+    }
+    const ptr = this._core._writeTemp(raw);
+    let rc = 0;
+    try {
+      rc = this._w.emuforge_set_gpu_formats(h, ptr, list.length);
+    } finally {
+      this._core._freeTemp(ptr, raw.length);
+    }
+    if (rc !== 0) throw this._core._readLastError();
+  }
+
+  /** Sets the host's physical viewport dimensions `(width, height)` for GPU-scaled cores. */
+  setViewport(width, height) {
+    const h = this._alive();
+    this._w.emuforge_set_viewport?.(h, Math.max(0, width | 0) >>> 0, Math.max(0, height | 0) >>> 0);
+  }
+
+  /**
+   * Latest binary GPU command packet (`{ format, width, height, bytes }` as a zero-copy view
+   * into Wasm linear memory), or `null` when the latest frame produced CPU RGBA8888 pixels.
+   */
+  gpuPacket() {
+    const h = this._alive();
+    if (typeof this._w.emuforge_gpu_packet_format !== "function") return null;
+    const tag = this._w.emuforge_gpu_packet_format(h) >>> 0;
+    if (!tag) return null;
+    const len = this._w.emuforge_gpu_packet_len(h) >>> 0;
+    const ptr = this._w.emuforge_gpu_packet_ptr(h) >>> 0;
+    const format = String.fromCharCode(
+      tag & 0xff,
+      (tag >>> 8) & 0xff,
+      (tag >>> 16) & 0xff,
+      (tag >>> 24) & 0xff,
+    );
+    const width = this._w.emuforge_picture_width(h);
+    const height = this._w.emuforge_picture_height(h);
+    const bytes = len > 0 ? new Uint8Array(this._w.memory.buffer, ptr, len) : new Uint8Array(0);
+    return { format, width, height, bytes };
   }
 
   /** Latest interleaved stereo `Int16Array` audio view (`frames` stereo pairs at `rate` Hz). */

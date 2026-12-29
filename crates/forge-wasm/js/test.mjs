@@ -5,6 +5,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import zlib from "node:zlib";
 import { loadCore, EmuforgeError, FileReader, mapGamepad } from "./emuforge-wasm.mjs";
+import {
+  parseVec1Header,
+  decodeOvrOverlay,
+  VEC1_HEADER_BYTES,
+  VEC1_SEGMENT_BYTES,
+  VEC1_FLAG_CLEAR_PERSISTENCE,
+} from "./emuforge-gpu.mjs";
 
 const wasmPath = process.argv[2];
 if (!wasmPath) {
@@ -47,6 +54,12 @@ const pic1 = session.picture();
 assert.equal(pic1.width, 256);
 assert.equal(pic1.height, 224);
 assert.equal(pic1.rgba.length, 256 * 224 * 4);
+assert.equal(session.supportsGpuPackets, true);
+assert.equal(session.gpuPacket(), null);
+session.setViewport(1024, 896);
+session.setGpuFormats(["VEC1"]);
+assert.equal(session.gpuPacket(), null, "CPU-only testcore ignores VEC1 and keeps RGBA pixels");
+session.setGpuFormats([]);
 // Frame 1 encoded in top-left pixel RGB (low, mid, high).
 assert.equal(pic1.rgba[0], 1);
 assert.equal(pic1.rgba[1], 0);
@@ -248,6 +261,41 @@ session.close();
   const gp0 = { connected: false, mapping: "standard", buttons: makeBtns([1]), axes: [0, 0] };
   const gp2 = { connected: true, mapping: "standard", buttons: makeBtns([1]), axes: [0, 0] };
   assert.equal(mapGamepad(nesHello, [gp0, gp1, gp2], { player: 1 }).buttons, 1 << 0); // east -> a
+}
+
+// 12) Reusable GPU packet helpers (`emuforge-gpu.mjs`).
+{
+  const pkt = new Uint8Array(VEC1_HEADER_BYTES + 2 * VEC1_SEGMENT_BYTES);
+  const view = new DataView(pkt.buffer);
+  pkt.set([0x56, 0x45, 0x43, 0x31], 0); // "VEC1"
+  view.setUint32(4, 1, true);
+  view.setUint32(8, VEC1_FLAG_CLEAR_PERSISTENCE, true);
+  view.setUint32(12, 2, true);
+  view.setFloat32(16, 18000, true);
+  view.setFloat32(20, 0.42, true);
+  view.setFloat32(24, 1.2, true);
+  view.setFloat32(28, 0.7, true);
+  view.setFloat32(32, 2.0, true);
+  view.setFloat32(36, 0.949, true);
+  view.setFloat32(40, 0.973, true);
+  view.setFloat32(44, 1.0, true);
+  const hdr = parseVec1Header(pkt);
+  assert.equal(hdr.magic, "VEC1");
+  assert.equal(hdr.version, 1);
+  assert.equal(hdr.clearPersistence, true);
+  assert.equal(hdr.segmentCount, 2);
+  assert.equal(hdr.maxCoord, 18000);
+  assert.ok(Math.abs(hdr.persistence - 0.42) < 1e-5);
+  assert.equal(hdr.bloomLevel, 2.0);
+
+  // OVR ABGR4444 decoder (540 x 2 pixels)
+  const ovr = new Uint8Array(540 * 2 * 2);
+  const ovrView = new DataView(ovr.buffer);
+  ovrView.setUint16(0, 0xf842, true); // A=15, B=8, G=4, R=2
+  const decoded = decodeOvrOverlay(ovr);
+  assert.equal(decoded.width, 540);
+  assert.equal(decoded.height, 2);
+  assert.deepEqual([...decoded.rgba.slice(0, 4)], [34, 68, 136, 255]);
 }
 
 console.log(`forge-wasm conformance OK (${(bytes.length / 1024).toFixed(1)} KiB, 0 imports)`);

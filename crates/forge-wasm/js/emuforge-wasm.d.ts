@@ -42,12 +42,23 @@ export interface OpenOptions {
   settings?: Record<string, boolean | string | number>;
   time?: number;
   files?: Record<string, Uint8Array | ArrayBuffer>;
+  /** 4-character GPU command-packet formats the host can render (e.g. `["VEC1"]`). */
+  gpuFormats?: string[];
+  /** Physical viewport dimensions `[width, height]` in pixels for GPU-scaled cores. */
+  viewport?: [number, number];
 }
 
 export interface PictureView {
   width: number;
   height: number;
   rgba: Uint8ClampedArray;
+}
+
+export interface GpuPacketView {
+  format: string;
+  width: number;
+  height: number;
+  bytes: Uint8Array;
 }
 
 export interface SoundView {
@@ -93,6 +104,10 @@ export class Session {
   plug(playersMask: number): void;
   step(): void;
   picture(): PictureView;
+  readonly supportsGpuPackets: boolean;
+  setGpuFormats(formats: string[]): void;
+  setViewport(width: number, height: number): void;
+  gpuPacket(): GpuPacketView | null;
   sound(): SoundView;
   aspect(): number;
   frameRate(): number;

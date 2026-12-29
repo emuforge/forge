@@ -114,6 +114,17 @@ class Builds(unittest.TestCase):
         cases = json.loads(self.cases.read_text(encoding="utf-8"))
         self.assertEqual([case["name"] for case in cases], ["a", "b", "refused", "c"])
 
+    def test_cases_count_picks_evenly_stratified_sample(self):
+        strat = self.folder / "strat"
+        strat.mkdir()
+        for idx in range(10):
+            (strat / f"g{idx:02}.nes").touch()
+        args = ["cases", self.cases, "--games", strat, "--end", ".nes", "--count", 4]
+        self.assertEqual(self.run_it(*args), 0)
+        names = [case["name"] for case in json.loads(self.cases.read_text(encoding="utf-8"))]
+        self.assertEqual(len(names), 4)
+        self.assertEqual((names[0], names[-1]), ("g00", "g09"))
+
     def test_sweep_records_ratios_and_catches_ram_differences(self):
         self.run_it("cases", self.cases, "--games", self.folder / "games", "--end", ".nes")
         out = self.folder / "sweep.jsonl"

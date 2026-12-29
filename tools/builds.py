@@ -2,7 +2,7 @@
 """Compares two builds of an emulator's core frame by frame, or times them, for a change that must
 not change what games do. It knows no console: each build is the emulator's own developer program.
 
-    tools/builds.py cases OUT.json --games FOLDER [FOLDER...] --end .zip [--every N] [-- ARGS...]
+    tools/builds.py cases OUT.json --games FOLDER [FOLDER...] --end .zip [--every N | --count N] [-- ARGS...]
     tools/builds.py compare OLD NEW CASES --out RESULTS.jsonl [--jobs N] [--headless] [--skip PART]
     tools/builds.py reload NEW CASES [--jobs N]
     tools/builds.py times OLD NEW CASES [--cpu N] [--rounds N] [--quiet]
@@ -164,9 +164,16 @@ def make_cases(options):
                 and "[BIOS]" not in str(path.relative_to(folder))
             )
         )
+    selected = games[:: options.every]
+    if options.count is not None and 0 < options.count < len(selected):
+        if options.count == 1:
+            selected = [selected[0]]
+        else:
+            step = (len(selected) - 1) / (options.count - 1)
+            selected = [selected[round(i * step)] for i in range(options.count)]
     cases = [
         {"name": game.name[: -len(options.end)], "args": [str(game), *options.args]}
-        for game in games[:: options.every]
+        for game in selected
     ]
     options.out.write_text(json.dumps(cases, indent=1), encoding="utf-8")
     print(f"{len(cases)} cases")
@@ -334,6 +341,7 @@ def main(arguments):
     make.add_argument("--games", type=Path, nargs="+", required=True)
     make.add_argument("--end", required=True)
     make.add_argument("--every", type=int, default=1)
+    make.add_argument("--count", type=int)
     for name in ("compare", "reload", "times", "sweep"):
         command = commands.add_parser(name)
         if name != "reload":

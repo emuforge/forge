@@ -31,6 +31,7 @@ pub(crate) mod ios_scene;
 pub mod library;
 #[cfg(not(target_family = "wasm"))]
 pub mod libretro;
+pub mod locale;
 #[cfg(not(target_family = "wasm"))]
 pub mod logger;
 #[cfg(not(target_family = "wasm"))]

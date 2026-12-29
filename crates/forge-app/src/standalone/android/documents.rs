@@ -162,6 +162,30 @@ pub fn release(tree: &str) {
     }
 }
 
+/// Returns the device's default BCP-47 language tag via `java.util.Locale.getDefault().toLanguageTag()`.
+pub(crate) fn system_locale_tag() -> Option<String> {
+    let vm = VM.get()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let res = env.with_local_frame(8, |env| {
+        let locale = env
+            .call_static_method("java/util/Locale", "getDefault", "()Ljava/util/Locale;", &[])?
+            .l()?;
+        if locale.is_null() {
+            return Ok(None);
+        }
+        let tag = env.call_method(locale, "toLanguageTag", "()Ljava/lang/String;", &[])?.l()?;
+        if tag.is_null() {
+            return Ok(None);
+        }
+        let text: String = env.get_string(&JString::from(tag))?.into();
+        Ok((!text.is_empty()).then_some(text))
+    });
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    res.ok().flatten()
+}
+
 /// Plain text from Android's clipboard via `ForgeActivity.readClipboard()`, when available.
 pub(crate) fn read_clipboard() -> Option<String> {
     call("clipboard", |env, activity| {

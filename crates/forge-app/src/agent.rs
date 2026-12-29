@@ -233,7 +233,7 @@ impl<'a> AgentHost<'a> {
                     "touch": d.touch,
                 })).collect::<Vec<_>>(),
                 "commands": [
-                    "hello", "snapshot", "layout", "resize",
+                    "hello", "snapshot", "layout", "resize", "set_locale",
                     "pad_press", "pad_hold", "pad_snapshot", "capture_pad",
                     "key_press", "type_text", "find", "capture_key", "close",
                     "click", "double_click", "right_click", "click_ref", "scroll", "scroll_x", "drag",
@@ -262,6 +262,13 @@ impl<'a> AgentHost<'a> {
                 }))
             }
             "resize" => self.cmd_resize(req),
+            "set_locale" => {
+                let tag = req.get("locale").and_then(Value::as_str);
+                self.view.set_locale_hint(tag);
+                let grid = parse_grid_arg(req.get("grid"), false);
+                let snap = self.capture_snapshot();
+                Ok(self.decorate_snapshot(&snap, grid, false))
+            }
             "pad_press" => self.cmd_pad_press(req, 1),
             "pad_hold" => {
                 let repeats = req
@@ -541,6 +548,9 @@ impl<'a> AgentHost<'a> {
             ((w, h), DisplayMetrics { scale, insets, touch, dark_mode })
         };
         self.apply_viewport(size, display);
+        if let Some(locale_val) = req.get("locale") {
+            self.view.set_locale_hint(locale_val.as_str());
+        }
         let grid = parse_grid_arg(req.get("grid"), false);
         let snap = self.capture_snapshot();
         Ok(self.decorate_snapshot(&snap, grid, false))

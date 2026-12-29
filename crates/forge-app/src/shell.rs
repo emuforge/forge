@@ -879,6 +879,12 @@ pub trait View {
         let _ = metrics;
     }
 
+    /// Updates the view with an explicit host locale hint (BCP-47 tag such as `"es-MX"`,
+    /// `"zh-TW"`, or `"de"`), or `None` to fall back to the host OS locale.
+    fn set_locale_hint(&mut self, tag: Option<&str>) {
+        let _ = tag;
+    }
+
     /// **Whether the window should be in fullscreen now,** or back in a window: a setting of the
     /// view's. It is asked after everything that the view is told; `None` leaves it as it is.
     /// Only the desktop has a window that can be either.

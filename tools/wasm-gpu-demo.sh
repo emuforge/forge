@@ -20,7 +20,8 @@ fi
 cp "$forge/crates/forge-wasm/js/emuforge-wasm.mjs" "$stage/"
 cp "$forge/crates/forge-wasm/js/emuforge-gpu.mjs" "$stage/"
 [[ -f "$dir/apps/$id-wasm/${id}-gpu.mjs" ]] && cp "$dir/apps/$id-wasm/${id}-gpu.mjs" "$stage/"
-cp "$forge/crates/forge-wasm/js/demo.html" "$stage/index.html"
+sed "s/name=\"emuforge-default-core\" content=\"[^\"]*\"/name=\"emuforge-default-core\" content=\"${id}\"/" \
+  "$forge/crates/forge-wasm/js/demo.html" > "$stage/index.html"
 
 echo "Serving $id WASM GPU validator at: http://127.0.0.1:${port}/?core=${id}"
 echo "Stage directory: $stage"

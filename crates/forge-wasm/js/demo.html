@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="emuforge-default-core" content="vexemu" />
   <title>emuforge WASM GPU Validator</title>
   <style>
     :root {
@@ -294,7 +295,8 @@
     import { createGpuPresenter, decodeOverlayFile, registerGpuRenderer } from "./emuforge-gpu.mjs";
 
     const params = new URLSearchParams(location.search);
-    const coreName = params.get("core") || "vexemu";
+    const defaultCore = document.querySelector('meta[name="emuforge-default-core"]')?.content || "vexemu";
+    const coreName = params.get("core") || defaultCore;
     const wasmUrl = params.get("wasm") || `./${coreName}.wasm`;
 
     const elTitle = document.getElementById("core-title");

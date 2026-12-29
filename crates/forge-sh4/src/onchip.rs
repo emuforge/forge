@@ -217,8 +217,16 @@ pub struct OnChip {
     pub mcr: u32,
     /// Port control register A (`PCTRA`).
     pub pctra: u32,
-    /// Port A data register (`PDTRA`, used for Dreamcast cable detection).
+    /// Port A output data latch (`PDTRA`).
     pub pdtra: u16,
+    /// External Port A pin mask (bits set to 1 are driven externally when configured as input,
+    /// e.g. Dreamcast video cable straps on pins 8 and 9 = `0x0300`).
+    pub pdtra_ext_mask: u16,
+    /// External Port A pin levels for bits selected by [`Self::pdtra_ext_mask`].
+    pub pdtra_ext_val: u16,
+    /// When `true`, Port A pins 0 and 1 share a wired net (open-drain/coupled
+    /// board trace used on Dreamcast hardware).
+    pub pdtra_coupled_01: bool,
     /// Port control register B (`PCTRB`).
     pub pctrb: u32,
     /// Port B data register (`PDTRB`).
@@ -311,6 +319,9 @@ impl OnChip {
             mcr: 0,
             pctra: 0,
             pdtra: 0,
+            pdtra_ext_mask: 0,
+            pdtra_ext_val: 0,
+            pdtra_coupled_01: false,
             pctrb: 0,
             pdtrb: 0,
             rfcr: 0,
@@ -488,6 +499,51 @@ impl OnChip {
 impl Sh4 {
     /// Reads an SH-4 on-chip peripheral register at `addr` (either P4
     /// `0xFF00_0000..=0xFFFF_FFFF` or Area 7 P2 alias `0x1F00_0000..=0x1FFF_FFFF`).
+    /// Evaluates SH-4 BSC `PDTRA` (`0xFF80_0030`) per the SH7750 Hardware Manual:
+    /// - Output pins (`PCTRA[2*i] == 1`) return the output latch bit from `pdtra`.
+    /// - Input pins (`PCTRA[2*i] == 0`) selected by `pdtra_ext_mask` return `pdtra_ext_val`.
+    /// - Other input pins return `1` when internal pull-up is enabled (`PCTRA[2*i+1] == 0`)
+    ///   and `0` when pull-up is disabled (`PCTRA[2*i+1] == 1`).
+    /// - When `pdtra_coupled_01` is set, pins 0 and 1 share a single coupled net.
+    fn read_pdtra(&self) -> u16 {
+        let pctra = self.onchip.pctra;
+        let out = self.onchip.pdtra;
+        let ext_mask = self.onchip.pdtra_ext_mask;
+        let ext_val = self.onchip.pdtra_ext_val;
+        let mut res = 0u16;
+        for i in 0..16u32 {
+            let bit = 1u16 << i;
+            let cfg = (pctra >> (i * 2)) & 3;
+            let val = if (cfg & 1) != 0 {
+                (out & bit) != 0
+            } else if (ext_mask & bit) != 0 {
+                (ext_val & bit) != 0
+            } else {
+                // SH7750 PCTRA: bit 2*i+1 == 0 enables internal pull-up (reads high).
+                (cfg & 2) == 0
+            };
+            if val {
+                res |= bit;
+            }
+        }
+        if self.onchip.pdtra_coupled_01 {
+            let c0 = pctra & 3;
+            let c1 = (pctra >> 2) & 3;
+            let out0 = (c0 & 1) != 0;
+            let out1 = (c1 & 1) != 0;
+            let wire = if (out0 && (out & 1) == 0) || (out1 && (out & 2) == 0) {
+                false
+            } else if (out0 && (out & 1) != 0) || (out1 && (out & 2) != 0) {
+                true
+            } else {
+                // Both inputs: high if either has its internal pull-up enabled (PUP == 0).
+                (c0 & 2) == 0 || (c1 & 2) == 0
+            };
+            res = (res & !3) | if wire { 3 } else { 0 };
+        }
+        res
+    }
+
     pub(crate) fn onchip_read(&mut self, addr: u32, size: u32, at: u64) -> u32 {
         let off = addr & 0x00FF_FFFF;
         match off {
@@ -537,7 +593,7 @@ impl Sh4 {
                 u32::from(self.onchip.rfcr)
             }
             0x0080_002C => self.onchip.pctra,
-            0x0080_0030 => u32::from(self.onchip.pdtra),
+            0x0080_0030 => u32::from(self.read_pdtra()),
             0x0080_0040 => self.onchip.pctrb,
             0x0080_0044 => u32::from(self.onchip.pdtrb),
             0x0080_0048 => u32::from(self.onchip.gpioic),

@@ -1312,3 +1312,25 @@ fn opcode_0000_executes_as_nop_including_in_delay_slot() {
     assert_eq!(cpu.r[0], 42, "JMP @R3 with 0x0000 delay slot must jump cleanly without trapping");
     assert_eq!(cpu.onchip.expevt, 0, "0x0000 must not raise EXPEVT 0x180 or 0x1A0");
 }
+
+#[test]
+fn bsc_pctra_pdtra_input_pullups_external_pins_and_coupled_01() {
+    let mut cpu = Sh4::new();
+    let mut bus = TestBus::new(0x0C00_0000, 0x1000);
+    cpu.onchip.pdtra_ext_mask = 0x0300;
+    cpu.onchip.pdtra_ext_val = 0x0200; // e.g. RGB cable on pins 9:8
+    cpu.onchip.pdtra_coupled_01 = true;
+
+    // Pins 8..9 input (no pull-up), pin 0 input+pull-up, pin 1 input no-pull-up.
+    cpu.onchip_write(&mut bus, 0xFF80_002C, 4, 0x000A_03F8, 0);
+    cpu.onchip_write(&mut bus, 0xFF80_0030, 2, 0x0000, 0);
+    let r1 = cpu.onchip_read(0xFF80_0030, 2, 0);
+    assert_eq!(r1 & 0x0300, 0x0200, "external cable pins must survive PDTRA writes");
+    assert_eq!(r1 & 0x0003, 0x0003, "coupled pin 0 pull-up must pull pin 1 high");
+
+    // Drive pin 0 as output LOW while pin 1 remains input -> coupled wire drops low.
+    cpu.onchip_write(&mut bus, 0xFF80_002C, 4, 0x000A_03FB, 0);
+    cpu.onchip_write(&mut bus, 0xFF80_0030, 2, 0x0002, 0);
+    let r2 = cpu.onchip_read(0xFF80_0030, 2, 0);
+    assert_eq!(r2 & 0x0003, 0x0000, "driving coupled pin 0 low must pull pin 1 low");
+}

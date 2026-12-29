@@ -860,10 +860,15 @@ class EmuforgeAudioProcessor extends AudioWorkletProcessor {
         this.R[slot] = pcm[i * 2 + 1];
         this.writeIdx++;
       }
-      const target = Math.round(this.srcRate * this.targetSec);
-      if (this.writeIdx - this.readIdx > this.CAP - 2048) {
+      const target = Math.max(256, Math.round(this.srcRate * this.targetSec));
+      const maxBuffered = Math.min(
+        this.CAP - 2048,
+        Math.max(target * 3, Math.round(this.srcRate * 0.18)),
+      );
+      if (this.writeIdx - this.readIdx > maxBuffered) {
         this.readIdx = this.writeIdx - target;
         this.phase = 0;
+        this.smoothErr = 0;
       }
     };
   }
@@ -1022,10 +1027,15 @@ export async function createAudioPlayer(audioCtx, options = {}) {
           ring.R[slot] = pcm[i * 2 + 1] * inv;
           ring.writeIdx++;
         }
-        const target = Math.round(rate * (targetMs / 1000));
-        if (ring.writeIdx - ring.readIdx > AUDIO_RING_CAP - 2048) {
+        const target = Math.max(256, Math.round(rate * (targetMs / 1000)));
+        const maxBuffered = Math.min(
+          AUDIO_RING_CAP - 2048,
+          Math.max(target * 3, Math.round(rate * 0.18)),
+        );
+        if (ring.writeIdx - ring.readIdx > maxBuffered) {
           ring.readIdx = ring.writeIdx - target;
           ring.phase = 0;
+          ring.smoothErr = 0;
         }
       }
     },

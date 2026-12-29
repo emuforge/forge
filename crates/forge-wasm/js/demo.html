@@ -890,6 +890,13 @@
     });
     window.addEventListener("keyup", (e) => keysHeld.delete(e.code));
     window.addEventListener("blur", () => keysHeld.clear());
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && audioPlayer) {
+        audioPlayer.clear();
+      }
+      lastTick = performance.now();
+      accumMs = 0;
+    });
     window.addEventListener("resize", () => {
       if (elScale.value === "native" && session) renderCurrentFrame();
     });

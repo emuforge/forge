@@ -1,5 +1,6 @@
 //! Games, and what is kept for them. A game's file is only ever read.
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -122,8 +123,9 @@ impl Drop for BridgedPath {
     }
 }
 
-/// More than any cartridge has: the largest of the Nintendo 64's are 64 MiB. It only keeps a file that is not a game from filling memory.
-pub(crate) const LARGEST: u64 = 256 << 20;
+/// More than any cartridge has: the largest Nintendo DS cartridges are 512 MiB. It only keeps a
+/// file that is not a game from filling memory.
+pub(crate) const LARGEST: u64 = 512 << 20;
 
 /// More than any compressed CD CHD image read into memory (such as on WebAssembly).
 pub(crate) const LARGEST_DISC: u64 = 1 << 30;
@@ -267,6 +269,35 @@ pub fn read_game_bytes_named(
         return unpack_zip(data, kinds, true).map_err(|e| format!("cannot read zip: {e}"));
     }
     Ok((data.to_vec(), fallback_name.to_owned()))
+}
+
+/// Reads a game from bytes in memory without copying when `data` is not a `.zip` archive (or
+/// `"zip"` is listed in `kinds`). Useful for large cartridges (such as 256-512 MiB DS ROMs) on
+/// memory-constrained hosts like WebAssembly.
+///
+/// # Errors
+/// `data` is too large, or is a `.zip` that cannot be unpacked.
+pub fn read_game_cow<'a>(data: &'a [u8], kinds: &[&str]) -> Result<Cow<'a, [u8]>, String> {
+    if data.len() as u64 > LARGEST {
+        return Err("it is too large for a game".into());
+    }
+    if forge_zip::is_zip(data) {
+        if wants_raw_zip(kinds) {
+            if let Ok(archive) = forge_zip::Archive::open(data)
+                && archive_has_disc(&archive)
+            {
+                return Err(
+                    "cannot read zip: zipped disc images are not supported in memory; pass the .chd file directly"
+                        .into(),
+                );
+            }
+            return Ok(Cow::Borrowed(data));
+        }
+        return unpack_zip(data, kinds, true)
+            .map(|(bytes, _)| Cow::Owned(bytes))
+            .map_err(|e| format!("cannot read zip: {e}"));
+    }
+    Ok(Cow::Borrowed(data))
 }
 
 /// Reads a game from bytes in memory. A `.zip` archive is unpacked automatically unless `"zip"` is

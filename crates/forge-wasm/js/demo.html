@@ -168,6 +168,8 @@
       border-radius: 6px;
       box-shadow: 0 18px 60px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
       image-rendering: auto;
+      touch-action: none;
+      user-select: none;
     }
     #stage canvas.pixelated { image-rendering: pixelated; }
     #status {
@@ -454,6 +456,46 @@
       canvas.classList.toggle("pixelated", activeMode === "cpu");
     }
 
+    let pointerDown = false;
+    let pointerPos = null;
+
+    function updateCanvasPointer(ev, isDown) {
+      if (!canvas || !session || typeof session.setPointer !== "function") return;
+      if (!isDown) {
+        pointerDown = false;
+        pointerPos = null;
+        session.setPointer(null, [false, false]);
+        return;
+      }
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = (ev.clientX - rect.left) / rect.width;
+      const ny = (ev.clientY - rect.top) / rect.height;
+      const px = Math.max(0, Math.min(canvas.width - 1, Math.floor(nx * canvas.width)));
+      const py = Math.max(0, Math.min(canvas.height - 1, Math.floor(ny * canvas.height)));
+      pointerDown = true;
+      pointerPos = [px, py];
+      session.setPointer(pointerPos, [true, false]);
+    }
+
+    function attachCanvasPointer(el) {
+      el.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 && ev.pointerType === "mouse") return;
+        el.setPointerCapture?.(ev.pointerId);
+        updateCanvasPointer(ev, true);
+      });
+      el.addEventListener("pointermove", (ev) => {
+        if (!pointerDown) return;
+        updateCanvasPointer(ev, true);
+      });
+      const release = (ev) => {
+        if (pointerDown) updateCanvasPointer(ev, false);
+        try { el.releasePointerCapture?.(ev.pointerId); } catch {}
+      };
+      el.addEventListener("pointerup", release);
+      el.addEventListener("pointercancel", release);
+    }
+
     async function rebuildRenderer() {
       if (presenter) {
         presenter.destroy();
@@ -462,6 +504,7 @@
       ctx2d = null;
       elStage.innerHTML = "";
       canvas = document.createElement("canvas");
+      attachCanvasPointer(canvas);
       elStage.appendChild(canvas);
 
       const prefer = elBackend.value;
@@ -962,9 +1005,9 @@
           btnTestCart.hidden = false;
         } else {
           elOvCard.hidden = true;
-          lastAspect = 4 / 3;
-          logicalW = 320;
-          logicalH = 240;
+          lastAspect = core.hello.emulator.name === "dsemu" ? (256 / 384) : (4 / 3);
+          logicalW = core.hello.emulator.name === "dsemu" ? 256 : 320;
+          logicalH = core.hello.emulator.name === "dsemu" ? 384 : 240;
         }
         // Auto-load optional per-core GPU renderer plugin (`./<core>-gpu.mjs`).
         try {

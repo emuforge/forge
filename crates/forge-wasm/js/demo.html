@@ -669,15 +669,36 @@
       const down = keysHeld.has("ArrowDown") || keysHeld.has("KeyS");
       const left = keysHeld.has("ArrowLeft") || keysHeld.has("KeyA");
       const right = keysHeld.has("ArrowRight") || keysHeld.has("KeyD");
-      if (up) buttons |= bitOf("up");
-      if (down) buttons |= bitOf("down");
-      if (left) buttons |= bitOf("left");
-      if (right) buttons |= bitOf("right");
-      if (keysHeld.has("KeyZ") || keysHeld.has("KeyJ")) buttons |= bitOf("west");
-      if (keysHeld.has("KeyX") || keysHeld.has("KeyK")) buttons |= bitOf("north");
-      if (keysHeld.has("KeyC") || keysHeld.has("KeyL")) buttons |= bitOf("south");
-      if (keysHeld.has("KeyV") || keysHeld.has("Semicolon")) buttons |= bitOf("east");
+      const hasRightStickBtns = defs.some((b) => b.pad === "right_up");
+      if (keysHeld.has("ArrowUp") || (!hasRightStickBtns && up)) buttons |= bitOf("up");
+      if (keysHeld.has("ArrowDown") || (!hasRightStickBtns && down)) buttons |= bitOf("down");
+      if (keysHeld.has("ArrowLeft") || (!hasRightStickBtns && left)) buttons |= bitOf("left");
+      if (keysHeld.has("ArrowRight") || (!hasRightStickBtns && right)) buttons |= bitOf("right");
+      // Drive primary analog stick from WASD (and Arrows when no gamepad stick is tilted).
+      const kx = (keysHeld.has("KeyD") ? 32767 : 0) - (keysHeld.has("KeyA") ? 32767 : 0);
+      const ky = (keysHeld.has("KeyW") ? 32767 : 0) - (keysHeld.has("KeyS") ? 32767 : 0);
+      if (kx !== 0) axes[0] = kx;
+      if (ky !== 0) axes[1] = ky;
+      if (hasRightStickBtns) {
+        if (keysHeld.has("KeyZ")) buttons |= bitOf("south");
+        if (keysHeld.has("KeyC") || keysHeld.has("KeyX")) buttons |= bitOf("west");
+        if (keysHeld.has("KeyQ")) buttons |= bitOf("l2");
+        if (keysHeld.has("Digit1")) buttons |= bitOf("l1");
+        if (keysHeld.has("Digit2") || keysHeld.has("KeyE")) buttons |= bitOf("r1");
+        if (keysHeld.has("KeyI")) buttons |= bitOf("right_up");
+        if (keysHeld.has("KeyK")) buttons |= bitOf("right_down");
+        if (keysHeld.has("KeyJ")) buttons |= bitOf("right_left");
+        if (keysHeld.has("KeyL")) buttons |= bitOf("right_right");
+      } else {
+        if (keysHeld.has("KeyZ") || keysHeld.has("KeyJ")) buttons |= bitOf("west");
+        if (keysHeld.has("KeyX") || keysHeld.has("KeyK")) buttons |= bitOf("north");
+        if (keysHeld.has("KeyC") || keysHeld.has("KeyL")) buttons |= bitOf("south");
+        if (keysHeld.has("KeyV") || keysHeld.has("Semicolon")) buttons |= bitOf("east");
+        if (keysHeld.has("KeyQ")) buttons |= bitOf("l1");
+        if (keysHeld.has("KeyE")) buttons |= bitOf("r1");
+      }
       if (keysHeld.has("Enter")) buttons |= bitOf("start");
+      if (keysHeld.has("ShiftRight") || keysHeld.has("Backspace")) buttons |= bitOf("select");
       return { buttons: buttons >>> 0, axes };
     }
 

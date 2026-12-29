@@ -793,6 +793,10 @@ export function mapGamepad(hello, gamepads, options = {}) {
       else if (pad === "down") hit = down;
       else if (pad === "left") hit = left;
       else if (pad === "right") hit = right;
+      else if (pad === "right_up") hit = ax[3] !== undefined && ax[3] < -deadzone;
+      else if (pad === "right_down") hit = ax[3] !== undefined && ax[3] > deadzone;
+      else if (pad === "right_left") hit = ax[2] !== undefined && ax[2] < -deadzone;
+      else if (pad === "right_right") hit = ax[2] !== undefined && ax[2] > deadzone;
       else if (pad === "l1") hit = buttonPressed(b, 4) || (!hasL2 && buttonPressed(b, 6));
       else if (pad === "r1") hit = buttonPressed(b, 5) || (!hasR2 && buttonPressed(b, 7));
       else if (pad in PAD_BUTTON_INDEX) hit = buttonPressed(b, PAD_BUTTON_INDEX[pad]);

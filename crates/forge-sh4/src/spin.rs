@@ -108,7 +108,8 @@ impl Sh4 {
             if bus.has_pc_hooks() && bus.on_pc_hook(self.pc, self) {
                 return false;
             }
-            self.run_block::<B, Trial>(bus, code, until, &mut |_| {});
+            let mut rf = self.ram_fast(bus);
+            self.run_block::<B, Trial>(bus, code, &mut rf, until, &mut |_| {});
             if self.spin.changed {
                 return false;
             }

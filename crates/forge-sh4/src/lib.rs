@@ -607,6 +607,7 @@ impl Sh4 {
         &mut self,
         bus: &mut B,
         code: &mut Code,
+        rf: &mut exec::RamFast,
         limit: u64,
         line: &mut dyn FnMut(TraceLine),
     ) -> exec::Exit {
@@ -620,9 +621,9 @@ impl Sh4 {
             },
         };
         if M::TRACE || M::TRIAL {
-            self.exec_apart::<B, M>(bus, code, block, limit, line)
+            self.exec_apart::<B, M>(bus, code, block, rf, limit, line)
         } else {
-            self.exec::<B, M>(bus, code, block, limit, line)
+            self.exec::<B, M>(bus, code, block, rf, limit, line)
         }
     }
 
@@ -653,6 +654,7 @@ impl Sh4 {
             if bus_ev > self.cycles {
                 limit = limit.min(bus_ev);
             }
+            let mut rf = self.ram_fast(bus);
             while self.cycles < limit && !self.attention && !self.in_delay_slot {
                 if bus.pc_may_hook(self.pc) && bus.on_pc_hook(self.pc, self) {
                     self.cycles = self.cycles.wrapping_add(1);
@@ -663,16 +665,13 @@ impl Sh4 {
                     break;
                 }
                 let pc = self.pc;
-                let exit = self.run_block::<_, exec::Plain>(bus, &mut code, limit, &mut |_| {});
+                let exit =
+                    self.run_block::<_, exec::Plain>(bus, &mut code, &mut rf, limit, &mut |_| {});
                 if bus.needs_jit_invalidation() {
                     break 'outer;
                 }
                 if exit == exec::Exit::Loop && self.pc <= pc && self.spin.enabled {
                     self.try_spin(bus, &mut code, limit);
-                }
-                let new_ev = bus.next_event_cycle();
-                if new_ev > self.cycles && new_ev < limit {
-                    limit = new_ev;
                 }
             }
             if self.cycles >= bus.next_event_cycle() {
@@ -717,7 +716,8 @@ impl Sh4 {
                 self.check_interrupts();
                 continue;
             }
-            self.run_block::<_, exec::Trace>(bus, &mut code, until, line);
+            let mut rf = self.ram_fast(bus);
+            self.run_block::<_, exec::Trace>(bus, &mut code, &mut rf, until, line);
         }
 
         if (self.onchip.tmu_tstr & 7) != 0 {

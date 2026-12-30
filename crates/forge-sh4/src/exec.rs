@@ -297,9 +297,9 @@ const fn is_delayed(k: K) -> bool {
     )
 }
 
-/// Precomputed direct-RAM fast-path parameters hoisted once per block in [`Sh4::exec`].
+/// Precomputed direct-RAM fast-path parameters hoisted once per slice in [`Sh4::run`].
 #[derive(Clone, Copy)]
-struct RamFast {
+pub(crate) struct RamFast {
     base: u32,
     area: u32,
     mask: usize,
@@ -311,7 +311,7 @@ struct RamFast {
 impl Sh4 {
     /// Computes direct-RAM fast-path parameters valid for the current `MMUCR`/`SR`/`CCR` state.
     #[inline(always)]
-    fn ram_fast<B: Bus>(&self, bus: &B) -> RamFast {
+    pub(crate) fn ram_fast<B: Bus>(&self, bus: &B) -> RamFast {
         let base = bus.ram_base();
         let area = bus.ram_area_size();
         let len = bus.ram().len();
@@ -339,7 +339,7 @@ impl Sh4 {
         &mut self,
         bus: &mut B,
         va: u32,
-        rf: RamFast,
+        rf: &RamFast,
         cyc: u8,
     ) -> Result<u8, MmuFault> {
         if va.wrapping_sub(rf.va_lo) < rf.va_span {
@@ -359,7 +359,7 @@ impl Sh4 {
         &mut self,
         bus: &mut B,
         va: u32,
-        rf: RamFast,
+        rf: &RamFast,
         cyc: u8,
     ) -> Result<u16, MmuFault> {
         if va.wrapping_sub(rf.va_lo) < rf.va_span {
@@ -379,7 +379,7 @@ impl Sh4 {
         &mut self,
         bus: &mut B,
         va: u32,
-        rf: RamFast,
+        rf: &RamFast,
         cyc: u8,
     ) -> Result<u32, MmuFault> {
         if va.wrapping_sub(rf.va_lo) < rf.va_span {
@@ -399,7 +399,7 @@ impl Sh4 {
         &mut self,
         bus: &mut B,
         va: u32,
-        rf: RamFast,
+        rf: &RamFast,
         cyc: u8,
     ) -> Result<u64, MmuFault> {
         if va.wrapping_sub(rf.va_lo) < rf.va_span {
@@ -1401,10 +1401,11 @@ impl Sh4 {
         bus: &mut B,
         code: &Code,
         block: Block,
+        rf: &mut RamFast,
         limit: u64,
         line: &mut dyn FnMut(TraceLine),
     ) -> Exit {
-        self.exec::<B, M>(bus, code, block, limit, line)
+        self.exec::<B, M>(bus, code, block, rf, limit, line)
     }
 
     /// Runs one decoded block from `code`.
@@ -1415,13 +1416,13 @@ impl Sh4 {
         bus: &mut B,
         code: &Code,
         block: Block,
+        rf: &mut RamFast,
         limit: u64,
         line: &mut dyn FnMut(TraceLine),
     ) -> Exit {
         let first = block.start as usize;
         let ops = &code.ops[first..first + usize::from(block.len)];
         let self_work_loop = !M::TRACE && !M::TRIAL && (block.flags & BLOCK_SELF_WORK_LOOP) != 0;
-        let mut rf = self.ram_fast(bus);
 
         macro_rules! try_mem {
             ($expr:expr, $idx:expr, $cyc:expr) => {
@@ -1672,7 +1673,7 @@ impl Sh4 {
                     }
                     K::MovCa => {
                         try_mem!(
-                            self.fast_w32::<B, M>(bus, self.r[n], self.r[0], &mut rf, o.cyc),
+                            self.fast_w32::<B, M>(bus, self.r[n], self.r[0], rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1781,7 +1782,7 @@ impl Sh4 {
                                 bus,
                                 self.r[n].wrapping_add(i),
                                 self.r[m] as u8,
-                                &mut rf,
+                                rf,
                                 o.cyc
                             ),
                             idx,
@@ -1795,7 +1796,7 @@ impl Sh4 {
                                 bus,
                                 self.r[n].wrapping_add(i),
                                 self.r[m] as u16,
-                                &mut rf,
+                                rf,
                                 o.cyc
                             ),
                             idx,
@@ -1809,7 +1810,7 @@ impl Sh4 {
                                 bus,
                                 self.r[n].wrapping_add(i),
                                 self.r[m],
-                                &mut rf,
+                                rf,
                                 o.cyc
                             ),
                             idx,
@@ -1820,28 +1821,28 @@ impl Sh4 {
                     K::StBD => {
                         let v = self.r[m] as u8;
                         let a = self.r[n].wrapping_sub(1);
-                        try_mem!(self.fast_w8::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
+                        try_mem!(self.fast_w8::<B, M>(bus, a, v, rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::StWD => {
                         let v = self.r[m] as u16;
                         let a = self.r[n].wrapping_sub(2);
-                        try_mem!(self.fast_w16::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
+                        try_mem!(self.fast_w16::<B, M>(bus, a, v, rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::StLD => {
                         let v = self.r[m];
                         let a = self.r[n].wrapping_sub(4);
-                        try_mem!(self.fast_w32::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
+                        try_mem!(self.fast_w32::<B, M>(bus, a, v, rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::StBX => {
                         let a = self.r[n].wrapping_add(self.r[0]);
                         try_mem!(
-                            self.fast_w8::<B, M>(bus, a, self.r[m] as u8, &mut rf, o.cyc),
+                            self.fast_w8::<B, M>(bus, a, self.r[m] as u8, rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1850,7 +1851,7 @@ impl Sh4 {
                     K::StWX => {
                         let a = self.r[n].wrapping_add(self.r[0]);
                         try_mem!(
-                            self.fast_w16::<B, M>(bus, a, self.r[m] as u16, &mut rf, o.cyc),
+                            self.fast_w16::<B, M>(bus, a, self.r[m] as u16, rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1858,11 +1859,7 @@ impl Sh4 {
                     }
                     K::StLX => {
                         let a = self.r[n].wrapping_add(self.r[0]);
-                        try_mem!(
-                            self.fast_w32::<B, M>(bus, a, self.r[m], &mut rf, o.cyc),
-                            idx,
-                            o.cyc
-                        );
+                        try_mem!(self.fast_w32::<B, M>(bus, a, self.r[m], rf, o.cyc), idx, o.cyc);
                         check_stale!(idx);
                     }
                     K::StBG => {
@@ -1871,7 +1868,7 @@ impl Sh4 {
                                 bus,
                                 self.gbr.wrapping_add(i),
                                 self.r[0] as u8,
-                                &mut rf,
+                                rf,
                                 o.cyc
                             ),
                             idx,
@@ -1885,7 +1882,7 @@ impl Sh4 {
                                 bus,
                                 self.gbr.wrapping_add(i),
                                 self.r[0] as u16,
-                                &mut rf,
+                                rf,
                                 o.cyc
                             ),
                             idx,
@@ -1899,7 +1896,7 @@ impl Sh4 {
                                 bus,
                                 self.gbr.wrapping_add(i),
                                 self.r[0],
-                                &mut rf,
+                                rf,
                                 o.cyc
                             ),
                             idx,
@@ -1925,17 +1922,13 @@ impl Sh4 {
                             K::OrB => v | (i as u8),
                             _ => v ^ (i as u8),
                         };
-                        try_mem!(self.fast_w8::<B, M>(bus, a, res, &mut rf, o.cyc), idx, o.cyc);
+                        try_mem!(self.fast_w8::<B, M>(bus, a, res, rf, o.cyc), idx, o.cyc);
                         check_stale!(idx);
                     }
                     K::Tas => {
                         let a = self.r[n];
                         let v = try_mem!(self.fast_r8(bus, a, rf, o.cyc), idx, o.cyc);
-                        try_mem!(
-                            self.fast_w8::<B, M>(bus, a, v | 0x80, &mut rf, o.cyc),
-                            idx,
-                            o.cyc
-                        );
+                        try_mem!(self.fast_w8::<B, M>(bus, a, v | 0x80, rf, o.cyc), idx, o.cyc);
                         self.set_t(v == 0);
                         check_stale!(idx);
                     }
@@ -1945,7 +1938,7 @@ impl Sh4 {
                     K::StcM => {
                         let v = self.get_sys(o.m);
                         let a = self.r[n].wrapping_sub(4);
-                        try_mem!(self.fast_w32::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
+                        try_mem!(self.fast_w32::<B, M>(bus, a, v, rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
@@ -2030,7 +2023,7 @@ impl Sh4 {
                     }
                     K::FMovStore32 => {
                         try_mem!(
-                            self.fast_w32::<B, M>(bus, self.r[n], self.fr[m], &mut rf, o.cyc),
+                            self.fast_w32::<B, M>(bus, self.r[n], self.fr[m], rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -2038,43 +2031,31 @@ impl Sh4 {
                     }
                     K::FMovStore64 => {
                         let v = self.pair_mem_bits(m);
-                        try_mem!(
-                            self.fast_w64::<B, M>(bus, self.r[n], v, &mut rf, o.cyc),
-                            idx,
-                            o.cyc
-                        );
+                        try_mem!(self.fast_w64::<B, M>(bus, self.r[n], v, rf, o.cyc), idx, o.cyc);
                         check_stale!(idx);
                     }
                     K::FMovStorePre32 => {
                         let a = self.r[n].wrapping_sub(4);
-                        try_mem!(
-                            self.fast_w32::<B, M>(bus, a, self.fr[m], &mut rf, o.cyc),
-                            idx,
-                            o.cyc
-                        );
+                        try_mem!(self.fast_w32::<B, M>(bus, a, self.fr[m], rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::FMovStorePre64 => {
                         let a = self.r[n].wrapping_sub(8);
                         let v = self.pair_mem_bits(m);
-                        try_mem!(self.fast_w64::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
+                        try_mem!(self.fast_w64::<B, M>(bus, a, v, rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::FMovStoreIdx32 => {
                         let a = self.r[n].wrapping_add(self.r[0]);
-                        try_mem!(
-                            self.fast_w32::<B, M>(bus, a, self.fr[m], &mut rf, o.cyc),
-                            idx,
-                            o.cyc
-                        );
+                        try_mem!(self.fast_w32::<B, M>(bus, a, self.fr[m], rf, o.cyc), idx, o.cyc);
                         check_stale!(idx);
                     }
                     K::FMovStoreIdx64 => {
                         let a = self.r[n].wrapping_add(self.r[0]);
                         let v = self.pair_mem_bits(m);
-                        try_mem!(self.fast_w64::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
+                        try_mem!(self.fast_w64::<B, M>(bus, a, v, rf, o.cyc), idx, o.cyc);
                         check_stale!(idx);
                     }
 
@@ -2172,7 +2153,7 @@ impl Sh4 {
                     }
                     K::RteSr => {
                         self.set_sr(self.ssr);
-                        rf = self.ram_fast(bus);
+                        *rf = self.ram_fast(bus);
                     }
                     K::LatchT => self.latch = self.sr & sr::T,
                     K::LatchR => self.latch = self.r[n].wrapping_add(i),

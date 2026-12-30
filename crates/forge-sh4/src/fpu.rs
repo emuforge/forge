@@ -16,39 +16,57 @@ pub const QNAN_F32: u32 = 0x7FBF_FFFF;
 pub const QNAN_F64: u64 = 0x7FF7_FFFF_FFFF_FFFF;
 
 /// Flushes a single-precision subnormal to signed zero when `dn` is true.
-#[inline]
+#[inline(always)]
 pub fn flush_f32(v: f32, dn: bool) -> f32 {
-    let bits = v.to_bits();
-    if dn && (bits & 0x7F80_0000) == 0 && (bits & 0x007F_FFFF) != 0 {
-        f32::from_bits(bits & 0x8000_0000)
-    } else {
-        v
+    if dn {
+        let bits = v.to_bits();
+        if (bits & 0x7FFF_FFFF) < 0x0080_0000 {
+            return f32::from_bits(bits & 0x8000_0000);
+        }
     }
+    v
 }
 
 /// Flushes a double-precision subnormal to signed zero when `dn` is true.
-#[inline]
+#[inline(always)]
 pub fn flush_f64(v: f64, dn: bool) -> f64 {
-    let bits = v.to_bits();
-    if dn && (bits & 0x7FF0_0000_0000_0000) == 0 && (bits & 0x000F_FFFF_FFFF_FFFF) != 0 {
-        f64::from_bits(bits & 0x8000_0000_0000_0000)
-    } else {
-        v
+    if dn {
+        let bits = v.to_bits();
+        if (bits & 0x7FFF_FFFF_FFFF_FFFF) < 0x0010_0000_0000_0000 {
+            return f64::from_bits(bits & 0x8000_0000_0000_0000);
+        }
     }
+    v
 }
 
 /// Normalizes an `f32` result for SH-4: flushes denormals when `dn` is true,
 /// and canonicalizes NaN payloads.
-#[inline]
+#[inline(always)]
 pub fn finish_f32(v: f32, dn: bool) -> u32 {
-    if v.is_nan() { QNAN_F32 } else { flush_f32(v, dn).to_bits() }
+    let bits = v.to_bits();
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        QNAN_F32
+    } else if dn && abs < 0x0080_0000 {
+        bits & 0x8000_0000
+    } else {
+        bits
+    }
 }
 
 /// Normalizes an `f64` result for SH-4: flushes denormals when `dn` is true,
 /// and canonicalizes NaN payloads.
-#[inline]
+#[inline(always)]
 pub fn finish_f64(v: f64, dn: bool) -> u64 {
-    if v.is_nan() { QNAN_F64 } else { flush_f64(v, dn).to_bits() }
+    let bits = v.to_bits();
+    let abs = bits & 0x7FFF_FFFF_FFFF_FFFF;
+    if abs > 0x7FF0_0000_0000_0000 {
+        QNAN_F64
+    } else if dn && abs < 0x0010_0000_0000_0000 {
+        bits & 0x8000_0000_0000_0000
+    } else {
+        bits
+    }
 }
 
 /// Converts a single-precision float to signed 32-bit integer (`FTRC FRn, FPUL`),
@@ -448,19 +466,31 @@ impl Sh4 {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use core::arch::wasm32::{
-                f64x2, f64x2_add, f64x2_extract_lane, f64x2_mul, f64x2_splat,
+                f64x2_add, f64x2_extract_lane, f64x2_mul, f64x2_promote_low_f32x4, f64x2_splat,
+                i32x4_shuffle, u32x4, u32x4_lt, u32x4_splat, v128, v128_and, v128_bitselect,
             };
             let xf = &self.xf;
-            let load_pair = |a: u32, b: u32| {
-                if dn {
-                    f64x2(
-                        f64::from(flush_f32(f32::from_bits(a), true)),
-                        f64::from(flush_f32(f32::from_bits(b), true)),
-                    )
+            let abs_mask = u32x4_splat(0x7FFF_FFFF);
+            let min_norm = u32x4_splat(0x0080_0000);
+            let sign_mask = u32x4_splat(0x8000_0000);
+            let load_col = |c: usize| -> (v128, v128) {
+                let raw = u32x4(xf[c], xf[c + 1], xf[c + 2], xf[c + 3]);
+                let clean = if dn {
+                    let is_sub = u32x4_lt(v128_and(raw, abs_mask), min_norm);
+                    v128_bitselect(v128_and(raw, sign_mask), raw, is_sub)
                 } else {
-                    f64x2(f64::from(f32::from_bits(a)), f64::from(f32::from_bits(b)))
-                }
+                    raw
+                };
+                let lo = f64x2_promote_low_f32x4(clean);
+                let hi = f64x2_promote_low_f32x4(i32x4_shuffle::<2, 3, 2, 3>(clean, clean));
+                (lo, hi)
             };
+
+            let (c0_lo, c0_hi) = load_col(0);
+            let (c1_lo, c1_hi) = load_col(4);
+            let (c2_lo, c2_hi) = load_col(8);
+            let (c3_lo, c3_hi) = load_col(12);
+
             let sv0 = f64x2_splat(v0);
             let sv1 = f64x2_splat(v1);
             let sv2 = f64x2_splat(v2);
@@ -468,23 +498,17 @@ impl Sh4 {
 
             let r01 = f64x2_add(
                 f64x2_add(
-                    f64x2_add(
-                        f64x2_mul(load_pair(xf[0], xf[1]), sv0),
-                        f64x2_mul(load_pair(xf[4], xf[5]), sv1),
-                    ),
-                    f64x2_mul(load_pair(xf[8], xf[9]), sv2),
+                    f64x2_add(f64x2_mul(c0_lo, sv0), f64x2_mul(c1_lo, sv1)),
+                    f64x2_mul(c2_lo, sv2),
                 ),
-                f64x2_mul(load_pair(xf[12], xf[13]), sv3),
+                f64x2_mul(c3_lo, sv3),
             );
             let r23 = f64x2_add(
                 f64x2_add(
-                    f64x2_add(
-                        f64x2_mul(load_pair(xf[2], xf[3]), sv0),
-                        f64x2_mul(load_pair(xf[6], xf[7]), sv1),
-                    ),
-                    f64x2_mul(load_pair(xf[10], xf[11]), sv2),
+                    f64x2_add(f64x2_mul(c0_hi, sv0), f64x2_mul(c1_hi, sv1)),
+                    f64x2_mul(c2_hi, sv2),
                 ),
-                f64x2_mul(load_pair(xf[14], xf[15]), sv3),
+                f64x2_mul(c3_hi, sv3),
             );
             self.fr[vn_base] = finish_f32(f64x2_extract_lane::<0>(r01) as f32, dn);
             self.fr[vn_base + 1] = finish_f32(f64x2_extract_lane::<1>(r01) as f32, dn);

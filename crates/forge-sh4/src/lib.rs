@@ -146,6 +146,16 @@ pub trait Bus {
         &mut []
     }
 
+    /// Physical address span mapped to [`Bus::ram`] starting at [`Bus::ram_base`].
+    ///
+    /// Defaults to `self.ram().len()`. Boards with power-of-two mirrored RAM areas
+    /// (such as Dreamcast's 64 MiB Area 3 mirroring 16 MiB SDRAM 4x) may return the
+    /// full mirror span so aliased RAM accesses stay on the inline fast path.
+    #[inline]
+    fn ram_area_size(&self) -> u32 {
+        self.ram().len() as u32
+    }
+
     /// Delivers a 32-byte Store Queue burst flushed by `PREF @Rn` to resolved
     /// physical address `addr` (bits 28:26 come from `QACR0`/`QACR1`, or UTLB
     /// when `MMUCR.AT == 1`).
@@ -189,6 +199,14 @@ pub trait Bus {
     /// the fast block loop skip the hook check on block entry.
     fn has_pc_hooks(&self) -> bool {
         true
+    }
+
+    /// Fast inline predicate indicating whether [`Bus::on_pc_hook`] may intercept `pc`.
+    /// Defaults to [`Bus::has_pc_hooks`]; boards with fixed BIOS hook ranges can filter
+    /// out normal guest code PCs without entering `on_pc_hook`.
+    #[inline]
+    fn pc_may_hook(&self, _pc: u32) -> bool {
+        self.has_pc_hooks()
     }
 
     /// Optional HLE hook invoked before fetching an instruction at virtual `pc`.
@@ -589,6 +607,7 @@ impl Sh4 {
         &mut self,
         bus: &mut B,
         code: &mut Code,
+        limit: u64,
         line: &mut dyn FnMut(TraceLine),
     ) -> exec::Exit {
         let mode = block_mode(self.sr, self.fpscr);
@@ -601,9 +620,9 @@ impl Sh4 {
             },
         };
         if M::TRACE || M::TRIAL {
-            self.exec_apart::<B, M>(bus, code, block, line)
+            self.exec_apart::<B, M>(bus, code, block, limit, line)
         } else {
-            self.exec::<B, M>(bus, code, block, line)
+            self.exec::<B, M>(bus, code, block, limit, line)
         }
     }
 
@@ -635,7 +654,7 @@ impl Sh4 {
                 limit = limit.min(bus_ev);
             }
             while self.cycles < limit && !self.attention && !self.in_delay_slot {
-                if bus.has_pc_hooks() && bus.on_pc_hook(self.pc, self) {
+                if bus.pc_may_hook(self.pc) && bus.on_pc_hook(self.pc, self) {
                     self.cycles = self.cycles.wrapping_add(1);
                     self.check_interrupts();
                     if bus.needs_jit_invalidation() {
@@ -644,7 +663,7 @@ impl Sh4 {
                     break;
                 }
                 let pc = self.pc;
-                let exit = self.run_block::<_, exec::Plain>(bus, &mut code, &mut |_| {});
+                let exit = self.run_block::<_, exec::Plain>(bus, &mut code, limit, &mut |_| {});
                 if bus.needs_jit_invalidation() {
                     break 'outer;
                 }
@@ -693,12 +712,12 @@ impl Sh4 {
             if !self.prepare(bus, &mut code, until) {
                 continue;
             }
-            if bus.has_pc_hooks() && bus.on_pc_hook(self.pc, self) {
+            if bus.pc_may_hook(self.pc) && bus.on_pc_hook(self.pc, self) {
                 self.cycles = self.cycles.wrapping_add(1);
                 self.check_interrupts();
                 continue;
             }
-            self.run_block::<_, exec::Trace>(bus, &mut code, line);
+            self.run_block::<_, exec::Trace>(bus, &mut code, until, line);
         }
 
         if (self.onchip.tmu_tstr & 7) != 0 {

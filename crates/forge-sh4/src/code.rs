@@ -67,16 +67,22 @@ pub struct Op {
     pub imm: u32,
 }
 
+/// Block flag: block contains a `DT` counter decrement and branches back to its own `pc`
+/// (guaranteed non-idle work loop eligible for inline re-entry inside `Sh4::exec`).
+pub(crate) const BLOCK_SELF_WORK_LOOP: u8 = 1 << 0;
+
 /// Metadata for a cached decoded block.
 #[derive(Clone, Copy, Debug)]
 pub struct Block {
-    pc: u32,
+    pub(crate) pc: u32,
     mode: u8,
     asid: u8,
     /// Starting index in [`Code::ops`].
     pub start: u32,
     /// Number of operations in the block.
     pub len: u8,
+    /// Derived block execution hints (e.g. [`BLOCK_SELF_WORK_LOOP`]).
+    pub(crate) flags: u8,
 }
 
 /// Direct-mapped decoded block cache and flat operation arena.
@@ -104,7 +110,7 @@ impl Code {
     /// Discards all cached decoded blocks while retaining allocated table and arena buffers.
     pub fn clear(&mut self) {
         if !self.table.is_empty() {
-            self.table.fill(Block { pc: NONE_PC, mode: 0, asid: 0, start: 0, len: 0 });
+            self.table.fill(Block { pc: NONE_PC, mode: 0, asid: 0, start: 0, len: 0, flags: 0 });
         }
         self.ops.clear();
         self.pcs.clear();
@@ -129,7 +135,8 @@ impl Code {
 
     fn insert(&mut self, b: Block) {
         if self.table.is_empty() {
-            self.table = vec![Block { pc: NONE_PC, mode: 0, asid: 0, start: 0, len: 0 }; SLOTS];
+            self.table =
+                vec![Block { pc: NONE_PC, mode: 0, asid: 0, start: 0, len: 0, flags: 0 }; SLOTS];
         }
         self.table[Self::slot_index(b.pc, b.mode)] = b;
     }
@@ -432,6 +439,7 @@ impl Sh4 {
         // Register all fetched RAM halfwords in the L1 4 KiB page filter and 32B line SMC map.
         let ram_base = bus.ram_base();
         let ram_len = bus.ram().len();
+        let ram_area = bus.ram_area_size();
         if ram_len > 0 {
             if self.cache.code_pages.len() < ram_len / 4096 {
                 self.cache.code_pages.resize(ram_len / 4096, 0);
@@ -439,12 +447,61 @@ impl Sh4 {
             if self.cache.code_lines.len() < ram_len / 32 {
                 self.cache.code_lines.resize(ram_len / 32, 0);
             }
+            let mask = if ram_len.is_power_of_two() { ram_len - 1 } else { usize::MAX };
             for &phys in &phys_fetched {
-                let off = phys.wrapping_sub(ram_base) as usize;
-                if off < ram_len {
-                    self.cache.code_pages[off >> 12] = 1;
-                    self.cache.code_lines[off >> 5] |= 1 << ((off >> 1) & 15);
+                let raw_off = phys.wrapping_sub(ram_base);
+                if raw_off < ram_area {
+                    let off = (raw_off as usize) & mask;
+                    if off < ram_len {
+                        self.cache.code_pages[off >> 12] = 1;
+                        self.cache.code_lines[off >> 5] |= 1 << ((off >> 1) & 15);
+                    }
                 }
+            }
+        }
+
+        let mut flags = 0u8;
+        if !b.apart && !bus.pc_may_hook(start_pc) {
+            let has_dt = b.ops.iter().any(|o| matches!(o.k, K::Dt | K::DtBf));
+            let jumps_self = b.ops.iter().any(|o| {
+                matches!(
+                    o.k,
+                    K::Bt
+                        | K::Bf
+                        | K::Bts
+                        | K::Bfs
+                        | K::BtLatched
+                        | K::BfLatched
+                        | K::DtBf
+                        | K::TstBt
+                        | K::TstBf
+                        | K::TstIBt
+                        | K::TstIBf
+                        | K::CmpEqBt
+                        | K::CmpEqBf
+                        | K::CmpEqIBt
+                        | K::CmpEqIBf
+                        | K::CmpGtBt
+                        | K::CmpGtBf
+                        | K::CmpGeBt
+                        | K::CmpGeBf
+                        | K::CmpHiBt
+                        | K::CmpHiBf
+                        | K::CmpHsBt
+                        | K::CmpHsBf
+                        | K::CmpPzBt
+                        | K::CmpPzBf
+                        | K::CmpPlBt
+                        | K::CmpPlBf
+                        | K::FCmpEqSBt
+                        | K::FCmpEqSBf
+                        | K::FCmpGtSBt
+                        | K::FCmpGtSBf
+                        | K::Jmp
+                ) && (o.imm & !1) == start_pc
+            });
+            if has_dt && jumps_self {
+                flags |= BLOCK_SELF_WORK_LOOP;
             }
         }
 
@@ -454,6 +511,7 @@ impl Sh4 {
             asid,
             start: code.ops.len() as u32,
             len: b.ops.len() as u8,
+            flags,
         };
         code.ops.extend_from_slice(&b.ops);
         code.pcs.extend_from_slice(&b.pcs);
@@ -488,7 +546,9 @@ impl Sh4 {
         }
         let phys = if self.mmu.enabled() {
             let priv_mode = (self.sr & sr::MD) != 0 || self.rte_delay_slot;
-            if deliver_fault {
+            if priv_mode && (pc & 0xC000_0000) == 0x8000_0000 {
+                pc & 0x1FFF_FFFF
+            } else if deliver_fault {
                 match self.mmu.translate_fetch(pc, priv_mode) {
                     Ok(p) => p,
                     Err(fault) => {
@@ -497,24 +557,25 @@ impl Sh4 {
                     }
                 }
             } else {
-                // Speculative lookahead inside a multi-op block: do not mutate MMU
-                // fault state (TEA/PTEH/URC) if this fetch misses.
-                let mut mmu_copy = self.mmu.clone();
-                match mmu_copy.translate_fetch(pc, priv_mode) {
-                    Ok(p) => {
-                        self.mmu = mmu_copy;
-                        p
-                    }
-                    Err(_) => return None,
-                }
+                self.mmu.probe_fetch(pc, priv_mode)?
             }
         } else {
             pc & 0x1FFF_FFFF
         };
-        let off = phys.wrapping_sub(bus.ram_base()) as usize;
-        let word = match bus.ram().get(off..off.wrapping_add(2)) {
-            Some(b) => u16::from_le_bytes([b[0], b[1]]),
-            None => bus.read_u16(phys, self.cycles),
+        let raw_off = phys.wrapping_sub(bus.ram_base());
+        let ram = bus.ram();
+        let word = if raw_off < bus.ram_area_size() && !ram.is_empty() {
+            let off = if ram.len().is_power_of_two() {
+                (raw_off as usize) & (ram.len() - 1)
+            } else {
+                raw_off as usize
+            };
+            match ram.get(off..off.wrapping_add(2)) {
+                Some(b) => u16::from_le_bytes([b[0], b[1]]),
+                None => bus.read_u16(phys, self.cycles),
+            }
+        } else {
+            bus.read_u16(phys, self.cycles)
         };
         Some((word, phys))
     }

@@ -744,9 +744,13 @@ mod imp {
                     continue;
                 }
 
-                // Advance SLEEP halt cleanly to next timer/slice boundary.
+                // Advance SLEEP halt cleanly to next timer/board/slice boundary.
                 if cpu.halted {
-                    let next = until.min(cpu.onchip_next_event());
+                    let mut next = until.min(cpu.onchip_next_event());
+                    let bus_ev = bus.next_event_cycle();
+                    if bus_ev > cpu.cycles {
+                        next = next.min(bus_ev);
+                    }
                     cpu.cycles = next.max(cpu.cycles.wrapping_add(1));
                     continue;
                 }
@@ -792,7 +796,11 @@ mod imp {
                 let slot = dispatch_index(pc, mode);
                 self.dispatch[slot] = DispatchEntry { pc, mode, code: code_ptr };
 
-                let limit = until.min(cpu.onchip_next_event());
+                let mut limit = until.min(cpu.onchip_next_event());
+                let bus_ev = bus.next_event_cycle();
+                if bus_ev > cpu.cycles {
+                    limit = limit.min(bus_ev);
+                }
                 if cpu.cycles >= limit {
                     continue;
                 }
@@ -940,7 +948,8 @@ mod imp {
             ctx.smc_off = 0;
             ctx.smc_size = 0;
             ctx.io_exit_flag = 0;
-            ctx.irq_pending = u32::from(cpu.onchip.pending_interrupt(bus.irl_level()).is_some());
+            ctx.irq_pending =
+                u32::from(cpu.onchip.pending_interrupt(bus.irl_level_at(cpu.cycles)).is_some());
 
             ctx.cycles = cpu.cycles;
             ctx.limit = limit;
@@ -1273,7 +1282,11 @@ mod imp {
     /// Avoids scanning on-chip TMU/DMAC/SCIF state on every VRAM/TA/AICA store.
     #[inline]
     fn check_external_irq<B: Bus>(ctx: &mut Sh4JitContext, cpu: &Sh4, bus: &B) -> u32 {
-        let irl = bus.irl_level();
+        let bus_ev = bus.next_event_cycle();
+        if bus_ev > ctx.cycles && bus_ev < ctx.limit {
+            ctx.limit = bus_ev;
+        }
+        let irl = bus.irl_level_at(ctx.cycles);
         if irl < 15 {
             ctx.irq_pending = 1;
             if (cpu.sr & sr::BL) == 0 {

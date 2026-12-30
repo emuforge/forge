@@ -166,6 +166,19 @@ pub trait Bus {
         15
     }
 
+    /// Cycle-aware external `IRL[3:0]` query at CPU cycle `at`. Defaults to
+    /// [`Bus::irl_level`].
+    fn irl_level_at(&self, _at: u64) -> u8 {
+        self.irl_level()
+    }
+
+    /// Next scheduled board-side interrupt/event cycle (`u64::MAX` when none is
+    /// pending). Clamps interpreter and JIT run slices so deferred DMA IRQs
+    /// fire on their target cycle even while the CPU runs in Main RAM.
+    fn next_event_cycle(&self) -> u64 {
+        u64::MAX
+    }
+
     /// Optional cycle up to which polling reads to `addr` return unchanged data
     /// (enables exact spin-loop skipping). Returning `0` or `<= at` disables skip.
     fn stable_until(&self, _addr: u32, _at: u64) -> u64 {
@@ -465,7 +478,7 @@ impl Sh4 {
             self.irq_check = false;
             return false;
         }
-        let irl = bus.irl_level();
+        let irl = bus.irl_level_at(self.cycles);
         let Some((prio, intevt)) = self.onchip.pending_interrupt(irl) else {
             self.irq_check = false;
             return false;
@@ -553,7 +566,11 @@ impl Sh4 {
             if !self.prepare(bus, &mut code, until) {
                 continue;
             }
-            let limit = until.min(self.onchip.next_event);
+            let mut limit = until.min(self.onchip.next_event);
+            let bus_ev = bus.next_event_cycle();
+            if bus_ev > self.cycles {
+                limit = limit.min(bus_ev);
+            }
             while self.cycles < limit && !self.attention && !self.in_delay_slot {
                 if bus.has_pc_hooks() && bus.on_pc_hook(self.pc, self) {
                     self.cycles = self.cycles.wrapping_add(1);
@@ -563,8 +580,16 @@ impl Sh4 {
                 let pc = self.pc;
                 let exit = self.run_block::<_, exec::Plain>(bus, &mut code, &mut |_| {});
                 if exit == exec::Exit::Loop && self.pc <= pc && self.spin.enabled {
-                    self.try_spin(bus, &mut code, until);
+                    self.try_spin(bus, &mut code, limit);
                 }
+                let new_ev = bus.next_event_cycle();
+                if new_ev > self.cycles && new_ev < limit {
+                    limit = new_ev;
+                }
+            }
+            if self.cycles >= bus.next_event_cycle() {
+                self.irq_check = true;
+                self.attention = true;
             }
         }
 

@@ -160,6 +160,7 @@ function stop() {
 function emitFrame(force = false) {
   const snd = session.sound();
   let pcm = null;
+  const soundRate = snd && snd.rate > 0 ? snd.rate : 48000;
   if (!fastForward && snd && snd.frames > 0) {
     pcm = new Int16Array(snd.pcm).slice().buffer;
   }
@@ -170,14 +171,14 @@ function emitFrame(force = false) {
       const packet = gp.bytes.slice().buffer;
       const { format, width, height } = gp;
       self.postMessage(
-        { type: "gpu_frame", format, width, height, aspect: session.aspect(), packet, pcm },
+        { type: "gpu_frame", format, width, height, aspect: session.aspect(), packet, pcm, soundRate },
         pcm ? [packet, pcm] : [packet],
       );
       return;
     }
   }
   if (pictureOut && !force) {
-    if (pcm) self.postMessage({ type: "sound", pcm }, [pcm]);
+    if (pcm) self.postMessage({ type: "sound", pcm, soundRate }, [pcm]);
     return;
   }
   pictureOut = true;
@@ -185,7 +186,7 @@ function emitFrame(force = false) {
   const rgba = new Uint8Array(pic.rgba).slice().buffer;
   const { width, height } = pic;
   self.postMessage(
-    { type: "frame", width, height, aspect: session.aspect(), rgba, pcm },
+    { type: "frame", width, height, aspect: session.aspect(), rgba, pcm, soundRate },
     pcm ? [rgba, pcm] : [rgba],
   );
 }

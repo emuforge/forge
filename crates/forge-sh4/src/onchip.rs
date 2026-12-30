@@ -546,7 +546,13 @@ impl Sh4 {
         res
     }
 
-    pub(crate) fn onchip_read(&mut self, addr: u32, size: u32, at: u64) -> u32 {
+    pub(crate) fn onchip_read<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        addr: u32,
+        size: u32,
+        at: u64,
+    ) -> u32 {
         let off = addr & 0x00FF_FFFF;
         match off {
             // CCN (0xFF00_0000)
@@ -604,6 +610,7 @@ impl Sh4 {
             0x00A0_0000..=0x00A0_003F => {
                 let ch = ((off - 0x00A0_0000) >> 4) as usize;
                 let reg = (off >> 2) & 3;
+                bus.sync_dmac(ch, &mut self.onchip.dmac[ch]);
                 let d = &self.onchip.dmac[ch];
                 match reg {
                     0 => d.sar,
@@ -765,6 +772,7 @@ impl Sh4 {
             0x00A0_0000..=0x00A0_003F => {
                 let ch = ((off - 0x00A0_0000) >> 4) as usize;
                 let reg = (off >> 2) & 3;
+                bus.sync_dmac(ch, &mut self.onchip.dmac[ch]);
                 match reg {
                     0 => self.onchip.dmac[ch].sar = val,
                     1 => self.onchip.dmac[ch].dar = val,
@@ -773,8 +781,11 @@ impl Sh4 {
                         // TE (bit 1) can only be cleared by writing 0.
                         let old_te = self.onchip.dmac[ch].chcr & DMAC_TE;
                         self.onchip.dmac[ch].chcr = (val & !DMAC_TE) | (old_te & val & DMAC_TE);
-                        self.maybe_start_dmac(bus, ch, at);
                     }
+                }
+                bus.on_dmac_write(ch, reg, val);
+                if reg == 3 {
+                    self.maybe_start_dmac(bus, ch, at);
                 }
                 self.check_interrupts();
             }
@@ -912,8 +923,10 @@ impl Sh4 {
             return;
         }
         let rs = (d.chcr >> 8) & 0xF;
-        if (dmaor & DMAOR_DDT) != 0 || rs != 4 {
-            // External DREQ / DDT burst channel (e.g. Dreamcast HOLLY CH2 TA DMA).
+        if rs != 4 {
+            // External DREQ / DDT burst channel (e.g. Dreamcast HOLLY CH2 TA DMA, RS=2).
+            // Per SH7750 Manual Section 14.3.3/14.4.4, RS=0100 (auto-request) executes
+            // internally even when DMAOR.DDT == 1.
             bus.on_dmac_trigger(ch, self, at);
             return;
         }

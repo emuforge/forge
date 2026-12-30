@@ -1324,14 +1324,14 @@ fn bsc_pctra_pdtra_input_pullups_external_pins_and_coupled_01() {
     // Pins 8..9 input (no pull-up), pin 0 input+pull-up, pin 1 input no-pull-up.
     cpu.onchip_write(&mut bus, 0xFF80_002C, 4, 0x000A_03F8, 0);
     cpu.onchip_write(&mut bus, 0xFF80_0030, 2, 0x0000, 0);
-    let r1 = cpu.onchip_read(0xFF80_0030, 2, 0);
+    let r1 = cpu.onchip_read(&mut bus, 0xFF80_0030, 2, 0);
     assert_eq!(r1 & 0x0300, 0x0200, "external cable pins must survive PDTRA writes");
     assert_eq!(r1 & 0x0003, 0x0003, "coupled pin 0 pull-up must pull pin 1 high");
 
     // Drive pin 0 as output LOW while pin 1 remains input -> coupled wire drops low.
     cpu.onchip_write(&mut bus, 0xFF80_002C, 4, 0x000A_03FB, 0);
     cpu.onchip_write(&mut bus, 0xFF80_0030, 2, 0x0002, 0);
-    let r2 = cpu.onchip_read(0xFF80_0030, 2, 0);
+    let r2 = cpu.onchip_read(&mut bus, 0xFF80_0030, 2, 0);
     assert_eq!(r2 & 0x0003, 0x0000, "driving coupled pin 0 low must pull pin 1 low");
 }
 
@@ -1495,4 +1495,94 @@ fn fldi0_fldi1_succeed_when_fpscr_pr_is_set() {
     assert_eq!(run_cpu.onchip.expevt, 0);
     assert_eq!(run_cpu.fr[3], 0x0000_0000);
     assert_eq!(run_cpu.fr[5], 0x3F80_0000);
+}
+
+#[test]
+fn dmac_auto_request_rs4_runs_with_dmaor_ddt_and_sync_dmac_ordering() {
+    struct SyncDmacBus {
+        ram: Vec<u8>,
+        pending_completed: bool,
+        pending_sar: u32,
+        writes: Vec<(usize, u32, u32)>,
+    }
+    impl Bus for SyncDmacBus {
+        fn read_u8(&mut self, addr: u32, _: u64) -> u8 {
+            self.ram[(addr & 0xFFFF) as usize]
+        }
+        fn read_u16(&mut self, addr: u32, _: u64) -> u16 {
+            let o = (addr & 0xFFFF) as usize;
+            u16::from_le_bytes([self.ram[o], self.ram[o + 1]])
+        }
+        fn read_u32(&mut self, addr: u32, _: u64) -> u32 {
+            let o = (addr & 0xFFFF) as usize;
+            u32::from_le_bytes(self.ram[o..o + 4].try_into().unwrap())
+        }
+        fn write_u8(&mut self, addr: u32, val: u8, _: u64) {
+            self.ram[(addr & 0xFFFF) as usize] = val;
+        }
+        fn write_u16(&mut self, addr: u32, val: u16, _: u64) {
+            let o = (addr & 0xFFFF) as usize;
+            self.ram[o..o + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        fn write_u32(&mut self, addr: u32, val: u32, _: u64) {
+            let o = (addr & 0xFFFF) as usize;
+            self.ram[o..o + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        fn sync_dmac(&mut self, ch: usize, dmac: &mut crate::onchip::DmacChannel) {
+            if ch == 2 && self.pending_completed {
+                dmac.sar = self.pending_sar;
+                dmac.dmatcr = 0;
+                dmac.chcr |= DMAC_TE;
+                self.pending_completed = false;
+            }
+        }
+        fn on_dmac_write(&mut self, ch: usize, reg: u32, val: u32) {
+            self.writes.push((ch, reg, val));
+            if ch == 2 && reg == 0 {
+                self.pending_sar = val;
+            }
+        }
+    }
+
+    let mut bus = SyncDmacBus {
+        ram: vec![0; 0x1_0000],
+        pending_completed: false,
+        pending_sar: 0,
+        writes: Vec::new(),
+    };
+    let mut cpu = Sh4::new();
+
+    // 1. Auto-request DMAC2 (RS = 4) must execute internally even with DMAOR.DDT = 1.
+    for i in 0..4u32 {
+        bus.write_u32(0x0C00_1000 + i * 4, 0xCAFE_0000 + i, 0);
+    }
+    cpu.onchip_write(&mut bus, 0xFFA0_0040, 4, DMAOR_DME | DMAOR_DDT | 0x0200, 0);
+    cpu.onchip_write(&mut bus, 0xFFA0_0020, 4, 0x0C00_1000, 0); // SAR2
+    cpu.onchip_write(&mut bus, 0xFFA0_0024, 4, 0x0C00_2000, 0); // DAR2
+    cpu.onchip_write(&mut bus, 0xFFA0_0028, 4, 4, 0); // DMATCR2
+    // CHCR2: DM=inc (01), SM=inc (01), RS=4 (auto-request), TS=4B (011), DE=1
+    let chcr_rs4 = (1 << 14) | (1 << 12) | (4 << 8) | (3 << 4) | DMAC_DE;
+    cpu.onchip_write(&mut bus, 0xFFA0_002C, 4, chcr_rs4, 0);
+    for i in 0..4u32 {
+        assert_eq!(bus.read_u32(0x0C00_2000 + i * 4, 0), 0xCAFE_0000 + i);
+    }
+    assert_ne!(cpu.onchip.dmac[2].chcr & DMAC_TE, 0, "RS=4 must set TE under DMAOR.DDT=1");
+
+    // 2. sync_dmac flushes deferred completion BEFORE guest reads/writes of DMAC2.
+    cpu.onchip.dmac[2].sar = 0x8C01_0000;
+    cpu.onchip.dmac[2].dmatcr = 8;
+    cpu.onchip.dmac[2].chcr = DMAC_DE;
+    bus.pending_completed = true;
+    bus.pending_sar = 0x8C01_0040;
+    assert_eq!(cpu.onchip_read(&mut bus, 0xFFA0_0020, 4, 0), 0x8C01_0040);
+    assert!(!bus.pending_completed);
+    assert_ne!(cpu.onchip.dmac[2].chcr & DMAC_TE, 0);
+
+    // Writing a new SAR2 while a previous completion is pending must flush first, then store new SAR2.
+    bus.pending_completed = true;
+    bus.pending_sar = 0x8C01_0080;
+    cpu.onchip_write(&mut bus, 0xFFA0_0020, 4, 0x8C05_0000, 0);
+    assert!(!bus.pending_completed);
+    assert_eq!(cpu.onchip.dmac[2].sar, 0x8C05_0000);
+    assert_eq!(bus.pending_sar, 0x8C05_0000);
 }

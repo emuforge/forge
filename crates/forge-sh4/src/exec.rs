@@ -361,7 +361,7 @@ impl Sh4 {
             }
             if phys >= 0x1F00_0000 {
                 self.spin.limit = self.spin.limit.min(self.onchip.stable_until(phys));
-                return Ok(self.onchip_read(phys, 1, at) as u8);
+                return Ok(self.onchip_read(bus, phys, 1, at) as u8);
             }
             self.spin.limit = self.spin.limit.min(bus.stable_until(phys, at));
             return Ok(bus.read_u8(phys, at));
@@ -391,7 +391,7 @@ impl Sh4 {
             }
             if phys >= 0x1F00_0000 {
                 self.spin.limit = self.spin.limit.min(self.onchip.stable_until(phys));
-                return Ok(self.onchip_read(phys, 2, at) as u16);
+                return Ok(self.onchip_read(bus, phys, 2, at) as u16);
             }
             self.spin.limit = self.spin.limit.min(bus.stable_until(phys, at));
             return Ok(bus.read_u16(phys, at));
@@ -421,7 +421,7 @@ impl Sh4 {
             }
             if phys >= 0x1F00_0000 {
                 self.spin.limit = self.spin.limit.min(self.onchip.stable_until(phys));
-                return Ok(self.onchip_read(phys, 4, at));
+                return Ok(self.onchip_read(bus, phys, 4, at));
             }
             self.spin.limit = self.spin.limit.min(bus.stable_until(phys, at));
             return Ok(bus.read_u32(phys, at));
@@ -451,8 +451,8 @@ impl Sh4 {
             }
             if phys >= 0x1F00_0000 {
                 self.spin.limit = self.spin.limit.min(self.onchip.stable_until(phys));
-                let lo = u64::from(self.onchip_read(phys, 4, at));
-                let hi = u64::from(self.onchip_read(phys.wrapping_add(4), 4, at));
+                let lo = u64::from(self.onchip_read(bus, phys, 4, at));
+                let hi = u64::from(self.onchip_read(bus, phys.wrapping_add(4), 4, at));
                 return Ok(lo | (hi << 32));
             }
             self.spin.limit = self.spin.limit.min(bus.stable_until(phys, at));
@@ -489,7 +489,7 @@ impl Sh4 {
             }
             if va >= 0xFF00_0000 {
                 self.spin.limit = self.spin.limit.min(self.onchip.stable_until(va));
-                return Ok(u64::from(self.onchip_read(va, size, at)));
+                return Ok(u64::from(self.onchip_read(bus, va, size, at)));
             }
             if matches!(va >> 24, 0xF2 | 0xF3 | 0xF6 | 0xF7) {
                 return Ok(u64::from(self.mmu.read_array(va)));
@@ -508,7 +508,7 @@ impl Sh4 {
 
         if phys >= 0x1F00_0000 {
             self.spin.limit = self.spin.limit.min(self.onchip.stable_until(phys));
-            return Ok(u64::from(self.onchip_read(phys, size, at)));
+            return Ok(u64::from(self.onchip_read(bus, phys, size, at)));
         }
         let off = phys.wrapping_sub(bus.ram_base()) as usize;
         if let Some(s) = bus.ram().get(off..off.wrapping_add(size as usize)) {

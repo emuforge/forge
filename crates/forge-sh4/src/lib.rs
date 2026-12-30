@@ -204,6 +204,17 @@ pub trait Bus {
         false
     }
 
+    /// Optional hook invoked right before guest reads or writes to SH-4 DMAC
+    /// channel `ch` registers (`SAR`/`DAR`/`DMATCR`/`CHCR`). Boards with
+    /// deferred DMA completion state (such as Dreamcast CH2 TA DMA) can flush
+    /// completed `SAR`/`DMATCR`/`CHCR.TE` updates before the guest reads or
+    /// reprograms the channel.
+    fn sync_dmac(&mut self, _ch: usize, _dmac: &mut onchip::DmacChannel) {}
+
+    /// Optional notification after a guest write to SH-4 DMAC channel `ch`
+    /// register (`reg`: `0 = SAR`, `1 = DAR`, `2 = DMATCR`, `3 = CHCR`).
+    fn on_dmac_write(&mut self, _ch: usize, _reg: u32, _val: u32) {}
+
     /// Optional notification when SH-4 DMAC channel `ch` is triggered for a
     /// DDT / external burst transfer (such as Dreamcast Ch2 PVR2 TA DMA).
     fn on_dmac_trigger(&mut self, _ch: usize, _cpu: &mut Sh4, _at: u64) {}

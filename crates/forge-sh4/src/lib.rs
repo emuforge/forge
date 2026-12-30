@@ -639,7 +639,6 @@ impl Sh4 {
                     self.cycles = self.cycles.wrapping_add(1);
                     self.check_interrupts();
                     if bus.needs_jit_invalidation() {
-                        self.code_stale = true;
                         break 'outer;
                     }
                     break;
@@ -647,7 +646,6 @@ impl Sh4 {
                 let pc = self.pc;
                 let exit = self.run_block::<_, exec::Plain>(bus, &mut code, &mut |_| {});
                 if bus.needs_jit_invalidation() {
-                    self.code_stale = true;
                     break 'outer;
                 }
                 if exit == exec::Exit::Loop && self.pc <= pc && self.spin.enabled {

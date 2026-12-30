@@ -101,9 +101,11 @@ impl Code {
         Self::default()
     }
 
-    /// Discards all cached decoded blocks.
+    /// Discards all cached decoded blocks while retaining allocated table and arena buffers.
     pub fn clear(&mut self) {
-        self.table.clear();
+        if !self.table.is_empty() {
+            self.table.fill(Block { pc: NONE_PC, mode: 0, asid: 0, start: 0, len: 0 });
+        }
         self.ops.clear();
         self.pcs.clear();
         self.fault_pcs.clear();

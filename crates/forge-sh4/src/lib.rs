@@ -421,6 +421,44 @@ impl Sh4 {
         self.attention = true;
     }
 
+    /// Invalidates the decoded block cache only if external writes to physical
+    /// range `[phys, phys + size)` overlap any decoded RAM instruction line.
+    ///
+    /// Uses the same 4 KiB page + 32-byte line dirty map as self-modifying
+    /// stores so data-RAM DMA (such as Maple controller polling) never flushes
+    /// cached code blocks.
+    #[inline]
+    pub fn invalidate_code_range(&mut self, ram_base: u32, ram_len: u32, phys: u32, size: u32) {
+        if size == 0 || self.code_stale || self.cache.code_pages.is_empty() {
+            return;
+        }
+        let off = phys.wrapping_sub(ram_base);
+        if off >= ram_len {
+            return;
+        }
+        let clamped_end = off.saturating_add(size.saturating_sub(1)).min(ram_len - 1);
+        let start_page = (off >> 12) as usize;
+        let end_page = (clamped_end >> 12) as usize;
+        let mut any_page = false;
+        for p in start_page..=end_page {
+            if self.cache.code_pages.get(p).copied().unwrap_or(0) != 0 {
+                any_page = true;
+                break;
+            }
+        }
+        if !any_page {
+            return;
+        }
+        let start_line = (off >> 5) as usize;
+        let end_line = (clamped_end >> 5) as usize;
+        for l in start_line..=end_line {
+            if self.cache.code_lines.get(l).copied().unwrap_or(0) != 0 {
+                self.drop_code();
+                return;
+            }
+        }
+    }
+
     /// Requests an interrupt priority check before the next block.
     #[inline]
     pub fn check_interrupts(&mut self) {

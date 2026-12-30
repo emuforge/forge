@@ -397,12 +397,30 @@ impl Sh4 {
     #[inline]
     pub(crate) fn fipr(&mut self, vn_base: usize, vm_base: usize) {
         let dn = self.fpu_dn();
-        let mut acc = 0.0f64;
-        for k in 0..4 {
-            let a = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + k]), dn));
-            let b = f64::from(flush_f32(f32::from_bits(self.fr[vm_base + k]), dn));
-            acc += a * b;
-        }
+        let (a0, a1, a2, a3, b0, b1, b2, b3) = if dn {
+            (
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 1]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 2]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 3]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vm_base]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vm_base + 1]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vm_base + 2]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vm_base + 3]), true)),
+            )
+        } else {
+            (
+                f64::from(f32::from_bits(self.fr[vn_base])),
+                f64::from(f32::from_bits(self.fr[vn_base + 1])),
+                f64::from(f32::from_bits(self.fr[vn_base + 2])),
+                f64::from(f32::from_bits(self.fr[vn_base + 3])),
+                f64::from(f32::from_bits(self.fr[vm_base])),
+                f64::from(f32::from_bits(self.fr[vm_base + 1])),
+                f64::from(f32::from_bits(self.fr[vm_base + 2])),
+                f64::from(f32::from_bits(self.fr[vm_base + 3])),
+            )
+        };
+        let acc = (a0 * b0 + a1 * b1) + (a2 * b2 + a3 * b3);
         self.fr[vn_base + 3] = finish_f32(acc as f32, dn);
     }
 
@@ -411,20 +429,91 @@ impl Sh4 {
     #[inline]
     pub(crate) fn ftrv(&mut self, vn_base: usize) {
         let dn = self.fpu_dn();
-        let v0 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base]), dn));
-        let v1 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 1]), dn));
-        let v2 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 2]), dn));
-        let v3 = f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 3]), dn));
-        let mut out = [0u32; 4];
-        for row in 0..4 {
-            let m0 = f64::from(flush_f32(f32::from_bits(self.xf[row]), dn));
-            let m1 = f64::from(flush_f32(f32::from_bits(self.xf[4 + row]), dn));
-            let m2 = f64::from(flush_f32(f32::from_bits(self.xf[8 + row]), dn));
-            let m3 = f64::from(flush_f32(f32::from_bits(self.xf[12 + row]), dn));
-            let sum = m0 * v0 + m1 * v1 + m2 * v2 + m3 * v3;
-            out[row] = finish_f32(sum as f32, dn);
+        let (v0, v1, v2, v3) = if dn {
+            (
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 1]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 2]), true)),
+                f64::from(flush_f32(f32::from_bits(self.fr[vn_base + 3]), true)),
+            )
+        } else {
+            (
+                f64::from(f32::from_bits(self.fr[vn_base])),
+                f64::from(f32::from_bits(self.fr[vn_base + 1])),
+                f64::from(f32::from_bits(self.fr[vn_base + 2])),
+                f64::from(f32::from_bits(self.fr[vn_base + 3])),
+            )
+        };
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::{f64x2, f64x2_add, f64x2_extract_lane, f64x2_mul, f64x2_splat};
+            let xf = &self.xf;
+            let load_pair = |a: u32, b: u32| {
+                if dn {
+                    f64x2(
+                        f64::from(flush_f32(f32::from_bits(a), true)),
+                        f64::from(flush_f32(f32::from_bits(b), true)),
+                    )
+                } else {
+                    f64x2(f64::from(f32::from_bits(a)), f64::from(f32::from_bits(b)))
+                }
+            };
+            let sv0 = f64x2_splat(v0);
+            let sv1 = f64x2_splat(v1);
+            let sv2 = f64x2_splat(v2);
+            let sv3 = f64x2_splat(v3);
+
+            let r01 = f64x2_add(
+                f64x2_add(
+                    f64x2_add(
+                        f64x2_mul(load_pair(xf[0], xf[1]), sv0),
+                        f64x2_mul(load_pair(xf[4], xf[5]), sv1),
+                    ),
+                    f64x2_mul(load_pair(xf[8], xf[9]), sv2),
+                ),
+                f64x2_mul(load_pair(xf[12], xf[13]), sv3),
+            );
+            let r23 = f64x2_add(
+                f64x2_add(
+                    f64x2_add(
+                        f64x2_mul(load_pair(xf[2], xf[3]), sv0),
+                        f64x2_mul(load_pair(xf[6], xf[7]), sv1),
+                    ),
+                    f64x2_mul(load_pair(xf[10], xf[11]), sv2),
+                ),
+                f64x2_mul(load_pair(xf[14], xf[15]), sv3),
+            );
+            self.fr[vn_base] = finish_f32(f64x2_extract_lane::<0>(r01) as f32, dn);
+            self.fr[vn_base + 1] = finish_f32(f64x2_extract_lane::<1>(r01) as f32, dn);
+            self.fr[vn_base + 2] = finish_f32(f64x2_extract_lane::<0>(r23) as f32, dn);
+            self.fr[vn_base + 3] = finish_f32(f64x2_extract_lane::<1>(r23) as f32, dn);
         }
-        self.fr[vn_base..vn_base + 4].copy_from_slice(&out);
+
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let mut out = [0u32; 4];
+            if dn {
+                for row in 0..4 {
+                    let m0 = f64::from(flush_f32(f32::from_bits(self.xf[row]), true));
+                    let m1 = f64::from(flush_f32(f32::from_bits(self.xf[4 + row]), true));
+                    let m2 = f64::from(flush_f32(f32::from_bits(self.xf[8 + row]), true));
+                    let m3 = f64::from(flush_f32(f32::from_bits(self.xf[12 + row]), true));
+                    let sum = m0 * v0 + m1 * v1 + m2 * v2 + m3 * v3;
+                    out[row] = finish_f32(sum as f32, true);
+                }
+            } else {
+                for row in 0..4 {
+                    let m0 = f64::from(f32::from_bits(self.xf[row]));
+                    let m1 = f64::from(f32::from_bits(self.xf[4 + row]));
+                    let m2 = f64::from(f32::from_bits(self.xf[8 + row]));
+                    let m3 = f64::from(f32::from_bits(self.xf[12 + row]));
+                    let sum = m0 * v0 + m1 * v1 + m2 * v2 + m3 * v3;
+                    out[row] = finish_f32(sum as f32, false);
+                }
+            }
+            self.fr[vn_base..vn_base + 4].copy_from_slice(&out);
+        }
     }
 
     /// `FSCA FPUL, DRn`: computes `FR[n] = sin(angle)`, `FR[n+1] = cos(angle)`.

@@ -656,6 +656,15 @@ impl Sh4 {
             self.check_interrupts();
             return Ok(());
         }
+        if (va & 0xFC00_0000) == 0xE000_0000
+            && ((self.sr & sr::MD) != 0 || (self.mmu.mmucr & crate::mmu::mmucr::SQMD) == 0)
+        {
+            if M::TRIAL {
+                self.spin.changed = true;
+            }
+            self.cache.sq.write_le(va, 4, u64::from(val));
+            return Ok(());
+        }
         self.mem_write_slow(bus, va, 4, u64::from(val), at)
     }
 
@@ -699,6 +708,15 @@ impl Sh4 {
             }
             bus.write_u64(phys, val, at);
             self.check_interrupts();
+            return Ok(());
+        }
+        if (va & 0xFC00_0000) == 0xE000_0000
+            && ((self.sr & sr::MD) != 0 || (self.mmu.mmucr & crate::mmu::mmucr::SQMD) == 0)
+        {
+            if M::TRIAL {
+                self.spin.changed = true;
+            }
+            self.cache.sq.write_le(va, 8, val);
             return Ok(());
         }
         self.mem_write_slow(bus, va, 8, val, at)

@@ -1,17 +1,21 @@
-//! Shared headless visual-diff, shader-extraction, and sweep reporting helpers for emuforge
+//! Shared headless visual-diff, non-image interior-pixel diff, draw-op bisection, ROM discovery,
+//! gameplay input-script parsing, shader-extraction, and sweep reporting helpers for emuforge
 //! WebAssembly compare labs.
 //!
-//! Lets any console's compare lab (such as `n64emu-wasm-compare`, `ps1emu-wasm-compare`,
-//! `dsemu-wasm-compare`, or future 3D WASM cores) execute the literal WGSL/GLSL shaders from its
-//! browser `<emu>-gpu.mjs` plugin programmatically on a native GPU without browser automation,
-//! align and compare reference vs candidate RGBA frames, write 3-panel visual diff triptychs, and
-//! print ranked PSNR summary tables across a ROM library.
+//! Lets any console's compare lab (such as `n64emu-wasm-compare`, `dcemu-wasm-compare`,
+//! `ps1emu-wasm-compare`, `dsemu-wasm-compare`, or future 3D WASM cores) discover deduplicated
+//! ROM/disc libraries, parse `tools/play-inputs.txt` scripts, execute the literal WGSL/GLSL
+//! shaders from its browser `<emu>-gpu.mjs` plugin programmatically on a native GPU without
+//! browser automation, compare 1x reference vs candidate framebuffers with 3x3 edge-jitter
+//! filtering, binary-search (`log2(N)`) the first divergent draw command, write 3-panel visual
+//! diff triptychs, and print ranked PSNR summary tables across a ROM library.
 
 #![forbid(unsafe_code)]
 
-use std::fs::File;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Pixel difference metrics between two equal-sized RGBA8 frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -303,6 +307,413 @@ pub fn print_ranked_summary(reports: &mut [GameReport], extra_header: &str) {
     }
 }
 
+/// Non-image 1x framebuffer and depth comparison summary with 3x3 edge-jitter filtering.
+///
+/// Designed for fast hardware-vs-WASM GPU accuracy oracles (on CPU via
+/// [`compare_rgba_interior_3x3`] or matching the same fields from a GPU compute readback).
+/// Counting interior divergent pixels (pixels that do not match any pixel in the reference 3x3
+/// neighborhood) filters out benign 1-pixel triangle edge tie-breaking while immediately catching
+/// shader, combiner, blending, Z-buffer, texture, clipping, or scissoring errors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemDiffStats {
+    /// Total pixels compared (`width * height`).
+    pub total_pixels: u32,
+    /// Pixels whose direct `(x, y)` RGB max-channel error exceeds `rgb_tol`.
+    pub total_bad_rgb: u32,
+    /// Pixels whose RGB exceeds `rgb_tol` against every pixel in the reference 3x3 neighborhood.
+    pub interior_bad_rgb: u32,
+    /// Pixels whose depth value diverges outside tolerance (populated by depth-aware oracles).
+    pub interior_bad_z: u32,
+    /// Maximum per-channel absolute RGB error across all pixels (`0..=255`).
+    pub max_rgb_err: u32,
+    /// Coordinates `(x, y)` of the first interior RGB mismatch in scanline order, if any.
+    pub first_bad_xy: Option<(u32, u32)>,
+    /// Coordinates `(x, y)` of the first interior depth mismatch in scanline order, if any.
+    pub first_bad_z_xy: Option<(u32, u32)>,
+}
+
+impl MemDiffStats {
+    /// Returns `true` when zero interior RGB and zero interior depth mismatches were detected.
+    #[must_use]
+    pub const fn is_clean(&self) -> bool {
+        self.interior_bad_rgb == 0 && self.interior_bad_z == 0
+    }
+}
+
+/// Compares two `w x h` RGBA8 buffers using 3x3 neighborhood edge-jitter filtering.
+///
+/// A pixel `(x, y)` is counted in [`MemDiffStats::total_bad_rgb`] when its direct max-channel RGB
+/// difference exceeds `rgb_tol`. It is counted in [`MemDiffStats::interior_bad_rgb`] only when
+/// `cand(x, y)` also exceeds `rgb_tol` against all 9 reference pixels in `[x-1..=x+1, y-1..=y+1]`
+/// (clamped to image bounds). This eliminates 1-pixel rasterizer silhouette jitter so automated
+/// multi-hundred-game accuracy sweeps focus on real rendering bugs.
+#[must_use]
+pub fn compare_rgba_interior_3x3(
+    ref_rgba: &[u8],
+    cand_rgba: &[u8],
+    w: u32,
+    h: u32,
+    rgb_tol: u8,
+) -> MemDiffStats {
+    let total_pixels = w.saturating_mul(h);
+    let expected_bytes = (total_pixels as usize).saturating_mul(4);
+    if total_pixels == 0 || ref_rgba.len() < expected_bytes || cand_rgba.len() < expected_bytes {
+        return MemDiffStats::default();
+    }
+    let tol = i32::from(rgb_tol);
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut stats = MemDiffStats { total_pixels, ..MemDiffStats::default() };
+
+    for y in 0..hi {
+        for x in 0..wi {
+            let idx = ((y * wi + x) * 4) as usize;
+            let cr = i32::from(cand_rgba[idx]);
+            let cg = i32::from(cand_rgba[idx + 1]);
+            let cb = i32::from(cand_rgba[idx + 2]);
+
+            let rr = i32::from(ref_rgba[idx]);
+            let rg = i32::from(ref_rgba[idx + 1]);
+            let rb = i32::from(ref_rgba[idx + 2]);
+
+            let direct_err = (cr - rr).abs().max((cg - rg).abs()).max((cb - rb).abs());
+            if direct_err as u32 > stats.max_rgb_err {
+                stats.max_rgb_err = direct_err as u32;
+            }
+            if direct_err <= tol {
+                continue;
+            }
+            stats.total_bad_rgb += 1;
+
+            let mut matched_neighbor = false;
+            'nbr: for dy in -1..=1 {
+                let ny = (y + dy).clamp(0, hi - 1);
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = (x + dx).clamp(0, wi - 1);
+                    let nidx = ((ny * wi + nx) * 4) as usize;
+                    let nr = i32::from(ref_rgba[nidx]);
+                    let ng = i32::from(ref_rgba[nidx + 1]);
+                    let nb = i32::from(ref_rgba[nidx + 2]);
+                    let nerr = (cr - nr).abs().max((cg - ng).abs()).max((cb - nb).abs());
+                    if nerr <= tol {
+                        matched_neighbor = true;
+                        break 'nbr;
+                    }
+                }
+            }
+
+            if !matched_neighbor {
+                stats.interior_bad_rgb += 1;
+                if stats.first_bad_xy.is_none() {
+                    stats.first_bad_xy = Some((x as u32, y as u32));
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+/// Result of [`bisect_first_divergence`] identifying the exact draw command that introduced a
+/// rendering divergence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BisectResult {
+    /// Zero-based index of the first offending draw command in `0..total_ops`.
+    pub draw_idx: usize,
+    /// Divergent pixel count after executing `0..draw_idx` (just before `draw_idx`).
+    pub bad_before: u32,
+    /// Divergent pixel count after executing `0..=draw_idx` (immediately after `draw_idx`).
+    pub bad_after: u32,
+    /// Divergent pixel count after executing the full frame (`0..total_ops`).
+    pub full_frame_bad: u32,
+}
+
+/// Binary-searches (`O(log2(total_ops))`) a frame's draw command list to pinpoint the first draw
+/// command that introduces at least `min_jump` divergent pixels over the pre-draw baseline.
+///
+/// `eval_bad(prefix_len)` replays only the first `prefix_len` draw commands (`0..=total_ops`) on
+/// both the reference and candidate renderers and returns the divergent pixel count (typically
+/// `interior_bad_rgb + interior_bad_z`).
+///
+/// Returns `Ok(None)` if `total_ops == 0` or if the full frame does not reach
+/// `baseline + min_jump` divergent pixels.
+///
+/// # Errors
+/// Propagates any error returned by `eval_bad`.
+pub fn bisect_first_divergence<E>(
+    total_ops: usize,
+    min_jump: u32,
+    mut eval_bad: impl FnMut(usize) -> Result<u32, E>,
+) -> Result<Option<BisectResult>, E> {
+    if total_ops == 0 {
+        return Ok(None);
+    }
+    let threshold_jump = min_jump.max(1);
+    let full_frame_bad = eval_bad(total_ops)?;
+    let baseline = eval_bad(0)?;
+    let target = baseline.saturating_add(threshold_jump);
+    if full_frame_bad < target {
+        return Ok(None);
+    }
+
+    let mut lo = 0usize;
+    let mut hi = total_ops;
+    let mut bad_at_lo = baseline;
+    let mut bad_at_hi = full_frame_bad;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let bad = eval_bad(mid)?;
+        if bad >= target {
+            hi = mid;
+            bad_at_hi = bad;
+        } else {
+            lo = mid;
+            bad_at_lo = bad;
+        }
+    }
+
+    Ok(Some(BisectResult {
+        draw_idx: lo,
+        bad_before: bad_at_lo,
+        bad_after: bad_at_hi,
+        full_frame_bad,
+    }))
+}
+
+/// Discovers ROM, disc image, or archive files under `inputs` (files or directories, traversed
+/// recursively for directories).
+///
+/// `extensions` lists accepted file extensions (case-insensitive, with or without a leading dot,
+/// e.g. `[".z64", ".v64", ".n64", ".zip"]` or `["chd", "gdi", "cue"]`).
+///
+/// When `dedupe_region` is `true`, non-retail tags (Beta, Proto, Demo, Unl, Pirate, Sample,
+/// Test Program, Action Replay, GameShark) are skipped and at most one canonical retail dump per
+/// title stem is kept, preferring `USA > (USA, Europe)/(Japan, USA) > Europe > Japan`, preferring
+/// `(Rev N)`, and deprioritizing Kiosk/LodgeNet/Competition/Not for Resale variants.
+#[must_use]
+pub fn discover_roms(inputs: &[PathBuf], extensions: &[&str], dedupe_region: bool) -> Vec<PathBuf> {
+    let norm_exts: Vec<String> = extensions
+        .iter()
+        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    let mut raw = Vec::new();
+    let mut stack: Vec<PathBuf> = inputs.to_vec();
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            if let Ok(rd) = fs::read_dir(&path) {
+                for entry in rd.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if norm_exts.is_empty() || norm_exts.iter().any(|e| e == &ext) {
+                raw.push(path);
+            }
+        }
+    }
+    raw.sort();
+    if !dedupe_region {
+        return raw;
+    }
+
+    let mut by_title: BTreeMap<String, (i32, PathBuf)> = BTreeMap::new();
+    for path in raw {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let lower = stem.to_ascii_lowercase();
+        if lower.contains("(beta")
+            || lower.contains("(proto")
+            || lower.contains("(demo")
+            || lower.contains("(unl)")
+            || lower.contains("(test program")
+            || lower.contains("(pirate")
+            || lower.contains("(sample")
+            || lower.contains("action replay")
+            || lower.contains("gameshark")
+        {
+            continue;
+        }
+        let base = stem.split('(').next().unwrap_or(&stem).trim().to_ascii_lowercase();
+        let rank = if stem.contains("(USA)") {
+            100
+        } else if stem.contains("(Japan, USA)") || stem.contains("(USA, Europe)") {
+            90
+        } else if stem.contains("(Europe)") {
+            70
+        } else if stem.contains("(Japan)") {
+            50
+        } else {
+            40
+        } + if stem.contains("(Rev ") { 5 } else { 0 }
+            - if lower.contains("lodgenet")
+                || lower.contains("kiosk")
+                || lower.contains("competition")
+                || lower.contains("not for resale")
+            {
+                30
+            } else {
+                0
+            };
+
+        let replace = by_title.get(&base).is_none_or(|(r, _)| rank > *r);
+        if replace {
+            by_title.insert(base, (rank, path));
+        }
+    }
+    by_title.into_values().map(|(_, p)| p).collect()
+}
+
+/// One timed controller input rule parsed from an emulator's `tools/play-inputs.txt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayInputRule {
+    /// First frame (inclusive) on which this rule applies.
+    pub from: u64,
+    /// Last frame (inclusive) on which this rule applies.
+    pub to: u64,
+    /// Optional repeat interval in frames (when set, input is held for 5 frames each period).
+    pub every: Option<u64>,
+    /// Bitmask of pressed buttons (bit indices supplied by the caller's button resolver).
+    pub buttons: u32,
+    /// Optional analog stick `(x, y)` in `-128..=127`.
+    pub stick: Option<(i8, i8)>,
+}
+
+/// Evaluated player-1 input state returned by [`PlayScript::state_at`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayPadState {
+    /// Bitmask of held buttons.
+    pub buttons: u32,
+    /// Optional analog stick `(x, y)` if active on this frame.
+    pub stick: Option<(i8, i8)>,
+}
+
+/// Complete timed gameplay input script for one title from `tools/play-inputs.txt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayScript {
+    /// Game title from the `[Title] FRAME` header.
+    pub title: String,
+    /// Frame at which the game reaches gameplay (`then` rules are relative to this frame).
+    pub play_frame: u64,
+    /// Parsed input rules for this title.
+    pub rules: Vec<PlayInputRule>,
+}
+
+impl PlayScript {
+    /// Evaluates the combined button bitmask and optional stick position at `frame`.
+    #[must_use]
+    pub fn state_at(&self, frame: u64) -> PlayPadState {
+        let mut state = PlayPadState::default();
+        for r in &self.rules {
+            if frame >= r.from && frame <= r.to {
+                let active = match r.every {
+                    Some(ev) => (frame - r.from) % ev < 5,
+                    None => true,
+                };
+                if active {
+                    state.buttons |= r.buttons;
+                    if let Some(stick) = r.stick {
+                        state.stick = Some(stick);
+                    }
+                }
+            }
+        }
+        state
+    }
+}
+
+/// Parses the contents of an emulator's `tools/play-inputs.txt` file into per-title scripts.
+///
+/// `button_bit` maps a button identifier token (such as `"start"`, `"a"`, `"b"`, `"up"`) to its
+/// bit index (`0..32`) in [`PlayInputRule::buttons`]. Unknown button tokens are ignored.
+#[must_use]
+pub fn parse_play_inputs(text: &str, button_bit: impl Fn(&str) -> Option<u32>) -> Vec<PlayScript> {
+    let mut scripts: Vec<PlayScript> = Vec::new();
+    let mut in_then = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some((title, tail)) = rest.split_once(']') else { continue };
+            let play_frame = tail.trim().parse::<u64>().unwrap_or(1800);
+            scripts.push(PlayScript {
+                title: title.trim().to_string(),
+                play_frame,
+                rules: Vec::new(),
+            });
+            in_then = false;
+            continue;
+        }
+        let Some(cur) = scripts.last_mut() else { continue };
+        if line == "then" {
+            in_then = true;
+            continue;
+        }
+        let Some((span_spec, action)) = line.split_once(':') else { continue };
+        let (range_part, every) = if let Some((r, e)) = span_spec.split_once('/') {
+            (r, e.parse::<u64>().ok().filter(|&v| v > 0))
+        } else {
+            (span_spec, None)
+        };
+        let Some((f_s, t_s)) = range_part.split_once('-') else { continue };
+        let (Ok(mut from), Ok(mut to)) = (f_s.parse::<u64>(), t_s.parse::<u64>()) else {
+            continue;
+        };
+        if in_then {
+            from = from.saturating_add(cur.play_frame);
+            to = to.saturating_add(cur.play_frame);
+        }
+        let mut buttons = 0u32;
+        let mut stick = None;
+        if let Some((xs, ys)) = action.split_once(',') {
+            if let (Ok(x), Ok(y)) = (xs.trim().parse::<i8>(), ys.trim().parse::<i8>()) {
+                stick = Some((x, y));
+            }
+        } else {
+            for tok in action.split('+') {
+                let id = tok.trim();
+                if let Some(bit) = button_bit(id)
+                    && bit < 32
+                {
+                    buttons |= 1u32 << bit;
+                }
+            }
+        }
+        cur.rules.push(PlayInputRule { from, to, every, buttons, stick });
+    }
+    scripts
+}
+
+/// Loads and parses an emulator's `tools/play-inputs.txt` file from disk.
+///
+/// # Errors
+/// Returns an error if reading `path` fails.
+pub fn load_play_inputs(
+    path: &Path,
+    button_bit: impl Fn(&str) -> Option<u32>,
+) -> Result<Vec<PlayScript>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(parse_play_inputs(&text, button_bit))
+}
+
+/// Finds the [`PlayScript`] matching `game_name` (ignoring trailing No-Intro parenthetical tags
+/// like `(USA) (Rev 1)` and comparing case-insensitively).
+#[must_use]
+pub fn find_play_script<'a>(scripts: &'a [PlayScript], game_name: &str) -> Option<&'a PlayScript> {
+    let base = game_name.split('(').next().unwrap_or(game_name).trim().to_ascii_lowercase();
+    scripts.iter().find(|s| s.title.to_ascii_lowercase() == base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +745,110 @@ mod tests {
         let src = [255u8, 0, 0, 255, 0, 0, 255, 255];
         let right = resample_subrect_rgba(&src, 2, 1, 0.5, 1.0, 0.0, 1.0, 1, 1);
         assert_eq!(right, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn compare_rgba_interior_filters_1px_edge_shift_but_catches_interior_bug() {
+        // 5x5 image: vertical split at x=2 in ref, shifted by 1px to x=3 in cand.
+        let w = 5u32;
+        let h = 5u32;
+        let mut r = vec![0u8; (w * h * 4) as usize];
+        let mut c = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                r[o] = if x < 2 { 200 } else { 20 };
+                r[o + 3] = 255;
+                c[o] = if x < 3 { 200 } else { 20 };
+                c[o + 3] = 255;
+            }
+        }
+        let edge_only = compare_rgba_interior_3x3(&r, &c, w, h, 8);
+        assert_eq!(edge_only.total_bad_rgb, 5);
+        assert_eq!(edge_only.interior_bad_rgb, 0);
+        assert!(edge_only.is_clean());
+
+        // Now corrupt an interior pixel (4, 2) with a color absent from its 3x3 ref neighborhood.
+        let bad_o = ((2 * w + 4) * 4) as usize;
+        c[bad_o + 1] = 250;
+        let with_bug = compare_rgba_interior_3x3(&r, &c, w, h, 8);
+        assert_eq!(with_bug.interior_bad_rgb, 1);
+        assert_eq!(with_bug.first_bad_xy, Some((4, 2)));
+        assert!(!with_bug.is_clean());
+    }
+
+    #[test]
+    fn bisect_first_divergence_finds_exact_draw_op() {
+        // Suppose draw index 37 introduces 42 bad pixels on a frame with 100 draws.
+        let mut evals = 0usize;
+        let res = bisect_first_divergence::<()>(100, 5, |prefix| {
+            evals += 1;
+            Ok(if prefix > 37 { 42 } else { 0 })
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            res,
+            BisectResult { draw_idx: 37, bad_before: 0, bad_after: 42, full_frame_bad: 42 }
+        );
+        // Binary search should take O(log2(100)) evaluations (~9 total including endpoints).
+        assert!(evals <= 12);
+
+        // Clean frame returns None.
+        let clean = bisect_first_divergence::<()>(50, 1, |_| Ok(0)).unwrap();
+        assert_eq!(clean, None);
+    }
+
+    #[test]
+    fn parse_and_match_play_inputs() {
+        let text = "\
+# Comment
+[Super Mario 64] 900
+100-120:start
+200-240/20:a+b
+then
+0-60:0,80
+";
+        let scripts = parse_play_inputs(text, |name| match name {
+            "a" => Some(0),
+            "b" => Some(1),
+            "start" => Some(3),
+            _ => None,
+        });
+        assert_eq!(scripts.len(), 1);
+        let sc = find_play_script(&scripts, "Super Mario 64 (USA)").unwrap();
+        assert_eq!(sc.play_frame, 900);
+        assert_eq!(sc.state_at(110), PlayPadState { buttons: 1 << 3, stick: None });
+        assert_eq!(sc.state_at(202), PlayPadState { buttons: 0b11, stick: None });
+        assert_eq!(sc.state_at(210), PlayPadState { buttons: 0, stick: None });
+        assert_eq!(sc.state_at(930), PlayPadState { buttons: 0, stick: Some((0, 80)) });
+    }
+
+    #[test]
+    fn discover_roms_deduplicates_regions_and_skips_betas() {
+        let base = std::env::temp_dir()
+            .join(format!("forge-wasm-compare-discover-{}", std::process::id()));
+        let sub = base.join("nested");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sub).unwrap();
+        let names = [
+            base.join("Sonic Adventure (Japan).chd"),
+            base.join("Sonic Adventure (USA).chd"),
+            base.join("Sonic Adventure (USA) (Rev 1).chd"),
+            base.join("Sonic Adventure (Beta).chd"),
+            sub.join("Crazy Taxi (Europe).chd"),
+            base.join("readme.txt"),
+        ];
+        for p in &names {
+            fs::write(p, b"x").unwrap();
+        }
+        let deduped = discover_roms(std::slice::from_ref(&base), &[".chd"], true);
+        let stems: Vec<String> =
+            deduped.iter().map(|p| p.file_stem().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(stems, vec!["Crazy Taxi (Europe)", "Sonic Adventure (USA) (Rev 1)"]);
+
+        let all = discover_roms(std::slice::from_ref(&base), &["chd"], false);
+        assert_eq!(all.len(), 5);
+        let _ = fs::remove_dir_all(&base);
     }
 }

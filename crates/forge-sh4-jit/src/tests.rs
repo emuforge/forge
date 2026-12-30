@@ -1321,3 +1321,114 @@ fn bench_jit_vs_interpreter_ftrv_loop() {
         jit_s2 * 1e3
     );
 }
+
+#[test]
+fn warm_jit_reloads_narrowed_limit_on_bus_write() {
+    #[derive(Clone)]
+    struct DeferredDmaBus {
+        ram: Vec<u8>,
+        deliver_at: u64,
+        irq_pending: bool,
+    }
+
+    impl Bus for DeferredDmaBus {
+        fn read_u8(&mut self, _: u32, _: u64) -> u8 {
+            0
+        }
+        fn read_u16(&mut self, addr: u32, _: u64) -> u16 {
+            let off = addr.wrapping_sub(0x0C00_0000) as usize;
+            self.ram.get(off..off + 2).map_or(0, |s| u16::from_le_bytes([s[0], s[1]]))
+        }
+        fn read_u32(&mut self, _: u32, _: u64) -> u32 {
+            0
+        }
+        fn write_u8(&mut self, _: u32, _: u8, _: u64) {}
+        fn write_u16(&mut self, _: u32, _: u16, _: u64) {}
+        fn write_u32(&mut self, addr: u32, val: u32, at: u64) {
+            if addr == 0x005F_6808 && val == 1 {
+                self.deliver_at = at + 80;
+                self.irq_pending = true;
+            } else if addr == 0x005F_6900 && val == 1 {
+                self.irq_pending = false;
+                self.deliver_at = u64::MAX;
+            }
+        }
+        fn ram_base(&self) -> u32 {
+            0x0C00_0000
+        }
+        fn ram(&self) -> &[u8] {
+            &self.ram
+        }
+        fn ram_mut(&mut self) -> &mut [u8] {
+            &mut self.ram
+        }
+        fn irl_level_at(&self, at: u64) -> u8 {
+            if self.irq_pending && at >= self.deliver_at { 9 } else { 15 }
+        }
+        fn next_event_cycle(&self) -> u64 {
+            if self.irq_pending { self.deliver_at } else { u64::MAX }
+        }
+    }
+
+    // Program (uses unbanked R8..R11 so IRQ handler sees R8 directly across SR.RB swap):
+    //   0x8C00_0000: MOV.L R10, @R11 (writes 1 to 0x005F_6808 -> schedules IRQ at at+80)
+    //                BRA 0x8C00_0010; NOP
+    //   0x8C00_0010: ADD #1, R8; BRA 0x8C00_0020; NOP
+    //   0x8C00_0020: ADD #1, R8; BRA 0x8C00_0010; NOP  (two chained blocks spinning until IRQ)
+    //   IRQ handler at VBR+0x600 (0x8C00_1600):
+    //                MOV.L R10, @R12 (ack 0x005F_6900)
+    //                MOV R8, R9      (capture exact loop count when IRQ fired!)
+    //                RTE; NOP
+    let make_state = || {
+        let mut bus =
+            DeferredDmaBus { ram: vec![0; 0x2000], deliver_at: u64::MAX, irq_pending: false };
+        let put = |ram: &mut [u8], off: usize, words: &[u16]| {
+            for (i, &w) in words.iter().enumerate() {
+                ram[off + i * 2..off + i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        put(&mut bus.ram, 0x0000, &[0x2BA2, 0xA005, 0x0009]); // MOV.L R10,@R11; BRA 0x10; NOP
+        put(&mut bus.ram, 0x0010, &[0x7801, 0xA005, 0x0009]); // ADD #1,R8; BRA 0x20; NOP
+        put(&mut bus.ram, 0x0020, &[0x7801, 0xAFF5, 0x0009]); // ADD #1,R8; BRA 0x10; NOP
+        put(&mut bus.ram, 0x1600, &[0x2CA2, 0x6983, 0x002B, 0x0009]); // MOV.L R10,@R12; MOV R8,R9; RTE; NOP
+
+        let mut cpu = Sh4::new();
+        cpu.pc = 0x8C00_0000;
+        cpu.vbr = 0x8C00_1000;
+        cpu.set_sr(sr::MD); // BL=0, IMASK=0
+        cpu.r[10] = 1;
+        cpu.r[11] = 0xA05F_6808;
+        cpu.r[12] = 0xA05F_6900;
+        (cpu, bus)
+    };
+
+    // 1. Warm up a JIT so blocks 0x0000 -> 0x0010 <-> 0x0020 and 0x1600 are compiled & chained.
+    let mut jit_warm = Sh4Jit::new().unwrap();
+    {
+        let (mut wcpu, mut wbus) = make_state();
+        jit_warm.run(&mut wcpu, &mut wbus, 4096);
+        assert!(wcpu.r[9] > 0, "warmup run should have taken deferred IRQ");
+    }
+
+    // 2. Run a fresh state on the WARM JIT vs a COLD JIT vs Interpreter for 4096 cycles.
+    let (mut cpu_warm, mut bus_warm) = make_state();
+    jit_warm.run(&mut cpu_warm, &mut bus_warm, 4096);
+
+    let mut jit_cold = Sh4Jit::new().unwrap();
+    let (mut cpu_cold, mut bus_cold) = make_state();
+    jit_cold.run(&mut cpu_cold, &mut bus_cold, 4096);
+
+    let (mut cpu_ref, mut bus_ref) = make_state();
+    cpu_ref.run(&mut bus_ref, 4096);
+
+    assert_eq!(
+        cpu_warm.r[9], cpu_cold.r[9],
+        "warm JIT must deliver deferred IRQ at the exact same loop iteration as cold JIT"
+    );
+    assert_eq!(
+        cpu_warm.r[9], cpu_ref.r[9],
+        "warm JIT must deliver deferred IRQ at the exact same loop iteration as interpreter"
+    );
+    crate::compare_state(&cpu_warm, &bus_warm, &cpu_cold, &bus_cold)
+        .expect("warm JIT and cold JIT states must match bit-for-bit");
+}

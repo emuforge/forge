@@ -450,6 +450,7 @@ impl Sh4 {
                 return Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]));
             }
             if phys >= 0x1F00_0000 {
+                self.spin.limit = self.spin.limit.min(self.onchip.stable_until(phys));
                 let lo = u64::from(self.onchip_read(phys, 4, at));
                 let hi = u64::from(self.onchip_read(phys.wrapping_add(4), 4, at));
                 return Ok(lo | (hi << 32));

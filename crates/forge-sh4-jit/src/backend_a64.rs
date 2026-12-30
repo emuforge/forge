@@ -2605,6 +2605,9 @@ impl CompilerA64 {
                 self.a.cmp32_imm(Reg::X0, 1);
                 self.a.b_cond(Cond::Eq, exit_after);
                 self.a.b_cond(Cond::Hi, exit_fault);
+                // Reload cached cycle limit in case `check_external_irq` narrowed `ctx.limit`
+                // to a newly scheduled `bus.next_event_cycle()` (e.g. deferred DMA IRQ).
+                self.a.ldr64(LIM, CTX, OFF_LIMIT);
                 self.a.b(io.resume);
 
                 self.a.bind(exit_after);

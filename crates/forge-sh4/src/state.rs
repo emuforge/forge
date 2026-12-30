@@ -1,4 +1,4 @@
-//! Versioned `forge-state` serialization (`SH4\0`, version 2 with v1 load
+//! Versioned `forge-state` serialization (`SH4\0`, version 3 with v1/v2 load
 //! support) for [`Sh4`].
 
 use forge_state::{StateIo, Stateful};
@@ -71,6 +71,13 @@ impl Stateful for MmuState {
         }
         for entry in &mut self.itlb {
             entry.state(io);
+        }
+        if io.loading() {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.full_epoch = self.full_epoch.wrapping_add(1);
+            self.ldtlb_old = (0, 0);
+            self.ldtlb_new = (0, 0);
+            self.last_utlb_hit = 0;
         }
     }
 }
@@ -146,7 +153,7 @@ impl Stateful for Sh4 {
         if !io.loading() {
             self.onchip.sync_tmu(self.cycles);
         }
-        io.section(*b"SH4\0", 2, |io, version| {
+        io.section(*b"SH4\0", 3, |io, version| {
             self.r.state(io);
             self.r_bank.state(io);
             self.pc.state(io);
@@ -196,6 +203,11 @@ impl Stateful for Sh4 {
                 self.onchip.ubc_bdmrb.state(io);
                 self.onchip.ubc_brcr.state(io);
                 self.onchip.rtc_regs.state(io);
+            }
+            if version >= 3 {
+                self.rte_delay_slot.state(io);
+            } else if io.loading() {
+                self.rte_delay_slot = false;
             }
         });
         if io.loading() {

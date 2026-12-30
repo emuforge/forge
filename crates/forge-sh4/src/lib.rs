@@ -505,7 +505,11 @@ impl Sh4 {
             return false;
         }
         if self.halted {
-            let next = until.min(self.onchip.next_event);
+            let mut next = until.min(self.onchip.next_event);
+            let bus_ev = bus.next_event_cycle();
+            if bus_ev > self.cycles {
+                next = next.min(bus_ev);
+            }
             self.cycles = next.max(self.cycles.wrapping_add(1));
             self.irq_check = true;
             return false;

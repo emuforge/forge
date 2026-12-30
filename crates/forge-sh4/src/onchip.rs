@@ -373,10 +373,12 @@ impl OnChip {
 
     /// Updates derived `pclk_div` from `FRQCR` (SH7750 Hardware Manual Table 10.3).
     pub(crate) fn update_pclk_div(&mut self) {
-        // FRQCR bits [8:6] = IFC (CPU div), bits [2:0] = PFC (PCLK div).
-        let div_table = [1u64, 2, 3, 4, 6, 8, 1, 1];
-        let ifc = div_table[((self.frqcr >> 6) & 7) as usize];
-        let pfc = div_table[(self.frqcr & 7) as usize];
+        // FRQCR bits [8:6] = IFC (CPU div: 1, 1/2, 1/3, 1/4, 1/6, 1/8),
+        // bits [2:0] = PFC (PCLK div: 1/2, 1/3, 1/4, 1/6, 1/8).
+        let ifc_table = [1u64, 2, 3, 4, 6, 8, 1, 1];
+        let pfc_table = [2u64, 3, 4, 6, 8, 2, 2, 2];
+        let ifc = ifc_table[((self.frqcr >> 6) & 7) as usize];
+        let pfc = pfc_table[(self.frqcr & 7) as usize];
         self.pclk_div = (pfc / ifc).max(1);
     }
 

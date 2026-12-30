@@ -1334,3 +1334,135 @@ fn bsc_pctra_pdtra_input_pullups_external_pins_and_coupled_01() {
     let r2 = cpu.onchip_read(0xFF80_0030, 2, 0);
     assert_eq!(r2 & 0x0003, 0x0000, "driving coupled pin 0 low must pull pin 1 low");
 }
+
+#[test]
+fn frqcr_update_pclk_div_and_tmu_savestate_determinism() {
+    let mut cpu = Sh4::new();
+    // Default Dreamcast FRQCR (0x0E1A: IFC=0 -> /1, PFC=2 -> /4) must yield pclk_div=4.
+    assert_eq!(cpu.onchip.frqcr, 0x0E1A);
+    assert_eq!(cpu.onchip.pclk_div, 4);
+    cpu.onchip.update_pclk_div();
+    assert_eq!(cpu.onchip.pclk_div, 4, "FRQCR=0x0E1A (PFC=010) must map to PCLK/4");
+
+    // Verify SH7750 Table 10.3 PFC encodings (bits [2:0]: 0=/2, 1=/3, 2=/4, 3=/6, 4=/8).
+    for (pfc_bits, expected_div) in [(0u16, 2u64), (1, 3), (2, 4), (3, 6), (4, 8)] {
+        cpu.onchip.frqcr = 0x0E00 | pfc_bits;
+        cpu.onchip.update_pclk_div();
+        assert_eq!(cpu.onchip.pclk_div, expected_div);
+    }
+    // IFC=1 (/2) with PFC=4 (/8) -> pclk_div = 8 / 2 = 4.
+    cpu.onchip.frqcr = 0x0E00 | (1 << 6) | 4;
+    cpu.onchip.update_pclk_div();
+    assert_eq!(cpu.onchip.pclk_div, 4);
+
+    // Run a tight NOP/BRA loop with TMU0 active, save state, reload, and verify exact match.
+    let mut a = Sh4::new();
+    let mut bus_a = TestBus::new(0x0C00_0000, 0x1000);
+    a.pc = 0x8C00_0000;
+    bus_a.load_program(0x0C00_0000, &[0x0009, 0xAFFE, 0x0009]);
+    a.onchip.tmu[0].tcor = 0xFFFF_FFFF;
+    a.onchip.tmu[0].tcnt = 0xFFFF_FFFF;
+    a.onchip.tmu[0].tcr = 2; // PCLK/64 -> 256 SH-4 cycles per tick at pclk_div=4
+    a.onchip.tmu_tstr = 1;
+    a.run(&mut bus_a, 10_000);
+
+    let mut save = StateIo::save();
+    a.state(&mut save);
+    let bytes = save.into_bytes();
+
+    let mut b = Sh4::new();
+    let mut bus_b = TestBus::new(0x0C00_0000, 0x1000);
+    bus_b.load_program(0x0C00_0000, &[0x0009, 0xAFFE, 0x0009]);
+    let mut load = StateIo::load(bytes);
+    b.state(&mut load);
+    assert!(load.failed().is_none());
+    assert_eq!(b.onchip.pclk_div, 4);
+
+    a.run(&mut bus_a, 50_000);
+    b.run(&mut bus_b, 50_000);
+    assert_eq!(a.cycles, b.cycles);
+    assert_eq!(a.onchip.tmu[0], b.onchip.tmu[0]);
+}
+
+#[test]
+fn savestate_restores_rte_delay_slot_and_bumps_mmu_epoch() {
+    let mut cpu = Sh4::new();
+    cpu.in_delay_slot = true;
+    cpu.rte_delay_slot = true;
+    cpu.delayed_pc = 0x0040_0000;
+
+    let mut save = StateIo::save();
+    cpu.state(&mut save);
+    let bytes = save.into_bytes();
+
+    let mut restored = Sh4::new();
+    restored.mmu.epoch = 10;
+    restored.mmu.full_epoch = 5;
+    restored.mmu.ldtlb_old = (0x1000, 0xFFFF_F000);
+    restored.mmu.ldtlb_new = (0x2000, 0xFFFF_F000);
+    restored.mmu.last_utlb_hit = 17;
+
+    let mut load = StateIo::load(bytes);
+    restored.state(&mut load);
+    assert!(load.failed().is_none());
+    assert!(restored.rte_delay_slot);
+    assert_eq!(restored.mmu.epoch, 11);
+    assert_eq!(restored.mmu.full_epoch, 6);
+    assert_eq!(restored.mmu.ldtlb_old, (0, 0));
+    assert_eq!(restored.mmu.ldtlb_new, (0, 0));
+    assert_eq!(restored.mmu.last_utlb_hit, 0);
+}
+
+#[test]
+fn sleep_wakes_at_bus_next_event_cycle() {
+    struct DeferredIrqBus {
+        ram: Vec<u8>,
+        deliver_at: u64,
+    }
+    impl Bus for DeferredIrqBus {
+        fn read_u8(&mut self, _: u32, _: u64) -> u8 {
+            0
+        }
+        fn read_u16(&mut self, addr: u32, _: u64) -> u16 {
+            let off = (addr.wrapping_sub(0x0C00_0000)) as usize;
+            u16::from_le_bytes([self.ram[off], self.ram[off + 1]])
+        }
+        fn read_u32(&mut self, _: u32, _: u64) -> u32 {
+            0
+        }
+        fn write_u8(&mut self, _: u32, _: u8, _: u64) {}
+        fn write_u16(&mut self, _: u32, _: u16, _: u64) {}
+        fn write_u32(&mut self, _: u32, _: u32, _: u64) {}
+        fn ram_base(&self) -> u32 {
+            0x0C00_0000
+        }
+        fn ram(&self) -> &[u8] {
+            &self.ram
+        }
+        fn ram_mut(&mut self) -> &mut [u8] {
+            &mut self.ram
+        }
+        fn irl_level_at(&self, at: u64) -> u8 {
+            if at >= self.deliver_at { 9 } else { 15 }
+        }
+        fn next_event_cycle(&self) -> u64 {
+            self.deliver_at
+        }
+    }
+
+    let mut bus = DeferredIrqBus { ram: vec![0; 0x2000], deliver_at: 120 };
+    // 0x8C00_0000: SLEEP (0x001B)
+    bus.ram[0..2].copy_from_slice(&0x001Bu16.to_le_bytes());
+    // Handler at VBR + 0x600 (0x8C00_1600): MOV #7, R0; BRA -4; NOP
+    for (i, &w) in [0xE007u16, 0xAFFE, 0x0009].iter().enumerate() {
+        bus.ram[0x1600 + i * 2..0x1600 + i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+    }
+
+    let mut cpu = Sh4::new();
+    cpu.pc = 0x8C00_0000;
+    cpu.vbr = 0x8C00_1000;
+    cpu.set_sr(sr::MD); // BL=0, IMASK=0
+    cpu.run(&mut bus, 2000);
+    assert_eq!(cpu.r[0], 7, "SLEEP must wake at bus.next_event_cycle() and take IRQ");
+    assert_eq!(cpu.onchip.intevt, 0x320); // IRL9 -> 0x200 + (9 << 5)
+}

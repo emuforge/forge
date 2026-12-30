@@ -2930,6 +2930,9 @@ impl Compiler {
                 self.a.cmp32_ri(Reg::Rax, 1);
                 self.a.jcc(Cc::E, exit_after);
                 self.a.jcc(Cc::A, exit_fault);
+                // Reload cached cycle limit in case `check_external_irq` narrowed `ctx.limit`
+                // to a newly scheduled `bus.next_event_cycle()` (e.g. deferred DMA IRQ).
+                self.a.mov64_rm(Reg::R15, Reg::Rbp, OFF_LIMIT);
                 self.a.jmp(io.resume);
 
                 self.a.bind(exit_after);

@@ -127,3 +127,33 @@ jobs:
               echo "::warning::Could not dispatch publish.yml in $target; the scheduled run will catch up."
             fi
           done
+      # Best-effort dispatch to wasmemu so nightly and stable WebAssembly bundles refresh right away
+      # without blocking hub/site publishing if wasmemu is not yet installed on the publish App.
+      - name: Mint wasmemu publish token
+        id: wasmemu-token
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.retry.outputs.retried != 'true' && steps.publish-config.outputs.enabled == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.app_id }}
+          private-key: ${{ secrets.app_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: wasmemu
+      - name: Trigger wasmemu publish
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.retry.outputs.retried != 'true' && steps.wasmemu-token.outputs.token != '' }}
+        env:
+          GH_TOKEN: ${{ steps.wasmemu-token.outputs.token }}
+        run: |
+          target="$GITHUB_REPOSITORY_OWNER/wasmemu"
+          ok=0
+          for attempt in 1 2 3; do
+            if gh workflow run publish.yml -R "$target"; then
+              ok=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::warning::Could not dispatch publish.yml in $target; the scheduled run will catch up."
+          fi

@@ -132,6 +132,7 @@ cp "$forge/crates/forge-wasm/js/emuforge-wasm.mjs" "$out/stage/"
 cp "$forge/crates/forge-wasm/js/emuforge-wasm.d.ts" "$out/stage/"
 cp "$forge/crates/forge-wasm/js/emuforge-gpu.mjs" "$out/stage/"
 cp "$forge/crates/forge-wasm/js/emuforge-gpu.d.ts" "$out/stage/"
+cp "$forge/crates/forge-wasm/js/emuforge-worker.mjs" "$out/stage/"
 [[ -f "$dir/apps/$id-wasm/${id}-gpu.mjs" ]] && cp "$dir/apps/$id-wasm/${id}-gpu.mjs" "$out/stage/"
 [[ -f "$dir/COPYING" ]] && cp "$dir/COPYING" "$out/stage/"
 [[ -f "$dir/ATTRIBUTION.md" ]] && cp "$dir/ATTRIBUTION.md" "$out/stage/"
@@ -139,7 +140,7 @@ cp "$forge/crates/forge-wasm/js/emuforge-gpu.d.ts" "$out/stage/"
 zip_path="$out/dist/$prefix-wasm32.zip"
 (
   cd "$out/stage"
-  files=("${id}.wasm" "${id}.json" "emuforge-wasm.mjs" "emuforge-wasm.d.ts" "emuforge-gpu.mjs" "emuforge-gpu.d.ts")
+  files=("${id}.wasm" "${id}.json" "emuforge-wasm.mjs" "emuforge-wasm.d.ts" "emuforge-gpu.mjs" "emuforge-gpu.d.ts" "emuforge-worker.mjs")
   [[ -f "${id}-gpu.mjs" ]] && files+=("${id}-gpu.mjs")
   [[ -f COPYING ]] && files+=("COPYING")
   [[ -f ATTRIBUTION.md ]] && files+=("ATTRIBUTION.md")

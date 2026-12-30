@@ -2225,11 +2225,11 @@ impl CompilerA64 {
                     self.a.str32(Reg::X0, FR_PTR, Self::fr_off(n));
                     Some((3, false))
                 }
-                0x8 if !pr => {
+                0x8 => {
                     self.a.str32(Reg::ZR, FR_PTR, Self::fr_off(n));
                     Some((1, false))
                 }
-                0x9 if !pr => {
+                0x9 => {
                     self.a.mov_imm32(Reg::X0, 0x3F80_0000);
                     self.a.str32(Reg::X0, FR_PTR, Self::fr_off(n));
                     Some((1, false))

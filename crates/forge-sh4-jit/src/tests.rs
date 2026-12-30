@@ -1432,3 +1432,34 @@ fn warm_jit_reloads_narrowed_limit_on_bus_write() {
     crate::compare_state(&cpu_warm, &bus_warm, &cpu_cold, &bus_cold)
         .expect("warm JIT and cold JIT states must match bit-for-bit");
 }
+
+#[test]
+fn jit_fldi0_fldi1_succeed_when_fpscr_pr_is_set() {
+    let setup = || {
+        let mut bus = TestBus::new(0x2000);
+        // 0x8C00_0000: FLDI0 FR3 (0xF38D); FLDI1 FR5 (0xF59D); MOV #1, R0; SLEEP (0x001B)
+        bus.load_program(0x0C00_0000, &[0xF38D, 0xF59D, 0xE001, 0x001B]);
+        let mut cpu = Sh4::new();
+        cpu.pc = 0x8C00_0000;
+        cpu.vbr = 0x8C00_1000;
+        cpu.set_sr(sr::MD);
+        cpu.set_fpscr(fpscr::PR);
+        cpu.fr[3] = 0xDEAD_BEEF;
+        cpu.fr[5] = 0xCAFE_BABE;
+        (cpu, bus)
+    };
+
+    let (mut jit_cpu, mut jit_bus) = setup();
+    let mut jit = Sh4Jit::new().unwrap();
+    jit.run(&mut jit_cpu, &mut jit_bus, 32);
+
+    let (mut ref_cpu, mut ref_bus) = setup();
+    ref_cpu.run(&mut ref_bus, 32);
+
+    assert_eq!(jit_cpu.onchip.expevt, 0, "JIT FLDI0/FLDI1 must not trap with FPSCR.PR=1");
+    assert_eq!(jit_cpu.fr[3], 0x0000_0000);
+    assert_eq!(jit_cpu.fr[5], 0x3F80_0000);
+    assert_eq!(jit_cpu.r[0], 1);
+    crate::compare_state(&jit_cpu, &jit_bus, &ref_cpu, &ref_bus)
+        .expect("JIT and interpreter must match after FLDI0/FLDI1 with FPSCR.PR=1");
+}

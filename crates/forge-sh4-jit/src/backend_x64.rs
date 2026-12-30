@@ -2483,11 +2483,11 @@ impl Compiler {
                     self.a.mov32_mr(Reg::Rbx, Self::fr_off(n), Reg::Rax);
                     Some((3, false))
                 }
-                0x8 if !pr => {
+                0x8 => {
                     self.a.mov32_mi(Reg::Rbx, Self::fr_off(n), 0x0000_0000);
                     Some((1, false))
                 }
-                0x9 if !pr => {
+                0x9 => {
                     self.a.mov32_mi(Reg::Rbx, Self::fr_off(n), 0x3F80_0000);
                     Some((1, false))
                 }

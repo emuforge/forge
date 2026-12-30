@@ -1055,20 +1055,8 @@ fn decode_fpu(op: u16, n: u8, m: u8, pr: bool, sz: bool, fd: bool) -> Dec {
                     Dec::Op(FSrra, n, 0, 0, 3)
                 }
             }
-            0x8 => {
-                if pr {
-                    illegal
-                } else {
-                    one(FLdi0)
-                }
-            }
-            0x9 => {
-                if pr {
-                    illegal
-                } else {
-                    one(FLdi1)
-                }
-            }
+            0x8 => one(FLdi0),
+            0x9 => one(FLdi1),
             0xA => {
                 if pr {
                     one(FCnvSd)

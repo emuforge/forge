@@ -1466,3 +1466,33 @@ fn sleep_wakes_at_bus_next_event_cycle() {
     assert_eq!(cpu.r[0], 7, "SLEEP must wake at bus.next_event_cycle() and take IRQ");
     assert_eq!(cpu.onchip.intevt, 0x320); // IRL9 -> 0x200 + (9 << 5)
 }
+
+#[test]
+fn fldi0_fldi1_succeed_when_fpscr_pr_is_set() {
+    let setup = || {
+        let mut bus = TestBus::new(0x0C00_0000, 0x2000);
+        // 0x8C00_0000: FLDI0 FR3 (0xF38D); FLDI1 FR5 (0xF59D); BRA -2; NOP
+        bus.load_program(0x0C00_0000, &[0xF38D, 0xF59D, 0xAFFE, 0x0009]);
+        let mut cpu = Sh4::new();
+        cpu.pc = 0x8C00_0000;
+        cpu.vbr = 0x8C00_1000;
+        cpu.set_sr(sr::MD);
+        cpu.set_fpscr(fpscr::PR);
+        cpu.fr[3] = 0xDEAD_BEEF;
+        cpu.fr[5] = 0xCAFE_BABE;
+        (cpu, bus)
+    };
+
+    let (mut step_cpu, mut step_bus) = setup();
+    step_cpu.step(&mut step_bus);
+    step_cpu.step(&mut step_bus);
+    assert_eq!(step_cpu.onchip.expevt, 0, "FLDI0/FLDI1 must not raise illegal instruction");
+    assert_eq!(step_cpu.fr[3], 0x0000_0000);
+    assert_eq!(step_cpu.fr[5], 0x3F80_0000);
+
+    let (mut run_cpu, mut run_bus) = setup();
+    run_cpu.run(&mut run_bus, 16);
+    assert_eq!(run_cpu.onchip.expevt, 0);
+    assert_eq!(run_cpu.fr[3], 0x0000_0000);
+    assert_eq!(run_cpu.fr[5], 0x3F80_0000);
+}

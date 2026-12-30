@@ -1463,3 +1463,112 @@ fn jit_fldi0_fldi1_succeed_when_fpscr_pr_is_set() {
     crate::compare_state(&jit_cpu, &jit_bus, &ref_cpu, &ref_bus)
         .expect("JIT and interpreter must match after FLDI0/FLDI1 with FPSCR.PR=1");
 }
+
+#[test]
+fn jit_pc_hook_needs_invalidation_exits_slice_before_stale_overlay_executes() {
+    struct OverlayBus {
+        ram: Vec<u8>,
+        dirty: Option<(u32, u32)>,
+        hook_pc: u32,
+        overlay_off: usize,
+        new_code: [u16; 3],
+    }
+
+    impl Bus for OverlayBus {
+        fn ram_base(&self) -> u32 {
+            0x0C00_0000
+        }
+        fn ram(&self) -> &[u8] {
+            &self.ram
+        }
+        fn ram_mut(&mut self) -> &mut [u8] {
+            &mut self.ram
+        }
+        fn read_u8(&mut self, addr: u32, _at: u64) -> u8 {
+            self.ram[(addr & 0xFFF) as usize]
+        }
+        fn read_u16(&mut self, addr: u32, _at: u64) -> u16 {
+            let off = (addr & 0xFFE) as usize;
+            u16::from_le_bytes([self.ram[off], self.ram[off + 1]])
+        }
+        fn read_u32(&mut self, addr: u32, _at: u64) -> u32 {
+            let off = (addr & 0xFFC) as usize;
+            u32::from_le_bytes([
+                self.ram[off],
+                self.ram[off + 1],
+                self.ram[off + 2],
+                self.ram[off + 3],
+            ])
+        }
+        fn write_u8(&mut self, addr: u32, val: u8, _at: u64) {
+            self.ram[(addr & 0xFFF) as usize] = val;
+        }
+        fn write_u16(&mut self, addr: u32, val: u16, _at: u64) {
+            let off = (addr & 0xFFE) as usize;
+            self.ram[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        fn write_u32(&mut self, addr: u32, val: u32, _at: u64) {
+            let off = (addr & 0xFFC) as usize;
+            self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        fn has_pc_hooks(&self) -> bool {
+            true
+        }
+        fn on_pc_hook(&mut self, pc: u32, cpu: &mut Sh4) -> bool {
+            if pc == self.hook_pc {
+                for (i, w) in self.new_code.iter().enumerate() {
+                    let o = self.overlay_off + i * 2;
+                    self.ram[o..o + 2].copy_from_slice(&w.to_le_bytes());
+                }
+                self.dirty = Some((0x0C00_0000 + self.overlay_off as u32, 16));
+                cpu.pc = cpu.pr;
+                return true;
+            }
+            false
+        }
+        fn needs_jit_invalidation(&self) -> bool {
+            self.dirty.is_some()
+        }
+    }
+
+    let mut bus = OverlayBus {
+        ram: vec![0u8; 0x2000],
+        dirty: None,
+        hook_pc: 0x8C00_0800,
+        overlay_off: 0x400,
+        // Overlay #2 at 0x8C00_0400: MOV #0x55, R0; RTS; NOP
+        new_code: [0xE055, 0x000B, 0x0009],
+    };
+    let write_insns = |ram: &mut [u8], off: usize, insns: &[u16]| {
+        for (i, w) in insns.iter().enumerate() {
+            ram[off + i * 2..off + i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    // Overlay #1 at 0x8C00_0400: MOV #0x11, R0; RTS; NOP
+    write_insns(&mut bus.ram, 0x400, &[0xE011, 0x000B, 0x0009]);
+    // Main driver at 0x8C00_0000:
+    //   JSR @R1 (0x8C00_0400 -> compiles Overlay #1, R0=0x11); NOP
+    //   JSR @R2 (0x8C00_0800 -> PC hook loads Overlay #2 into 0x8C00_0400); NOP
+    //   JSR @R1 (0x8C00_0400 -> MUST execute Overlay #2, R0=0x55!); NOP
+    //   SLEEP
+    write_insns(&mut bus.ram, 0x000, &[0x410B, 0x0009, 0x420B, 0x0009, 0x410B, 0x0009, 0x001B]);
+
+    let mut cpu = Sh4::new();
+    cpu.pc = 0x8C00_0000;
+    cpu.set_sr(sr::MD);
+    cpu.r[1] = 0x8C00_0400;
+    cpu.r[2] = 0x8C00_0800;
+
+    let mut jit = Sh4Jit::new().unwrap();
+    // Run first slice with a huge budget (4096): must exit early right after the PC hook!
+    jit.run(&mut cpu, &mut bus, 4096);
+    assert!(cpu.cycles < 4096, "jit.run must break early when needs_jit_invalidation() is true");
+    assert_eq!(cpu.r[0], 0x11, "Overlay #1 must have run before PC hook");
+    assert_eq!(cpu.pc, 0x8C00_0008, "PC must stop at instruction immediately after hook JSR");
+    let (phys, len) = bus.dirty.take().expect("PC hook must mark overlay range dirty");
+    jit.invalidate_range(phys, len);
+
+    // Resume slice: second call to 0x8C00_0400 must execute Overlay #2 (R0 = 0x55).
+    jit.run(&mut cpu, &mut bus, 4096);
+    assert_eq!(cpu.r[0], 0x55, "freshly invalidated overlay must execute Overlay #2");
+}

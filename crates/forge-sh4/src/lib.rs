@@ -198,6 +198,16 @@ pub trait Bus {
         false
     }
 
+    /// Returns `true` when board-side writes (such as HLE BIOS reads inside
+    /// [`Bus::on_pc_hook`] or immediate DMA transfers) dirtied guest RAM that
+    /// may contain cached interpreter or JIT code. When `true`, [`Sh4::run`]
+    /// and `Sh4Jit::run` exit the current slice immediately so the host can
+    /// invalidate stale code before executing another guest instruction.
+    #[inline]
+    fn needs_jit_invalidation(&self) -> bool {
+        false
+    }
+
     /// Optional hook invoked on a `TRAPA #imm` instruction before taking the
     /// architectural exception. Return `true` if handled directly by the board.
     fn on_trap(&mut self, _imm: u8, _cpu: &mut Sh4) -> bool {
@@ -573,7 +583,7 @@ impl Sh4 {
         self.irq_check = true;
         self.attention = true;
 
-        while self.cycles < until {
+        'outer: while self.cycles < until {
             if self.in_delay_slot {
                 self.step_one(bus);
                 continue;
@@ -590,10 +600,18 @@ impl Sh4 {
                 if bus.has_pc_hooks() && bus.on_pc_hook(self.pc, self) {
                     self.cycles = self.cycles.wrapping_add(1);
                     self.check_interrupts();
+                    if bus.needs_jit_invalidation() {
+                        self.code_stale = true;
+                        break 'outer;
+                    }
                     break;
                 }
                 let pc = self.pc;
                 let exit = self.run_block::<_, exec::Plain>(bus, &mut code, &mut |_| {});
+                if bus.needs_jit_invalidation() {
+                    self.code_stale = true;
+                    break 'outer;
+                }
                 if exit == exec::Exit::Loop && self.pc <= pc && self.spin.enabled {
                     self.try_spin(bus, &mut code, limit);
                 }

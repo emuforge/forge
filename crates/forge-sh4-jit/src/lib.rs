@@ -758,6 +758,9 @@ mod imp {
                 // HLE BIOS / debugger PC hooks: intercept before compiling/entering.
                 if bus.has_pc_hooks() && bus.on_pc_hook(cpu.pc, cpu) {
                     cpu.cycles = cpu.cycles.wrapping_add(1);
+                    if bus.needs_jit_invalidation() {
+                        break;
+                    }
                     continue;
                 }
 
@@ -825,6 +828,9 @@ mod imp {
                         }
                         if bus.has_pc_hooks() && bus.on_pc_hook(cpu.pc, cpu) {
                             cpu.cycles = cpu.cycles.wrapping_add(1);
+                            if bus.needs_jit_invalidation() {
+                                break;
+                            }
                             continue;
                         }
                         self.stats.interp_fallbacks += 1;
@@ -856,6 +862,9 @@ mod imp {
                                     self.evict_keys(&doomed);
                                 }
                             }
+                        }
+                        if bus.needs_jit_invalidation() {
+                            break;
                         }
                     }
                     _ => {}

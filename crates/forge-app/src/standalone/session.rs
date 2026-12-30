@@ -355,8 +355,10 @@ pub struct Session {
     pub(crate) kept: Vec<Kept>,
     /// Whether this session was opened from bytes in memory (no files on disk).
     pub(crate) in_memory: bool,
-    /// FNV-1a hash of the last battery RAM snapshot seen by the host (for [`Session::battery_dirty`]).
+    /// FNV-1a hash of the last battery RAM snapshot seen by the host (for [`Session::own_save_dirty`]).
     battery_hash: Option<u64>,
+    /// FNV-1a hash of each port's memory card / Controller Pak snapshot (for [`Session::card_dirty`]).
+    card_hashes: [Option<u64>; PLAYERS],
     #[cfg(not(target_family = "wasm"))]
     pub(crate) slots: Slots,
     /// What the host has in the slots, as there is no folder of them here.
@@ -513,6 +515,7 @@ impl Session {
         let stem = || path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let name = console.title().unwrap_or_else(stem);
         let battery_hash = console.battery().or_else(|| console.card(0)).map(fnv1a);
+        let card_hashes = std::array::from_fn(|port| console.card(port).map(fnv1a));
         let mut session = Self {
             emulator,
             game,
@@ -533,6 +536,7 @@ impl Session {
             kept,
             in_memory: false,
             battery_hash,
+            card_hashes,
             turned_on_with: now.own(emulator.settings).to_vec(),
             settings: now,
             saved,
@@ -686,6 +690,7 @@ impl Session {
             path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
         });
         let battery_hash = console.battery().or_else(|| console.card(0)).map(fnv1a);
+        let card_hashes = std::array::from_fn(|port| console.card(port).map(fnv1a));
         let mut session = Self {
             emulator,
             game,
@@ -706,6 +711,7 @@ impl Session {
             kept: Vec::new(),
             in_memory: true,
             battery_hash,
+            card_hashes,
             turned_on_with: now.own(emulator.settings).to_vec(),
             settings: now,
             saved,
@@ -748,17 +754,24 @@ impl Session {
         self.console.battery().or_else(|| self.console.card(0))
     }
 
-    /// Plays on from such a save, as it was kept before. A memory card is read as a console is
-    /// turned on, so that is done again: give it before the game goes on.
+    /// Plays on from such a save, as it was kept before. Cores that read their battery or memory
+    /// card via [`Start`] at power-on are restarted with the supplied bytes: give it before the
+    /// game goes on.
     pub fn load_own_save(&mut self, data: &[u8]) -> bool {
-        if self.console.battery().is_some() || self.console.card(0).is_none() {
+        if self.console.battery().is_some() {
+            if self.load_battery(data) {
+                return true;
+            }
+            let on = self.turn_on_with(|now| now.battery = Some(data.to_vec())).is_ok();
+            if on {
+                self.battery_hash = self.own_save().map(fnv1a);
+            }
+            return on;
+        }
+        if self.console.card(0).is_none() {
             return self.load_battery(data);
         }
-        let on = self.turn_on_with(|now| now.cards[0] = Some(data.to_vec())).is_ok();
-        if on {
-            self.battery_hash = self.own_save().map(fnv1a);
-        }
-        on
+        self.load_card(0, data)
     }
 
     /// Whether [`Session::own_save`] changed since the last check or load, which this is one of.
@@ -769,6 +782,42 @@ impl Session {
         let hash = fnv1a(now);
         let changed = self.battery_hash != Some(hash);
         self.battery_hash = Some(hash);
+        changed
+    }
+
+    /// The player's memory card / Controller Pak save data for `port` (`0..PLAYERS`), if present.
+    #[must_use]
+    pub fn card(&self, port: usize) -> Option<&[u8]> {
+        (port < PLAYERS).then(|| self.console.card(port)).flatten()
+    }
+
+    /// Loads memory card / Controller Pak bytes into `port` (`0..PLAYERS`), restarting the
+    /// console with that port's card populated via [`Start::card`].
+    pub fn load_card(&mut self, port: usize, data: &[u8]) -> bool {
+        if port >= PLAYERS {
+            return false;
+        }
+        let on = self.turn_on_with(|now| now.cards[port] = Some(data.to_vec())).is_ok();
+        if on {
+            self.card_hashes[port] = self.console.card(port).map(fnv1a);
+            if port == 0 && self.console.battery().is_none() {
+                self.battery_hash = self.card_hashes[0];
+            }
+        }
+        on
+    }
+
+    /// Whether [`Session::card`] for `port` changed since the last check or load.
+    pub fn card_dirty(&mut self, port: usize) -> bool {
+        if port >= PLAYERS {
+            return false;
+        }
+        let Some(now) = self.console.card(port) else {
+            return false;
+        };
+        let hash = fnv1a(now);
+        let changed = self.card_hashes[port] != Some(hash);
+        self.card_hashes[port] = Some(hash);
         changed
     }
 

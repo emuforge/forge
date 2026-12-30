@@ -548,6 +548,62 @@ macro_rules! export {
             unsafe { $crate::abi::save_data_dirty(session) }
         }
 
+        /// Pointer to per-port memory card / Controller Pak data (`port` in `0..4`), or null.
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_card_ptr(
+            session: *mut $crate::abi::Session,
+            port: u32,
+        ) -> *const u8 {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::card_ptr(session, port) }
+        }
+
+        /// Byte length of per-port memory card / Controller Pak data (`0` when absent).
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_card_len(
+            session: *mut $crate::abi::Session,
+            port: u32,
+        ) -> usize {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::card_len(session, port) }
+        }
+
+        /// Loads per-port memory card / Controller Pak bytes into `port` (`0..4`). Returns `0` on
+        /// success, `-1` on failure.
+        ///
+        /// # Safety
+        /// `session` must be live and `(ptr, len)` must point to valid readable bytes.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_load_card(
+            session: *mut $crate::abi::Session,
+            port: u32,
+            ptr: *const u8,
+            len: usize,
+        ) -> i32 {
+            // SAFETY: caller guarantees `session` and `(ptr, len)` are valid.
+            unsafe { $crate::abi::load_card(session, port, ptr, len) }
+        }
+
+        /// Returns `1` if `port`'s memory card / Controller Pak changed since the last check or
+        /// load, clearing the dirty flag; otherwise `0`.
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_card_dirty(
+            session: *mut $crate::abi::Session,
+            port: u32,
+        ) -> u32 {
+            // SAFETY: caller guarantees `session` is live.
+            unsafe { $crate::abi::card_dirty(session, port) }
+        }
+
         /// Executes one JSON control call (such as `{"call":"settings"}` or
         /// `{"call":"set","setting":"region","value":"PAL"}`). Returns the byte length of the JSON
         /// answer readable from `emuforge_call_ptr`.

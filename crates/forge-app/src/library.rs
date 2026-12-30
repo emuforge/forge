@@ -372,12 +372,37 @@ impl Library {
 
     /// Plays on from what [`Library::save_data`] gave before. Give it before the first step.
     pub fn load_save_data(&mut self, data: &[u8]) -> bool {
-        self.session.load_own_save(data)
+        let ok = self.session.load_own_save(data);
+        if ok {
+            let _ = self.present();
+        }
+        ok
     }
 
     /// Whether that changed since the last check or load, which this is one of.
     pub fn save_data_dirty(&mut self) -> bool {
         self.session.own_save_dirty()
+    }
+
+    /// Per-port memory card / Controller Pak save data (`port` in `0..PLAYERS`), if plugged in.
+    #[must_use]
+    pub fn card(&self, port: usize) -> Option<&[u8]> {
+        self.session.card(port)
+    }
+
+    /// Loads per-port memory card / Controller Pak bytes (`port` in `0..PLAYERS`). Give it before
+    /// the first step.
+    pub fn load_card(&mut self, port: usize, data: &[u8]) -> bool {
+        let ok = self.session.load_card(port, data);
+        if ok {
+            let _ = self.present();
+        }
+        ok
+    }
+
+    /// Whether [`Library::card`] for `port` changed since the last check or load.
+    pub fn card_dirty(&mut self, port: usize) -> bool {
+        self.session.card_dirty(port)
     }
 
     /// **The whole state, as bytes,** to go back to with [`Library::load`]: for rewind,

@@ -1752,3 +1752,101 @@ fn short_six_character_canonical_game_id_opens_and_names_screenshots_without_pan
     assert_eq!(app.screenshot_name(), "gcemu-gm4e01-000000");
     assert!(control::Control::screenshot_file(&app).ends_with("gcemu-gm4e01-000000.png"));
 }
+
+#[test]
+fn load_own_save_restarts_start_battery_cores_and_per_port_cards_round_trip() {
+    struct StartSaveConsole {
+        battery: Vec<u8>,
+        cards: [Vec<u8>; 2],
+    }
+
+    impl Console for StartSaveConsole {
+        fn data(&self) -> Vec<u8> {
+            b"rom-bytes".to_vec()
+        }
+        fn about(&self) -> (&'static str, String) {
+            ("test", "test".into())
+        }
+        fn step(&mut self, _: &[Input; PLAYERS]) -> Result<(), String> {
+            self.battery[0] = self.battery[0].wrapping_add(1);
+            self.cards[1][0] = self.cards[1][0].wrapping_add(1);
+            Ok(())
+        }
+        fn present(&mut self, screen: &mut Screen) -> Result<(), String> {
+            screen.pixels(2, 2).fill(0xFF);
+            Ok(())
+        }
+        fn square(&self) -> f64 {
+            4.0 / 3.0
+        }
+        fn sound(&self) -> &[i16] {
+            &[]
+        }
+        fn sound_rate(&self) -> f64 {
+            48_000.0
+        }
+        fn frame_rate(&self) -> f64 {
+            60.0
+        }
+        fn set(&mut self, _: usize, _: i32) {}
+        fn save_state(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn battery(&self) -> Option<&[u8]> {
+            Some(&self.battery)
+        }
+        fn card(&self, port: usize) -> Option<&[u8]> {
+            self.cards.get(port).map(Vec::as_slice)
+        }
+    }
+
+    static START_SAVE_EMU: Emulator = Emulator {
+        name: "n64test",
+        version: "0.1.0",
+        commit: None,
+        files: &["bin"],
+        buttons: &[Button { name: "a", pad: "south" }],
+        own_screen: false,
+        settings: &[],
+        help: "",
+        load: |rom, start| {
+            let battery = start.battery(rom)?.unwrap_or_else(|| vec![0x10; 16]);
+            let c0 = start.card(0)?.unwrap_or_else(|| vec![0x20; 16]);
+            let c1 = start.card(1)?.unwrap_or_else(|| vec![0x30; 16]);
+            Ok(Box::new(StartSaveConsole { battery, cards: [c0, c1] }))
+        },
+    };
+
+    let mut session = Session::open_bytes(
+        Core { emulator: &START_SAVE_EMU, opens: Opens::Files },
+        b"rom-bytes",
+        "game.bin",
+        &[],
+    )
+    .unwrap();
+
+    // Battery loaded via Start::battery fallback even without Console::load_battery.
+    assert_eq!(session.own_save(), Some(&[0x10u8; 16][..]));
+    assert!(!session.own_save_dirty());
+    assert!(session.load_own_save(&[0xAA; 16]));
+    assert_eq!(session.own_save(), Some(&[0xAAu8; 16][..]));
+    assert!(!session.own_save_dirty());
+
+    // Port 1 memory card loads independently while preserving the loaded battery save.
+    assert_eq!(session.card(1), Some(&[0x30u8; 16][..]));
+    assert!(!session.card_dirty(1));
+    assert!(session.load_card(1, &[0xBB; 16]));
+    assert_eq!(session.own_save(), Some(&[0xAAu8; 16][..]));
+    assert_eq!(session.card(1), Some(&[0xBBu8; 16][..]));
+    assert!(!session.card_dirty(1));
+
+    // Stepping mutates battery and port 1 card and flips both dirty flags.
+    session.step(&[Input::default(); PLAYERS]).unwrap();
+    assert!(session.own_save_dirty());
+    assert!(!session.own_save_dirty());
+    assert!(session.card_dirty(1));
+    assert!(!session.card_dirty(1));
+}

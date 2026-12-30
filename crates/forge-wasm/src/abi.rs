@@ -743,6 +743,54 @@ pub unsafe fn save_data_dirty(session: *mut Session) -> u32 {
     u32::from(s.library.save_data_dirty())
 }
 
+/// Pointer to per-port memory card / Controller Pak save data (`port` in `0..4`), or null.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn card_ptr(session: *mut Session, port: u32) -> *const u8 {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }
+        .and_then(|s| s.library.card(port as usize))
+        .map_or(std::ptr::null(), <[u8]>::as_ptr)
+}
+
+/// Byte length of per-port memory card / Controller Pak save data (`0` when none).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn card_len(session: *mut Session, port: u32) -> usize {
+    // SAFETY: caller guarantees `session` is live.
+    unsafe { session_mut(session) }
+        .and_then(|s| s.library.card(port as usize))
+        .map_or(0, <[u8]>::len)
+}
+
+/// Loads per-port memory card / Controller Pak save data. Returns `0` on success, `-1` on failure.
+///
+/// # Safety
+/// `session` must be live and `(ptr, len)` must point to valid readable bytes.
+pub unsafe fn load_card(session: *mut Session, port: u32, ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return -1;
+    };
+    // SAFETY: caller guarantees `(ptr, len)` is readable.
+    let data = unsafe { bytes(ptr, len) };
+    if s.library.load_card(port as usize, data) { 0 } else { -1 }
+}
+
+/// Returns `1` if `port`'s memory card / Controller Pak changed since the last check or load.
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`].
+pub unsafe fn card_dirty(session: *mut Session, port: u32) -> u32 {
+    // SAFETY: caller guarantees `session` is live.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return 0;
+    };
+    u32::from(s.library.card_dirty(port as usize))
+}
+
 /// Executes a JSON control call and returns the byte length of the JSON response.
 ///
 /// # Safety

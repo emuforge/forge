@@ -630,6 +630,37 @@ export class Session {
     }
   }
 
+  /** Returns a copy of per-port memory card / Controller Pak data (`port` in `0..3`), or `null`. */
+  card(port) {
+    const h = this._alive();
+    if (!this._w.emuforge_card_len) return null;
+    const p = port >>> 0;
+    const len = this._w.emuforge_card_len(h, p);
+    if (!len) return null;
+    const ptr = this._w.emuforge_card_ptr(h, p);
+    return new Uint8Array(this._w.memory.buffer, ptr, len).slice();
+  }
+
+  /** Loads per-port memory card / Controller Pak data (`port` in `0..3`). Returns `true` if accepted. */
+  loadCard(port, bytes) {
+    const h = this._alive();
+    if (!this._w.emuforge_load_card) return false;
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const ptr = this._core._writeTemp(data);
+    try {
+      return this._w.emuforge_load_card(h, port >>> 0, ptr, data.length) === 0;
+    } finally {
+      this._core._freeTemp(ptr, data.length);
+    }
+  }
+
+  /** Returns `true` if `port`'s memory card / Controller Pak changed since the last check or load. */
+  cardDirty(port) {
+    const h = this._alive();
+    if (!this._w.emuforge_card_dirty) return false;
+    return this._w.emuforge_card_dirty(h, port >>> 0) !== 0;
+  }
+
   /** Puts another disc in while the game runs: the bytes of a `.chd`. */
   insertDisc(bytes) {
     const h = this._alive();

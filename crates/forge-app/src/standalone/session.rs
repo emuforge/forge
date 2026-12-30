@@ -625,6 +625,10 @@ impl Session {
         let end = path.extension().unwrap_or_default();
         let is_disc = DISCS.iter().any(|disc| end.eq_ignore_ascii_case(disc));
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let Opens::Paths(load) = core.opens {
+            let game = Game::Path(path.to_owned(), load);
+            return Self::open_in_memory(core.emulator, game, path, name, settings, companions);
+        }
         let Opens::Discs(load) = core.opens else {
             return Self::open_whole(core, path, &name, settings, companions);
         };

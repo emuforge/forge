@@ -1451,7 +1451,24 @@ export async function createGpuPresenter(canvas, options = {}) {
         powerPreference: options.powerPreference || "high-performance",
       });
       if (adapter) {
-        const device = await adapter.requestDevice();
+        const requiredFeatures = [];
+        if (adapter.features?.has("depth32float-stencil8")) {
+          requiredFeatures.push("depth32float-stencil8");
+        }
+        const requiredLimits = {};
+        if (adapter.limits?.maxStorageBufferBindingSize) {
+          requiredLimits.maxStorageBufferBindingSize = Math.min(
+            adapter.limits.maxStorageBufferBindingSize,
+            256 * 1024 * 1024,
+          );
+        }
+        if (adapter.limits?.maxBufferSize) {
+          requiredLimits.maxBufferSize = Math.min(
+            adapter.limits.maxBufferSize,
+            256 * 1024 * 1024,
+          );
+        }
+        const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
         const context = canvas.getContext("webgpu");
         if (context) {
           const format = navigator.gpu.getPreferredCanvasFormat();

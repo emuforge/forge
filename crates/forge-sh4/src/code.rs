@@ -462,7 +462,26 @@ impl Sh4 {
 
         let mut flags = 0u8;
         if !b.apart && !bus.pc_may_hook(start_pc) {
-            let has_dt = b.ops.iter().any(|o| matches!(o.k, K::Dt | K::DtBf));
+            let has_work = b.ops.iter().any(|o| {
+                matches!(
+                    o.k,
+                    K::Dt
+                        | K::DtBf
+                        | K::LdBP
+                        | K::LdWP
+                        | K::LdLP
+                        | K::FMovLoadPost32
+                        | K::FMovLoadPost64
+                        | K::MacL
+                        | K::MacW
+                        | K::StBD
+                        | K::StWD
+                        | K::StLD
+                        | K::FMovStorePre32
+                        | K::FMovStorePre64
+                        | K::FTrv
+                )
+            });
             let jumps_self = b.ops.iter().any(|o| {
                 matches!(
                     o.k,
@@ -500,7 +519,7 @@ impl Sh4 {
                         | K::Jmp
                 ) && (o.imm & !1) == start_pc
             });
-            if has_dt && jumps_self {
+            if has_work && jumps_self {
                 flags |= BLOCK_SELF_WORK_LOOP;
             }
         }

@@ -297,7 +297,272 @@ const fn is_delayed(k: K) -> bool {
     )
 }
 
+/// Precomputed direct-RAM fast-path parameters hoisted once per block in [`Sh4::exec`].
+#[derive(Clone, Copy)]
+struct RamFast {
+    base: u32,
+    area: u32,
+    mask: usize,
+    va_lo: u32,
+    va_span: u32,
+    sq_ok: bool,
+}
+
 impl Sh4 {
+    /// Computes direct-RAM fast-path parameters valid for the current `MMUCR`/`SR`/`CCR` state.
+    #[inline(always)]
+    fn ram_fast<B: Bus>(&self, bus: &B) -> RamFast {
+        let base = bus.ram_base();
+        let area = bus.ram_area_size();
+        let len = bus.ram().len();
+        let mask = if len >= 8 && len.is_power_of_two() { len - 1 } else { 0 };
+        let priv_md = (self.sr & sr::MD) != 0;
+        let sq_ok = priv_md || (self.mmu.mmucr & crate::mmu::mmucr::SQMD) == 0;
+        #[cfg(test)]
+        if self.flat_mem {
+            return RamFast { base, area, mask: 0, va_lo: 0, va_span: 0, sq_ok: false };
+        }
+        let (va_lo, va_span) = if mask == 0 {
+            (0, 0)
+        } else if self.mmu.enabled() {
+            if priv_md { (0x8000_0000, 0x4000_0000) } else { (0, 0) }
+        } else if self.cache.ocram_enabled() && base.saturating_add(area) > 0x1C00_0000 {
+            (0x8000_0000, 0x4000_0000)
+        } else {
+            (0, 0xE000_0000)
+        };
+        RamFast { base, area, mask, va_lo, va_span, sq_ok }
+    }
+
+    #[inline(always)]
+    fn fast_r8<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        rf: RamFast,
+        cyc: u8,
+    ) -> Result<u8, MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = (va & 0x1FFF_FFFF).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                if let Some(&b) = bus.ram().get(off) {
+                    return Ok(b);
+                }
+            }
+        }
+        self.mem_read_slow(bus, va, 1, self.cycles.wrapping_add(u64::from(cyc))).map(|v| v as u8)
+    }
+
+    #[inline(always)]
+    fn fast_r16<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        rf: RamFast,
+        cyc: u8,
+    ) -> Result<u16, MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = ((va & 0x1FFF_FFFF) & !1).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                if let Some(s) = bus.ram().get(off..off + 2) {
+                    return Ok(u16::from_le_bytes([s[0], s[1]]));
+                }
+            }
+        }
+        self.mem_read_slow(bus, va, 2, self.cycles.wrapping_add(u64::from(cyc))).map(|v| v as u16)
+    }
+
+    #[inline(always)]
+    fn fast_r32<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        rf: RamFast,
+        cyc: u8,
+    ) -> Result<u32, MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = ((va & 0x1FFF_FFFF) & !3).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                if let Some(s) = bus.ram().get(off..off + 4) {
+                    return Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+                }
+            }
+        }
+        self.mem_read_slow(bus, va, 4, self.cycles.wrapping_add(u64::from(cyc))).map(|v| v as u32)
+    }
+
+    #[inline(always)]
+    fn fast_r64<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        rf: RamFast,
+        cyc: u8,
+    ) -> Result<u64, MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = ((va & 0x1FFF_FFFF) & !3).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                if let Some(s) = bus.ram().get(off..off + 8) {
+                    return Ok(u64::from_le_bytes([
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                    ]));
+                }
+            }
+        }
+        self.mem_read_slow(bus, va, 8, self.cycles.wrapping_add(u64::from(cyc)))
+    }
+
+    #[inline(always)]
+    fn fast_w8<B: Bus, M: Mode>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u8,
+        rf: &mut RamFast,
+        cyc: u8,
+    ) -> Result<(), MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = (va & 0x1FFF_FFFF).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                if let Some(slot) = bus.ram_mut().get_mut(off) {
+                    if M::TRIAL && *slot != val {
+                        self.spin.changed = true;
+                    }
+                    *slot = val;
+                    self.invalidate_smc_ram(off as u32, 1);
+                    return Ok(());
+                }
+            }
+        }
+        let r = self.mem_write_slow(
+            bus,
+            va,
+            1,
+            u64::from(val),
+            self.cycles.wrapping_add(u64::from(cyc)),
+        );
+        *rf = self.ram_fast(bus);
+        r
+    }
+
+    #[inline(always)]
+    fn fast_w16<B: Bus, M: Mode>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u16,
+        rf: &mut RamFast,
+        cyc: u8,
+    ) -> Result<(), MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = ((va & 0x1FFF_FFFF) & !1).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                let bytes = val.to_le_bytes();
+                if let Some(s) = bus.ram_mut().get_mut(off..off + 2) {
+                    if M::TRIAL && s != bytes {
+                        self.spin.changed = true;
+                    }
+                    s.copy_from_slice(&bytes);
+                    self.invalidate_smc_ram(off as u32, 2);
+                    return Ok(());
+                }
+            }
+        }
+        let r = self.mem_write_slow(
+            bus,
+            va,
+            2,
+            u64::from(val),
+            self.cycles.wrapping_add(u64::from(cyc)),
+        );
+        *rf = self.ram_fast(bus);
+        r
+    }
+
+    #[inline(always)]
+    fn fast_w32<B: Bus, M: Mode>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u32,
+        rf: &mut RamFast,
+        cyc: u8,
+    ) -> Result<(), MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = ((va & 0x1FFF_FFFF) & !3).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                let bytes = val.to_le_bytes();
+                if let Some(s) = bus.ram_mut().get_mut(off..off + 4) {
+                    if M::TRIAL && s != bytes {
+                        self.spin.changed = true;
+                    }
+                    s.copy_from_slice(&bytes);
+                    self.invalidate_smc_ram(off as u32, 4);
+                    return Ok(());
+                }
+            }
+        }
+        if (va & 0xFC00_0000) == 0xE000_0000 && rf.sq_ok {
+            if M::TRIAL {
+                self.spin.changed = true;
+            }
+            self.cache.sq.write_le(va, 4, u64::from(val));
+            return Ok(());
+        }
+        let r = self.mem_write_slow(
+            bus,
+            va,
+            4,
+            u64::from(val),
+            self.cycles.wrapping_add(u64::from(cyc)),
+        );
+        *rf = self.ram_fast(bus);
+        r
+    }
+
+    #[inline(always)]
+    fn fast_w64<B: Bus, M: Mode>(
+        &mut self,
+        bus: &mut B,
+        va: u32,
+        val: u64,
+        rf: &mut RamFast,
+        cyc: u8,
+    ) -> Result<(), MmuFault> {
+        if va.wrapping_sub(rf.va_lo) < rf.va_span {
+            let raw_off = ((va & 0x1FFF_FFFF) & !3).wrapping_sub(rf.base);
+            if raw_off < rf.area {
+                let off = (raw_off as usize) & rf.mask;
+                let bytes = val.to_le_bytes();
+                if let Some(s) = bus.ram_mut().get_mut(off..off + 8) {
+                    if M::TRIAL && s != bytes {
+                        self.spin.changed = true;
+                    }
+                    s.copy_from_slice(&bytes);
+                    self.invalidate_smc_ram(off as u32, 8);
+                    return Ok(());
+                }
+            }
+        }
+        if (va & 0xFC00_0000) == 0xE000_0000 && rf.sq_ok {
+            if M::TRIAL {
+                self.spin.changed = true;
+            }
+            self.cache.sq.write_le(va, 8, val);
+            return Ok(());
+        }
+        let r = self.mem_write_slow(bus, va, 8, val, self.cycles.wrapping_add(u64::from(cyc)));
+        *rf = self.ram_fast(bus);
+        r
+    }
+
     /// Cold path for 32-byte line SMC invalidation after the L1 4 KiB page check hits.
     #[cold]
     #[inline(never)]
@@ -574,6 +839,11 @@ impl Sh4 {
 
         if phys >= 0x1F00_0000 {
             self.spin.limit = self.spin.limit.min(self.onchip.stable_until(phys));
+            if size == 8 {
+                let lo = u64::from(self.onchip_read(bus, phys, 4, at));
+                let hi = u64::from(self.onchip_read(bus, phys.wrapping_add(4), 4, at));
+                return Ok(lo | (hi << 32));
+            }
             return Ok(u64::from(self.onchip_read(bus, phys, size, at)));
         }
         let raw_off = phys.wrapping_sub(bus.ram_base());
@@ -906,7 +1176,12 @@ impl Sh4 {
         };
 
         if phys >= 0x1F00_0000 {
-            self.onchip_write(bus, phys, size, val as u32, at);
+            if size == 8 {
+                self.onchip_write(bus, phys, 4, val as u32, at);
+                self.onchip_write(bus, phys.wrapping_add(4), 4, (val >> 32) as u32, at);
+            } else {
+                self.onchip_write(bus, phys, size, val as u32, at);
+            }
             return Ok(());
         }
         let raw_off = phys.wrapping_sub(bus.ram_base());
@@ -1146,6 +1421,7 @@ impl Sh4 {
         let first = block.start as usize;
         let ops = &code.ops[first..first + usize::from(block.len)];
         let self_work_loop = !M::TRACE && !M::TRIAL && (block.flags & BLOCK_SELF_WORK_LOOP) != 0;
+        let mut rf = self.ram_fast(bus);
 
         macro_rules! try_mem {
             ($expr:expr, $idx:expr, $cyc:expr) => {
@@ -1206,7 +1482,6 @@ impl Sh4 {
                 let n = usize::from(o.n & 15);
                 let m = usize::from(o.m & 15);
                 let i = o.imm;
-                let at = self.cycles.wrapping_add(u64::from(o.cyc));
 
                 match o.k {
                     // Integer ALU
@@ -1356,19 +1631,19 @@ impl Sh4 {
                         self.set_mac(v);
                     }
                     K::MacL => {
-                        let a = try_mem!(self.mem_read_u32(bus, self.r[n], at), idx, o.cyc);
+                        let a = try_mem!(self.fast_r32(bus, self.r[n], rf, o.cyc), idx, o.cyc);
                         let rn_new = self.r[n].wrapping_add(4);
                         let rm_addr = if n == m { rn_new } else { self.r[m] };
-                        let b = try_mem!(self.mem_read_u32(bus, rm_addr, at), idx, o.cyc);
+                        let b = try_mem!(self.fast_r32(bus, rm_addr, rf, o.cyc), idx, o.cyc);
                         self.r[n] = rn_new;
                         self.r[m] = rm_addr.wrapping_add(4);
                         self.mac_l(a, b);
                     }
                     K::MacW => {
-                        let a = try_mem!(self.mem_read_u16(bus, self.r[n], at), idx, o.cyc);
+                        let a = try_mem!(self.fast_r16(bus, self.r[n], rf, o.cyc), idx, o.cyc);
                         let rn_new = self.r[n].wrapping_add(2);
                         let rm_addr = if n == m { rn_new } else { self.r[m] };
-                        let b = try_mem!(self.mem_read_u16(bus, rm_addr, at), idx, o.cyc);
+                        let b = try_mem!(self.fast_r16(bus, rm_addr, rf, o.cyc), idx, o.cyc);
                         self.r[n] = rn_new;
                         self.r[m] = rm_addr.wrapping_add(2);
                         self.mac_w(a, b);
@@ -1391,12 +1666,13 @@ impl Sh4 {
                     }
                     K::Nop | K::CacheOp => {}
                     K::Pref => {
+                        let at = self.cycles.wrapping_add(u64::from(o.cyc));
                         try_mem!(self.exec_pref(bus, self.r[n], at), idx, o.cyc);
                         check_stale!(idx);
                     }
                     K::MovCa => {
                         try_mem!(
-                            self.mem_write_u32::<B, M>(bus, self.r[n], self.r[0], at),
+                            self.fast_w32::<B, M>(bus, self.r[n], self.r[0], &mut rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1410,7 +1686,7 @@ impl Sh4 {
                     // Integer loads (sign-extended for B and W)
                     K::LdB => {
                         let v = try_mem!(
-                            self.mem_read_u8(bus, self.r[m].wrapping_add(i), at),
+                            self.fast_r8(bus, self.r[m].wrapping_add(i), rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1418,7 +1694,7 @@ impl Sh4 {
                     }
                     K::LdW => {
                         let v = try_mem!(
-                            self.mem_read_u16(bus, self.r[m].wrapping_add(i), at),
+                            self.fast_r16(bus, self.r[m].wrapping_add(i), rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1426,7 +1702,7 @@ impl Sh4 {
                     }
                     K::LdL => {
                         let v = try_mem!(
-                            self.mem_read_u32(bus, self.r[m].wrapping_add(i), at),
+                            self.fast_r32(bus, self.r[m].wrapping_add(i), rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1434,40 +1710,40 @@ impl Sh4 {
                     }
                     K::LdBP => {
                         let a = self.r[m];
-                        let v = try_mem!(self.mem_read_u8(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r8(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[m] = a.wrapping_add(1);
                         self.r[n] = i32::from(v as i8) as u32;
                     }
                     K::LdWP => {
                         let a = self.r[m];
-                        let v = try_mem!(self.mem_read_u16(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r16(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[m] = a.wrapping_add(2);
                         self.r[n] = i32::from(v as i16) as u32;
                     }
                     K::LdLP => {
                         let a = self.r[m];
-                        let v = try_mem!(self.mem_read_u32(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r32(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[m] = a.wrapping_add(4);
                         self.r[n] = v;
                     }
                     K::LdBX => {
                         let a = self.r[m].wrapping_add(self.r[0]);
-                        let v = try_mem!(self.mem_read_u8(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r8(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[n] = i32::from(v as i8) as u32;
                     }
                     K::LdWX => {
                         let a = self.r[m].wrapping_add(self.r[0]);
-                        let v = try_mem!(self.mem_read_u16(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r16(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[n] = i32::from(v as i16) as u32;
                     }
                     K::LdLX => {
                         let a = self.r[m].wrapping_add(self.r[0]);
-                        let v = try_mem!(self.mem_read_u32(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r32(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[n] = v;
                     }
                     K::LdBG => {
                         let v = try_mem!(
-                            self.mem_read_u8(bus, self.gbr.wrapping_add(i), at),
+                            self.fast_r8(bus, self.gbr.wrapping_add(i), rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1475,7 +1751,7 @@ impl Sh4 {
                     }
                     K::LdWG => {
                         let v = try_mem!(
-                            self.mem_read_u16(bus, self.gbr.wrapping_add(i), at),
+                            self.fast_r16(bus, self.gbr.wrapping_add(i), rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1483,29 +1759,30 @@ impl Sh4 {
                     }
                     K::LdLG => {
                         let v = try_mem!(
-                            self.mem_read_u32(bus, self.gbr.wrapping_add(i), at),
+                            self.fast_r32(bus, self.gbr.wrapping_add(i), rf, o.cyc),
                             idx,
                             o.cyc
                         );
                         self.r[0] = v;
                     }
                     K::LdWC => {
-                        let v = try_mem!(self.mem_read_u16(bus, i, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r16(bus, i, rf, o.cyc), idx, o.cyc);
                         self.r[n] = i32::from(v as i16) as u32;
                     }
                     K::LdLC => {
-                        let v = try_mem!(self.mem_read_u32(bus, i, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r32(bus, i, rf, o.cyc), idx, o.cyc);
                         self.r[n] = v;
                     }
 
                     // Integer stores
                     K::StB => {
                         try_mem!(
-                            self.mem_write_u8::<B, M>(
+                            self.fast_w8::<B, M>(
                                 bus,
                                 self.r[n].wrapping_add(i),
                                 self.r[m] as u8,
-                                at
+                                &mut rf,
+                                o.cyc
                             ),
                             idx,
                             o.cyc
@@ -1514,11 +1791,12 @@ impl Sh4 {
                     }
                     K::StW => {
                         try_mem!(
-                            self.mem_write_u16::<B, M>(
+                            self.fast_w16::<B, M>(
                                 bus,
                                 self.r[n].wrapping_add(i),
                                 self.r[m] as u16,
-                                at
+                                &mut rf,
+                                o.cyc
                             ),
                             idx,
                             o.cyc
@@ -1527,11 +1805,12 @@ impl Sh4 {
                     }
                     K::StL => {
                         try_mem!(
-                            self.mem_write_u32::<B, M>(
+                            self.fast_w32::<B, M>(
                                 bus,
                                 self.r[n].wrapping_add(i),
                                 self.r[m],
-                                at
+                                &mut rf,
+                                o.cyc
                             ),
                             idx,
                             o.cyc
@@ -1541,28 +1820,28 @@ impl Sh4 {
                     K::StBD => {
                         let v = self.r[m] as u8;
                         let a = self.r[n].wrapping_sub(1);
-                        try_mem!(self.mem_write_u8::<B, M>(bus, a, v, at), idx, o.cyc);
+                        try_mem!(self.fast_w8::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::StWD => {
                         let v = self.r[m] as u16;
                         let a = self.r[n].wrapping_sub(2);
-                        try_mem!(self.mem_write_u16::<B, M>(bus, a, v, at), idx, o.cyc);
+                        try_mem!(self.fast_w16::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::StLD => {
                         let v = self.r[m];
                         let a = self.r[n].wrapping_sub(4);
-                        try_mem!(self.mem_write_u32::<B, M>(bus, a, v, at), idx, o.cyc);
+                        try_mem!(self.fast_w32::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::StBX => {
                         let a = self.r[n].wrapping_add(self.r[0]);
                         try_mem!(
-                            self.mem_write_u8::<B, M>(bus, a, self.r[m] as u8, at),
+                            self.fast_w8::<B, M>(bus, a, self.r[m] as u8, &mut rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1571,7 +1850,7 @@ impl Sh4 {
                     K::StWX => {
                         let a = self.r[n].wrapping_add(self.r[0]);
                         try_mem!(
-                            self.mem_write_u16::<B, M>(bus, a, self.r[m] as u16, at),
+                            self.fast_w16::<B, M>(bus, a, self.r[m] as u16, &mut rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1579,16 +1858,21 @@ impl Sh4 {
                     }
                     K::StLX => {
                         let a = self.r[n].wrapping_add(self.r[0]);
-                        try_mem!(self.mem_write_u32::<B, M>(bus, a, self.r[m], at), idx, o.cyc);
+                        try_mem!(
+                            self.fast_w32::<B, M>(bus, a, self.r[m], &mut rf, o.cyc),
+                            idx,
+                            o.cyc
+                        );
                         check_stale!(idx);
                     }
                     K::StBG => {
                         try_mem!(
-                            self.mem_write_u8::<B, M>(
+                            self.fast_w8::<B, M>(
                                 bus,
                                 self.gbr.wrapping_add(i),
                                 self.r[0] as u8,
-                                at
+                                &mut rf,
+                                o.cyc
                             ),
                             idx,
                             o.cyc
@@ -1597,11 +1881,12 @@ impl Sh4 {
                     }
                     K::StWG => {
                         try_mem!(
-                            self.mem_write_u16::<B, M>(
+                            self.fast_w16::<B, M>(
                                 bus,
                                 self.gbr.wrapping_add(i),
                                 self.r[0] as u16,
-                                at
+                                &mut rf,
+                                o.cyc
                             ),
                             idx,
                             o.cyc
@@ -1610,11 +1895,12 @@ impl Sh4 {
                     }
                     K::StLG => {
                         try_mem!(
-                            self.mem_write_u32::<B, M>(
+                            self.fast_w32::<B, M>(
                                 bus,
                                 self.gbr.wrapping_add(i),
                                 self.r[0],
-                                at
+                                &mut rf,
+                                o.cyc
                             ),
                             idx,
                             o.cyc
@@ -1625,7 +1911,7 @@ impl Sh4 {
                     // GBR byte RMW & TAS.B
                     K::TstB => {
                         let v = try_mem!(
-                            self.mem_read_u8(bus, self.gbr.wrapping_add(self.r[0]), at),
+                            self.fast_r8(bus, self.gbr.wrapping_add(self.r[0]), rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1633,19 +1919,23 @@ impl Sh4 {
                     }
                     K::AndB | K::OrB | K::XorB => {
                         let a = self.gbr.wrapping_add(self.r[0]);
-                        let v = try_mem!(self.mem_read_u8(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r8(bus, a, rf, o.cyc), idx, o.cyc);
                         let res = match o.k {
                             K::AndB => v & (i as u8),
                             K::OrB => v | (i as u8),
                             _ => v ^ (i as u8),
                         };
-                        try_mem!(self.mem_write_u8::<B, M>(bus, a, res, at), idx, o.cyc);
+                        try_mem!(self.fast_w8::<B, M>(bus, a, res, &mut rf, o.cyc), idx, o.cyc);
                         check_stale!(idx);
                     }
                     K::Tas => {
                         let a = self.r[n];
-                        let v = try_mem!(self.mem_read_u8(bus, a, at), idx, o.cyc);
-                        try_mem!(self.mem_write_u8::<B, M>(bus, a, v | 0x80, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r8(bus, a, rf, o.cyc), idx, o.cyc);
+                        try_mem!(
+                            self.fast_w8::<B, M>(bus, a, v | 0x80, &mut rf, o.cyc),
+                            idx,
+                            o.cyc
+                        );
                         self.set_t(v == 0);
                         check_stale!(idx);
                     }
@@ -1655,14 +1945,14 @@ impl Sh4 {
                     K::StcM => {
                         let v = self.get_sys(o.m);
                         let a = self.r[n].wrapping_sub(4);
-                        try_mem!(self.mem_write_u32::<B, M>(bus, a, v, at), idx, o.cyc);
+                        try_mem!(self.fast_w32::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::Ldc | K::LdcSr | K::LdsFpscr => self.set_sys(o.m, self.r[n]),
                     K::LdcM | K::LdcMSr | K::LdsMFpscr => {
                         let a = self.r[n];
-                        let v = try_mem!(self.mem_read_u32(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r32(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[n] = a.wrapping_add(4);
                         self.set_sys(o.m, v);
                     }
@@ -1709,38 +1999,38 @@ impl Sh4 {
                         self.set_pair_mem_bits(n, v);
                     }
                     K::FMovLoad32 => {
-                        let v = try_mem!(self.mem_read_u32(bus, self.r[m], at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r32(bus, self.r[m], rf, o.cyc), idx, o.cyc);
                         self.fr[n] = v;
                     }
                     K::FMovLoad64 => {
-                        let v = try_mem!(self.mem_read_u64(bus, self.r[m], at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r64(bus, self.r[m], rf, o.cyc), idx, o.cyc);
                         self.set_pair_mem_bits(n, v);
                     }
                     K::FMovLoadPost32 => {
                         let a = self.r[m];
-                        let v = try_mem!(self.mem_read_u32(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r32(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[m] = a.wrapping_add(4);
                         self.fr[n] = v;
                     }
                     K::FMovLoadPost64 => {
                         let a = self.r[m];
-                        let v = try_mem!(self.mem_read_u64(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r64(bus, a, rf, o.cyc), idx, o.cyc);
                         self.r[m] = a.wrapping_add(8);
                         self.set_pair_mem_bits(n, v);
                     }
                     K::FMovLoadIdx32 => {
                         let a = self.r[m].wrapping_add(self.r[0]);
-                        let v = try_mem!(self.mem_read_u32(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r32(bus, a, rf, o.cyc), idx, o.cyc);
                         self.fr[n] = v;
                     }
                     K::FMovLoadIdx64 => {
                         let a = self.r[m].wrapping_add(self.r[0]);
-                        let v = try_mem!(self.mem_read_u64(bus, a, at), idx, o.cyc);
+                        let v = try_mem!(self.fast_r64(bus, a, rf, o.cyc), idx, o.cyc);
                         self.set_pair_mem_bits(n, v);
                     }
                     K::FMovStore32 => {
                         try_mem!(
-                            self.mem_write_u32::<B, M>(bus, self.r[n], self.fr[m], at),
+                            self.fast_w32::<B, M>(bus, self.r[n], self.fr[m], &mut rf, o.cyc),
                             idx,
                             o.cyc
                         );
@@ -1748,31 +2038,43 @@ impl Sh4 {
                     }
                     K::FMovStore64 => {
                         let v = self.pair_mem_bits(m);
-                        try_mem!(self.mem_write_u64::<B, M>(bus, self.r[n], v, at), idx, o.cyc);
+                        try_mem!(
+                            self.fast_w64::<B, M>(bus, self.r[n], v, &mut rf, o.cyc),
+                            idx,
+                            o.cyc
+                        );
                         check_stale!(idx);
                     }
                     K::FMovStorePre32 => {
                         let a = self.r[n].wrapping_sub(4);
-                        try_mem!(self.mem_write_u32::<B, M>(bus, a, self.fr[m], at), idx, o.cyc);
+                        try_mem!(
+                            self.fast_w32::<B, M>(bus, a, self.fr[m], &mut rf, o.cyc),
+                            idx,
+                            o.cyc
+                        );
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::FMovStorePre64 => {
                         let a = self.r[n].wrapping_sub(8);
                         let v = self.pair_mem_bits(m);
-                        try_mem!(self.mem_write_u64::<B, M>(bus, a, v, at), idx, o.cyc);
+                        try_mem!(self.fast_w64::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
                         self.r[n] = a;
                         check_stale!(idx);
                     }
                     K::FMovStoreIdx32 => {
                         let a = self.r[n].wrapping_add(self.r[0]);
-                        try_mem!(self.mem_write_u32::<B, M>(bus, a, self.fr[m], at), idx, o.cyc);
+                        try_mem!(
+                            self.fast_w32::<B, M>(bus, a, self.fr[m], &mut rf, o.cyc),
+                            idx,
+                            o.cyc
+                        );
                         check_stale!(idx);
                     }
                     K::FMovStoreIdx64 => {
                         let a = self.r[n].wrapping_add(self.r[0]);
                         let v = self.pair_mem_bits(m);
-                        try_mem!(self.mem_write_u64::<B, M>(bus, a, v, at), idx, o.cyc);
+                        try_mem!(self.fast_w64::<B, M>(bus, a, v, &mut rf, o.cyc), idx, o.cyc);
                         check_stale!(idx);
                     }
 
@@ -1868,7 +2170,10 @@ impl Sh4 {
                         let target = self.spc;
                         return self.leave(target, u32::from(o.cyc) + u32::from(o.m), Exit::Other);
                     }
-                    K::RteSr => self.set_sr(self.ssr),
+                    K::RteSr => {
+                        self.set_sr(self.ssr);
+                        rf = self.ram_fast(bus);
+                    }
                     K::LatchT => self.latch = self.sr & sr::T,
                     K::LatchR => self.latch = self.r[n].wrapping_add(i),
                     K::LatchPr => self.latch = self.pr,

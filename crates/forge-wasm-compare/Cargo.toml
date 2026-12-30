@@ -1,0 +1,19 @@
+[package]
+name = "forge-wasm-compare"
+description = "Shared headless visual-diff, shader-extraction, and sweep reporting helpers for emuforge WASM compare labs."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+repository = "https://github.com/emuforge/forge"
+publish = false
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[dependencies]
+forge-zip = { path = "../forge-zip" }
+png = "0.17"

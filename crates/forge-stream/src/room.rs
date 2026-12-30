@@ -55,6 +55,9 @@ pub struct Member {
     /// Whether this member's microphone is currently on.
     #[serde(default)]
     pub mic: bool,
+    /// The stream transport this member is currently using (`webtransport` or `websockets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 /// The game a room plays now.
@@ -106,9 +109,21 @@ pub struct RoomState {
     /// Whom the host named the room's speaker: their tile is marked for everyone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<u32>,
+    /// Whether this server currently offers WebTransport (UDP) streaming.
+    #[serde(default)]
+    pub webtransport: bool,
 }
 
 impl RoomState {
+    /// **Whether a member fell back to WebSockets while the server offers WebTransport**: the
+    /// stream still plays, and the room notes it on their tile so the host knows they are on TCP.
+    #[must_use]
+    pub fn fell_back_to_ws(&self, id: u32) -> bool {
+        if !self.webtransport {
+            return false;
+        }
+        self.member(id).is_some_and(|m| m.transport.as_deref() == Some("websockets"))
+    }
     /// **The stream's format, where someone's decoder does not take it**: they see no picture until
     /// the host chooses another. It is what they said of this stream, or else its encoder, which
     /// they said they do not decode. Nothing is changed for them.
@@ -338,6 +353,11 @@ pub enum ToRoom {
         /// Whether the microphone is on.
         mic: bool,
     },
+    /// Reports which media transport this member is currently using (`webtransport` or `websockets`).
+    Transport {
+        /// Transport identifier (`"webtransport"` or `"websockets"`).
+        transport: String,
+    },
     /// The host ends the room.
     End,
 }
@@ -445,6 +465,7 @@ mod tests {
             stuck: None,
             camera: false,
             mic: false,
+            transport: None,
         };
         RoomState {
             id: "r".into(),
@@ -456,7 +477,23 @@ mod tests {
             theme: None,
             encoder: None,
             speaker: None,
+            webtransport: false,
         }
+    }
+
+    #[test]
+    fn ws_fallback_is_reported_only_when_server_offers_webtransport() {
+        let mut room = room();
+        room.members[1].transport = Some("websockets".into());
+        room.members[2].transport = Some("webtransport".into());
+        assert!(!room.fell_back_to_ws(2), "server does not offer WebTransport");
+        room.webtransport = true;
+        assert!(room.fell_back_to_ws(2), "member fell back to WebSockets");
+        assert!(!room.fell_back_to_ws(3), "member is on WebTransport");
+        assert!(!room.fell_back_to_ws(1), "member has not reported yet");
+        let parsed = ToRoom::parse(r#"{"type":"transport","transport":"websockets"}"#);
+        assert_eq!(parsed, Some(ToRoom::Transport { transport: "websockets".into() }));
+        assert!(!parsed.unwrap().host_only());
     }
 
     #[test]

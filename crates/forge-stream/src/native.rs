@@ -40,9 +40,57 @@ pub mod mediafoundation;
 mod shape;
 #[cfg(target_vendor = "apple")]
 pub mod videotoolbox;
+pub mod wt;
 
 pub use auto::Auto;
 pub(crate) use shape::Shape;
+
+/// The media carrier for a live stream: either a WebSocket (TCP) or WebTransport (QUIC/UDP).
+pub enum MediaLink {
+    /// Standard WebSocket stream over TCP/TLS.
+    WebSocket(Box<Socket>),
+    /// Selkies WebTransport stream over QUIC/HTTP/3 datagrams with FEC parity.
+    WebTransport(wt::Client),
+}
+
+impl From<Socket> for MediaLink {
+    fn from(socket: Socket) -> Self {
+        Self::WebSocket(Box::new(socket))
+    }
+}
+
+impl From<wt::Client> for MediaLink {
+    fn from(client: wt::Client) -> Self {
+        Self::WebTransport(client)
+    }
+}
+
+impl MediaLink {
+    /// Short identifier of this transport (`"webtransport"` or `"websockets"`).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::WebSocket(_) => "websockets",
+            Self::WebTransport(_) => "webtransport",
+        }
+    }
+
+    fn send_text(&mut self, text: String) -> Result<(), String> {
+        match self {
+            Self::WebSocket(sock) => sock.send(Message::text(text)).map_err(|e| e.to_string()),
+            Self::WebTransport(wt) => wt.send_text(text),
+        }
+    }
+
+    fn close(self) {
+        match self {
+            Self::WebSocket(mut sock) => {
+                let _ = sock.close(None);
+            }
+            Self::WebTransport(wt) => wt.close(),
+        }
+    }
+}
 
 /// A connection that a socket runs on: TCP, or TLS over it. Its reads have to time out (a
 /// socket's read timeout), so that the thread that reads it also sends.
@@ -298,6 +346,8 @@ pub struct Measured {
     /// The last round trip to the game, in milliseconds: a [`ToGame::Ping`] sent with
     /// [`ping_now`] and its answer, timed as the answer comes.
     pub rtt_ms: Option<f64>,
+    /// Active media transport (`"webtransport"` or `"websockets"`).
+    pub transport: &'static str,
 }
 
 /// The time to put in a [`ToGame::Ping`], for the round trip that [`Measured::rtt_ms`] gives.
@@ -332,29 +382,39 @@ pub struct Stream {
     shared: Arc<Shared>,
     to_game: Sender<String>,
     from_game: Receiver<FromGame>,
+    swap_media: Sender<MediaLink>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Stream {
     /// Starts both threads on sockets that are open.
     #[must_use]
-    pub fn start(media: Socket, game: Socket, hooks: Hooks) -> Self {
+    pub fn start(media: impl Into<MediaLink>, game: Socket, hooks: Hooks) -> Self {
+        let media = media.into();
         let shared = Arc::new(Shared::default());
+        lock(&shared.measured).transport = media.name();
         let (to_game, game_out) = channel();
         let (game_in, from_game) = channel();
+        let (swap_media, swap_rx) = channel();
         let media_shared = Arc::clone(&shared);
         let game_shared = Arc::clone(&shared);
         let threads = vec![
             std::thread::Builder::new()
                 .name("stream".into())
-                .spawn(move || run_media(media, hooks, &media_shared))
+                .spawn(move || run_media(media, swap_rx, hooks, &media_shared))
                 .expect("a thread for the stream"),
             std::thread::Builder::new()
                 .name("stream-game".into())
                 .spawn(move || run_game(game, &game_out, &game_in, &game_shared))
                 .expect("a thread for the game socket"),
         ];
-        Self { shared, to_game, from_game, threads }
+        Self { shared, to_game, from_game, swap_media, threads }
+    }
+
+    /// Replaces the live media transport in place (for example switching between WebSockets and
+    /// WebTransport) without interrupting the game socket or emulator.
+    pub fn swap_media(&self, next: impl Into<MediaLink>) {
+        let _ = self.swap_media.send(next.into());
     }
 
     /// The newest picture, if there is one that was not taken yet.
@@ -416,7 +476,12 @@ fn show(shared: &Shared, wake: &Mutex<Box<dyn Fn() + Send>>, picture: Picture, t
     lock(wake)();
 }
 
-fn run_media(mut socket: Socket, hooks: Hooks, shared: &Arc<Shared>) {
+fn run_media(
+    mut link: MediaLink,
+    swap_rx: Receiver<MediaLink>,
+    hooks: Hooks,
+    shared: &Arc<Shared>,
+) {
     let Hooks { picture: wake, mut sound, mut decoder } = hooks;
     let wake = Arc::new(Mutex::new(wake));
     let mut client = Client::new();
@@ -433,19 +498,43 @@ fn run_media(mut socket: Socket, hooks: Hooks, shared: &Arc<Shared>) {
         show(&later_shared, &later_wake, picture, took);
     }));
     decoder.start();
+    lock(&shared.measured).transport = link.name();
     for text in client.opened() {
-        if socket.send(Message::text(text)).is_err() {
+        if link.send_text(text).is_err() {
             return end(shared, "the stream did not open");
         }
     }
     while !shared.stop.load(Ordering::Acquire) {
-        let event = match socket.read() {
-            Ok(Message::Binary(bytes)) => client.binary(bytes.to_vec(), now_ms()),
-            Ok(Message::Text(text)) => client.text(text.as_str()),
-            Ok(Message::Close(_)) => return end(shared, "the stream closed"),
-            Ok(_) => None,
-            Err(e) if timed_out(&e) => None,
-            Err(e) => return end(shared, format!("the stream was cut: {e}")),
+        if let Ok(next) = swap_rx.try_recv() {
+            let old = std::mem::replace(&mut link, next);
+            old.close();
+            client = Client::new();
+            decoder.reset();
+            lock(&shared.measured).transport = link.name();
+            for text in client.opened() {
+                if link.send_text(text).is_err() {
+                    return end(shared, "the switched stream did not open");
+                }
+            }
+        }
+        let event = match &mut link {
+            MediaLink::WebSocket(socket) => match socket.read() {
+                Ok(Message::Binary(bytes)) => client.binary(bytes.to_vec(), now_ms()),
+                Ok(Message::Text(text)) => client.text(text.as_str()),
+                Ok(Message::Close(_)) => return end(shared, "the stream closed"),
+                Ok(_) => None,
+                Err(e) if timed_out(&e) => None,
+                Err(e) => return end(shared, format!("the stream was cut: {e}")),
+            },
+            MediaLink::WebTransport(wt) => match wt.recv_timeout(READ_TIMEOUT) {
+                Ok(wt::Incoming::Binary(bytes)) => client.binary(bytes, now_ms()),
+                Ok(wt::Incoming::Text(text)) => client.text(&text),
+                Ok(wt::Incoming::Closed(why)) => return end(shared, why),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return end(shared, "the stream closed");
+                }
+            },
         };
         match event {
             Some(Event::Video(frame)) => {
@@ -480,13 +569,13 @@ fn run_media(mut socket: Socket, hooks: Hooks, shared: &Arc<Shared>) {
             Some(Event::Quiet | Event::Text(_)) | None => {}
         }
         for text in client.poll(now_ms()) {
-            if socket.send(Message::text(text)).is_err() {
+            if link.send_text(text).is_err() {
                 return end(shared, "the stream was cut");
             }
         }
         lock(&shared.measured).client = client.stats();
     }
-    let _ = socket.close(None);
+    link.close();
 }
 
 fn run_game(

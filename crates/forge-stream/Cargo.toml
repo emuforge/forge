@@ -21,7 +21,22 @@ crate-type = ["rlib", "cdylib"]
 [features]
 # The app's side: sockets on threads, the decoders that run on the CPU, and the GPU's through the
 # system's FFmpeg where it has one.
-native = ["dep:tungstenite", "dep:openh264", "dep:opus", "dep:yuv", "dep:libloading", "dep:ndk"]
+native = [
+    "dep:bytes",
+    "dep:tungstenite",
+    "dep:openh264",
+    "dep:opus",
+    "dep:yuv",
+    "dep:libloading",
+    "dep:ndk",
+    "dep:quinn",
+    "dep:rustls",
+    "dep:selkies-wt",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:url",
+    "dep:web-transport-proto",
+]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +44,16 @@ serde_json = "1"
 
 # MIT OR Apache-2.0: WebSockets on the app's own sockets.
 tungstenite = { version = "0.29", optional = true, default-features = false, features = ["handshake"] }
+# MIT OR Apache-2.0: QUIC / HTTP/3 WebTransport client for low-latency UDP streaming.
+bytes = { version = "1", optional = true }
+quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+url = { version = "2", optional = true }
+web-transport-proto = { version = "0.7", optional = true }
+# MPL-2.0: Selkies WebTransport wire framing, FEC shard joining, and lane ordering.
+selkies-wt = { git = "https://github.com/selkies-project/selkies", rev = "b069c6306790ba4ff474769853763900190f5213", optional = true }
 # BSD-2-Clause: Cisco's H.264 decoder, the fallback where the GPU does not decode.
 openh264 = { version = "0.9", optional = true }
 # MIT OR Apache-2.0 over BSD-3-Clause libopus (opusic-sys, which builds it with CMake): the stream's sound.

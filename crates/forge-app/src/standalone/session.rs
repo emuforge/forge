@@ -768,9 +768,11 @@ impl Session {
             }
             return on;
         }
-        if self.console.card(0).is_none() {
-            return self.load_battery(data);
+        if self.load_battery(data) {
+            return true;
         }
+        // Consoles whose memory card returns `None` until dirty (such as `ps1emu`) still accept
+        // port 0 card bytes through `Start::card(0)` at power-on.
         self.load_card(0, data)
     }
 
@@ -792,19 +794,21 @@ impl Session {
     }
 
     /// Loads memory card / Controller Pak bytes into `port` (`0..PLAYERS`), restarting the
-    /// console with that port's card populated via [`Start::card`].
+    /// console with that port's card populated via [`Start::card`]. Returns `true` only if the
+    /// console restarted cleanly and exposes the loaded card on `port`.
     pub fn load_card(&mut self, port: usize, data: &[u8]) -> bool {
         if port >= PLAYERS {
             return false;
         }
         let on = self.turn_on_with(|now| now.cards[port] = Some(data.to_vec())).is_ok();
-        if on {
+        let accepted = on && self.console.card(port).is_some();
+        if accepted {
             self.card_hashes[port] = self.console.card(port).map(fnv1a);
             if port == 0 && self.console.battery().is_none() {
                 self.battery_hash = self.card_hashes[0];
             }
         }
-        on
+        accepted
     }
 
     /// Whether [`Session::card`] for `port` changed since the last check or load.

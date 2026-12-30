@@ -284,6 +284,12 @@ impl Library {
         self.gpu_packet_format.map(|format| (format, self.gpu_packet.as_slice()))
     }
 
+    /// Delivers an asynchronous binary feedback payload from a host GPU packet renderer to the
+    /// running core (such as a 1x framebuffer readback for CPU-readback effects).
+    pub fn gpu_feedback(&mut self, format: [u8; 4], data: &[u8]) {
+        self.session.gpu_feedback(format, data);
+    }
+
     /// **Runs one frame** with what each player holds, and takes its picture. A paused game
     /// is stepped too: pausing is for those that read [`Library::call`]'s `info`.
     ///

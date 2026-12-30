@@ -1540,6 +1540,12 @@ impl Session {
         self.console.write_memory(index, at, from)
     }
 
+    /// Delivers an asynchronous binary feedback payload from a host GPU packet renderer to the
+    /// console (e.g., 1x framebuffer readback for CPU-readback effects).
+    pub fn gpu_feedback(&mut self, format: [u8; 4], data: &[u8]) {
+        self.console.gpu_feedback(format, data);
+    }
+
     fn region(&self, name: &str) -> Result<usize, String> {
         let regions = self.console.memory();
         regions

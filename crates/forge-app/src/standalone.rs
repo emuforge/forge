@@ -719,6 +719,11 @@ pub trait Console {
         Err("this console has no memory to write".into())
     }
 
+    /// Receives an optional asynchronous binary feedback payload from a host GPU packet renderer
+    /// (for example, a 1x downsampled framebuffer readback for games whose CPU reads rendered
+    /// pixels back from RAM). Default: ignored.
+    fn gpu_feedback(&mut self, _format: [u8; 4], _data: &[u8]) {}
+
     /// The player's own save for a port as it is now, if the console has one there: what a memory
     /// card or a Controller Pak keeps. It is kept for a port that the console asked
     /// [`Start::card`] for, and is part of a state, as the battery is.

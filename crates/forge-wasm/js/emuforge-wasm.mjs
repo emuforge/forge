@@ -543,6 +543,29 @@ export class Session {
     return { format, width, height, bytes };
   }
 
+  /**
+   * Delivers an optional asynchronous binary feedback payload from a host GPU renderer (such as
+   * a 1x downsampled framebuffer readback for CPU-readback effects) back to the Wasm core.
+   */
+  gpuFeedback(format, bytes) {
+    if (!this._h || typeof this._w.emuforge_gpu_feedback !== "function") return;
+    const tag = String(format);
+    if (tag.length !== 4) return;
+    const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (src.byteLength === 0) return;
+    const fmt =
+      (tag.charCodeAt(0) & 0xff) |
+      ((tag.charCodeAt(1) & 0xff) << 8) |
+      ((tag.charCodeAt(2) & 0xff) << 16) |
+      ((tag.charCodeAt(3) & 0xff) << 24);
+    const ptr = this._core._writeTemp(src);
+    try {
+      this._w.emuforge_gpu_feedback(this._h, fmt >>> 0, ptr, src.byteLength);
+    } finally {
+      this._core._freeTemp(ptr, src.byteLength);
+    }
+  }
+
   /** Latest interleaved stereo `Int16Array` audio view (`frames` stereo pairs at `rate` Hz). */
   sound() {
     const h = this._alive();

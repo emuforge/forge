@@ -555,6 +555,22 @@ pub unsafe fn gpu_packet_ptr(session: *mut Session) -> *const u8 {
         .map_or(std::ptr::null(), |(_, bytes)| bytes.as_ptr())
 }
 
+/// Delivers an asynchronous binary feedback payload from a host GPU packet renderer to the core
+/// (such as a 1x framebuffer readback for CPU-readback effects).
+///
+/// # Safety
+/// `session` must be null or a live pointer returned by [`open`], and `(ptr, len)` must point to
+/// valid readable bytes when `len > 0`.
+pub unsafe fn gpu_feedback(session: *mut Session, format: u32, ptr: *const u8, len: usize) {
+    // SAFETY: caller guarantees `session` is live and `(ptr, len)` is readable.
+    let Some(s) = (unsafe { session_mut(session) }) else {
+        return;
+    };
+    // SAFETY: caller guarantees `(ptr, len)` is readable when `len > 0`.
+    let data = unsafe { bytes(ptr, len) };
+    s.library.gpu_feedback(format.to_le_bytes(), data);
+}
+
 /// Byte length of the latest binary GPU command packet (`0` when none).
 ///
 /// # Safety

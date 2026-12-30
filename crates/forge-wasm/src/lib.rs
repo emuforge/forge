@@ -371,6 +371,23 @@ macro_rules! export {
             unsafe { $crate::abi::gpu_packet_len(session) }
         }
 
+        /// Delivers an optional asynchronous binary feedback payload from the host GPU renderer
+        /// (such as a 1x downsampled framebuffer readback for CPU-readback effects).
+        ///
+        /// # Safety
+        /// `session` must be a live handle returned by `emuforge_open`, and `(ptr, len)` must
+        /// point to valid readable bytes when `len > 0`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn emuforge_gpu_feedback(
+            session: *mut $crate::abi::Session,
+            format: u32,
+            ptr: *const u8,
+            len: usize,
+        ) {
+            // SAFETY: caller guarantees `session` is live and `(ptr, len)` is readable.
+            unsafe { $crate::abi::gpu_feedback(session, format, ptr, len) }
+        }
+
         /// Display aspect ratio (`width / height`), such as `4/3` for TV consoles or native ratio
         /// for handhelds.
         ///

@@ -525,6 +525,13 @@
 
       if (presenter) {
         activeMode = presenter.backend;
+        presenter.setFeedbackHandler((fmt, bytes) => {
+          try {
+            session?.gpuFeedback(fmt, bytes);
+          } catch {
+            // Ignore late async readback after session close/reset.
+          }
+        });
         presenter.resize(w, h);
         if (overlayRaw) {
           await refreshOverlayTexture();

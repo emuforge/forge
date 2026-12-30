@@ -1262,6 +1262,7 @@ class GpuPresenterShell {
     this._renderers = new Map();
     this._overlayImage = null;
     this._overlayOpacity = 1.0;
+    this._onFeedback = ctx.onFeedback || null;
   }
 
   get supportedFormats() {
@@ -1281,8 +1282,18 @@ class GpuPresenterShell {
     if (this._overlayImage && typeof r.setOverlay === "function") {
       r.setOverlay(this._overlayImage, this._overlayOpacity);
     }
+    if (this._onFeedback && typeof r.setFeedbackHandler === "function") {
+      r.setFeedbackHandler(this._onFeedback);
+    }
     this._renderers.set(format, r);
     return r;
+  }
+
+  setFeedbackHandler(fn) {
+    this._onFeedback = typeof fn === "function" ? fn : null;
+    for (const r of this._renderers.values()) {
+      r.setFeedbackHandler?.(this._onFeedback);
+    }
   }
 
   resize(width, height) {
@@ -1345,7 +1356,13 @@ export async function createGpuPresenter(canvas, options = {}) {
         if (context) {
           const format = navigator.gpu.getPreferredCanvasFormat();
           context.configure({ device, format, alphaMode: "opaque" });
-          return new GpuPresenterShell("webgpu", { canvas, device, context, format });
+          return new GpuPresenterShell("webgpu", {
+            canvas,
+            device,
+            context,
+            format,
+            onFeedback: options.onFeedback || null,
+          });
         }
       }
     } catch (err) {
@@ -1366,7 +1383,11 @@ export async function createGpuPresenter(canvas, options = {}) {
       powerPreference: options.powerPreference || "high-performance",
     });
     if (gl) {
-      return new GpuPresenterShell("webgl2", { canvas, gl });
+      return new GpuPresenterShell("webgl2", {
+        canvas,
+        gl,
+        onFeedback: options.onFeedback || null,
+      });
     }
   }
 

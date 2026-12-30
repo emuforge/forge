@@ -278,6 +278,47 @@ impl StateIo {
             self.buf[at..at + 8].copy_from_slice(&len.to_le_bytes());
         }
     }
+
+    /// Loading, peeks the 4-byte tag of the next unread section without advancing the cursor.
+    /// Returns `None` while saving, probing, after an error, or when fewer than 16 bytes remain.
+    #[must_use]
+    pub fn peek_section(&self) -> Option<[u8; 4]> {
+        if !self.loading || self.error.is_some() || self.pos.saturating_add(16) > self.limit {
+            return None;
+        }
+        let s = &self.buf[self.pos..self.pos + 4];
+        Some([s[0], s[1], s[2], s[3]])
+    }
+
+    /// Loading, skips one whole section regardless of its tag or version, checking that its
+    /// header and payload stay within the stream bounds. Used when loading cross-backend
+    /// savestates (for example desktop `RDP ` vs WebAssembly `PRDP` in `n64emu`).
+    pub fn skip_section(&mut self) {
+        if !self.loading || self.error.is_some() {
+            return;
+        }
+        let mut got = [0u8; 4];
+        self.bytes(&mut got);
+        let (mut v, mut len) = (0u32, 0u64);
+        v.state(self);
+        len.state(self);
+        if self.error.is_some() {
+            return;
+        }
+        if v == 0 {
+            self.fail(format!("section {} has invalid version 0", String::from_utf8_lossy(&got)));
+            return;
+        }
+        let end = self.pos as u64 + len;
+        if end > self.limit as u64 {
+            self.fail(format!(
+                "section {} runs past the state's end",
+                String::from_utf8_lossy(&got)
+            ));
+            return;
+        }
+        self.pos = end as usize;
+    }
 }
 
 /// Walks a stream's sections without reading them: the tags in order, or why
@@ -759,5 +800,30 @@ mod tests {
             mode.state(&mut io);
             assert_eq!((mode, io.failed()), (Mode::Read, Some("a value is not one of Mode")));
         }
+    }
+
+    #[test]
+    fn peek_and_skip_section_advance_cleanly_to_following_sections() {
+        let mut io = StateIo::save();
+        io.section(*b"ALT ", 2, |io, _| {
+            let mut payload = [0xAAu8; 19];
+            io.bytes(&mut payload);
+        });
+        io.section(*b"TAIL", 1, |io, _| {
+            let mut v = 0x1234_5678u32;
+            v.state(io);
+        });
+        let bytes = io.into_bytes();
+
+        let mut io = StateIo::load(bytes);
+        assert_eq!(io.peek_section(), Some(*b"ALT "));
+        io.skip_section();
+        assert_eq!(io.failed(), None);
+        assert_eq!(io.peek_section(), Some(*b"TAIL"));
+        let mut tail = 0u32;
+        io.section(*b"TAIL", 1, |io, _| tail.state(io));
+        assert_eq!(io.failed(), None);
+        assert_eq!(tail, 0x1234_5678);
+        assert_eq!(io.peek_section(), None);
     }
 }

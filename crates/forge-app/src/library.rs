@@ -389,13 +389,18 @@ impl Library {
         self.session.console().save()
     }
 
-    /// Goes on from a state that [`Library::save`] gave. One that cannot be used changes
-    /// nothing.
+    /// Goes on from a state that [`Library::save`] gave (or a packed `EMUFORG` `.state` slot
+    /// file for the same emulator and game). One that cannot be used changes nothing.
     ///
     /// # Errors
     /// Why it cannot be used.
     pub fn load(&mut self, state: &[u8]) -> Result<(), String> {
-        self.session.go_on_from(state, None)?;
+        let raw = if state.starts_with(b"EMUFORG\x01") {
+            forge_state::unpack(state, self.session.emulator().name, self.session.id())?
+        } else {
+            state
+        };
+        self.session.go_on_from(raw, None)?;
         self.session.stopped = None;
         self.present()
     }

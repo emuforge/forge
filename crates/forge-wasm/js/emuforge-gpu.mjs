@@ -1263,6 +1263,10 @@ class GpuPresenterShell {
     this._overlayImage = null;
     this._overlayOpacity = 1.0;
     this._onFeedback = ctx.onFeedback || null;
+    this._hasFrame = false;
+    this._snapshotCanvas = null;
+    this._snapshotValid = false;
+    this._pendingCaptures = [];
   }
 
   get supportedFormats() {
@@ -1320,12 +1324,103 @@ class GpuPresenterShell {
     }
   }
 
+  _make2dCanvas(w, h) {
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      return c;
+    }
+    if (typeof OffscreenCanvas !== "undefined") {
+      return new OffscreenCanvas(w, h);
+    }
+    return null;
+  }
+
+  /**
+   * Captures the currently drawn GPU canvas into an internal 2D snapshot canvas so subsequent
+   * `captureCanvas()` / `captureBlob()` calls (for example while paused in a menu) stay valid
+   * even after a WebGPU swapchain texture is released.
+   */
+  snapshot() {
+    if (!this._hasFrame) return null;
+    const w = Math.max(1, this._canvas.width | 0);
+    const h = Math.max(1, this._canvas.height | 0);
+    let dst = this._snapshotCanvas;
+    if (!dst || dst.width !== w || dst.height !== h) {
+      dst = this._make2dCanvas(w, h);
+      if (!dst) return null;
+      this._snapshotCanvas = dst;
+    }
+    const ctx2d = dst.getContext("2d");
+    if (!ctx2d) return null;
+    ctx2d.drawImage(this._canvas, 0, 0, w, h);
+    this._snapshotValid = true;
+    return dst;
+  }
+
+  /**
+   * Returns a 2D canvas containing the latest presented frame (optionally downscaled to
+   * `maxWidth` while preserving aspect ratio). Uses the cached `snapshot()` if available,
+   * otherwise reads directly from the GPU canvas.
+   */
+  captureCanvas(maxWidth = 0) {
+    if (!this._hasFrame) return null;
+    const src = this._snapshotValid && this._snapshotCanvas ? this._snapshotCanvas : this._canvas;
+    const sw = Math.max(1, src.width | 0);
+    const sh = Math.max(1, src.height | 0);
+    const dw = maxWidth > 0 ? Math.min(maxWidth | 0, sw) : sw;
+    const dh = Math.max(1, Math.round((sh * dw) / sw));
+    const out = this._make2dCanvas(dw, dh);
+    if (!out) return null;
+    const ctx2d = out.getContext("2d");
+    if (!ctx2d) return null;
+    ctx2d.drawImage(src, 0, 0, dw, dh);
+    return out;
+  }
+
+  /**
+   * Encodes the latest presented frame as an image `Blob` (default `"image/png"`), suitable for
+   * savestate thumbnails and browser screenshots.
+   */
+  async captureBlob(maxWidth = 0, mimeType = "image/png") {
+    const out = this.captureCanvas(maxWidth);
+    if (!out) return null;
+    if (typeof out.convertToBlob === "function") {
+      return await out.convertToBlob({ type: mimeType });
+    }
+    if (typeof out.toBlob === "function") {
+      return await new Promise((resolve) => out.toBlob(resolve, mimeType));
+    }
+    return null;
+  }
+
+  /**
+   * Schedules a snapshot on the very next `present()` call (inside the presenting turn before
+   * swapchain release) and resolves with the captured 2D canvas.
+   */
+  captureNextFrame(maxWidth = 0) {
+    return new Promise((resolve) => {
+      this._pendingCaptures.push({ maxWidth, resolve });
+    });
+  }
+
   present(packet) {
     if (!packet || !packet.format) {
       throw new Error("missing GPU packet");
     }
     const r = this._rendererFor(packet.format);
-    return r.present(packet);
+    const res = r.present(packet);
+    this._hasFrame = true;
+    this._snapshotValid = false;
+    if (this._pendingCaptures.length > 0) {
+      this.snapshot();
+      const waiters = this._pendingCaptures.splice(0, this._pendingCaptures.length);
+      for (const w of waiters) {
+        w.resolve(this.captureCanvas(w.maxWidth));
+      }
+    }
+    return res;
   }
 
   destroy() {
@@ -1333,6 +1428,11 @@ class GpuPresenterShell {
       r.destroy?.();
     }
     this._renderers.clear();
+    this._snapshotCanvas = null;
+    this._snapshotValid = false;
+    for (const w of this._pendingCaptures.splice(0, this._pendingCaptures.length)) {
+      w.resolve(null);
+    }
   }
 }
 
@@ -1379,7 +1479,7 @@ export async function createGpuPresenter(canvas, options = {}) {
       antialias: false,
       depth: false,
       stencil: false,
-      preserveDrawingBuffer: !!options.preserveDrawingBuffer,
+      preserveDrawingBuffer: options.preserveDrawingBuffer ?? true,
       powerPreference: options.powerPreference || "high-performance",
     });
     if (gl) {

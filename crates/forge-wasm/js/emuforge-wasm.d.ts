@@ -108,6 +108,7 @@ export class Session {
   setGpuFormats(formats: string[]): void;
   setViewport(width: number, height: number): void;
   gpuPacket(): GpuPacketView | null;
+  gpuFeedback(format: string, bytes: Uint8Array | ArrayBuffer): void;
   sound(): SoundView;
   aspect(): number;
   frameRate(): number;
@@ -115,6 +116,9 @@ export class Session {
   loadState(bytes: Uint8Array | ArrayBuffer): void;
   saveData(): Uint8Array | null;
   loadSaveData(bytes: Uint8Array | ArrayBuffer): boolean;
+  card(port: number): Uint8Array | null;
+  loadCard(port: number, bytes: Uint8Array | ArrayBuffer): boolean;
+  cardDirty(port: number): boolean;
   insertDisc(bytes: Uint8Array | ArrayBuffer): void;
   readonly readsFiles: boolean;
   insertDiscFiles(files: GameFiles, name: string): void;

@@ -28,11 +28,13 @@ export interface GpuPresenterOptions {
   prefer?: "auto" | "webgpu" | "webgl2";
   powerPreference?: "low-power" | "high-performance";
   preserveDrawingBuffer?: boolean;
+  onFeedback?: ((format: string, bytes: Uint8Array) => void) | null;
 }
 
 export interface GpuFormatRenderer {
   resize?(width: number, height: number): void;
   setOverlay?(image: DecodedOverlay | null | undefined, opacity?: number): void;
+  setFeedbackHandler?(fn: ((format: string, bytes: Uint8Array) => void) | null): void;
   present(packet: GpuPacketView): unknown;
   destroy?(): void;
 }
@@ -44,6 +46,7 @@ export interface WebGpuRendererContext {
   format: GPUTextureFormat;
   width: number;
   height: number;
+  onFeedback?: ((format: string, bytes: Uint8Array) => void) | null;
 }
 
 export interface WebGl2RendererContext {
@@ -51,6 +54,7 @@ export interface WebGl2RendererContext {
   gl: WebGL2RenderingContext;
   width: number;
   height: number;
+  onFeedback?: ((format: string, bytes: Uint8Array) => void) | null;
 }
 
 export interface GpuRendererFactories {
@@ -66,6 +70,11 @@ export interface GpuPresenter {
   readonly supportedFormats: string[];
   resize(width: number, height: number): void;
   setOverlay(image: DecodedOverlay | null | undefined, opacity?: number): void;
+  setFeedbackHandler(fn: ((format: string, bytes: Uint8Array) => void) | null): void;
+  snapshot(): HTMLCanvasElement | OffscreenCanvas | null;
+  captureCanvas(maxWidth?: number): HTMLCanvasElement | OffscreenCanvas | null;
+  captureBlob(maxWidth?: number, mimeType?: string): Promise<Blob | null>;
+  captureNextFrame(maxWidth?: number): Promise<HTMLCanvasElement | OffscreenCanvas | null>;
   present(packet: GpuPacketView): unknown;
   destroy(): void;
 }

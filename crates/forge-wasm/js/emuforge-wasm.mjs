@@ -74,7 +74,7 @@ const BLOCK = 256 * 1024;
  * worker, and nowhere else.
  */
 export class FileReader {
-  constructor(files, { most = 192 << 20, ahead = 8, onWait } = {}) {
+  constructor(files, { most = 192 << 20, ahead = 8, onWait, onWaitStart, onWaitEnd } = {}) {
     this._files = new Map(files.map((f) => [f.name, { ...f, size: f.bytes ? f.bytes.byteLength : f.size }]));
     this._blocks = new Map();
     this._coming = new Map();
@@ -82,6 +82,8 @@ export class FileReader {
     this._ahead = ahead;
     this._last = new Map();
     this._onWait = onWait;
+    this._onWaitStart = onWaitStart;
+    this._onWaitEnd = onWaitEnd;
   }
 
   list() {
@@ -123,22 +125,27 @@ export class FileReader {
     const started = performance.now();
     const start = block * BLOCK;
     const end = Math.min(file.size, start + BLOCK) - 1;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const request = new XMLHttpRequest();
-        request.open("GET", file.url, false);
-        request.responseType = "arraybuffer";
-        request.setRequestHeader("Range", `bytes=${start}-${end}`);
-        request.send();
-        if (request.status !== 206 && !(request.status === 200 && start === 0)) throw new Error(`HTTP ${request.status}`);
-        data = new Uint8Array(request.response);
-        if (data.length < end - start + 1) throw new Error("it did not come whole");
-        break;
-      } catch (e) {
-        if (attempt >= 4) throw e;
-        const until = performance.now() + (250 << attempt);
-        while (performance.now() < until);
+    this._onWaitStart?.(file.name, start);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const request = new XMLHttpRequest();
+          request.open("GET", file.url, false);
+          request.responseType = "arraybuffer";
+          request.setRequestHeader("Range", `bytes=${start}-${end}`);
+          request.send();
+          if (request.status !== 206 && !(request.status === 200 && start === 0)) throw new Error(`HTTP ${request.status}`);
+          data = new Uint8Array(request.response);
+          if (data.length < end - start + 1) throw new Error("it did not come whole");
+          break;
+        } catch (e) {
+          if (attempt >= 4) throw e;
+          const until = performance.now() + (250 << attempt);
+          while (performance.now() < until);
+        }
       }
+    } finally {
+      this._onWaitEnd?.(performance.now() - started);
     }
     this._onWait?.(performance.now() - started);
     this._keep(key, data);

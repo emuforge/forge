@@ -180,7 +180,7 @@ impl Page {
             Self::GameSaves => t("game_menu.game_saves"),
             Self::Discs => t("game_menu.swap_disc"),
             Self::Controls => t("game_menu.controls"),
-            Self::Touch => t("game_menu.touch_controls"),
+            Self::Touch => t("settings.touch.controls"),
             Self::Settings(cat) => cat.label(),
         }
     }
@@ -622,7 +622,7 @@ impl MiniMenu {
                 }
                 if self.config.can_quit {
                     let mut quit = RowItem::new(t("game_menu.quit_game"), RowAction::Quit)
-                        .detail(t("game_menu.quit_game_desc"));
+                        .detail(t("game_menu.quit_desc"));
                     quit.danger = true;
                     rows.push(quit);
                 }
@@ -642,13 +642,10 @@ impl MiniMenu {
                         .value(size_str)
                         .detail(t("game_menu.game_saves_desc")),
                 );
-                rows.push(
-                    RowItem::new(t("game_menu.export_save"), RowAction::ExportSave)
-                        .detail(t("game_menu.export_save_desc")),
-                );
+                rows.push(RowItem::new(t("game_menu.export_save"), RowAction::ExportSave));
                 if self.config.can_import_save {
                     rows.push(
-                        RowItem::new(t("game_menu.import_save"), RowAction::ImportSave)
+                        RowItem::new(t("common.import"), RowAction::ImportSave)
                             .detail(t("game_menu.import_save_desc")),
                     );
                 }
@@ -658,7 +655,7 @@ impl MiniMenu {
                 if discs.is_empty() {
                     rows.push(
                         RowItem::new(t("game_menu.swap_disc"), RowAction::SwapDiscPicker)
-                            .detail(t("game_menu.swap_disc_desc")),
+                            .detail(t("game_menu.change_disc_desc")),
                     );
                 } else {
                     for (i, path) in discs.iter().enumerate() {
@@ -690,8 +687,10 @@ impl MiniMenu {
                     let capturing_key = self.capturing == Some(CaptureTarget::Key(i));
                     let capturing_pad = self.capturing == Some(CaptureTarget::Pad(i));
                     let bind_key = self.input_source != InputSource::Gamepad || pad.is_empty();
-                    let val = if capturing_key || capturing_pad {
-                        t("game_menu.press_any_button").to_owned()
+                    let val = if capturing_key {
+                        t("settings.controllers.press_key").to_owned()
+                    } else if capturing_pad {
+                        t("settings.controllers.press_button").to_owned()
                     } else if !pad.is_empty() && !key.is_empty() {
                         format!("{pad}  /  {key}")
                     } else if !key.is_empty() {
@@ -718,25 +717,31 @@ impl MiniMenu {
             }
             Page::Touch => {
                 rows.push(
-                    RowItem::new(t("game_menu.touch_controls"), RowAction::TouchVisMode)
+                    RowItem::new(t("settings.touch.controls"), RowAction::TouchVisMode)
                         .value(self.touch_mode.label()),
                 );
                 if let Some(layout) = &self.touch_layout {
+                    let style_val = match layout.mode {
+                        TouchMode::Overlay => t("settings.touch.overlay"),
+                        TouchMode::Bezel => t("settings.touch.bezel"),
+                    };
                     rows.push(
-                        RowItem::new(t("game_menu.touch_style"), RowAction::TouchStyle)
-                            .value(layout.mode.label()),
+                        RowItem::new(t("core_setting.label.screen_layout"), RowAction::TouchStyle)
+                            .value(style_val),
                     );
                     let sys_pads = touch_pads(&layout.system);
                     if !sys_pads.is_empty() {
                         rows.push(
-                            RowItem::new(t("game_menu.touch_layout"), RowAction::TouchPadChoice)
+                            RowItem::new(t("game_menu.controls"), RowAction::TouchPadChoice)
                                 .value(layout.choice_label()),
                         );
                     }
                     let op_pct = (layout.opacity * 100.0).round().clamp(20.0, 100.0) as i32;
-                    let mut op =
-                        RowItem::new(t("game_menu.touch_opacity"), RowAction::TouchOpacity)
-                            .value(format!("{op_pct}%"));
+                    let mut op = RowItem::new(
+                        tf("settings.touch.opacity", &[("pct", &op_pct.to_string())]),
+                        RowAction::TouchOpacity,
+                    )
+                    .value(format!("{op_pct}%"));
                     op.slider = Some(((op_pct - 20) as f32 / 80.0, 20, 100, 5));
                     rows.push(op);
 
@@ -747,7 +752,7 @@ impl MiniMenu {
                         .map_or(1.0, |e| e.scale)
                         .clamp(0.60, 1.40);
                     let sc_pct = (avg_scale * 100.0).round() as i32;
-                    let mut sc = RowItem::new(t("game_menu.touch_scale"), RowAction::TouchScale)
+                    let mut sc = RowItem::new(t("settings.touch.size"), RowAction::TouchScale)
                         .value(format!("{sc_pct}%"));
                     sc.slider = Some(((sc_pct - 60) as f32 / 80.0, 60, 140, 5));
                     rows.push(sc);
@@ -783,7 +788,7 @@ impl MiniMenu {
                 }
                 if cat == SettingCategory::System {
                     rows.push(
-                        RowItem::new(t("common.language"), RowAction::Language)
+                        RowItem::new(t("settings.appearance.language"), RowAction::Language)
                             .value(i18n::current().native_name()),
                     );
                 }
@@ -961,16 +966,16 @@ impl MiniMenu {
                         let ((w, h), rgba) = game.picture();
                         let path = game.screenshot_file();
                         match crate::files::write_png(&path, (w, h), &rgba) {
-                            Ok(()) => self.toast = t("game_menu.screenshot_saved").to_owned(),
+                            Ok(()) => self.toast = t("game_menu.toast.screenshot_saved").to_owned(),
                             Err(e) => self.toast = e,
                         }
                     }
                     #[cfg(target_family = "wasm")]
                     {
-                        self.toast = t("game_menu.screenshot_saved").to_owned();
+                        self.toast = t("game_menu.toast.screenshot_saved").to_owned();
                     }
                 } else {
-                    self.toast = t("game_menu.screenshot_saved").to_owned();
+                    self.toast = t("game_menu.toast.screenshot_saved").to_owned();
                 }
             }
             RowAction::SoftReset => self.asking = Some((Ask::SoftReset, false)),
@@ -1008,7 +1013,11 @@ impl MiniMenu {
             RowAction::RebindControl(idx, is_key) => {
                 self.capturing =
                     Some(if is_key { CaptureTarget::Key(idx) } else { CaptureTarget::Pad(idx) });
-                self.toast = t("game_menu.press_any_button").to_owned();
+                self.toast = if is_key {
+                    t("settings.controllers.press_key").to_owned()
+                } else {
+                    t("settings.controllers.press_button").to_owned()
+                };
             }
             RowAction::ResetControls => self.asking = Some((Ask::ResetControls, false)),
             RowAction::TouchReset => {
@@ -1036,7 +1045,8 @@ impl MiniMenu {
             match game.save_state(&Target::Slot(slot)) {
                 Ok(()) => {
                     self.thumbs_loaded = false;
-                    self.toast = tf("game_menu.saved_slot", &[("slot", &(slot + 1).to_string())]);
+                    self.toast =
+                        tf("game_menu.toast.saved_slot", &[("slot", &(slot + 1).to_string())]);
                     self.dirty = true;
                     return MenuFlow::Resume;
                 }
@@ -1080,7 +1090,8 @@ impl MiniMenu {
             Ask::DeleteSlot(slot) => match game.delete_slot(slot) {
                 Ok(()) => {
                     self.thumbs.remove(&slot);
-                    self.toast = tf("game_menu.deleted_slot", &[("slot", &(slot + 1).to_string())]);
+                    self.toast =
+                        tf("game_menu.toast.deleted_slot", &[("slot", &(slot + 1).to_string())]);
                 }
                 Err(e) => self.toast = e,
             },
@@ -1335,7 +1346,7 @@ impl MiniMenu {
         let foot = Rect::new(shell.x, shell.y + shell.h - foot_h, shell.w, foot_h);
         canvas.fill(Rect::new(foot.x, foot.y, foot.w, 1.0), pal.border);
         let hint_text = if self.capturing.is_some() {
-            t("game_menu.press_any_button").to_owned()
+            t("settings.controllers.press_button").to_owned()
         } else if self.input_source == InputSource::Gamepad {
             format!(
                 "{} {}   {} {}   {} {}",
@@ -1392,7 +1403,7 @@ impl MiniMenu {
         self.text.draw_centred(
             canvas,
             (load_r.x + load_r.w * 0.5, load_r.y + load_r.h * 0.5 + 5.0 * u),
-            t("game_menu.load_mode"),
+            t("game_menu.load"),
             13.0 * u,
             Face::Bold,
             if !self.save_mode { pal.on_accent } else { pal.text },
@@ -1403,7 +1414,7 @@ impl MiniMenu {
         self.text.draw_centred(
             canvas,
             (save_r.x + save_r.w * 0.5, save_r.y + save_r.h * 0.5 + 5.0 * u),
-            t("game_menu.save_mode"),
+            t("game_menu.save"),
             13.0 * u,
             Face::Bold,
             if self.save_mode { pal.on_accent } else { pal.text },
@@ -1787,7 +1798,7 @@ fn format_ago(saved: SystemTime) -> String {
     let then = saved.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let diff = now.saturating_sub(then);
     if diff < 60 {
-        t("common.just_now").to_owned()
+        t("game_menu.just_now").to_owned()
     } else if diff < 3600 {
         format!("{}m", diff / 60)
     } else if diff < 86_400 {

@@ -1225,6 +1225,22 @@ pub extern "C" fn ui_menu_hover(active: u32, x: f64, y: f64) -> u32 {
     with_state(|st| u32::from(st.menu.hover((active != 0).then_some((x, y)))))
 }
 
+/// Updates the WebAssembly monotonic clock from host `performance.now()` milliseconds so kinetic
+/// touch scroll velocity and inertial coasting run on accurate browser timestamps.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_set_now_ms(ms: f64) {
+    #[cfg(target_family = "wasm")]
+    forge_app::clock::set_now_ms(ms);
+    #[cfg(not(target_family = "wasm"))]
+    let _ = ms;
+}
+
+/// Notifies the menu of a finger touch-down so an active kinetic fling can be caught and chained.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_menu_touch_down() {
+    with_state(|st| st.menu.touch_down());
+}
+
 /// Delivers scroll wheel or touch scroll delta in pixels.
 #[unsafe(no_mangle)]
 pub extern "C" fn ui_menu_scroll(by: f64) -> u32 {
@@ -1234,6 +1250,20 @@ pub extern "C" fn ui_menu_scroll(by: f64) -> u32 {
         };
         u32::from(st.menu.scroll(by, sess) == MenuFlow::Resume)
     })
+}
+
+/// Releases an active touch scroll gesture so kinetic inertia and rubber-band spring-back animate.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_menu_scroll_end() {
+    with_state(|st| st.menu.scroll_end());
+}
+
+/// Advances time-based menu animations (inertial fling and rubber-band spring-back) to `ms`
+/// (`performance.now()`). Returns `1` when a redraw is needed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_menu_tick(ms: f64) -> u32 {
+    ui_set_now_ms(ms);
+    with_state(|st| u32::from(st.menu_open && st.menu.tick()))
 }
 
 /// Delivers pointer drag events (`phase`: 0=Start, 1=Move, 2=End) for sliders.
@@ -1282,11 +1312,8 @@ pub extern "C" fn ui_menu_render(w: u32, h: u32) -> *const u8 {
             return std::ptr::null();
         }
         let len = (w as usize) * (h as usize) * 4;
-        if st.rgba.len() != len {
-            st.rgba.resize(len, 0);
-        } else {
-            st.rgba.fill(0);
-        }
+        st.rgba.resize(len, 0);
+        st.rgba.fill(0);
         st.menu.draw(&mut st.rgba, (w, h), sess);
         st.rgba.as_ptr()
     })
@@ -1404,14 +1431,25 @@ mod tests {
         assert_eq!(overlay["visible"], true);
         assert_eq!(overlay["full"], true);
 
-        // Open mini-frontend pause menu and render a frame.
+        // Open mini-frontend pause menu in portrait touch mode and render a frame.
+        ui_set_metrics(780, 1688, 2.0, 1, 1);
         ui_menu_open(1);
         assert_eq!(ui_menu_changed(), 1);
-        let ptr = ui_menu_render(800, 600);
+        let ptr = ui_menu_render(780, 1688);
         assert!(!ptr.is_null());
         assert_eq!(ui_menu_changed(), 0);
 
-        // Navigate right into sidebar/pages and verify clean Resume.
+        // Tapping the header bar (away from Close button) must NOT close the menu.
+        assert_eq!(ui_menu_point(220.0, 60.0, 1), 0);
+
+        // Touch kinetic scroll down, release, and tick cleanly.
+        ui_menu_touch_down();
+        assert_eq!(ui_menu_scroll(120.0), 0);
+        ui_menu_scroll_end();
+        let _ = ui_menu_tick(16.0);
+        assert!(!ui_menu_render(780, 1688).is_null());
+
+        // Navigate and verify clean Resume.
         assert_eq!(ui_menu_press(12), 1); // Start = Resume
         ui_close_game();
     }

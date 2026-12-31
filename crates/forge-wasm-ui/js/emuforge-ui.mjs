@@ -231,8 +231,28 @@ export async function loadWasmemuUi(source) {
     menuHover(active, x = 0, y = 0) {
       return ex.ui_menu_hover(active ? 1 : 0, Number(x), Number(y)) !== 0;
     },
-    menuScroll(by) {
+    menuTouchDown(nowMs) {
+      if (typeof ex.ui_set_now_ms === "function") {
+        ex.ui_set_now_ms(Number.isFinite(nowMs) ? nowMs : (typeof performance !== "undefined" ? performance.now() : Date.now()));
+      }
+      ex.ui_menu_touch_down?.();
+    },
+    menuScroll(by, nowMs) {
+      if (typeof ex.ui_set_now_ms === "function") {
+        ex.ui_set_now_ms(Number.isFinite(nowMs) ? nowMs : (typeof performance !== "undefined" ? performance.now() : Date.now()));
+      }
       return ex.ui_menu_scroll(Number(by)) !== 0;
+    },
+    menuScrollEnd(nowMs) {
+      if (typeof ex.ui_set_now_ms === "function") {
+        ex.ui_set_now_ms(Number.isFinite(nowMs) ? nowMs : (typeof performance !== "undefined" ? performance.now() : Date.now()));
+      }
+      ex.ui_menu_scroll_end?.();
+    },
+    menuTick(nowMs) {
+      if (typeof ex.ui_menu_tick !== "function") return false;
+      const ms = Number.isFinite(nowMs) ? nowMs : (typeof performance !== "undefined" ? performance.now() : Date.now());
+      return ex.ui_menu_tick(ms) !== 0;
     },
     menuDrag(phase, x, y) {
       return ex.ui_menu_drag(phase >>> 0, Number(x), Number(y)) !== 0;

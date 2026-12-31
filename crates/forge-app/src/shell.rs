@@ -1123,11 +1123,8 @@ impl MenuHost {
             }
         }
         let len = size.0 as usize * size.1 as usize * 4;
-        if self.pixels.len() != len {
-            self.pixels.resize(len, 0);
-        } else {
-            self.pixels.fill(0);
-        }
+        self.pixels.resize(len, 0);
+        self.pixels.fill(0);
         menu.draw(&mut self.pixels, size, app);
         app.show_host_menu(&self.pixels, size);
     }
@@ -3071,6 +3068,7 @@ mod desktop {
         }
 
         fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            use super::GameMenu as _;
             self.app.about_to_wait(events);
             if self.app.host_menu_open() || self.menu.open {
                 self.sync_menu();
@@ -3081,7 +3079,9 @@ mod desktop {
                 } else {
                     super::PAD_HOTPLUG
                 };
-                events.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
+                let pad_at = Instant::now() + wait;
+                let next = self.game_menu.next().map_or(pad_at, |anim| anim.min(pad_at));
+                events.set_control_flow(ControlFlow::WaitUntil(next));
             }
         }
     }

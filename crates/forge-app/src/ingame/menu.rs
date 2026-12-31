@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_menu::{SLOTS, Values};
 
+use crate::clock::Instant;
 use crate::control::{Control, Itself, Target};
 use crate::session::{Owner, SettingNow};
 use crate::shell::{Button, DisplayMetrics, DragPhase, GameMenu, InputSource, MenuFlow, Point};
@@ -14,6 +15,7 @@ use crate::ui_gpu::UiFrame;
 use super::draw::{Canvas, Face, Image, Rect, Rgba, Text};
 use super::i18n::{self, Locale, t, tf};
 use super::icons::{prompt, ui};
+use super::scroll::Overscroll;
 use super::settings::{
     SettingCategory, categorize, localized_description, localized_label, localized_value,
 };
@@ -237,6 +239,7 @@ enum CaptureTarget {
 enum RowAction {
     Resume,
     ApplyRestart,
+    OpenPage(Page),
     Screenshot,
     SoftReset,
     HardReset,
@@ -264,6 +267,7 @@ struct RowItem {
     label: String,
     value: String,
     detail: String,
+    icon: Option<&'static str>,
     action: RowAction,
     slider: Option<(f32, i32, i32, i32)>, // (norm 0..1, first, last, step)
     danger: bool,
@@ -276,6 +280,7 @@ impl RowItem {
             label: label.into(),
             value: String::new(),
             detail: String::new(),
+            icon: None,
             action,
             slider: None,
             danger: false,
@@ -292,6 +297,11 @@ impl RowItem {
         self.detail = d.into();
         self
     }
+
+    fn icon(mut self, glyph: &'static str) -> Self {
+        self.icon = Some(glyph);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -305,7 +315,9 @@ enum Hit {
     SlotDelete(usize),
     SlotMode(bool), // true = Save, false = Load
     AskChoice(bool),
+    Back,
     Close,
+    Panel,
     Backdrop,
 }
 
@@ -369,6 +381,14 @@ pub struct MiniMenu {
     in_rail: bool,
     chosen: usize,
     scroll: f32,
+    max_scroll: f32,
+    overscroll: Overscroll,
+    follow_chosen: bool,
+    rail_scroll: f32,
+    rail_max_scroll: f32,
+    rail_rect: Rect,
+    last_pointer: Option<(f32, f32)>,
+    last_u: f32,
     save_mode: bool,
     asking: Option<(Ask, bool)>,
     capturing: Option<CaptureTarget>,
@@ -408,6 +428,14 @@ impl MiniMenu {
             in_rail: false,
             chosen: 0,
             scroll: 0.0,
+            max_scroll: 0.0,
+            overscroll: Overscroll::default(),
+            follow_chosen: false,
+            rail_scroll: 0.0,
+            rail_max_scroll: 0.0,
+            rail_rect: Rect::default(),
+            last_pointer: None,
+            last_u: 1.0,
             save_mode: false,
             asking: None,
             capturing: None,
@@ -494,12 +522,46 @@ impl MiniMenu {
         std::mem::take(&mut self.actions)
     }
 
+    /// Catches any active kinetic coast when a touch finger presses down, preserving velocity
+    /// briefly for chained flicks.
+    pub fn touch_down(&mut self) {
+        self.overscroll.touch_down();
+    }
+
+    /// Applies an interactive touch scroll delta in physical pixels (`by > 0` scrolls down).
+    pub fn touch_scroll(&mut self, by: f32) {
+        self.follow_chosen = false;
+        self.overscroll.apply(&mut self.scroll, self.max_scroll, by, 72.0 * self.last_u);
+        self.dirty = true;
+    }
+
     fn dark(&self) -> bool {
         self.metrics.dark_mode.unwrap_or(true)
     }
 
+    fn dp(&self) -> f32 {
+        self.metrics.scale.clamp(1.0, 4.5)
+    }
+
     fn is_compact(&self) -> bool {
-        self.size.0 < 640 || (self.metrics.touch && self.size.1 > self.size.0)
+        let dp = self.dp();
+        let logical_w = self.size.0 as f32 / dp;
+        self.size.1 > self.size.0 || logical_w < 660.0
+    }
+
+    fn ui_unit(&self, w: u32, h: u32) -> f32 {
+        let dp = self.dp();
+        let wf = w as f32;
+        let hf = h as f32;
+        let logical_w = wf / dp;
+        let logical_h = hf / dp;
+        let [in_l, _, in_r, _] = self.metrics.insets;
+        let safe_w = (wf - in_l - in_r).max(160.0);
+        if hf > wf || logical_w < 660.0 || self.metrics.touch {
+            (safe_w / 360.0).min(dp).max(0.92 * dp)
+        } else {
+            dp * (logical_h / 720.0).min(logical_w / 960.0).clamp(0.95, 1.35)
+        }
     }
 
     fn active_categories(&self, game: &dyn Control) -> Vec<SettingCategory> {
@@ -589,6 +651,7 @@ impl MiniMenu {
             Page::Main => {
                 if !self.pending_reset.is_empty() {
                     let mut r = RowItem::new(t("game_menu.restart_now"), RowAction::ApplyRestart)
+                        .icon(ui::REFRESH)
                         .detail(tf(
                             "game_menu.pending_restart",
                             &[("list", &self.pending_reset.join(", "))],
@@ -597,31 +660,48 @@ impl MiniMenu {
                     rows.push(r);
                 }
                 let mut resume = RowItem::new(t("game_menu.resume"), RowAction::Resume)
+                    .icon(ui::PLAY)
                     .detail(t("game_menu.resume_desc"));
                 resume.accent = true;
                 rows.push(resume);
+                if self.is_compact() {
+                    for p in self.sidebar_pages(game) {
+                        if p == Page::Main {
+                            continue;
+                        }
+                        rows.push(RowItem::new(p.title(), RowAction::OpenPage(p)).icon(p.icon()));
+                    }
+                }
                 rows.push(
                     RowItem::new(t("game_menu.screenshot"), RowAction::Screenshot)
+                        .icon(ui::IMAGE)
                         .detail(t("game_menu.screenshot_desc")),
                 );
                 rows.push(
                     RowItem::new(t("game_menu.soft_reset"), RowAction::SoftReset)
+                        .icon(ui::REFRESH)
                         .detail(t("game_menu.soft_reset_desc")),
                 );
                 rows.push(
                     RowItem::new(t("game_menu.power_cycle"), RowAction::HardReset)
+                        .icon(ui::WARNING)
                         .detail(t("game_menu.power_cycle_desc")),
                 );
                 if self.config.can_open_another {
-                    rows.push(RowItem::new(t("common.open"), RowAction::OpenAnother));
+                    rows.push(
+                        RowItem::new(t("common.open"), RowAction::OpenAnother)
+                            .icon(ui::FOLDER_OPEN),
+                    );
                 }
                 if self.config.can_close_game {
-                    let mut close = RowItem::new(t("common.close"), RowAction::CloseGame);
+                    let mut close =
+                        RowItem::new(t("common.close"), RowAction::CloseGame).icon(ui::CLOSE);
                     close.danger = true;
                     rows.push(close);
                 }
                 if self.config.can_quit {
                     let mut quit = RowItem::new(t("game_menu.quit_game"), RowAction::Quit)
+                        .icon(ui::CLOSE)
                         .detail(t("game_menu.quit_desc"));
                     quit.danger = true;
                     rows.push(quit);
@@ -950,6 +1030,11 @@ impl MiniMenu {
     fn activate_row(&mut self, game: &mut dyn Control, action: RowAction) -> MenuFlow {
         match action {
             RowAction::Resume => return MenuFlow::Resume,
+            RowAction::OpenPage(p) => {
+                self.in_rail = false;
+                self.open_page(p, game);
+                return MenuFlow::Stay;
+            }
             RowAction::ApplyRestart => match game.reset(true) {
                 Ok(_) => {
                     self.pending_reset.clear();
@@ -1117,6 +1202,9 @@ impl MiniMenu {
             self.page = page;
             self.chosen = 0;
             self.scroll = 0.0;
+            self.max_scroll = 0.0;
+            self.overscroll.reset();
+            self.follow_chosen = false;
             self.capturing = None;
             if page == Page::Touch {
                 self.ensure_touch_layout(game);
@@ -1138,125 +1226,165 @@ impl MiniMenu {
         let see_through = matches!(self.page, Page::Settings(SettingCategory::Video));
         let pal = Palette::for_mode(self.dark(), see_through);
         let compact = self.is_compact();
-        let u = (h as f32 / 720.0).clamp(0.75, 1.65);
+        let u = self.ui_unit(w, h);
+        self.last_u = u;
 
         let wf = w as f32;
         let hf = h as f32;
         canvas.fill(Rect::new(0.0, 0.0, wf, hf), pal.scrim);
 
         let [in_l, in_t, in_r, in_b] = self.metrics.insets;
-        let pad_x = (if compact { 10.0 } else { 28.0 }) * u;
-        let pad_y = (if compact { 10.0 } else { 24.0 }) * u;
-        let max_w = (920.0 * u).min(wf - in_l - in_r - pad_x * 2.0).max(260.0);
-        let max_h = (640.0 * u).min(hf - in_t - in_b - pad_y * 2.0).max(240.0);
-        let shell = Rect::new(
-            in_l + (wf - in_l - in_r - max_w) * 0.5,
-            in_t + (hf - in_t - in_b - max_h) * 0.5,
-            max_w,
-            max_h,
-        );
+        let avail_w = (wf - in_l - in_r).max(160.0);
+        let avail_h = (hf - in_t - in_b).max(160.0);
+        let pad_x = (if compact { 6.0 } else { 20.0 } * u).min(avail_w * 0.04);
+        let pad_y = (if compact { 6.0 } else { 18.0 } * u).min(avail_h * 0.04);
+        let max_w = if compact {
+            (avail_w - pad_x * 2.0).max(160.0)
+        } else {
+            (960.0 * u).min((avail_w - pad_x * 2.0).max(160.0))
+        };
+        let max_h = if compact {
+            (avail_h - pad_y * 2.0).max(160.0)
+        } else {
+            (680.0 * u).min((avail_h - pad_y * 2.0).max(160.0))
+        };
+        let shell =
+            Rect::new(in_l + (avail_w - max_w) * 0.5, in_t + (avail_h - max_h) * 0.5, max_w, max_h);
         self.hits.push((Rect::new(0.0, 0.0, wf, hf), Hit::Backdrop));
+        self.hits.push((shell, Hit::Panel));
 
         let radius = 14.0 * u;
         canvas.rounded(shell, radius, pal.panel);
         canvas.outline(shell, radius, (1.5 * u).max(1.0), pal.border);
 
         let pages = self.sidebar_pages(game);
-        let foot_h = 36.0 * u;
-        let head_h = 54.0 * u;
+        let show_footer = !(compact && self.metrics.touch);
+        let foot_h = if show_footer { 36.0 * u } else { 0.0 };
+        let head_h = (if compact { 58.0 } else { 54.0 }) * u;
 
         // Header bar
         let head = Rect::new(shell.x, shell.y, shell.w, head_h);
         canvas.fill(Rect::new(head.x, head.y + head.h - 1.0, head.w, 1.0), pal.border);
 
-        let emu_name = game.session().emulator().name.to_ascii_uppercase();
-        let badge_w = self.text.width(&emu_name, 11.0 * u, Face::Mono) + 16.0 * u;
-        let badge =
-            Rect::new(head.x + 16.0 * u, head.y + (head.h - 22.0 * u) * 0.5, badge_w, 22.0 * u);
-        canvas.rounded(badge, 6.0 * u, pal.accent.alpha(42));
-        self.text.draw_centred(
-            canvas,
-            (badge.x + badge.w * 0.5, badge.y + badge.h * 0.5 + 4.0 * u),
-            &emu_name,
-            11.0 * u,
-            Face::Mono,
-            pal.accent,
-        );
-
-        let close_sz = 30.0 * u;
+        let close_sz = (if compact { 38.0 } else { 32.0 }) * u;
         let close_r = Rect::new(
-            head.x + head.w - 14.0 * u - close_sz,
+            head.x + head.w - 12.0 * u - close_sz,
             head.y + (head.h - close_sz) * 0.5,
             close_sz,
             close_sz,
         );
-        canvas.rounded(close_r, 8.0 * u, pal.raised);
+        canvas.rounded(close_r, 9.0 * u, pal.raised);
         self.text.draw_centred(
             canvas,
-            (close_r.x + close_r.w * 0.5, close_r.y + close_r.h * 0.5 + 5.0 * u),
+            (close_r.x + close_r.w * 0.5, close_r.y + close_r.h * 0.5 + 5.5 * u),
             ui::CLOSE,
-            14.0 * u,
+            15.0 * u,
             Face::Icons,
             pal.text,
         );
         self.hits.push((close_r, Hit::Close));
 
-        let title_x = badge.x + badge.w + 12.0 * u;
-        let title_max = (close_r.x - title_x - 12.0 * u).max(40.0);
-        let title = game.session().title();
-        let title_fit = self.text.fit(
-            if title.is_empty() { self.page.title() } else { title },
-            17.0 * u,
-            Face::Bold,
-            title_max,
-        );
-        self.text.draw(
-            canvas,
-            (title_x, head.y + head.h * 0.5 + 6.0 * u),
-            &title_fit,
-            17.0 * u,
-            Face::Bold,
-            pal.text,
-        );
+        let mut hx = head.x + 14.0 * u;
+        if compact && self.page != Page::Main {
+            let back_sz = 38.0 * u;
+            let back_r = Rect::new(hx, head.y + (head.h - back_sz) * 0.5, back_sz, back_sz);
+            canvas.rounded(back_r, 9.0 * u, pal.raised);
+            self.text.draw_centred(
+                canvas,
+                (back_r.x + back_r.w * 0.5, back_r.y + back_r.h * 0.5 + 5.5 * u),
+                ui::ARROW_LEFT,
+                16.0 * u,
+                Face::Icons,
+                pal.text,
+            );
+            self.hits.push((back_r, Hit::Back));
+            hx += back_sz + 10.0 * u;
 
-        // Layout: sidebar rail (desktop) or top tab pills (compact)
+            let title_max = (close_r.x - hx - 10.0 * u).max(40.0);
+            let title_fit = self.text.fit(self.page.title(), 17.0 * u, Face::Bold, title_max);
+            self.text.draw(
+                canvas,
+                (hx, head.y + head.h * 0.5 + 6.0 * u),
+                &title_fit,
+                17.0 * u,
+                Face::Bold,
+                pal.text,
+            );
+        } else {
+            let emu_name = game.session().emulator().name.to_ascii_uppercase();
+            let badge_w = self.text.width(&emu_name, 11.5 * u, Face::Mono) + 16.0 * u;
+            let badge = Rect::new(hx, head.y + (head.h - 24.0 * u) * 0.5, badge_w, 24.0 * u);
+            canvas.rounded(badge, 6.0 * u, pal.accent.alpha(42));
+            self.text.draw_centred(
+                canvas,
+                (badge.x + badge.w * 0.5, badge.y + badge.h * 0.5 + 4.0 * u),
+                &emu_name,
+                11.5 * u,
+                Face::Mono,
+                pal.accent,
+            );
+            hx += badge.w + 10.0 * u;
+
+            let title_max = (close_r.x - hx - 10.0 * u).max(40.0);
+            let title = game.session().title();
+            let title_fit = self.text.fit(
+                if title.is_empty() { self.page.title() } else { title },
+                17.0 * u,
+                Face::Bold,
+                title_max,
+            );
+            self.text.draw(
+                canvas,
+                (hx, head.y + head.h * 0.5 + 6.0 * u),
+                &title_fit,
+                17.0 * u,
+                Face::Bold,
+                pal.text,
+            );
+        }
+
+        // Layout: single-column drill-down on portrait/compact (no overflowing tabs),
+        // scrollable left sidebar rail on desktop/landscape.
         let body_top = head.y + head.h;
         let body_h = (shell.h - head.h - foot_h).max(60.0);
         let detail = if compact {
-            let tab_h = 40.0 * u;
-            let bar = Rect::new(shell.x, body_top, shell.w, tab_h);
-            canvas.fill(bar, pal.rail);
-            canvas.fill(Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0), pal.border);
-            canvas.clip(bar);
-            let mut tx = bar.x + 10.0 * u;
-            for &p in &pages {
-                let lbl = p.title();
-                let pw = self.text.width(lbl, 12.5 * u, Face::Bold) + 22.0 * u;
-                let pill = Rect::new(tx, bar.y + 6.0 * u, pw, tab_h - 12.0 * u);
-                let active = p == self.page;
-                canvas.rounded(pill, 8.0 * u, if active { pal.accent } else { pal.raised });
-                self.text.draw_centred(
-                    canvas,
-                    (pill.x + pill.w * 0.5, pill.y + pill.h * 0.5 + 4.5 * u),
-                    lbl,
-                    12.5 * u,
-                    Face::Bold,
-                    if active { pal.on_accent } else { pal.text },
-                );
-                self.hits.push((pill, Hit::Rail(p)));
-                tx += pw + 6.0 * u;
-            }
-            canvas.unclip();
-            Rect::new(shell.x, body_top + tab_h, shell.w, (body_h - tab_h).max(40.0))
+            self.rail_rect = Rect::default();
+            self.rail_max_scroll = 0.0;
+            Rect::new(shell.x, body_top, shell.w, body_h)
         } else {
-            let rail_w = (204.0 * u).min(shell.w * 0.30);
+            let rail_w = (212.0 * u).min(shell.w * 0.30);
             let rail = Rect::new(shell.x, body_top, rail_w, body_h);
+            self.rail_rect = rail;
             canvas.fill(rail, pal.rail);
             canvas.fill(Rect::new(rail.x + rail.w - 1.0, rail.y, 1.0, rail.h), pal.border);
-            let item_h = 36.0 * u;
-            let mut ry = rail.y + 10.0 * u;
+
+            let item_h = 38.0 * u;
+            let item_gap = 4.0 * u;
+            let total_rail_h = 20.0 * u
+                + pages.len() as f32 * item_h
+                + pages.len().saturating_sub(1) as f32 * item_gap;
+            self.rail_max_scroll = (total_rail_h - rail.h).max(0.0);
+            if self.in_rail
+                && let Some(active_idx) = pages.iter().position(|&p| p == self.page)
+            {
+                let top = 10.0 * u + active_idx as f32 * (item_h + item_gap);
+                let bot = top + item_h;
+                if top < self.rail_scroll {
+                    self.rail_scroll = top;
+                } else if bot > self.rail_scroll + rail.h {
+                    self.rail_scroll = bot - rail.h;
+                }
+            }
+            self.rail_scroll = self.rail_scroll.clamp(0.0, self.rail_max_scroll);
+
+            canvas.clip(rail);
+            let mut ry = rail.y + 10.0 * u - self.rail_scroll;
             for &p in &pages {
                 let r = Rect::new(rail.x + 10.0 * u, ry, rail.w - 20.0 * u, item_h);
+                ry += item_h + item_gap;
+                if r.y + r.h < rail.y || r.y > rail.y + rail.h {
+                    continue;
+                }
                 let active = p == self.page;
                 let focused = active && self.in_rail;
                 if active {
@@ -1279,50 +1407,52 @@ impl MiniMenu {
                     canvas,
                     (r.x + 12.0 * u, r.y + r.h * 0.5 + 5.5 * u),
                     p.icon(),
-                    15.0 * u,
+                    15.5 * u,
                     Face::Icons,
                     if active && !focused { pal.accent } else { fg },
                 );
-                let lbl = self.text.fit(p.title(), 13.5 * u, Face::Bold, r.w - 42.0 * u);
+                let lbl = self.text.fit(p.title(), 14.0 * u, Face::Bold, r.w - 42.0 * u);
                 self.text.draw(
                     canvas,
-                    (r.x + 34.0 * u, r.y + r.h * 0.5 + 4.5 * u),
+                    (r.x + 34.0 * u, r.y + r.h * 0.5 + 5.0 * u),
                     &lbl,
-                    13.5 * u,
+                    14.0 * u,
                     Face::Bold,
                     fg,
                 );
-                self.hits.push((r, Hit::Rail(p)));
-                ry += item_h + 4.0 * u;
+                if let Some(hit_r) = intersect_rect(r, rail) {
+                    self.hits.push((hit_r, Hit::Rail(p)));
+                }
             }
+            canvas.unclip();
             Rect::new(rail.x + rail.w, body_top, shell.w - rail.w, body_h)
         };
 
         // Detail pane header & optional stopped / toast banner
-        let pad = 16.0 * u;
+        let pad = (if compact { 12.0 } else { 16.0 }) * u;
         let mut content_top = detail.y + pad;
         if let Some(why) = game.session().stopped() {
-            let b = Rect::new(detail.x + pad, content_top, detail.w - pad * 2.0, 30.0 * u);
+            let b = Rect::new(detail.x + pad, content_top, detail.w - pad * 2.0, 32.0 * u);
             canvas.rounded(b, 8.0 * u, pal.danger.alpha(42));
-            let msg = self.text.fit(why, 12.5 * u, Face::Bold, b.w - 16.0 * u);
+            let msg = self.text.fit(why, 13.0 * u, Face::Bold, b.w - 16.0 * u);
             self.text.draw(
                 canvas,
                 (b.x + 10.0 * u, b.y + b.h * 0.5 + 4.5 * u),
                 &msg,
-                12.5 * u,
+                13.0 * u,
                 Face::Bold,
                 pal.danger,
             );
             content_top += b.h + 8.0 * u;
         } else if !self.toast.is_empty() {
-            let b = Rect::new(detail.x + pad, content_top, detail.w - pad * 2.0, 28.0 * u);
+            let b = Rect::new(detail.x + pad, content_top, detail.w - pad * 2.0, 30.0 * u);
             canvas.rounded(b, 8.0 * u, pal.accent.alpha(34));
-            let msg = self.text.fit(&self.toast, 12.5 * u, Face::Bold, b.w - 16.0 * u);
+            let msg = self.text.fit(&self.toast, 13.0 * u, Face::Bold, b.w - 16.0 * u);
             self.text.draw(
                 canvas,
                 (b.x + 10.0 * u, b.y + b.h * 0.5 + 4.5 * u),
                 &msg,
-                12.5 * u,
+                13.0 * u,
                 Face::Bold,
                 pal.accent,
             );
@@ -1333,7 +1463,7 @@ impl MiniMenu {
             detail.x + pad,
             content_top,
             (detail.w - pad * 2.0).max(40.0),
-            (detail.y + detail.h - content_top - pad * 0.5).max(40.0),
+            (detail.y + detail.h - content_top - pad * 0.6).max(40.0),
         );
 
         if self.page == Page::SaveStates {
@@ -1342,43 +1472,45 @@ impl MiniMenu {
             self.draw_rows(canvas, content, &pal, u, game);
         }
 
-        // Bottom prompt bar
-        let foot = Rect::new(shell.x, shell.y + shell.h - foot_h, shell.w, foot_h);
-        canvas.fill(Rect::new(foot.x, foot.y, foot.w, 1.0), pal.border);
-        let hint_text = if self.capturing.is_some() {
-            t("settings.controllers.press_button").to_owned()
-        } else if self.input_source == InputSource::Gamepad {
-            format!(
-                "{} {}   {} {}   {} {}",
-                prompt::A,
-                t("common.select"),
-                prompt::B,
-                t("common.back"),
-                prompt::START,
-                t("game_menu.resume"),
-            )
-        } else {
-            format!(
-                "Enter / Click: {}   Esc: {}   F1: {}",
-                t("common.select"),
-                t("common.back"),
-                t("game_menu.resume"),
-            )
-        };
-        let face = if self.input_source == InputSource::Gamepad && self.capturing.is_none() {
-            Face::Prompts
-        } else {
-            Face::Regular
-        };
-        let hint_fit = self.text.fit(&hint_text, 12.0 * u, face, foot.w - 32.0 * u);
-        self.text.draw(
-            canvas,
-            (foot.x + 16.0 * u, foot.y + foot.h * 0.5 + 4.5 * u),
-            &hint_fit,
-            12.0 * u,
-            face,
-            pal.dim,
-        );
+        // Bottom prompt bar (desktop/gamepad)
+        if show_footer {
+            let foot = Rect::new(shell.x, shell.y + shell.h - foot_h, shell.w, foot_h);
+            canvas.fill(Rect::new(foot.x, foot.y, foot.w, 1.0), pal.border);
+            let hint_text = if self.capturing.is_some() {
+                t("settings.controllers.press_button").to_owned()
+            } else if self.input_source == InputSource::Gamepad {
+                format!(
+                    "{} {}   {} {}   {} {}",
+                    prompt::A,
+                    t("common.select"),
+                    prompt::B,
+                    t("common.back"),
+                    prompt::START,
+                    t("game_menu.resume"),
+                )
+            } else {
+                format!(
+                    "Enter / Click: {}   Esc: {}   F1: {}",
+                    t("common.select"),
+                    t("common.back"),
+                    t("game_menu.resume"),
+                )
+            };
+            let face = if self.input_source == InputSource::Gamepad && self.capturing.is_none() {
+                Face::Prompts
+            } else {
+                Face::Regular
+            };
+            let hint_fit = self.text.fit(&hint_text, 12.5 * u, face, foot.w - 32.0 * u);
+            self.text.draw(
+                canvas,
+                (foot.x + 16.0 * u, foot.y + foot.h * 0.5 + 4.5 * u),
+                &hint_fit,
+                12.5 * u,
+                face,
+                pal.dim,
+            );
+        }
 
         // Confirmation dialog overlay
         if let Some((ask, yes_focused)) = self.asking {
@@ -1394,8 +1526,8 @@ impl MiniMenu {
         u: f32,
         game: &dyn Control,
     ) {
-        let bar_h = 34.0 * u;
-        let btn_w = 110.0 * u;
+        let bar_h = 38.0 * u;
+        let btn_w = (120.0 * u).min((area.w - 8.0 * u) * 0.5);
         let load_r = Rect::new(area.x, area.y, btn_w, bar_h);
         let save_r = Rect::new(area.x + btn_w + 8.0 * u, area.y, btn_w, bar_h);
 
@@ -1404,7 +1536,7 @@ impl MiniMenu {
             canvas,
             (load_r.x + load_r.w * 0.5, load_r.y + load_r.h * 0.5 + 5.0 * u),
             t("game_menu.load"),
-            13.0 * u,
+            13.5 * u,
             Face::Bold,
             if !self.save_mode { pal.on_accent } else { pal.text },
         );
@@ -1415,7 +1547,7 @@ impl MiniMenu {
             canvas,
             (save_r.x + save_r.w * 0.5, save_r.y + save_r.h * 0.5 + 5.0 * u),
             t("game_menu.save"),
-            13.0 * u,
+            13.5 * u,
             Face::Bold,
             if self.save_mode { pal.on_accent } else { pal.text },
         );
@@ -1425,7 +1557,7 @@ impl MiniMenu {
         let count = self.config.slot_count.min(SLOTS).min(slots.len().max(self.config.slot_count));
         let cols: usize = if area.w >= 540.0 * u {
             if count <= 6 { 3 } else { 5 }
-        } else if area.w >= 340.0 * u {
+        } else if area.w >= 380.0 * u {
             3
         } else {
             2
@@ -1434,18 +1566,43 @@ impl MiniMenu {
         let gap = 10.0 * u;
         let grid_y = area.y + bar_h + 12.0 * u;
         let grid_h = (area.h - bar_h - 12.0 * u).max(80.0);
+        let grid_rect = Rect::new(area.x, grid_y, area.w, grid_h);
         let card_w = ((area.w - gap * (cols - 1) as f32) / cols as f32).max(64.0);
-        let card_h = ((grid_h - gap * (rows - 1) as f32) / rows as f32).clamp(84.0 * u, 165.0 * u);
+        let card_h = if self.is_compact() {
+            (card_w * 0.78).clamp(108.0 * u, 165.0 * u)
+        } else {
+            ((grid_h - gap * (rows - 1) as f32) / rows as f32).clamp(92.0 * u, 165.0 * u)
+        };
+        let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
+        self.max_scroll = (total_h - grid_h).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll);
 
+        if self.follow_chosen && !self.in_rail {
+            self.follow_chosen = false;
+            let row_idx = self.chosen / cols;
+            let top = row_idx as f32 * (card_h + gap);
+            let bot = top + card_h;
+            if top < self.scroll {
+                self.scroll = top;
+            } else if bot > self.scroll + grid_h {
+                self.scroll = (bot - grid_h).min(self.max_scroll);
+            }
+        }
+
+        let visual_scroll = self.scroll + self.overscroll.offset;
+        canvas.clip(grid_rect);
         for slot in 0..count {
             let col = slot % cols;
             let row = slot / cols;
             let card = Rect::new(
                 area.x + col as f32 * (card_w + gap),
-                grid_y + row as f32 * (card_h + gap),
+                grid_y + row as f32 * (card_h + gap) - visual_scroll,
                 card_w,
                 card_h,
             );
+            if card.y + card.h < grid_rect.y || card.y > grid_rect.y + grid_rect.h {
+                continue;
+            }
             let focused = !self.in_rail && self.chosen == slot;
             canvas.rounded(card, 10.0 * u, if focused { pal.hover } else { pal.raised });
             canvas.outline(
@@ -1473,7 +1630,7 @@ impl MiniMenu {
                     canvas,
                     (thumb_r.x + thumb_r.w * 0.5, thumb_r.y + thumb_r.h * 0.5 + 4.5 * u),
                     &txt,
-                    12.0 * u,
+                    12.5 * u,
                     Face::Mono,
                     pal.dim,
                 );
@@ -1489,46 +1646,52 @@ impl MiniMenu {
                 canvas,
                 (card.x + 8.0 * u, foot_y),
                 &lbl,
-                11.5 * u,
+                12.0 * u,
                 Face::Bold,
                 pal.text,
             );
-            let del_reserve = if used { 24.0 * u } else { 0.0 };
+            let del_reserve = if used { 26.0 * u } else { 0.0 };
             let when_fit = self.text.fit(
                 &when,
-                10.5 * u,
+                11.0 * u,
                 Face::Regular,
                 (card.w - 64.0 * u - del_reserve).max(24.0),
             );
-            let ww = self.text.width(&when_fit, 10.5 * u, Face::Regular);
+            let ww = self.text.width(&when_fit, 11.0 * u, Face::Regular);
             self.text.draw(
                 canvas,
                 (card.x + card.w - 8.0 * u - del_reserve - ww, foot_y),
                 &when_fit,
-                10.5 * u,
+                11.0 * u,
                 Face::Regular,
                 pal.dim,
             );
 
-            self.hits.push((card, Hit::Slot(slot)));
+            if let Some(hit_card) = intersect_rect(card, grid_rect) {
+                self.hits.push((hit_card, Hit::Slot(slot)));
+            }
             if used {
                 let del = Rect::new(
-                    card.x + card.w - 26.0 * u,
-                    card.y + card.h - 24.0 * u,
-                    20.0 * u,
-                    20.0 * u,
+                    card.x + card.w - 28.0 * u,
+                    card.y + card.h - 26.0 * u,
+                    22.0 * u,
+                    22.0 * u,
                 );
                 self.text.draw_centred(
                     canvas,
                     (del.x + del.w * 0.5, del.y + del.h * 0.5 + 4.0 * u),
                     ui::TRASH,
-                    12.5 * u,
+                    13.0 * u,
                     Face::Icons,
                     pal.danger,
                 );
-                self.hits.push((del, Hit::SlotDelete(slot)));
+                if let Some(hit_del) = intersect_rect(del, grid_rect) {
+                    self.hits.push((hit_del, Hit::SlotDelete(slot)));
+                }
             }
         }
+        canvas.unclip();
+        draw_scrollbar(canvas, grid_rect, self.scroll, self.max_scroll, total_h, u, pal);
     }
 
     fn draw_rows(
@@ -1541,11 +1704,12 @@ impl MiniMenu {
     ) {
         let rows = self.rows_for(self.page, game);
         if rows.is_empty() {
+            self.max_scroll = 0.0;
             self.text.draw_centred(
                 canvas,
                 (area.x + area.w * 0.5, area.y + area.h * 0.45),
                 t("common.none"),
-                14.0 * u,
+                14.5 * u,
                 Face::Regular,
                 pal.dim,
             );
@@ -1555,20 +1719,26 @@ impl MiniMenu {
             self.chosen = rows.len() - 1;
         }
 
-        let gap = 7.0 * u;
+        let compact = self.is_compact();
+        let gap = (if compact { 8.0 } else { 7.0 }) * u;
+        let single_h = (if compact { 50.0 } else { 46.0 }) * u;
+        let detail_h = (if compact { 64.0 } else { 60.0 }) * u;
         let heights: Vec<f32> =
-            rows.iter().map(|r| if r.detail.is_empty() { 44.0 * u } else { 58.0 * u }).collect();
+            rows.iter().map(|r| if r.detail.is_empty() { single_h } else { detail_h }).collect();
         let total_h: f32 = heights.iter().sum::<f32>() + gap * rows.len().saturating_sub(1) as f32;
         let max_scroll = (total_h - area.h).max(0.0);
+        self.max_scroll = max_scroll;
         self.scroll = self.scroll.clamp(0.0, max_scroll);
 
-        // Ensure chosen row is scrolled into view
-        let mut chosen_top = 0.0f32;
-        for h in heights.iter().take(self.chosen) {
-            chosen_top += h + gap;
-        }
-        let chosen_bot = chosen_top + heights[self.chosen];
-        if !self.in_rail {
+        // Only auto-scroll `chosen` into view when keyboard/gamepad moved selection, never during
+        // touch or mouse-wheel scrolling.
+        if self.follow_chosen && !self.in_rail {
+            self.follow_chosen = false;
+            let mut chosen_top = 0.0f32;
+            for h in heights.iter().take(self.chosen) {
+                chosen_top += h + gap;
+            }
+            let chosen_bot = chosen_top + heights[self.chosen];
             if chosen_top < self.scroll {
                 self.scroll = chosen_top;
             } else if chosen_bot > self.scroll + area.h {
@@ -1576,81 +1746,117 @@ impl MiniMenu {
             }
         }
 
+        let visual_scroll = self.scroll + self.overscroll.offset;
+        let bar_pad = if max_scroll > 1.0 { 8.0 * u } else { 0.0 };
         canvas.clip(area);
-        let mut y = area.y - self.scroll;
+        let mut y = area.y - visual_scroll;
         for (i, row) in rows.iter().enumerate() {
             let rh = heights[i];
-            let r = Rect::new(area.x, y, area.w, rh);
+            let r = Rect::new(area.x, y, (area.w - bar_pad).max(40.0), rh);
             y += rh + gap;
             if r.y + r.h < area.y || r.y > area.y + area.h {
                 continue;
             }
 
-            let focused = !self.in_rail && self.chosen == i;
+            let focused = !self.in_rail && self.chosen == i && !self.metrics.touch;
             let hovered = self.hovered == Some(i);
-            let bg = if row.accent && focused {
+            let bg = if row.accent && (focused || (self.metrics.touch && i == 0)) {
                 pal.accent
             } else if focused || hovered {
                 pal.hover
             } else {
                 pal.raised
             };
-            canvas.rounded(r, 9.0 * u, bg);
+            canvas.rounded(r, 10.0 * u, bg);
             if focused {
-                canvas.outline(r, 9.0 * u, (2.0 * u).max(1.0), pal.accent);
+                canvas.outline(r, 10.0 * u, (2.0 * u).max(1.0), pal.accent);
             } else {
-                canvas.outline(r, 9.0 * u, 1.0, pal.border);
+                canvas.outline(r, 10.0 * u, 1.0, pal.border);
             }
 
-            let fg = if row.accent && focused {
+            let on_accent = row.accent && (focused || (self.metrics.touch && i == 0));
+            let fg = if on_accent {
                 pal.on_accent
             } else if row.danger {
                 pal.danger
             } else {
                 pal.text
             };
-            let sub_fg = if row.accent && focused { pal.on_accent.alpha(210) } else { pal.dim };
+            let sub_fg = if on_accent { pal.on_accent.alpha(210) } else { pal.dim };
 
+            let is_nav = matches!(row.action, RowAction::OpenPage(_));
             let val_zone_w = if row.slider.is_some() {
-                (170.0 * u).min(r.w * 0.42)
+                (176.0 * u).min(r.w * 0.44)
             } else if !row.value.is_empty() {
-                (180.0 * u).min(r.w * 0.45)
+                (186.0 * u).min(r.w * 0.46)
+            } else if is_nav {
+                26.0 * u
             } else {
                 0.0
             };
-            let lbl_max = (r.w - 28.0 * u - val_zone_w).max(60.0);
-            let lbl = self.text.fit(&row.label, 14.0 * u, Face::Bold, lbl_max);
-            let lbl_y =
-                if row.detail.is_empty() { r.y + r.h * 0.5 + 5.0 * u } else { r.y + 22.0 * u };
-            self.text.draw(canvas, (r.x + 14.0 * u, lbl_y), &lbl, 14.0 * u, Face::Bold, fg);
-
-            if !row.detail.is_empty() {
-                let det = self.text.fit(&row.detail, 11.5 * u, Face::Regular, lbl_max);
+            let mut text_x = r.x + 14.0 * u;
+            if let Some(glyph) = row.icon {
+                let icon_col = if on_accent {
+                    pal.on_accent
+                } else if row.danger {
+                    pal.danger
+                } else {
+                    pal.accent
+                };
                 self.text.draw(
                     canvas,
-                    (r.x + 14.0 * u, r.y + 42.0 * u),
+                    (text_x, r.y + r.h * 0.5 + 5.5 * u),
+                    glyph,
+                    16.5 * u,
+                    Face::Icons,
+                    icon_col,
+                );
+                text_x += 26.0 * u;
+            }
+            let lbl_max = (r.x + r.w - 14.0 * u - val_zone_w - text_x).max(60.0);
+            let lbl = self.text.fit(&row.label, 14.5 * u, Face::Bold, lbl_max);
+            let lbl_y =
+                if row.detail.is_empty() { r.y + r.h * 0.5 + 5.0 * u } else { r.y + 23.0 * u };
+            self.text.draw(canvas, (text_x, lbl_y), &lbl, 14.5 * u, Face::Bold, fg);
+
+            if !row.detail.is_empty() {
+                let det = self.text.fit(&row.detail, 12.0 * u, Face::Regular, lbl_max);
+                self.text.draw(
+                    canvas,
+                    (text_x, r.y + 44.0 * u),
                     &det,
-                    11.5 * u,
+                    12.0 * u,
                     Face::Regular,
                     sub_fg,
                 );
             }
 
-            self.hits.push((r, Hit::Row(i)));
+            if let Some(hit_r) = intersect_rect(r, area) {
+                self.hits.push((hit_r, Hit::Row(i)));
+            }
 
-            if let Some((norm, _, _, _)) = row.slider {
-                let val_w = self.text.width(&row.value, 12.5 * u, Face::Mono);
+            if is_nav {
+                self.text.draw_centred(
+                    canvas,
+                    (r.x + r.w - 18.0 * u, r.y + r.h * 0.5 + 5.0 * u),
+                    ui::CARET_RIGHT,
+                    14.5 * u,
+                    Face::Icons,
+                    pal.dim,
+                );
+            } else if let Some((norm, _, _, _)) = row.slider {
+                let val_w = self.text.width(&row.value, 13.0 * u, Face::Mono);
                 let val_x = r.x + r.w - 14.0 * u - val_w;
                 self.text.draw(
                     canvas,
                     (val_x, r.y + r.h * 0.5 + 4.5 * u),
                     &row.value,
-                    12.5 * u,
+                    13.0 * u,
                     Face::Mono,
                     pal.accent,
                 );
 
-                let track_w = (val_zone_w - val_w - 24.0 * u).max(52.0 * u);
+                let track_w = (val_zone_w - val_w - 24.0 * u).max(56.0 * u);
                 let track = Rect::new(
                     val_x - 12.0 * u - track_w,
                     r.y + r.h * 0.5 - 3.5 * u,
@@ -1665,13 +1871,15 @@ impl MiniMenu {
                 );
                 let knob_x = track.x + track.w * norm;
                 canvas.rounded(
-                    Rect::new(knob_x - 6.0 * u, track.y - 3.0 * u, 12.0 * u, 13.0 * u),
-                    6.0 * u,
+                    Rect::new(knob_x - 7.0 * u, track.y - 4.0 * u, 14.0 * u, 15.0 * u),
+                    7.0 * u,
                     pal.text,
                 );
                 let slider_hit =
-                    Rect::new(track.x - 8.0 * u, r.y + 4.0 * u, track.w + 16.0 * u, r.h - 8.0 * u);
-                self.hits.push((slider_hit, Hit::Slider(i, track)));
+                    Rect::new(track.x - 10.0 * u, r.y + 4.0 * u, track.w + 20.0 * u, r.h - 8.0 * u);
+                if let Some(hit_s) = intersect_rect(slider_hit, area) {
+                    self.hits.push((hit_s, Hit::Slider(i, track)));
+                }
             } else if !row.value.is_empty() {
                 let steppable = matches!(
                     row.action,
@@ -1681,25 +1889,24 @@ impl MiniMenu {
                         | RowAction::TouchStyle
                         | RowAction::TouchPadChoice
                 );
-                let arrow_w = if steppable { 22.0 * u } else { 0.0 };
+                let arrow_w = if steppable { 26.0 * u } else { 0.0 };
                 let val_max = (val_zone_w - arrow_w * 2.0 - 8.0 * u).max(32.0);
-                let val_fit = self.text.fit(&row.value, 13.0 * u, Face::Mono, val_max);
-                let vw = self.text.width(&val_fit, 13.0 * u, Face::Mono);
+                let val_fit = self.text.fit(&row.value, 13.5 * u, Face::Mono, val_max);
+                let vw = self.text.width(&val_fit, 13.5 * u, Face::Mono);
                 let right_edge = r.x + r.w - 12.0 * u;
                 if steppable {
-                    let rr =
-                        Rect::new(right_edge - arrow_w, r.y + 6.0 * u, arrow_w, r.h - 12.0 * u);
+                    let rr = Rect::new(right_edge - arrow_w, r.y + 4.0 * u, arrow_w, r.h - 8.0 * u);
                     let lr = Rect::new(
                         rr.x - vw - 10.0 * u - arrow_w,
-                        r.y + 6.0 * u,
+                        r.y + 4.0 * u,
                         arrow_w,
-                        r.h - 12.0 * u,
+                        r.h - 8.0 * u,
                     );
                     self.text.draw_centred(
                         canvas,
                         (lr.x + lr.w * 0.5, lr.y + lr.h * 0.5 + 4.5 * u),
                         ui::CARET_LEFT,
-                        13.0 * u,
+                        13.5 * u,
                         Face::Icons,
                         pal.dim,
                     );
@@ -1707,7 +1914,7 @@ impl MiniMenu {
                         canvas,
                         (rr.x + rr.w * 0.5, rr.y + rr.h * 0.5 + 4.5 * u),
                         ui::CARET_RIGHT,
-                        13.0 * u,
+                        13.5 * u,
                         Face::Icons,
                         pal.dim,
                     );
@@ -1715,18 +1922,22 @@ impl MiniMenu {
                         canvas,
                         (lr.x + lr.w + 5.0 * u, r.y + r.h * 0.5 + 4.5 * u),
                         &val_fit,
-                        13.0 * u,
+                        13.5 * u,
                         Face::Mono,
                         pal.accent,
                     );
-                    self.hits.push((lr, Hit::RowLeft(i)));
-                    self.hits.push((rr, Hit::RowRight(i)));
+                    if let Some(hit_l) = intersect_rect(lr, area) {
+                        self.hits.push((hit_l, Hit::RowLeft(i)));
+                    }
+                    if let Some(hit_r) = intersect_rect(rr, area) {
+                        self.hits.push((hit_r, Hit::RowRight(i)));
+                    }
                 } else {
                     self.text.draw(
                         canvas,
                         (right_edge - vw, r.y + r.h * 0.5 + 4.5 * u),
                         &val_fit,
-                        13.0 * u,
+                        13.5 * u,
                         Face::Mono,
                         if row.accent { pal.warn } else { pal.accent },
                     );
@@ -1734,6 +1945,7 @@ impl MiniMenu {
             }
         }
         canvas.unclip();
+        draw_scrollbar(canvas, area, self.scroll, max_scroll, total_h, u, pal);
     }
 
     fn draw_confirm(
@@ -1793,6 +2005,35 @@ impl MiniMenu {
     }
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    (x1 > x0 && y1 > y0).then_some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+fn draw_scrollbar(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    scroll: f32,
+    max_scroll: f32,
+    total_h: f32,
+    u: f32,
+    pal: &Palette,
+) {
+    if max_scroll <= 1.0 || total_h <= area.h {
+        return;
+    }
+    let bar_w = (3.5 * u).max(3.0);
+    let track_h = (area.h - 8.0 * u).max(20.0);
+    let thumb_h = ((area.h / total_h) * track_h).clamp(24.0 * u, track_h);
+    let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = area.y + 4.0 * u + frac * (track_h - thumb_h);
+    let bar_x = area.x + area.w - bar_w;
+    canvas.rounded(Rect::new(bar_x, thumb_y, bar_w, thumb_h), bar_w * 0.5, pal.dim.alpha(120));
+}
+
 fn format_ago(saved: SystemTime) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let then = saved.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -1814,6 +2055,10 @@ impl GameMenu for MiniMenu {
         self.in_rail = false;
         self.chosen = 0;
         self.scroll = 0.0;
+        self.max_scroll = 0.0;
+        self.overscroll.reset();
+        self.follow_chosen = false;
+        self.rail_scroll = 0.0;
         self.asking = None;
         self.capturing = None;
         self.toast.clear();
@@ -1825,6 +2070,18 @@ impl GameMenu for MiniMenu {
 
     fn changed(&self) -> bool {
         self.dirty || self.locale_gen != i18n::generation()
+    }
+
+    fn next(&self) -> Option<Instant> {
+        self.overscroll.next_frame()
+    }
+
+    fn tick(&mut self) -> bool {
+        if self.overscroll.tick_pos(&mut self.scroll, self.max_scroll, Instant::now()) {
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     fn draw(&mut self, rgba: &mut [u8], size: (u32, u32), game: &dyn Control) {
@@ -1908,7 +2165,13 @@ impl GameMenu for MiniMenu {
 
         if self.page == Page::SaveStates {
             let count = self.config.slot_count.clamp(1, SLOTS);
-            let cols = if count <= 6 { 3 } else { 5 };
+            let cols = if self.is_compact() {
+                2
+            } else if count <= 6 {
+                3
+            } else {
+                5
+            };
             match button {
                 Button::Left => {
                     if self.chosen.is_multiple_of(cols) && !self.is_compact() {
@@ -1916,23 +2179,31 @@ impl GameMenu for MiniMenu {
                     } else if self.chosen > 0 {
                         self.chosen -= 1;
                     }
+                    self.follow_chosen = true;
+                    self.overscroll.stop_fling();
                     self.dirty = true;
                 }
                 Button::Right => {
                     if self.chosen + 1 < count {
                         self.chosen += 1;
+                        self.follow_chosen = true;
+                        self.overscroll.stop_fling();
                         self.dirty = true;
                     }
                 }
                 Button::Up => {
                     if self.chosen >= cols {
                         self.chosen -= cols;
+                        self.follow_chosen = true;
+                        self.overscroll.stop_fling();
                         self.dirty = true;
                     }
                 }
                 Button::Down => {
                     if self.chosen + cols < count {
                         self.chosen += cols;
+                        self.follow_chosen = true;
+                        self.overscroll.stop_fling();
                         self.dirty = true;
                     }
                 }
@@ -1967,10 +2238,14 @@ impl GameMenu for MiniMenu {
         match button {
             Button::Up => {
                 self.chosen = (self.chosen + rows.len() - 1) % rows.len();
+                self.follow_chosen = true;
+                self.overscroll.stop_fling();
                 self.dirty = true;
             }
             Button::Down => {
                 self.chosen = (self.chosen + 1) % rows.len();
+                self.follow_chosen = true;
+                self.overscroll.stop_fling();
                 self.dirty = true;
             }
             Button::Left => {
@@ -2022,6 +2297,11 @@ impl GameMenu for MiniMenu {
 
         match hit {
             Hit::Close | Hit::Backdrop => return MenuFlow::Resume,
+            Hit::Panel => return MenuFlow::Stay,
+            Hit::Back => {
+                self.in_rail = false;
+                self.open_page(Page::Main, game);
+            }
             Hit::Rail(p) => {
                 self.in_rail = false;
                 self.open_page(p, game);
@@ -2075,19 +2355,34 @@ impl GameMenu for MiniMenu {
     }
 
     fn scroll(&mut self, by: f64, _game: &mut dyn Control) -> MenuFlow {
-        self.scroll = (self.scroll + by as f32).max(0.0);
+        self.follow_chosen = false;
+        if let Some(pt) = self.last_pointer
+            && self.rail_max_scroll > 0.0
+            && self.rail_rect.has(pt)
+        {
+            self.rail_scroll = (self.rail_scroll + by as f32).clamp(0.0, self.rail_max_scroll);
+        } else {
+            self.overscroll.apply(&mut self.scroll, self.max_scroll, by as f32, 72.0 * self.last_u);
+        }
         self.dirty = true;
         MenuFlow::Stay
     }
 
+    fn scroll_end(&mut self) {
+        self.overscroll.release();
+        self.dirty = true;
+    }
+
     fn hover(&mut self, at: Option<(f64, f64)>) -> bool {
         let Some(at) = at else {
+            self.last_pointer = None;
             if self.hovered.take().is_some() {
                 self.dirty = true;
             }
             return false;
         };
         let pt = (at.0 as f32, at.1 as f32);
+        self.last_pointer = Some(pt);
         let hit = self.hits.iter().rev().find(|(r, _)| r.has(pt)).map(|(_, h)| *h);
         let next_row = match hit {
             Some(Hit::Row(i) | Hit::RowLeft(i) | Hit::RowRight(i) | Hit::Slider(i, _)) => Some(i),
@@ -2097,7 +2392,7 @@ impl GameMenu for MiniMenu {
             self.hovered = next_row;
             self.dirty = true;
         }
-        !matches!(hit, None | Some(Hit::Backdrop))
+        !matches!(hit, None | Some(Hit::Backdrop | Hit::Panel))
     }
 
     fn drag(&mut self, phase: DragPhase, at: (f64, f64), game: &mut dyn Control) -> bool {

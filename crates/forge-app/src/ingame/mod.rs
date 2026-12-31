@@ -9,6 +9,7 @@ pub mod draw;
 pub mod i18n;
 pub mod icons;
 mod menu;
+pub mod scroll;
 pub mod settings;
 
 pub use menu::{HostAction, MenuConfig, MiniMenu, Page, TouchMenuMode};

@@ -129,6 +129,9 @@ export async function loadWasmemuUi(source) {
       return withStr(JSON.stringify(info || {}), (p, l) => ex.ui_set_info(p, l)) !== 0;
     },
     setSlots(slots) {
+      if (typeof ex.ui_set_unix_secs === "function") {
+        ex.ui_set_unix_secs(Math.floor(Date.now() / 1000));
+      }
       withStr(JSON.stringify(slots || []), (p, l) => ex.ui_set_slots(p, l));
     },
     setSlotThumb(slot, pngBytes) {
@@ -211,6 +214,9 @@ export async function loadWasmemuUi(source) {
       return info;
     },
     setMenuOpen(open) {
+      if (open && typeof ex.ui_set_unix_secs === "function") {
+        ex.ui_set_unix_secs(Math.floor(Date.now() / 1000));
+      }
       ex.ui_menu_open(open ? 1 : 0);
     },
     isCapturingInput() {

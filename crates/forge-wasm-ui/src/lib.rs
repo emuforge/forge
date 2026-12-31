@@ -1250,6 +1250,18 @@ pub extern "C" fn ui_set_now_ms(ms: f64) {
     let _ = ms;
 }
 
+/// Updates the WebAssembly UTC Unix timestamp (in whole seconds from `Date.now() / 1000`) so
+/// savestate age labels ("Just now", "5m", "2h") stay accurate without `SystemTime::now()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_set_unix_secs(secs: f64) {
+    #[cfg(target_family = "wasm")]
+    if secs.is_finite() && secs >= 0.0 {
+        forge_app::clock::set_unix_secs(secs as u64);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    let _ = secs;
+}
+
 /// Notifies the menu of a finger touch-down so an active kinetic fling can be caught and chained.
 #[unsafe(no_mangle)]
 pub extern "C" fn ui_menu_touch_down() {

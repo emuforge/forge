@@ -2036,7 +2036,7 @@ fn draw_scrollbar(
 }
 
 fn format_ago(saved: SystemTime) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let now = crate::clock::unix_secs();
     let then = saved.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let diff = now.saturating_sub(then);
     if diff < 60 {

@@ -1,3 +1,6 @@
+PromptFont (PromptFont.ttf)
+Copyright (c) 2021-2025 Yukari "Shinmera" Hafner (https://shinmera.com/promptfont).
+
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1. This license is copied below, and is also available
 with a FAQ at <http://scripts.sil.org/OFL>

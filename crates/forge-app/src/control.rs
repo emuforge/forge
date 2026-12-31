@@ -360,6 +360,11 @@ pub trait Control {
         self.session().battery()
     }
 
+    /// Length in bytes of battery/SRM save RAM for the running game (`0` if none).
+    fn save_data_len(&self) -> usize {
+        self.save_data().map_or(0, <[u8]>::len)
+    }
+
     /// Imports battery/SRM save bytes into the running game and persists them.
     ///
     /// # Errors

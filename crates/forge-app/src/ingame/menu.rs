@@ -390,6 +390,7 @@ pub struct MiniMenu {
     rail_rect: Rect,
     last_pointer: Option<(f32, f32)>,
     last_u: f32,
+    slot_cols: usize,
     save_mode: bool,
     asking: Option<(Ask, bool)>,
     capturing: Option<CaptureTarget>,
@@ -437,6 +438,7 @@ impl MiniMenu {
             rail_rect: Rect::default(),
             last_pointer: None,
             last_u: 1.0,
+            slot_cols: 3,
             save_mode: false,
             asking: None,
             capturing: None,
@@ -481,6 +483,29 @@ impl MiniMenu {
 
     /// Clears cached thumbnails so they reload on next open.
     pub fn invalidate_thumbnails(&mut self) {
+        self.thumbs.clear();
+        self.thumbs_loaded = false;
+        self.dirty = true;
+    }
+
+    /// Resets per-game transient UI state when opening or closing a game session.
+    pub fn reset_session(&mut self) {
+        self.page = Page::Main;
+        self.in_rail = false;
+        self.chosen = 0;
+        self.scroll = 0.0;
+        self.max_scroll = 0.0;
+        self.overscroll.reset();
+        self.follow_chosen = false;
+        self.rail_scroll = 0.0;
+        self.rail_max_scroll = 0.0;
+        self.asking = None;
+        self.capturing = None;
+        self.toast.clear();
+        self.pending_reset.clear();
+        self.dragging_slider = None;
+        self.controls_override = None;
+        self.actions.clear();
         self.thumbs.clear();
         self.thumbs_loaded = false;
         self.dirty = true;
@@ -531,8 +556,30 @@ impl MiniMenu {
 
     /// Applies an interactive touch scroll delta in physical pixels (`by > 0` scrolls down).
     pub fn touch_scroll(&mut self, by: f32) {
+        if self.asking.is_some() || self.capturing.is_some() {
+            return;
+        }
         self.follow_chosen = false;
         self.overscroll.apply(&mut self.scroll, self.max_scroll, by, 72.0 * self.last_u);
+        self.dirty = true;
+    }
+
+    /// Applies a discrete mouse-wheel scroll delta in pixels without activating touch overscroll
+    /// or inertial mobile fling.
+    pub fn wheel_scroll(&mut self, by: f32) {
+        if self.asking.is_some() || self.capturing.is_some() || !by.is_finite() || by == 0.0 {
+            return;
+        }
+        self.follow_chosen = false;
+        self.overscroll.reset();
+        if let Some(pt) = self.last_pointer
+            && self.rail_max_scroll > 0.0
+            && self.rail_rect.has(pt)
+        {
+            self.rail_scroll = (self.rail_scroll + by).clamp(0.0, self.rail_max_scroll);
+        } else {
+            self.scroll = (self.scroll + by).clamp(0.0, self.max_scroll);
+        }
         self.dirty = true;
     }
 
@@ -590,10 +637,12 @@ impl MiniMenu {
         if self.config.show_states_page {
             pages.push(Page::SaveStates);
         }
-        if self.config.show_saves_page && game.save_data().is_some_and(|d| !d.is_empty()) {
+        if self.config.show_saves_page && game.save_data_len() > 0 {
             pages.push(Page::GameSaves);
         }
-        if game.session().changes_discs() || !game.session().discs().is_empty() {
+        if (game.session().changes_discs() && self.config.can_swap_disc_picker)
+            || !game.session().discs().is_empty()
+        {
             pages.push(Page::Discs);
         }
         if self.config.show_controls_page {
@@ -707,7 +756,7 @@ impl MiniMenu {
             }
             Page::SaveStates => {}
             Page::GameSaves => {
-                let save_bytes = game.save_data().map_or(0, <[u8]>::len);
+                let save_bytes = game.save_data_len();
                 let size_str = if save_bytes >= 1024 {
                     format!("{} KB", save_bytes / 1024)
                 } else if save_bytes > 0 {
@@ -733,10 +782,12 @@ impl MiniMenu {
             Page::Discs => {
                 let discs = game.session().discs();
                 if discs.is_empty() {
-                    rows.push(
-                        RowItem::new(t("game_menu.swap_disc"), RowAction::SwapDiscPicker)
-                            .detail(t("game_menu.change_disc_desc")),
-                    );
+                    if self.config.can_swap_disc_picker {
+                        rows.push(
+                            RowItem::new(t("game_menu.swap_disc"), RowAction::SwapDiscPicker)
+                                .detail(t("game_menu.change_disc_desc")),
+                        );
+                    }
                 } else {
                     for (i, path) in discs.iter().enumerate() {
                         let name = path
@@ -766,7 +817,7 @@ impl MiniMenu {
                 for (i, (name, pad, key)) in ctrls.iter().enumerate() {
                     let capturing_key = self.capturing == Some(CaptureTarget::Key(i));
                     let capturing_pad = self.capturing == Some(CaptureTarget::Pad(i));
-                    let bind_key = self.input_source != InputSource::Gamepad || pad.is_empty();
+                    let bind_key = self.input_source != InputSource::Gamepad;
                     let val = if capturing_key {
                         t("settings.controllers.press_key").to_owned()
                     } else if capturing_pad {
@@ -817,11 +868,13 @@ impl MiniMenu {
                         );
                     }
                     let op_pct = (layout.opacity * 100.0).round().clamp(20.0, 100.0) as i32;
-                    let mut op = RowItem::new(
-                        tf("settings.touch.opacity", &[("pct", &op_pct.to_string())]),
-                        RowAction::TouchOpacity,
-                    )
-                    .value(format!("{op_pct}%"));
+                    let op_label = t("settings.touch.opacity")
+                        .replace("{pct}%", "")
+                        .replace("{pct}", "")
+                        .trim()
+                        .to_owned();
+                    let mut op =
+                        RowItem::new(op_label, RowAction::TouchOpacity).value(format!("{op_pct}%"));
                     op.slider = Some(((op_pct - 20) as f32 / 80.0, 20, 100, 5));
                     rows.push(op);
 
@@ -1476,10 +1529,10 @@ impl MiniMenu {
         if show_footer {
             let foot = Rect::new(shell.x, shell.y + shell.h - foot_h, shell.w, foot_h);
             canvas.fill(Rect::new(foot.x, foot.y, foot.w, 1.0), pal.border);
-            let hint_text = if self.capturing.is_some() {
-                t("settings.controllers.press_button").to_owned()
-            } else if self.input_source == InputSource::Gamepad {
-                format!(
+            let hint_text = match self.capturing {
+                Some(CaptureTarget::Key(_)) => t("settings.controllers.press_key").to_owned(),
+                Some(CaptureTarget::Pad(_)) => t("settings.controllers.press_button").to_owned(),
+                None if self.input_source == InputSource::Gamepad => format!(
                     "{} {}   {} {}   {} {}",
                     prompt::A,
                     t("common.select"),
@@ -1487,14 +1540,13 @@ impl MiniMenu {
                     t("common.back"),
                     prompt::START,
                     t("game_menu.resume"),
-                )
-            } else {
-                format!(
+                ),
+                None => format!(
                     "Enter / Click: {}   Esc: {}   F1: {}",
                     t("common.select"),
                     t("common.back"),
                     t("game_menu.resume"),
-                )
+                ),
             };
             let face = if self.input_source == InputSource::Gamepad && self.capturing.is_none() {
                 Face::Prompts
@@ -1554,7 +1606,7 @@ impl MiniMenu {
         self.hits.push((save_r, Hit::SlotMode(true)));
 
         let slots = game.session().slots();
-        let count = self.config.slot_count.min(SLOTS).min(slots.len().max(self.config.slot_count));
+        let count = self.config.slot_count.clamp(1, SLOTS);
         let cols: usize = if area.w >= 540.0 * u {
             if count <= 6 { 3 } else { 5 }
         } else if area.w >= 380.0 * u {
@@ -1562,6 +1614,7 @@ impl MiniMenu {
         } else {
             2
         };
+        self.slot_cols = cols;
         let rows = count.div_ceil(cols).max(1);
         let gap = 10.0 * u;
         let grid_y = area.y + bar_h + 12.0 * u;
@@ -2165,13 +2218,7 @@ impl GameMenu for MiniMenu {
 
         if self.page == Page::SaveStates {
             let count = self.config.slot_count.clamp(1, SLOTS);
-            let cols = if self.is_compact() {
-                2
-            } else if count <= 6 {
-                3
-            } else {
-                5
-            };
+            let cols = self.slot_cols.max(1);
             match button {
                 Button::Left => {
                     if self.chosen.is_multiple_of(cols) && !self.is_compact() {
@@ -2355,6 +2402,9 @@ impl GameMenu for MiniMenu {
     }
 
     fn scroll(&mut self, by: f64, _game: &mut dyn Control) -> MenuFlow {
+        if self.asking.is_some() || self.capturing.is_some() {
+            return MenuFlow::Stay;
+        }
         self.follow_chosen = false;
         if let Some(pt) = self.last_pointer
             && self.rail_max_scroll > 0.0
@@ -2383,6 +2433,10 @@ impl GameMenu for MiniMenu {
         };
         let pt = (at.0 as f32, at.1 as f32);
         self.last_pointer = Some(pt);
+        if self.asking.is_some() || self.capturing.is_some() {
+            let hit = self.hits.iter().rev().find(|(r, _)| r.has(pt)).map(|(_, h)| *h);
+            return matches!(hit, Some(Hit::AskChoice(_)));
+        }
         let hit = self.hits.iter().rev().find(|(r, _)| r.has(pt)).map(|(_, h)| *h);
         let next_row = match hit {
             Some(Hit::Row(i) | Hit::RowLeft(i) | Hit::RowRight(i) | Hit::Slider(i, _)) => Some(i),
@@ -2396,6 +2450,10 @@ impl GameMenu for MiniMenu {
     }
 
     fn drag(&mut self, phase: DragPhase, at: (f64, f64), game: &mut dyn Control) -> bool {
+        if self.asking.is_some() || self.capturing.is_some() {
+            self.dragging_slider = None;
+            return false;
+        }
         let pt = (at.0 as f32, at.1 as f32);
         match phase {
             DragPhase::Start => {
@@ -2435,9 +2493,14 @@ impl GameMenu for MiniMenu {
         let idx = match target {
             CaptureTarget::Key(i) | CaptureTarget::Pad(i) => i,
         };
-        let _ = game.session_mut().rebind_key_name(idx, key_name);
-        self.actions.push(HostAction::RebindKey { control: idx, key: key_name.to_owned() });
-        self.toast = format!("{}: {key_name}", t("game_menu.controls"));
+        let bound =
+            self.controls_override.is_some() || game.session_mut().rebind_key_name(idx, key_name);
+        if bound {
+            self.actions.push(HostAction::RebindKey { control: idx, key: key_name.to_owned() });
+            self.toast = format!("{}: {key_name}", t("game_menu.controls"));
+        } else {
+            self.toast.clear();
+        }
         self.dirty = true;
         MenuFlow::Stay
     }
@@ -2452,9 +2515,14 @@ impl GameMenu for MiniMenu {
         let idx = match target {
             CaptureTarget::Pad(i) | CaptureTarget::Key(i) => i,
         };
-        let _ = game.session_mut().rebind_pad_name(idx, pad_name);
-        self.actions.push(HostAction::RebindPad { control: idx, pad: pad_name.to_owned() });
-        self.toast = format!("{}: {pad_name}", t("game_menu.controls"));
+        let bound =
+            self.controls_override.is_some() || game.session_mut().rebind_pad_name(idx, pad_name);
+        if bound {
+            self.actions.push(HostAction::RebindPad { control: idx, pad: pad_name.to_owned() });
+            self.toast = format!("{}: {pad_name}", t("game_menu.controls"));
+        } else {
+            self.toast.clear();
+        }
         self.dirty = true;
         MenuFlow::Stay
     }

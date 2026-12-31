@@ -1768,6 +1768,14 @@ impl App {
         self.video.as_ref().map_or(1.0, Video::scale_factor)
     }
 
+    /// The window's display density, safe-area insets, and touch/theme preference.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn display_metrics(&self) -> crate::shell::DisplayMetrics {
+        self.video
+            .as_ref()
+            .map_or_else(crate::shell::DisplayMetrics::default, Video::display_metrics)
+    }
+
     /// Shows or clears the desktop shell's floating in-game hover titlebar overlay.
     #[cfg(not(target_os = "android"))]
     pub(crate) fn set_host_chrome(&mut self, overlay: Option<(&[u8], (u32, u32))>) {

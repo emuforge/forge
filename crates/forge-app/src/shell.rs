@@ -2816,13 +2816,10 @@ mod desktop {
                 }
                 return;
             }
-            let scale = self.app.scale_factor() as f32;
-            self.game_menu.display_metrics(super::DisplayMetrics {
-                scale,
-                insets: [0.0; 4],
-                touch: cfg!(target_os = "ios") || super::mouse_as_touch(),
-                dark_mode: Some(true),
-            });
+            let mut metrics = self.app.display_metrics();
+            metrics.touch = cfg!(target_os = "ios") || super::mouse_as_touch();
+            metrics.dark_mode = Some(true);
+            self.game_menu.display_metrics(metrics);
             let capturing = self.game_menu.capturing_input();
             let mut captured_pad: Option<&'static str> = None;
             let before = self.pad_held;
@@ -3000,7 +2997,8 @@ mod desktop {
                         MouseScrollDelta::LineDelta(_, lines) => -f64::from(lines) * 48.0,
                         MouseScrollDelta::PixelDelta(at) => -at.y,
                     };
-                    self.game_menu.scroll(by, &mut self.app)
+                    self.game_menu.wheel_scroll(by as f32);
+                    MenuFlow::Stay
                 }
                 WindowEvent::Touch(touch) => handle_menu_touch(
                     &mut self.menu_touch,
@@ -3060,6 +3058,9 @@ mod desktop {
                     }
                     WindowEvent::CursorLeft { .. } => {
                         self.pointer = None;
+                    }
+                    WindowEvent::ModifiersChanged(new) => {
+                        self.modifiers = new.state();
                     }
                     _ => {}
                 }

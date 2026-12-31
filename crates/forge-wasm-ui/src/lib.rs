@@ -65,13 +65,12 @@ fn place_in_bounds_top_left(
 }
 
 struct WebSession {
-    hello: Value,
     session: Session,
     controls: Controls,
     axes: &'static [Axis],
     slot: usize,
     frame: u64,
-    save_bytes: Vec<u8>,
+    save_len: usize,
     touch_mode: TouchMenuMode,
     touch_layout: TouchLayout,
     touch_pad: TouchPadState,
@@ -86,20 +85,19 @@ struct WebSession {
 }
 
 impl WebSession {
-    fn open(hello: Value, game: &Game, settings: &[(String, Value)]) -> Result<Self, String> {
-        let session = mirror::open(&hello, game, settings)?;
+    fn open(hello: &Value, game: &Game, settings: &[(String, Value)]) -> Result<Self, String> {
+        let session = mirror::open(hello, game, settings)?;
         let emulator = session.emulator();
         let axes: &'static [Axis] = &[];
         let controls = Controls::new(emulator.name, emulator.buttons, axes);
         let touch_layout = TouchLayout::default_for(canonical_system(emulator.name));
         Ok(Self {
-            hello,
             session,
             controls,
             axes,
             slot: 0,
             frame: 0,
-            save_bytes: Vec::new(),
+            save_len: 0,
             touch_mode: TouchMenuMode::Auto,
             touch_layout,
             touch_pad: TouchPadState::default(),
@@ -212,7 +210,7 @@ impl WebSession {
             }
         }
         if let Some(save_len) = info["saveBytes"].as_u64() {
-            self.save_bytes.resize(save_len as usize, 0);
+            self.save_len = usize::try_from(save_len).unwrap_or(usize::MAX);
         }
         if let Some(why) = info["stopped"].as_str() {
             self.session.stop_with(why.to_owned());
@@ -228,7 +226,7 @@ impl WebSession {
             let input = self.controls.gamepad(&self.touch_pad);
             buttons = input.buttons;
             for (bit, button) in self.session.emulator().buttons.iter().enumerate() {
-                if self.touch_pad.holds(button.name) {
+                if bit < 32 && self.touch_pad.holds(button.name) {
                     buttons |= 1 << bit;
                 }
             }
@@ -257,7 +255,6 @@ impl WebSession {
             "axes": axes,
             "triggers": triggers,
             "pointer": pointer,
-            "hello": !self.hello.is_null(),
         })
     }
 
@@ -396,7 +393,11 @@ impl Control for WebSession {
     }
 
     fn save_data(&self) -> Option<&[u8]> {
-        (!self.save_bytes.is_empty()).then_some(self.save_bytes.as_slice())
+        None
+    }
+
+    fn save_data_len(&self) -> usize {
+        self.save_len
     }
 
     fn set_touch_layout(&mut self, layout: Option<TouchLayout>) {
@@ -593,10 +594,13 @@ fn button_from_code(code: u32) -> Option<Button> {
     })
 }
 
-/// Allocates `len` bytes in Wasm linear memory.
+/// Allocates `len` bytes in Wasm linear memory (returns null when `len == 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ui_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut buf = Vec::<u8>::with_capacity(len);
     let ptr = buf.as_mut_ptr();
     std::mem::forget(buf);
     ptr
@@ -738,7 +742,7 @@ pub unsafe extern "C" fn ui_open_game(
     }
 
     with_state(|st| {
-        let Ok(mut sess) = WebSession::open(hello, &game, &settings) else {
+        let Ok(mut sess) = WebSession::open(&hello, &game, &settings) else {
             return -1;
         };
         sess.touch_mode = st.default_touch_mode;
@@ -753,8 +757,8 @@ pub unsafe extern "C" fn ui_open_game(
         for el in &mut sess.touch_layout.landscape {
             el.scale = st.default_touch_scale;
         }
+        st.menu.reset_session();
         st.menu.set_touch_state(sess.touch_mode, sess.touch_layout.clone());
-        st.menu.invalidate_thumbnails();
         st.menu_open = false;
         st.session = Some(sess);
         0
@@ -767,7 +771,7 @@ pub extern "C" fn ui_close_game() {
     with_state(|st| {
         st.session = None;
         st.menu_open = false;
-        st.menu.invalidate_thumbnails();
+        st.menu.reset_session();
     });
 }
 
@@ -872,11 +876,10 @@ pub unsafe extern "C" fn ui_set_slots(ptr: *const u8, len: usize) {
                     let secs = item["savedAt"].as_u64().unwrap_or(0);
                     // Accept milliseconds or seconds from JS Date.now().
                     let unix_secs = if secs > 10_000_000_000 { secs / 1000 } else { secs };
-                    far.push(FarSlot {
-                        slot: slot as usize,
-                        saved: UNIX_EPOCH + Duration::from_secs(unix_secs),
-                        picture: None,
-                    });
+                    let saved = UNIX_EPOCH
+                        .checked_add(Duration::from_secs(unix_secs))
+                        .unwrap_or(UNIX_EPOCH);
+                    far.push(FarSlot { slot: slot as usize, saved, picture: None });
                 }
             }
             sess.session.show_slots(far);
@@ -1268,7 +1271,13 @@ pub extern "C" fn ui_menu_touch_down() {
     with_state(|st| st.menu.touch_down());
 }
 
-/// Delivers scroll wheel or touch scroll delta in pixels.
+/// Delivers discrete mouse-wheel scroll delta in pixels (clamped directly without mobile fling).
+#[unsafe(no_mangle)]
+pub extern "C" fn ui_menu_wheel(by: f64) {
+    with_state(|st| st.menu.wheel_scroll(by as f32));
+}
+
+/// Delivers touch scroll delta in pixels (fed through kinetic `Overscroll`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ui_menu_scroll(by: f64) -> u32 {
     with_state(|st| {
@@ -1338,7 +1347,9 @@ pub extern "C" fn ui_menu_render(w: u32, h: u32) -> *const u8 {
         if w == 0 || h == 0 {
             return std::ptr::null();
         }
-        let len = (w as usize) * (h as usize) * 4;
+        let Some(len) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+            return std::ptr::null();
+        };
         st.rgba.resize(len, 0);
         st.rgba.fill(0);
         st.menu.draw(&mut st.rgba, (w, h), sess);
@@ -1367,56 +1378,56 @@ mod tests {
                 "name": "cabemu",
                 "version": "0.1.0",
                 "commit": "test",
-                "files": ["zip"],
-                "buttons": [
-                    { "name": "Up", "pad": "up" },
-                    { "name": "Down", "pad": "down" },
-                    { "name": "Left", "pad": "left" },
-                    { "name": "Right", "pad": "right" },
-                    { "name": "Button 1", "pad": "south" },
-                    { "name": "Button 2", "pad": "east" },
-                    { "name": "Button 3", "pad": "west" },
-                    { "name": "Button 4", "pad": "north" },
-                    { "name": "Button 5", "pad": "l1" },
-                    { "name": "Button 6", "pad": "r1" },
-                    { "name": "Coin", "pad": "select" },
-                    { "name": "Start", "pad": "start" }
-                ],
-                "settings": [
-                    {
-                        "id": "aspect",
-                        "name": "Aspect",
-                        "owner": "app",
-                        "kind": "choice",
-                        "choices": ["4:3", "Console", "Stretch", "16:9"],
-                        "default": "4:3",
-                        "value": "4:3",
-                        "at_reset": false
-                    },
-                    {
-                        "id": "volume",
-                        "name": "Volume",
-                        "owner": "app",
-                        "kind": "range",
-                        "min": 0,
-                        "max": 100,
-                        "step": 5,
-                        "unit": "%",
-                        "default": 100,
-                        "value": 100,
-                        "at_reset": false
-                    },
-                    {
-                        "id": "free_play",
-                        "name": "Free Play",
-                        "owner": "core",
-                        "kind": "toggle",
-                        "default": false,
-                        "value": false,
-                        "at_reset": true
-                    }
-                ]
-            }
+                "files": ["zip"]
+            },
+            "buttons": [
+                { "name": "Up", "pad": "up" },
+                { "name": "Down", "pad": "down" },
+                { "name": "Left", "pad": "left" },
+                { "name": "Right", "pad": "right" },
+                { "name": "Button 1", "pad": "south" },
+                { "name": "Button 2", "pad": "east" },
+                { "name": "Button 3", "pad": "west" },
+                { "name": "Button 4", "pad": "north" },
+                { "name": "Button 5", "pad": "l1" },
+                { "name": "Button 6", "pad": "r1" },
+                { "name": "Coin", "pad": "select" },
+                { "name": "Start", "pad": "start" }
+            ],
+            "settings": [
+                {
+                    "id": "aspect",
+                    "name": "Aspect",
+                    "owner": "app",
+                    "kind": "choice",
+                    "choices": ["4:3", "Console", "Stretch", "16:9"],
+                    "default": "4:3",
+                    "value": "4:3",
+                    "at_reset": false
+                },
+                {
+                    "id": "volume",
+                    "name": "Volume",
+                    "owner": "app",
+                    "kind": "range",
+                    "min": 0,
+                    "max": 100,
+                    "step": 5,
+                    "unit": "%",
+                    "default": 100,
+                    "value": 100,
+                    "at_reset": false
+                },
+                {
+                    "id": "free_play",
+                    "name": "Free Play",
+                    "owner": "core",
+                    "kind": "toggle",
+                    "default": false,
+                    "value": false,
+                    "at_reset": true
+                }
+            ]
         })
         .to_string()
     }

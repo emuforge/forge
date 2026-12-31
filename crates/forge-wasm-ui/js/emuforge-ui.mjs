@@ -243,6 +243,13 @@ export async function loadWasmemuUi(source) {
       }
       ex.ui_menu_touch_down?.();
     },
+    menuWheel(by) {
+      if (typeof ex.ui_menu_wheel === "function") {
+        ex.ui_menu_wheel(Number(by));
+      } else {
+        ex.ui_menu_scroll(Number(by));
+      }
+    },
     menuScroll(by, nowMs) {
       if (typeof ex.ui_set_now_ms === "function") {
         ex.ui_set_now_ms(Number.isFinite(nowMs) ? nowMs : (typeof performance !== "undefined" ? performance.now() : Date.now()));

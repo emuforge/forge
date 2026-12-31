@@ -104,7 +104,9 @@ impl Image {
     /// Wraps raw RGBA8 pixels.
     #[must_use]
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
-        if width == 0 || height == 0 || pixels.len() != (width as usize) * (height as usize) * 4 {
+        let expected =
+            (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4))?;
+        if width == 0 || height == 0 || pixels.len() != expected {
             return None;
         }
         Some(Self {
@@ -125,24 +127,27 @@ impl Image {
         let mut buf = vec![0u8; reader.output_buffer_size()?];
         let info = reader.next_frame(&mut buf).ok()?;
         let raw = &buf[..info.buffer_size()];
+        let cap = (info.width as usize)
+            .checked_mul(info.height as usize)
+            .and_then(|n| n.checked_mul(4))?;
         let rgba = match info.color_type {
             png::ColorType::Rgba => raw.to_vec(),
             png::ColorType::Rgb => {
-                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                let mut out = Vec::with_capacity(cap);
                 for px in raw.as_chunks::<3>().0 {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 out
             }
             png::ColorType::GrayscaleAlpha => {
-                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                let mut out = Vec::with_capacity(cap);
                 for px in raw.as_chunks::<2>().0 {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 out
             }
             png::ColorType::Grayscale => {
-                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                let mut out = Vec::with_capacity(cap);
                 for &g in raw {
                     out.extend_from_slice(&[g, g, g, 255]);
                 }
@@ -420,7 +425,8 @@ impl<'a> Canvas<'a> {
                     }
                     if y < top_stroke_end && corner_r > corner_l {
                         let dy = py - rect.y;
-                        let cov = dy.clamp(0.0, 1.0).min((stroke - dy + 0.5).clamp(0.0, 1.0));
+                        let cov =
+                            (dy + 0.5).clamp(0.0, 1.0).min((stroke - dy + 0.5).clamp(0.0, 1.0));
                         let a = (f32::from(color.3) * cov).round() as u8;
                         if a > 0 {
                             blend_span(
@@ -457,7 +463,8 @@ impl<'a> Canvas<'a> {
                     }
                     if y >= bot_stroke_start && corner_r > corner_l {
                         let dy = (rect.y + rect.h) - py;
-                        let cov = dy.clamp(0.0, 1.0).min((stroke - dy + 0.5).clamp(0.0, 1.0));
+                        let cov =
+                            (dy + 0.5).clamp(0.0, 1.0).min((stroke - dy + 0.5).clamp(0.0, 1.0));
                         let a = (f32::from(color.3) * cov).round() as u8;
                         if a > 0 {
                             blend_span(

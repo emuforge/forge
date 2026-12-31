@@ -212,7 +212,12 @@ impl Activity {
     /// line has them (the game first). The data folder is [`Activity::home`] unless
     /// `--data-dir` says another. The window is used as it is, and it is free again after.
     pub fn play(&mut self, core: Core, args: impl IntoIterator<Item = OsString>) -> Ended {
-        self.play_with(core, args, None)
+        if std::env::var_os("EMUFORGE_CLASSIC_MENU").is_some() {
+            self.play_with(core, args, None)
+        } else {
+            let mut menu = crate::ingame::MiniMenu::default();
+            self.play_with(core, args, Some(&mut menu))
+        }
     }
 
     /// [`Activity::play`], with a front end's own menu over the game in place of the core's,

@@ -26,6 +26,8 @@ pub mod gpu_picture;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod home_button;
 pub mod hotkeys;
+#[cfg(any(not(target_family = "wasm"), feature = "ingame"))]
+pub mod ingame;
 #[cfg(target_os = "ios")]
 pub(crate) mod ios_scene;
 pub mod library;

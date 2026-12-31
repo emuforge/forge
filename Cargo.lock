@@ -743,6 +743,7 @@ dependencies = [
 name = "forge-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "android-activity",
  "block2 0.6.2",
  "chd",
@@ -1519,6 +1520,14 @@ version = "0.1.0"
 dependencies = [
  "forge-zip",
  "png 0.17.16",
+]
+
+[[package]]
+name = "forge-wasm-ui"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "serde_json",
 ]
 
 [[package]]

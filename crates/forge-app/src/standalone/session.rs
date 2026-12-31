@@ -1176,6 +1176,42 @@ impl Session {
         }
     }
 
+    /// Rebinds one console control's gamepad source by canonical pad name and persists
+    /// `controls.txt`. Returns `true` if `pad_name` was recognized.
+    pub fn rebind_pad_name(&mut self, control: usize, pad_name: &str) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.controls.set_pad_name(control, pad_name) {
+                self.keep_controls();
+                return true;
+            }
+            false
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (control, pad_name);
+            false
+        }
+    }
+
+    /// Rebinds one console control's keyboard key by canonical key name and persists
+    /// `controls.txt`. Returns `true` if `key_name` was recognized.
+    pub fn rebind_key_name(&mut self, control: usize, key_name: &str) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.controls.set_key_name(control, key_name) {
+                self.keep_controls();
+                return true;
+            }
+            false
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (control, key_name);
+            false
+        }
+    }
+
     /// Re-reads `controls.txt` from the session's data folder and applies it live.
     pub fn reload_controls(&mut self) {
         #[cfg(not(target_family = "wasm"))]

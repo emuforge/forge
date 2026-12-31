@@ -1307,6 +1307,8 @@ impl Touch {
 }
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
+pub(crate) use desktop::StandaloneHost;
+#[cfg(not(any(target_os = "android", target_family = "wasm")))]
 pub use desktop::run;
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
@@ -2739,6 +2741,330 @@ mod desktop {
             Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast) => CursorIcon::NwseResize,
             Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
             None => CursorIcon::Default,
+        }
+    }
+
+    /// Wraps a standalone [`App`] with the built-in [`crate::ingame::MiniMenu`] over [`MenuHost`]
+    /// so every standalone core gets the mini-frontend pause overlay on desktop and iOS without
+    /// duplicating the event loop or polling gamepads while the menu is closed.
+    pub(crate) struct StandaloneHost {
+        app: App,
+        menu: MenuHost,
+        game_menu: crate::ingame::MiniMenu,
+        pads: Option<Gamepads>,
+        pad_held: u16,
+        clicks: Clicks,
+        pointer: Option<(f64, f64)>,
+        modifiers: ModifiersState,
+        menu_touch: super::Touch,
+        menu_touch_id: Option<u64>,
+        menu_dragging: bool,
+        menu_mouse_drags: bool,
+        last_cursor: Option<winit::window::CursorIcon>,
+    }
+
+    impl StandaloneHost {
+        pub(crate) fn new(app: App) -> Self {
+            Self {
+                app,
+                menu: MenuHost::default(),
+                game_menu: crate::ingame::MiniMenu::default(),
+                pads: None,
+                pad_held: 0,
+                clicks: Clicks::default(),
+                pointer: None,
+                modifiers: ModifiersState::empty(),
+                menu_touch: super::Touch::default(),
+                menu_touch_id: None,
+                menu_dragging: false,
+                menu_mouse_drags: false,
+                last_cursor: None,
+            }
+        }
+
+        pub(crate) fn into_app(self) -> App {
+            self.app
+        }
+
+        #[cfg(target_os = "ios")]
+        pub(crate) fn take_window(&mut self, video: Video) {
+            self.app.take_window(video);
+        }
+
+        fn ensure_pads(&mut self) -> &mut Gamepads {
+            self.pads.get_or_insert_with(|| {
+                let gilrs = (!cfg!(target_os = "ios") && basics::gamepads_allowed())
+                    .then(|| Gilrs::new().ok())
+                    .flatten();
+                Gamepads::new(gilrs)
+            })
+        }
+
+        fn sync_menu(&mut self) {
+            use super::GameMenu as _;
+            if !self.app.host_menu_open() {
+                if self.menu.open {
+                    self.menu.open = false;
+                    self.menu_mouse_drags = false;
+                    self.menu_touch_id = None;
+                    self.menu_dragging = false;
+                    let _ = self.menu_touch.cancel();
+                }
+                return;
+            }
+            let scale = self.app.scale_factor() as f32;
+            self.game_menu.display_metrics(super::DisplayMetrics {
+                scale,
+                insets: [0.0; 4],
+                touch: cfg!(target_os = "ios") || super::mouse_as_touch(),
+                dark_mode: Some(true),
+            });
+            let capturing = self.game_menu.capturing_input();
+            let mut captured_pad: Option<&'static str> = None;
+            let before = self.pad_held;
+            let pads = self.ensure_pads();
+            pads.poll();
+            while let Some((_, event)) = pads.next_event() {
+                if capturing
+                    && captured_pad.is_none()
+                    && let PadEvent::Pressed(button) = event
+                {
+                    let name = Controls::pad_source_name(Source::Button(button));
+                    if name != "none" {
+                        captured_pad = Some(name);
+                    }
+                }
+            }
+            let mut held = 0u16;
+            pads.each(|_, pad| held |= pad_held(pad, before));
+            self.pad_held = held;
+
+            let was_open = self.menu.open;
+            if !self.menu.follow(&mut self.app, &mut self.game_menu, held) {
+                return;
+            }
+            if was_open {
+                if capturing {
+                    let _ = self.menu.held.update(held, Instant::now());
+                    if let Some(name) = captured_pad {
+                        self.game_menu.input_source(InputSource::Gamepad);
+                        let flow = self.game_menu.captured_pad(name, &mut self.app);
+                        self.menu.flow(&mut self.app, flow);
+                    }
+                } else {
+                    if held != 0 {
+                        self.game_menu.input_source(InputSource::Gamepad);
+                    }
+                    self.menu.pads(&mut self.app, &mut self.game_menu, held);
+                }
+            }
+            let _ = self.game_menu.tick();
+            self.menu.draw(&mut self.app, &mut self.game_menu);
+        }
+
+        fn menu_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) {
+            use super::GameMenu as _;
+            let flow = match event {
+                WindowEvent::CloseRequested => {
+                    self.app.on_window(WindowEvent::CloseRequested);
+                    events.exit();
+                    return;
+                }
+                WindowEvent::KeyboardInput { event: key, .. } => {
+                    let PhysicalKey::Code(code) = key.physical_key else { return };
+                    let down = key.state == ElementState::Pressed;
+                    if down {
+                        self.game_menu.input_source(InputSource::MouseKeyboard);
+                    }
+                    if down && !key.repeat && self.game_menu.capturing_input() {
+                        let name = if code == KeyCode::Escape {
+                            Some("Escape")
+                        } else {
+                            Controls::key_code_name(code)
+                        };
+                        if let Some(name) = name {
+                            self.game_menu.captured_key(name, &mut self.app)
+                        } else {
+                            MenuFlow::Stay
+                        }
+                    } else {
+                        match basics::action(code, self.modifiers) {
+                            Some(Action::Menu) if down && !key.repeat => {
+                                self.app.toggle_menu();
+                                MenuFlow::Stay
+                            }
+                            Some(Action::Menu) => MenuFlow::Stay,
+                            Some(_) => {
+                                self.app.on_window(WindowEvent::KeyboardInput {
+                                    device_id: winit::event::DeviceId::dummy(),
+                                    event: key,
+                                    is_synthetic: false,
+                                });
+                                MenuFlow::Stay
+                            }
+                            None if !down => {
+                                self.app.on_window(WindowEvent::KeyboardInput {
+                                    device_id: winit::event::DeviceId::dummy(),
+                                    event: key,
+                                    is_synthetic: false,
+                                });
+                                MenuFlow::Stay
+                            }
+                            None => match key_button(code) {
+                                Some(button) if !key.repeat || button.repeats() => {
+                                    self.game_menu.press(button, &mut self.app)
+                                }
+                                _ => MenuFlow::Stay,
+                            },
+                        }
+                    }
+                }
+                WindowEvent::ModifiersChanged(new) => {
+                    self.modifiers = new.state();
+                    self.app.on_window(WindowEvent::ModifiersChanged(new));
+                    MenuFlow::Stay
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.clicks.moved(position.x, position.y);
+                    let at = (position.x, position.y);
+                    self.pointer = Some(at);
+                    if self.menu_mouse_drags {
+                        let _ = self.game_menu.drag(super::DragPhase::Move, at, &mut self.app);
+                    } else {
+                        let hand = self.game_menu.hover(Some(at));
+                        let icon = if hand {
+                            winit::window::CursorIcon::Pointer
+                        } else {
+                            winit::window::CursorIcon::Default
+                        };
+                        if self.last_cursor != Some(icon) {
+                            self.app.set_cursor_icon(icon);
+                            self.last_cursor = Some(icon);
+                        }
+                    }
+                    MenuFlow::Stay
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    let at = self.pointer.unwrap_or((0.0, 0.0));
+                    self.pointer = None;
+                    let _ = self.game_menu.hover(None);
+                    if std::mem::take(&mut self.menu_mouse_drags) {
+                        let _ = self.game_menu.drag(super::DragPhase::End, at, &mut self.app);
+                    }
+                    MenuFlow::Stay
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Left,
+                    ..
+                } if self.menu_mouse_drags => {
+                    self.menu_mouse_drags = false;
+                    let at = self.pointer.unwrap_or((0.0, 0.0));
+                    let _ = self.game_menu.drag(super::DragPhase::End, at, &mut self.app);
+                    MenuFlow::Stay
+                }
+                WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
+                    self.game_menu.input_source(InputSource::MouseKeyboard);
+                    if button == MouseButton::Left
+                        && let Some(at) = self.pointer
+                        && self.game_menu.drag(super::DragPhase::Start, at, &mut self.app)
+                    {
+                        self.menu_mouse_drags = true;
+                        MenuFlow::Stay
+                    } else {
+                        match (self.pointer, button) {
+                            (Some(at), MouseButton::Left) => {
+                                let how = if self.clicks.pressed(Instant::now()) {
+                                    Point::DoubleClick
+                                } else {
+                                    Point::Click
+                                };
+                                self.game_menu.point(at, how, &mut self.app)
+                            }
+                            (Some(at), MouseButton::Right) => {
+                                self.game_menu.point(at, Point::RightClick, &mut self.app)
+                            }
+                            _ => MenuFlow::Stay,
+                        }
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let by = match delta {
+                        MouseScrollDelta::LineDelta(_, lines) => -f64::from(lines) * 48.0,
+                        MouseScrollDelta::PixelDelta(at) => -at.y,
+                    };
+                    self.game_menu.scroll(by, &mut self.app)
+                }
+                WindowEvent::Touch(touch) => handle_menu_touch(
+                    &mut self.menu_touch,
+                    &mut self.menu_touch_id,
+                    &mut self.menu_dragging,
+                    touch.phase,
+                    touch.id,
+                    (touch.location.x, touch.location.y),
+                    &mut self.game_menu,
+                    &mut self.app,
+                ),
+                WindowEvent::RedrawRequested => {
+                    self.menu.drawn = (0, 0);
+                    MenuFlow::Stay
+                }
+                WindowEvent::Resized(size) => {
+                    self.app.on_window(WindowEvent::Resized(size));
+                    self.menu.drawn = (0, 0);
+                    MenuFlow::Stay
+                }
+                other => {
+                    self.app.on_window(other);
+                    MenuFlow::Stay
+                }
+            };
+            self.menu.flow(&mut self.app, flow);
+            if !self.app.host_menu_open() {
+                if self.last_cursor != Some(winit::window::CursorIcon::Default) {
+                    self.app.set_cursor_icon(winit::window::CursorIcon::Default);
+                    self.last_cursor = Some(winit::window::CursorIcon::Default);
+                }
+                self.menu_mouse_drags = false;
+                self.menu_touch_id = None;
+                self.menu_dragging = false;
+                let _ = self.menu_touch.cancel();
+            }
+            self.sync_menu();
+        }
+    }
+
+    impl ApplicationHandler for StandaloneHost {
+        fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
+            self.app.user_event(events, ());
+        }
+
+        fn resumed(&mut self, events: &ActiveEventLoop) {
+            self.app.resumed(events);
+        }
+
+        fn window_event(&mut self, events: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+            if self.app.host_menu_open() {
+                self.menu_event(events, event);
+            } else {
+                self.app.window_event(events, window, event);
+                if self.app.host_menu_open() {
+                    self.sync_menu();
+                }
+            }
+        }
+
+        fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            self.app.about_to_wait(events);
+            if self.app.host_menu_open() {
+                self.sync_menu();
+                let wait = if self.pads.as_ref().is_some_and(Gamepads::connected_any) {
+                    PAD_TURN
+                } else {
+                    super::PAD_HOTPLUG
+                };
+                events.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
+            }
         }
     }
 

@@ -3045,7 +3045,7 @@ fn pick_and_start(core: Core) -> Result<u8, String> {
         return Err(why);
     }
     match picking.app {
-        Some(app) => finish(app, core, began, result),
+        Some(host) => finish(host.into_app(), core, began, result),
         None => {
             log::info!(target: "app", "no game was picked");
             result.map_err(|e| e.to_string())?;
@@ -3061,7 +3061,7 @@ fn pick_and_start(core: Core) -> Result<u8, String> {
 struct Picking {
     core: Core,
     waker: Option<(Waker, Arc<AtomicBool>)>,
-    app: Option<App>,
+    app: Option<crate::shell::StandaloneHost>,
     failed: Option<String>,
     done: bool,
     #[cfg(target_os = "ios")]
@@ -3074,8 +3074,8 @@ struct Picking {
 
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 impl Picking {
-    /// Opens a picked game file into a running [`App`].
-    fn open_picked(&mut self, game: PathBuf) -> Result<App, String> {
+    /// Opens a picked game file into a running [`crate::shell::StandaloneHost`].
+    fn open_picked(&mut self, game: PathBuf) -> Result<crate::shell::StandaloneHost, String> {
         let core = self.core;
         log::info!(target: "app", "picked {}", game.display());
         let Command::Run(options) =
@@ -3083,12 +3083,16 @@ impl Picking {
         else {
             return Err("the game that was picked cannot be opened".into());
         };
-        open(core, options, Devices::All, MenuBy::Core, self.waker.take())
+        let classic =
+            options.frames.is_some() || std::env::var_os("EMUFORGE_CLASSIC_MENU").is_some();
+        let menu_by = if classic { MenuBy::Core } else { MenuBy::Host };
+        let app = open(core, options, Devices::All, menu_by, self.waker.take())?;
+        Ok(crate::shell::StandaloneHost::new(app))
     }
 
     /// Lets the player pick a game, and opens it.
     #[cfg(not(target_os = "ios"))]
-    fn pick(&mut self) -> Result<Option<App>, String> {
+    fn pick(&mut self) -> Result<Option<crate::shell::StandaloneHost>, String> {
         let core = self.core;
         let kinds = args::game_kinds(core.emulator, core.opens.games());
         let Some(game) = crate::picker::pick_game(core.emulator.name, &kinds)? else {
@@ -3123,13 +3127,13 @@ impl ApplicationHandler for Picking {
                 self.picking_active = false;
                 if let Some(game) = picked {
                     match self.open_picked(game) {
-                        Ok(mut app) => {
+                        Ok(mut host) => {
                             if let Some(video) = self.video.take() {
-                                app.take_window(video);
+                                host.take_window(video);
                             } else {
-                                app.resumed(events);
+                                host.resumed(events);
                             }
-                            self.app = Some(app);
+                            self.app = Some(host);
                         }
                         Err(why) => {
                             log::error!(target: "app", "cannot open picked game: {why}");
@@ -3207,10 +3211,19 @@ impl ApplicationHandler for Picking {
 #[cfg(not(any(target_os = "android", target_family = "wasm")))]
 fn start_in(events: EventLoop<()>, core: Core, options: Options) -> Result<u8, String> {
     let waker = Waker::new(events.create_proxy());
-    let mut app = open(core, options, Devices::All, MenuBy::Core, Some(waker))?;
+    let classic = options.frames.is_some() || std::env::var_os("EMUFORGE_CLASSIC_MENU").is_some();
+    let menu_by = if classic { MenuBy::Core } else { MenuBy::Host };
+    let app = open(core, options, Devices::All, menu_by, Some(waker))?;
     let began = Instant::now();
-    let result = events.run_app(&mut app);
-    finish(app, core, began, result)
+    if classic {
+        let mut app = app;
+        let result = events.run_app(&mut app);
+        finish(app, core, began, result)
+    } else {
+        let mut host = crate::shell::StandaloneHost::new(app);
+        let result = events.run_app(&mut host);
+        finish(host.into_app(), core, began, result)
+    }
 }
 
 /// After the event loop: keeps the game's saves, says how it went, and gives the exit status.

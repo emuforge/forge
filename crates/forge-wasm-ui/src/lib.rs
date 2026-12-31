@@ -410,15 +410,9 @@ impl Control for WebSession {
 
     fn does_itself(&mut self, what: Itself) -> bool {
         match what {
-            Itself::Screenshot => {
-                self.act("screenshot", json!({}));
-                true
-            }
-            Itself::ExportSave => {
-                self.act("export_save", json!({}));
-                true
-            }
-            Itself::KeepSave => true,
+            // `MiniMenu` already emits `HostAction::Screenshot` and `HostAction::ExportSave`,
+            // so report them as host-handled here without queuing a second duplicate action.
+            Itself::Screenshot | Itself::ExportSave | Itself::KeepSave => true,
             Itself::Open(_) => false,
         }
     }
@@ -439,6 +433,7 @@ struct UiState {
     rgba: Vec<u8>,
     out_buf: Vec<u8>,
     insets: [f32; 4],
+    is_touch: bool,
     default_touch_mode: TouchMenuMode,
     default_touch_opacity: f32,
     default_touch_scale: f32,
@@ -464,6 +459,7 @@ impl Default for UiState {
             rgba: Vec::new(),
             out_buf: Vec::new(),
             insets: [0.0; 4],
+            is_touch: false,
             default_touch_mode: TouchMenuMode::Auto,
             default_touch_opacity: 0.78,
             default_touch_scale: 1.0,
@@ -692,6 +688,7 @@ pub unsafe extern "C" fn ui_set_locale(ptr: *const u8, len: usize) {
 pub extern "C" fn ui_set_metrics(w: u32, h: u32, scale: f32, touch: u32, dark: u32) {
     let _ = (w, h);
     with_state(|st| {
+        st.is_touch = touch != 0;
         st.menu.display_metrics(DisplayMetrics {
             scale: scale.clamp(0.5, 4.0),
             insets: st.insets,
@@ -746,6 +743,9 @@ pub unsafe extern "C" fn ui_open_game(
         };
         sess.touch_mode = st.default_touch_mode;
         sess.touch_layout.enabled = st.default_touch_mode != TouchMenuMode::Off;
+        // On touch devices, start with touch controls active right away (matching the native
+        // mobile frontend) so portrait viewports bump the screen to the top immediately.
+        sess.using_touch = st.is_touch;
         sess.touch_layout.opacity = st.default_touch_opacity;
         for el in &mut sess.touch_layout.portrait {
             el.scale = st.default_touch_scale;
@@ -1074,6 +1074,7 @@ pub extern "C" fn ui_touch_overlay_update(
 }
 
 /// Computes the game canvas placement `[x, y, w, h]` in top-left pixels inside the stage,
+/// bumping the screen to the top in portrait mode (matching the native mobile frontend) and
 /// reserving room for Bezel touch controls when active.
 #[unsafe(no_mangle)]
 pub extern "C" fn ui_place_game(
@@ -1083,24 +1084,38 @@ pub extern "C" fn ui_place_game(
     game_h: u32,
     core_aspect: f32,
     square_aspect: f32,
-    menu_open: u32,
+    _menu_open: u32,
 ) -> usize {
     with_state(|st| {
         let insets = st.insets;
-        let open = menu_open != 0 || st.menu_open;
         let rect = match &mut st.session {
             Some(sess) => {
                 let (shape, integer) =
                     sess.aspect_and_integer(f64::from(core_aspect), f64::from(square_aspect));
+                // Keep the game canvas in its steady play position even while the pause menu is
+                // open, and in portrait always bump it toward the top to leave room for controls.
                 let bounds = sess
                     .sync_touch_vp(
                         (w, h),
                         insets,
                         f64::from(core_aspect),
                         f64::from(square_aspect),
-                        open,
+                        false,
                     )
-                    .and_then(|vp| vp.game_bounds);
+                    .and_then(|vp| vp.game_bounds)
+                    .or_else(|| {
+                        if h > w {
+                            let aspect = shape
+                                .filter(|s| s.is_finite() && *s > 0.2 && *s < 5.0)
+                                .unwrap_or(4.0 / 3.0)
+                                as f32;
+                            let vp =
+                                compute_viewport_for((w, h), insets, aspect, &sess.touch_layout);
+                            vp.game_bounds
+                        } else {
+                            None
+                        }
+                    });
                 place_in_bounds_top_left(
                     (w, h),
                     bounds,
@@ -1431,6 +1446,16 @@ mod tests {
         assert_eq!(overlay["visible"], true);
         assert_eq!(overlay["full"], true);
 
+        // Portrait placement bumps the game screen toward the top to leave room for controls.
+        let place_len = ui_place_game(780, 1688, 256, 240, 4.0 / 3.0, 4.0 / 3.0, 0);
+        assert!(place_len > 0);
+        // SAFETY: out_buf holds valid JSON from `ui_place_game`.
+        let placed: [i32; 4] = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(ui_out_ptr(), ui_out_len())
+        })
+        .unwrap();
+        assert!(placed[1] < 60, "expected portrait screen near top, got y={}", placed[1]);
+
         // Open mini-frontend pause menu in portrait touch mode and render a frame.
         ui_set_metrics(780, 1688, 2.0, 1, 1);
         ui_menu_open(1);
@@ -1442,7 +1467,26 @@ mod tests {
         // Tapping the header bar (away from Close button) must NOT close the menu.
         assert_eq!(ui_menu_point(220.0, 60.0, 1), 0);
 
+        // Trigger Screenshot in desktop layout (row 1 = Screenshot) and verify only ONE action.
+        ui_set_metrics(960, 600, 1.0, 0, 1);
+        ui_menu_open(1);
+        let _ = ui_menu_render(960, 600);
+        assert_eq!(ui_menu_press(1), 0); // Down -> Screenshot
+        assert_eq!(ui_menu_press(4), 0); // South -> activate Screenshot
+        let act_len = ui_take_actions();
+        assert!(act_len > 0);
+        // SAFETY: out_buf holds valid JSON from `ui_take_actions`.
+        let acts: Vec<Value> = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(ui_out_ptr(), ui_out_len())
+        })
+        .unwrap();
+        let shots = acts.iter().filter(|a| a["action"] == "screenshot").count();
+        assert_eq!(shots, 1, "expected exactly 1 screenshot action, got {acts:?}");
+
         // Touch kinetic scroll down, release, and tick cleanly.
+        ui_set_metrics(780, 1688, 2.0, 1, 1);
+        ui_menu_open(1);
+        let _ = ui_menu_render(780, 1688);
         ui_menu_touch_down();
         assert_eq!(ui_menu_scroll(120.0), 0);
         ui_menu_scroll_end();

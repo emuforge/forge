@@ -339,14 +339,15 @@ struct Palette {
 impl Palette {
     fn for_mode(dark: bool, see_through: bool) -> Self {
         let scrim_a = if see_through { 96 } else { 188 };
-        let panel_a = if see_through { 222 } else { 246 };
+        let panel_a = if see_through { 222 } else { 255 };
+        let card_a = if see_through { 238 } else { 255 };
         if dark {
             Self {
                 scrim: Rgba(6, 9, 14, scrim_a),
                 panel: Rgba(15, 21, 31, panel_a),
                 rail: Rgba(11, 16, 24, panel_a),
-                raised: Rgba(25, 35, 50, 245),
-                hover: Rgba(34, 48, 68, 250),
+                raised: Rgba(25, 35, 50, card_a),
+                hover: Rgba(34, 48, 68, card_a),
                 border: Rgba(88, 118, 156, 92),
                 accent: Rgba::hex(0x38bdf8),
                 on_accent: Rgba::hex(0x07131d),
@@ -360,8 +361,8 @@ impl Palette {
                 scrim: Rgba(15, 23, 42, if see_through { 72 } else { 140 }),
                 panel: Rgba(244, 247, 251, panel_a),
                 rail: Rgba(232, 238, 246, panel_a),
-                raised: Rgba(255, 255, 255, 248),
-                hover: Rgba(226, 236, 248, 250),
+                raised: Rgba(255, 255, 255, card_a),
+                hover: Rgba(226, 236, 248, card_a),
                 border: Rgba(100, 116, 139, 90),
                 accent: Rgba::hex(0x0284c7),
                 on_accent: Rgba::hex(0xffffff),

@@ -299,6 +299,8 @@ impl<'a> Canvas<'a> {
                 let right = rect.x + rect.w - r;
                 let top = rect.y + r;
                 let bottom = rect.y + rect.h - r;
+                let mid_x0 = (left.ceil() as i32).clamp(x0, x1);
+                let mid_x1 = (right.floor() as i32).clamp(mid_x0, x1);
                 for y in y0..y1 {
                     let py = y as f32 + 0.5;
                     let row = y as usize * stride;
@@ -307,15 +309,30 @@ impl<'a> Canvas<'a> {
                         continue;
                     }
                     let dy = if py < top { top - py } else { py - bottom };
-                    for x in x0..x1 {
+                    for x in x0..mid_x0 {
                         let px = x as f32 + 0.5;
-                        let dx = if px < left {
-                            left - px
-                        } else if px > right {
-                            px - right
-                        } else {
-                            0.0
-                        };
+                        let dx = left - px;
+                        let cov = (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            let a = ((f32::from(color.3) * cov).round() as u8).max(1);
+                            blend_px(
+                                pixels,
+                                row + x as usize * 4,
+                                Rgba(color.0, color.1, color.2, a),
+                            );
+                        }
+                    }
+                    if mid_x1 > mid_x0 {
+                        blend_span(
+                            pixels,
+                            row + mid_x0 as usize * 4,
+                            (mid_x1 - mid_x0) as usize,
+                            color,
+                        );
+                    }
+                    for x in mid_x1..x1 {
+                        let px = x as f32 + 0.5;
+                        let dx = px - right;
                         let cov = (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
                         if cov > 0.0 {
                             let a = ((f32::from(color.3) * cov).round() as u8).max(1);
@@ -351,34 +368,108 @@ impl<'a> Canvas<'a> {
             }
             Target::Cpu { pixels, size } => {
                 let (x0, y0, x1, y1) = clipped_bounds(rect, self.clip);
+                if x0 >= x1 || y0 >= y1 {
+                    return;
+                }
                 let stride = size.0 as usize * 4;
                 let hx = rect.w * 0.5;
                 let hy = rect.h * 0.5;
                 let cx = rect.x + hx;
                 let cy = rect.y + hy;
-                for y in y0..y1 {
-                    let py = y as f32 + 0.5;
-                    let row = y as usize * stride;
-                    for x in x0..x1 {
-                        let px = x as f32 + 0.5;
-                        let qx = (px - cx).abs() - (hx - r);
-                        let qy = (py - cy).abs() - (hy - r);
-                        let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-                        if dist <= 0.5 && dist >= -(stroke + 0.5) {
-                            let outer = (0.5 - dist).clamp(0.0, 1.0);
-                            let inner = (dist + stroke + 0.5).clamp(0.0, 1.0);
-                            let cov = outer.min(inner);
-                            if cov > 0.0 {
-                                let a = (f32::from(color.3) * cov).round() as u8;
-                                if a > 0 {
-                                    blend_px(
-                                        pixels,
-                                        row + x as usize * 4,
-                                        Rgba(color.0, color.1, color.2, a),
-                                    );
-                                }
+
+                // Interior band where neither corner SDF nor border stroke touches any pixel.
+                let band = (r.max(stroke) + 1.5).ceil();
+                let top_end = ((rect.y + band) as i32).clamp(y0, y1);
+                let bot_start = ((rect.y + rect.h - band) as i32).clamp(top_end, y1);
+                let side_w = (stroke + 1.5).ceil();
+                let left_end = ((rect.x + side_w) as i32).clamp(x0, x1);
+                let right_start = ((rect.x + rect.w - side_w) as i32).clamp(left_end, x1);
+                let corner_l = ((rect.x + band) as i32).clamp(x0, x1);
+                let corner_r = ((rect.x + rect.w - band) as i32).clamp(corner_l, x1);
+                let top_stroke_end = ((rect.y + side_w) as i32).clamp(y0, top_end);
+                let bot_stroke_start = ((rect.y + rect.h - side_w) as i32).clamp(bot_start, y1);
+
+                let eval_px = |pixels: &mut [u8], row: usize, x: i32, py: f32| {
+                    let px = x as f32 + 0.5;
+                    let qx = (px - cx).abs() - (hx - r);
+                    let qy = (py - cy).abs() - (hy - r);
+                    let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                    if dist <= 0.5 && dist >= -(stroke + 0.5) {
+                        let outer = (0.5 - dist).clamp(0.0, 1.0);
+                        let inner = (dist + stroke + 0.5).clamp(0.0, 1.0);
+                        let cov = outer.min(inner);
+                        if cov > 0.0 {
+                            let a = (f32::from(color.3) * cov).round() as u8;
+                            if a > 0 {
+                                blend_px(
+                                    pixels,
+                                    row + x as usize * 4,
+                                    Rgba(color.0, color.1, color.2, a),
+                                );
                             }
                         }
+                    }
+                };
+
+                // Top band: corners + straight top border edge (skip empty interior under top edge).
+                for y in y0..top_end {
+                    let py = y as f32 + 0.5;
+                    let row = y as usize * stride;
+                    for x in x0..corner_l {
+                        eval_px(pixels, row, x, py);
+                    }
+                    if y < top_stroke_end && corner_r > corner_l {
+                        let dy = py - rect.y;
+                        let cov = dy.clamp(0.0, 1.0).min((stroke - dy + 0.5).clamp(0.0, 1.0));
+                        let a = (f32::from(color.3) * cov).round() as u8;
+                        if a > 0 {
+                            blend_span(
+                                pixels,
+                                row + corner_l as usize * 4,
+                                (corner_r - corner_l) as usize,
+                                Rgba(color.0, color.1, color.2, a),
+                            );
+                        }
+                    }
+                    for x in corner_r..x1 {
+                        eval_px(pixels, row, x, py);
+                    }
+                }
+
+                // Middle band: left and right vertical edges only (skip 100% of the interior!).
+                for y in top_end..bot_start {
+                    let py = y as f32 + 0.5;
+                    let row = y as usize * stride;
+                    for x in x0..left_end {
+                        eval_px(pixels, row, x, py);
+                    }
+                    for x in right_start..x1 {
+                        eval_px(pixels, row, x, py);
+                    }
+                }
+
+                // Bottom band: corners + straight bottom border edge.
+                for y in bot_start..y1 {
+                    let py = y as f32 + 0.5;
+                    let row = y as usize * stride;
+                    for x in x0..corner_l {
+                        eval_px(pixels, row, x, py);
+                    }
+                    if y >= bot_stroke_start && corner_r > corner_l {
+                        let dy = (rect.y + rect.h) - py;
+                        let cov = dy.clamp(0.0, 1.0).min((stroke - dy + 0.5).clamp(0.0, 1.0));
+                        let a = (f32::from(color.3) * cov).round() as u8;
+                        if a > 0 {
+                            blend_span(
+                                pixels,
+                                row + corner_l as usize * 4,
+                                (corner_r - corner_l) as usize,
+                                Rgba(color.0, color.1, color.2, a),
+                            );
+                        }
+                    }
+                    for x in corner_r..x1 {
+                        eval_px(pixels, row, x, py);
                     }
                 }
             }
@@ -495,9 +586,16 @@ fn blend_px(pixels: &mut [u8], idx: usize, c: Rgba) {
         pixels[idx + 3] = 255;
         return;
     }
+    let da = u32::from(pixels[idx + 3]);
+    if da == 0 {
+        pixels[idx] = c.0;
+        pixels[idx + 1] = c.1;
+        pixels[idx + 2] = c.2;
+        pixels[idx + 3] = c.3;
+        return;
+    }
     let sa = u32::from(c.3);
     let inv = 255 - sa;
-    let da = u32::from(pixels[idx + 3]);
     if da == 255 {
         pixels[idx] = div255(u32::from(c.0) * sa + u32::from(pixels[idx]) * inv);
         pixels[idx + 1] = div255(u32::from(c.1) * sa + u32::from(pixels[idx + 1]) * inv);
@@ -530,10 +628,31 @@ fn blend_span(pixels: &mut [u8], start: usize, count: usize, c: Rgba) {
         }
         return;
     }
-    let mut idx = start;
-    for _ in 0..count {
-        blend_px(pixels, idx, c);
-        idx += 4;
+    let slice = &mut pixels[start..start + count * 4];
+    let sa = u32::from(c.3);
+    let inv = 255 - sa;
+    let sr = u32::from(c.0) * sa;
+    let sg = u32::from(c.1) * sa;
+    let sb = u32::from(c.2) * sa;
+    for chunk in slice.as_chunks_mut::<4>().0 {
+        let da = u32::from(chunk[3]);
+        if da == 0 {
+            chunk[0] = c.0;
+            chunk[1] = c.1;
+            chunk[2] = c.2;
+            chunk[3] = c.3;
+        } else if da == 255 {
+            chunk[0] = div255(sr + u32::from(chunk[0]) * inv);
+            chunk[1] = div255(sg + u32::from(chunk[1]) * inv);
+            chunk[2] = div255(sb + u32::from(chunk[2]) * inv);
+        } else {
+            let out_a = (sa + ((da * inv + 127) / 255)).max(1);
+            let d_term = (da * inv) / 255;
+            chunk[0] = ((sr + u32::from(chunk[0]) * d_term) / out_a) as u8;
+            chunk[1] = ((sg + u32::from(chunk[1]) * d_term) / out_a) as u8;
+            chunk[2] = ((sb + u32::from(chunk[2]) * d_term) / out_a) as u8;
+            chunk[3] = out_a.min(255) as u8;
+        }
     }
 }
 

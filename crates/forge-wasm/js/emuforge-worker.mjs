@@ -369,6 +369,13 @@ self.onmessage = async (ev) => {
       } catch {
         info = {};
       }
+      let saveBytes = 0;
+      try {
+        const sram = typeof session.saveData === "function" ? session.saveData() : null;
+        if (sram && sram.byteLength > 0) saveBytes = sram.byteLength;
+      } catch {
+        saveBytes = 0;
+      }
       lastController = info.controller ?? null;
       self.postMessage({
         type: "ready",
@@ -376,6 +383,7 @@ self.onmessage = async (ev) => {
         fps,
         soundRate: snd ? snd.rate : 48000,
         gpuPacketMode,
+        saveBytes,
         settings: typeof session.settings === "function" ? session.settings() : core.hello.settings,
       });
       stepLoop();

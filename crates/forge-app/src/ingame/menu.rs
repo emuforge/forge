@@ -590,13 +590,10 @@ impl MiniMenu {
         if self.config.show_states_page {
             pages.push(Page::SaveStates);
         }
-        if self.config.show_saves_page {
+        if self.config.show_saves_page && game.save_data().is_some_and(|d| !d.is_empty()) {
             pages.push(Page::GameSaves);
         }
-        if game.session().changes_discs()
-            || !game.session().discs().is_empty()
-            || self.config.can_swap_disc_picker
-        {
+        if game.session().changes_discs() || !game.session().discs().is_empty() {
             pages.push(Page::Discs);
         }
         if self.config.show_controls_page {
@@ -723,12 +720,14 @@ impl MiniMenu {
                         .value(size_str)
                         .detail(t("game_menu.game_saves_desc")),
                 );
-                rows.push(RowItem::new(t("game_menu.export_save"), RowAction::ExportSave));
-                if self.config.can_import_save {
-                    rows.push(
-                        RowItem::new(t("common.import"), RowAction::ImportSave)
-                            .detail(t("game_menu.import_save_desc")),
-                    );
+                if save_bytes > 0 {
+                    rows.push(RowItem::new(t("game_menu.export_save"), RowAction::ExportSave));
+                    if self.config.can_import_save {
+                        rows.push(
+                            RowItem::new(t("common.import"), RowAction::ImportSave)
+                                .detail(t("game_menu.import_save_desc")),
+                        );
+                    }
                 }
             }
             Page::Discs => {

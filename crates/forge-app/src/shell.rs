@@ -1076,6 +1076,7 @@ impl MenuHost {
     pub(crate) fn follow(&mut self, app: &mut App, menu: &mut dyn GameMenu, held: u16) -> bool {
         if !app.host_menu_open() {
             self.open = false;
+            self.drawn = (0, 0);
             return false;
         }
         if !self.open {
@@ -1103,6 +1104,7 @@ impl MenuHost {
         if flow == MenuFlow::Resume {
             app.close_host_menu();
             self.open = false;
+            self.drawn = (0, 0);
         }
         !self.open
     }
@@ -2805,6 +2807,11 @@ mod desktop {
             if !self.app.host_menu_open() {
                 if self.menu.open {
                     self.menu.open = false;
+                    self.menu.drawn = (0, 0);
+                    if self.last_cursor != Some(winit::window::CursorIcon::Default) {
+                        self.app.set_cursor_icon(winit::window::CursorIcon::Default);
+                        self.last_cursor = Some(winit::window::CursorIcon::Default);
+                    }
                     self.menu_mouse_drags = false;
                     self.menu_touch_id = None;
                     self.menu_dragging = false;
@@ -2864,6 +2871,9 @@ mod desktop {
 
         fn menu_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) {
             use super::GameMenu as _;
+            if !self.menu.open {
+                self.sync_menu();
+            }
             let flow = match event {
                 WindowEvent::CloseRequested => {
                     self.app.on_window(WindowEvent::CloseRequested);
@@ -3047,17 +3057,25 @@ mod desktop {
             if self.app.host_menu_open() {
                 self.menu_event(events, event);
             } else {
-                self.app.window_event(events, window, event);
-                if self.app.host_menu_open() {
-                    self.sync_menu();
+                match &event {
+                    WindowEvent::CursorMoved { position, .. } => {
+                        self.pointer = Some((position.x, position.y));
+                    }
+                    WindowEvent::CursorLeft { .. } => {
+                        self.pointer = None;
+                    }
+                    _ => {}
                 }
+                self.app.window_event(events, window, event);
             }
         }
 
         fn about_to_wait(&mut self, events: &ActiveEventLoop) {
             self.app.about_to_wait(events);
-            if self.app.host_menu_open() {
+            if self.app.host_menu_open() || self.menu.open {
                 self.sync_menu();
+            }
+            if self.app.host_menu_open() {
                 let wait = if self.pads.as_ref().is_some_and(Gamepads::connected_any) {
                     PAD_TURN
                 } else {

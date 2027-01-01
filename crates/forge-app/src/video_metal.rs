@@ -897,6 +897,19 @@ impl Video {
         Err(format!("buffer {} was never shared", picture.id))
     }
 
+    /// Releases every zero-copy shared Metal buffer and IOSurface wrapper from an ended session.
+    pub(crate) fn clear_shared(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.release_all_metal_shared();
+            self.shown_iosurface = None;
+            for slot in &mut self.iosurfaces {
+                slot.wait();
+            }
+            self.iosurfaces.clear();
+        }
+    }
+
     /// Returns the Metal `MTLDevice.registryID` for GPU identity checks.
     #[cfg(target_os = "macos")]
     #[must_use]

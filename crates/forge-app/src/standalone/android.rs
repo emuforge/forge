@@ -586,6 +586,9 @@ impl Activity {
         }
         state.session.keep_saves();
         state.rumble.stop();
+        if let Some(video) = &mut state.video {
+            video.clear_shared();
+        }
         let stopped = state.session.stopped.take();
         log::info!(target: "app", "the game ends");
         // The console stops before the sound device that it pushes to and the window.

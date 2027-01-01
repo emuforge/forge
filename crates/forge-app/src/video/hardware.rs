@@ -347,6 +347,23 @@ impl Hardware {
         (picture.give_back)(fence);
     }
 
+    /// Waits for the GPU to finish drawing, gives back the shown picture, and releases all
+    /// cached `EGLImage` / `AHardwareBuffer` textures from the ended session.
+    ///
+    /// # Safety
+    /// The context has to be current.
+    pub(super) unsafe fn clear(&mut self, gl: &glow::Context) {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            gl.finish();
+            self.give_back(gl);
+            for kept in self.kept.drain(..) {
+                gl.delete_texture(kept.texture);
+                (self.egl.destroy_image)(self.display, kept.image);
+            }
+        }
+    }
+
     /// Binds what draws the picture that is shown, if one is.
     ///
     /// # Safety

@@ -1850,3 +1850,26 @@ fn load_own_save_restarts_start_battery_cores_and_per_port_cards_round_trip() {
     assert!(session.card_dirty(1));
     assert!(!session.card_dirty(1));
 }
+
+#[test]
+fn audio_only_open_skips_gilrs_and_give_back_returns_gamepads() {
+    let folder = folder("pads-handoff");
+    let rom = folder.join("game.bin");
+    std::fs::write(&rom, b"pad-handoff-rom").unwrap();
+    let args: Vec<OsString> = vec![rom.into(), "--data-dir".into(), folder.join("data").into()];
+    let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
+    let mut app = open(
+        Core { emulator: &EMULATOR, opens: Opens::Files },
+        options,
+        Devices::AudioOnly,
+        MenuBy::Host,
+        None,
+    )
+    .unwrap();
+    assert!(app.gamepads().gilrs.is_none(), "AudioOnly must not construct a fresh Gilrs instance");
+    app.take_gamepads(Gamepads::new(None));
+    let (video, pads, stopped) = app.give_back();
+    assert!(video.is_none());
+    assert!(pads.gilrs.is_none());
+    assert!(stopped.is_none());
+}

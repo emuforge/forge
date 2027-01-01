@@ -1378,6 +1378,50 @@ impl Video {
         }
     }
 
+    /// Releases every shared GPU buffer and hardware picture imported from an ended session.
+    pub(crate) fn clear_shared(&mut self) {
+        let Backend::Gl(gl_state) = &mut self.backend else { return };
+        #[cfg(unix)]
+        {
+            if let (Some(at), Some(interop)) = (gl_state.holding.take(), &gl_state.interop) {
+                // SAFETY: the context is current, and the semaphore and buffer were made with it.
+                unsafe {
+                    interop.signal(&gl_state.imported[at]);
+                    gl_state.gl.flush();
+                }
+            }
+            if !gl_state.imported.is_empty()
+                && let Some(interop) = &gl_state.interop
+            {
+                // SAFETY: the context is current, and `finish` waits until no command uses the
+                // imported buffers or semaphores before deleting them.
+                unsafe {
+                    gl_state.gl.finish();
+                    for imported in gl_state.imported.drain(..) {
+                        interop.delete(&gl_state.gl, imported);
+                    }
+                }
+            }
+            if let Source::Shared { .. } = self.source {
+                self.source = Source::Pixels;
+                self.size = gl_state.pixels_size;
+            }
+        }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            if let Some(hardware) = &mut gl_state.hardware {
+                // SAFETY: the context is current.
+                unsafe { hardware.clear(&gl_state.gl) };
+            }
+            if let Source::Hardware = self.source {
+                self.source = Source::Pixels;
+                self.size = gl_state.pixels_size;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = gl_state;
+    }
+
     /// Shows the picture again, with what is over it.
     pub fn show(&self) {
         match &self.backend {

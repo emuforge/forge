@@ -18,6 +18,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
 use super::args::Options;
+use super::pads::Gamepads;
 use super::session::describe;
 use super::settings::{self, FULLSCREEN};
 use super::{App, Core, Devices, MenuBy, Turn, Waker, open};
@@ -38,6 +39,11 @@ pub(super) fn run(core: Core, options: Options) -> Result<u8, String> {
     };
     server.send(&with_event("hello", &hello(core)));
     let emulator = core.emulator;
+    let gilrs = (!cfg!(target_os = "ios") && crate::basics::gamepads_allowed())
+        .then(|| {
+            gilrs::Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok()
+        })
+        .flatten();
     let mut host = Host {
         core,
         options,
@@ -45,6 +51,7 @@ pub(super) fn run(core: Core, options: Options) -> Result<u8, String> {
         waker: waker.clone(),
         pending,
         values: settings::defaults(emulator),
+        pads: Gamepads::new(gilrs),
         playing: None,
         ending: false,
     };
@@ -81,6 +88,8 @@ struct Host {
     pending: Arc<AtomicBool>,
     /// The settings' values that the front end gave, by their places in the list.
     values: Vec<i32>,
+    /// Long-lived gamepad subsystem reused across `load`/`unload` cycles.
+    pads: Gamepads,
     playing: Option<App>,
     /// Whether standard input has ended.
     ending: bool,
@@ -159,12 +168,14 @@ impl Host {
             .map(|(i, &value)| (i, value))
             .collect();
         let waker = (self.waker.clone(), self.pending.clone());
-        let mut app =
-            open(self.core, options, Devices::All, MenuBy::None, Some(waker)).map_err(failed)?;
+        let mut app = open(self.core, options, Devices::AudioOnly, MenuBy::None, Some(waker))
+            .map_err(failed)?;
         let title = format!("{} - {}", app.session.name, app.session.emulator.name);
         let fullscreen = app.session.settings.is_on(FULLSCREEN);
         let video = Video::new(events, &title, app.size, fullscreen)
             .map_err(|e| failed(format!("cannot open a window: {e}")))?;
+        let pads = std::mem::replace(&mut self.pads, Gamepads::new(None));
+        app.take_gamepads(pads);
         app.take_window(video);
         app.listened = true;
         let (title, id) = (app.session.name.clone(), app.session.id.clone());
@@ -180,7 +191,8 @@ impl Host {
         let own = app.session.settings.0.clone();
         self.values = own;
         self.server.tell(&std::mem::take(&mut app.events));
-        let (video, stopped) = app.give_back();
+        let (video, pads, stopped) = app.give_back();
+        self.pads = pads;
         drop(video);
         if let Some(why) = stopped {
             log::info!(target: "core", "the game had stopped: {why}");

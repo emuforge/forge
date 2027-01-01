@@ -284,6 +284,25 @@ impl Hardware {
         }
     }
 
+    /// Waits for the GPU to finish drawing and immediately releases every held DMA-BUF frame
+    /// (both currently shown and behind fences) back to its owner.
+    ///
+    /// # Safety
+    /// The context has to be current.
+    pub(super) unsafe fn clear(&mut self, gl: &glow::Context) {
+        // SAFETY: the caller sees to it.
+        unsafe {
+            gl.finish();
+            if let Some(shown) = self.shown.take() {
+                self.spare.push(shown.textures);
+            }
+            for (shown, fence) in self.behind.drain(..) {
+                gl.delete_sync(fence);
+                self.spare.push(shown.textures);
+            }
+        }
+    }
+
     /// Binds what draws the picture that is shown, if one is.
     ///
     /// # Safety

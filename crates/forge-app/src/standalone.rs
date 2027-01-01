@@ -914,6 +914,9 @@ pub(crate) struct App {
     mouse: Mouse,
     modifiers: ModifiersState,
     gamepads: Gamepads,
+    /// Gamepad button presses seen while `host_menu` is open, forwarded to the host menu's
+    /// input-capture handler so `App::poll_gamepads` never drops a press before the host reads it.
+    host_menu_pressed: Vec<gilrs::Button>,
     /// Which gamepad each player has.
     players: [Option<PadId>; PLAYERS],
     /// Optional per-port tuning from a front end (`shell::Game::ports`).
@@ -1448,6 +1451,9 @@ impl App {
         self.gamepads.poll();
         while let Some((id, event)) = self.gamepads.next_event() {
             match event {
+                PadEvent::Pressed(button) if self.host_menu => {
+                    self.host_menu_pressed.push(button);
+                }
                 PadEvent::Pressed(button) if listens.is_some() => {
                     pressed = pressed.or(Some(Source::Button(button)));
                 }
@@ -1628,6 +1634,7 @@ impl App {
                     return self.close_host_menu();
                 }
                 self.host_menu = true;
+                self.host_menu_pressed.clear();
                 self.host_chrome = false;
                 self.session.keep_saves();
                 self.sync_running();
@@ -1660,6 +1667,7 @@ impl App {
         if !std::mem::take(&mut self.host_menu) {
             return;
         }
+        self.host_menu_pressed.clear();
         if let Some(video) = &mut self.video {
             video.set_overlay_whole(false);
             video.set_overlay(None);
@@ -2474,9 +2482,31 @@ impl App {
         self.hide = true;
     }
 
-    /// Ends the game: keeps its saves, stops its rumble and gives the window back, and says why
-    /// it stopped, if it did.
-    pub(crate) fn give_back(mut self) -> (Option<Video>, Option<String>) {
+    /// Hands the host's long-lived gamepad subsystem into the game so `gilrs` is never
+    /// recreated (or leaked) per game session.
+    pub(crate) fn take_gamepads(&mut self, pads: Gamepads) {
+        self.gamepads = pads;
+    }
+
+    /// The active gamepad subsystem, shared with the host's pause menu while a game runs.
+    pub(crate) fn gamepads(&self) -> &Gamepads {
+        &self.gamepads
+    }
+
+    /// Mutable access to the active gamepad subsystem for the host's pause menu.
+    pub(crate) fn gamepads_mut(&mut self) -> &mut Gamepads {
+        &mut self.gamepads
+    }
+
+    /// Drains any gamepad button presses buffered by [`App::poll_gamepads`] while `host_menu`
+    /// was open, so host input capture never misses a press.
+    pub(crate) fn take_host_menu_pressed(&mut self) -> Vec<gilrs::Button> {
+        std::mem::take(&mut self.host_menu_pressed)
+    }
+
+    /// Ends the game: keeps its saves, stops its rumble, releases imported GPU objects, and
+    /// gives the window and gamepad subsystem back, plus why it stopped if it did.
+    pub(crate) fn give_back(mut self) -> (Option<Video>, Gamepads, Option<String>) {
         self.session.keep_saves();
         self.rumble.stop();
         self.event(Event::GameEnded);
@@ -2489,13 +2519,31 @@ impl App {
             video.set_overlay_whole(false);
             video.set_overlay(None);
             video.set_shape(None);
-            // A picture on the GPU is somebody else's memory, which the game's end is to free.
+            // Release all shared GPU buffers, semaphores, DMA-BUF frames, and IOSurface/Metal
+            // handles before the core's Vulkan/GPU device shuts down in `drop(self)`.
+            video.clear_shared();
             #[cfg(any(target_os = "android", target_os = "linux"))]
             video.set_pixels((1, 1), &[0, 0, 0, 255]);
         }
+        let gamepads = std::mem::replace(&mut self.gamepads, Gamepads::new(None));
         // The console stops before the sound device that it pushes to.
         drop(self);
-        (video, stopped)
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        trim_allocator();
+        (video, gamepads, stopped)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+fn trim_allocator() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: glibc's `malloc_trim(0)` is thread-safe and returns freed pages
+    // from all malloc arenas back to the OS without affecting live allocations.
+    unsafe {
+        malloc_trim(0);
     }
 }
 
@@ -2719,7 +2767,7 @@ pub(crate) fn open_game(
     options.controls = game.controls;
     options.touch_layout = game.touch_layout.map(|l| l.to_text());
     log::set_max_level(options.log.max(log::max_level()));
-    open(game.core, options, Devices::All, menu_by, Some(waker))
+    open(game.core, options, Devices::AudioOnly, menu_by, Some(waker))
 }
 
 /// Opens a [`crate::shell::Game`] headlessly with no audio, gamepad, or window devices,
@@ -2853,8 +2901,11 @@ fn open_device(console: &dyn Console, settings: &Settings) -> Option<Audio> {
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Devices {
-    /// The sound device and the gamepads.
+    /// The sound device and a fresh gamepad subsystem.
     All,
+    /// The sound device only; the caller supplies its long-lived gamepads via
+    /// [`App::take_gamepads`] (avoids recreating/leaking `gilrs` per game).
+    AudioOnly,
     /// None: for tests.
     #[cfg_attr(not(test), allow(dead_code))]
     None,
@@ -2898,10 +2949,12 @@ pub(crate) fn open(
     if options.fullscreen && !session.saved.is_on(FULLSCREEN) {
         session.set(FULLSCREEN, 1);
     }
-    let devices = devices == Devices::All;
-    let audio = if devices { open_audio(&mut *session.console, &session.settings) } else { None };
+    let want_audio = matches!(devices, Devices::All | Devices::AudioOnly);
+    let want_pads = devices == Devices::All;
+    let audio =
+        if want_audio { open_audio(&mut *session.console, &session.settings) } else { None };
     // gilrs has no Android or iOS: mobile reads platform gamepads itself (`android.rs`, `pads.rs`).
-    let gilrs = (devices
+    let gilrs = (want_pads
         && !cfg!(any(target_os = "android", target_os = "ios"))
         && crate::basics::gamepads_allowed())
     .then(|| Gilrs::new().map_err(|e| log::warn!(target: "app", "no gamepads: {e}")).ok())
@@ -2958,6 +3011,7 @@ pub(crate) fn open(
         mouse: Mouse::default(),
         modifiers: ModifiersState::empty(),
         gamepads,
+        host_menu_pressed: Vec::new(),
         players: [None; PLAYERS],
         ports: None,
         touch_pad: crate::touch_controls::TouchPadState::default(),

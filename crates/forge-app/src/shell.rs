@@ -1857,6 +1857,8 @@ mod desktop {
                     if let Some(ports) = ports {
                         app.set_ports(ports);
                     }
+                    let pads = std::mem::replace(&mut self.pads, Gamepads::new(None));
+                    app.take_gamepads(pads);
                     app.take_window(video);
                     self.playing = Some(app);
                 }
@@ -1881,12 +1883,8 @@ mod desktop {
             let capturing = menu.capturing_input();
             let wants_pads = menu.wants_pads();
             let mut captured_pad: Option<&'static str> = None;
-            self.pads.poll();
-            while let Some((_, event)) = self.pads.next_event() {
-                if capturing
-                    && captured_pad.is_none()
-                    && let PadEvent::Pressed(button) = event
-                {
+            let mut consider_press = |button: PadButton| {
+                if capturing && captured_pad.is_none() {
                     let is_analog_trigger = wants_pads
                         && matches!(button, PadButton::LeftTrigger2 | PadButton::RightTrigger2);
                     if !is_analog_trigger {
@@ -1896,10 +1894,20 @@ mod desktop {
                         }
                     }
                 }
+            };
+            for button in app.take_host_menu_pressed() {
+                consider_press(button);
+            }
+            let pads = app.gamepads_mut();
+            pads.poll();
+            while let Some((_, event)) = pads.next_event() {
+                if let PadEvent::Pressed(button) = event {
+                    consider_press(button);
+                }
             }
             let mut held = 0;
             let before = self.pad_held;
-            self.pads.each(|_, pad| held |= pad_held(pad, before));
+            pads.each(|_, pad| held |= pad_held(pad, before));
             self.pad_held = held;
             let was_open = self.menu.open;
             if !self.menu.follow(app, menu, held) {
@@ -1907,8 +1915,9 @@ mod desktop {
             }
             if wants_pads {
                 let mut snaps = Vec::new();
-                self.pads.each(|id, pad| {
-                    let name = self.pads.name(id).unwrap_or_else(|| "Game Controller".to_owned());
+                let pads = app.gamepads();
+                pads.each(|id, pad| {
+                    let name = pads.name(id).unwrap_or_else(|| "Game Controller".to_owned());
                     snaps.push(PadSnapshot {
                         name,
                         buttons: super::pad_digital_buttons(pad),
@@ -2485,7 +2494,8 @@ mod desktop {
             self.chrome.hovered = None;
             let Some(mut app) = self.playing.take() else { return };
             self.bar.take_off_gpu(&mut app);
-            let (video, stopped) = app.give_back();
+            let (video, pads, stopped) = app.give_back();
+            self.pads = pads;
             if let Some(video) = video {
                 video.set_title(&self.title);
                 video.set_vsync(true);
@@ -2750,7 +2760,6 @@ mod desktop {
         app: App,
         menu: MenuHost,
         game_menu: crate::ingame::MiniMenu,
-        pads: Option<Gamepads>,
         pad_held: u16,
         clicks: Clicks,
         pointer: Option<(f64, f64)>,
@@ -2768,7 +2777,6 @@ mod desktop {
                 app,
                 menu: MenuHost::default(),
                 game_menu: crate::ingame::MiniMenu::default(),
-                pads: None,
                 pad_held: 0,
                 clicks: Clicks::default(),
                 pointer: None,
@@ -2788,15 +2796,6 @@ mod desktop {
         #[cfg(target_os = "ios")]
         pub(crate) fn take_window(&mut self, video: Video) {
             self.app.take_window(video);
-        }
-
-        fn ensure_pads(&mut self) -> &mut Gamepads {
-            self.pads.get_or_insert_with(|| {
-                let gilrs = (!cfg!(target_os = "ios") && basics::gamepads_allowed())
-                    .then(|| Gilrs::new().ok())
-                    .flatten();
-                Gamepads::new(gilrs)
-            })
         }
 
         fn sync_menu(&mut self) {
@@ -2823,17 +2822,22 @@ mod desktop {
             let capturing = self.game_menu.capturing_input();
             let mut captured_pad: Option<&'static str> = None;
             let before = self.pad_held;
-            let pads = self.ensure_pads();
-            pads.poll();
-            while let Some((_, event)) = pads.next_event() {
-                if capturing
-                    && captured_pad.is_none()
-                    && let PadEvent::Pressed(button) = event
-                {
+            let mut consider_press = |button: PadButton| {
+                if capturing && captured_pad.is_none() {
                     let name = Controls::pad_source_name(Source::Button(button));
                     if name != "none" {
                         captured_pad = Some(name);
                     }
+                }
+            };
+            for button in self.app.take_host_menu_pressed() {
+                consider_press(button);
+            }
+            let pads = self.app.gamepads_mut();
+            pads.poll();
+            while let Some((_, event)) = pads.next_event() {
+                if let PadEvent::Pressed(button) = event {
+                    consider_press(button);
                 }
             }
             let mut held = 0u16;
@@ -3075,11 +3079,8 @@ mod desktop {
                 self.sync_menu();
             }
             if self.app.host_menu_open() {
-                let wait = if self.pads.as_ref().is_some_and(Gamepads::connected_any) {
-                    PAD_TURN
-                } else {
-                    super::PAD_HOTPLUG
-                };
+                let wait =
+                    if self.app.gamepads().connected_any() { PAD_TURN } else { super::PAD_HOTPLUG };
                 let pad_at = Instant::now() + wait;
                 let next = self.game_menu.next().map_or(pad_at, |anim| anim.min(pad_at));
                 events.set_control_flow(ControlFlow::WaitUntil(next));
@@ -3512,9 +3513,10 @@ mod desktop {
                         self.sync_game_bar();
                         let bar_next = self.view.game_bar().and_then(|bar| bar.next());
                         // The view's menu looks at the gamepads and animations as the view does.
-                        let pads = if self.menu.open && self.pads.connected_any() {
+                        let pads = self.playing.as_ref().map_or(&self.pads, App::gamepads);
+                        let pads = if self.menu.open && pads.connected_any() {
                             Some(Instant::now() + PAD_TURN)
-                        } else if self.menu.open && self.pads.any() {
+                        } else if self.menu.open && pads.any() {
                             Some(Instant::now() + super::PAD_HOTPLUG)
                         } else {
                             None

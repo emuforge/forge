@@ -34,6 +34,12 @@ jobs:
           if grep -q '^bins()' tools/check.sh; then
             tools/check.sh bins
           fi
+      - name: Cross targets
+        run: |
+          if grep -q '^targets()' tools/check.sh; then
+            rustup target add aarch64-unknown-linux-gnu aarch64-apple-darwin aarch64-linux-android x86_64-pc-windows-msvc wasm32-unknown-unknown
+            tools/check.sh targets
+          fi
       - name: Markdown for the site
         run: |
           set -euo pipefail

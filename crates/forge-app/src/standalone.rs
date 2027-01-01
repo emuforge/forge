@@ -447,6 +447,16 @@ pub trait Console {
         Pace::Steps
     }
 
+    /// **Whether the console is still preparing to start the game** (for example, opening the
+    /// graphics device or pre-caching shaders) rather than showing gameplay frames.
+    ///
+    /// While `true`, pictures written by [`Console::present`] are still shown in the window so the
+    /// player sees live startup progress, but they are not counted toward `--frames`, FPS window
+    /// titles, `--screenshot-at`, or `--play-record`.
+    fn loading(&self) -> bool {
+        false
+    }
+
     /// **For a console that runs by itself:** whether it runs. It is told `false` when the menu
     /// opens and when the game stops with an error, and `true` when it goes on. A stepped console
     /// does not need it, as it is not stepped then.
@@ -947,6 +957,7 @@ pub(crate) struct App {
     line: Line,
     overlay: Overlay,
     rate: Rate,
+    was_loading: bool,
     next: Instant,
     frames: u64,
     late: u64,
@@ -1125,6 +1136,7 @@ impl App {
             audio.play(self.session.console.sound());
         }
         let Some(new) = self.take_picture() else { return };
+        let loading = self.session.console.loading();
         if own {
             // Nothing new is drawn again, unless what is over it changed.
             if !new {
@@ -1135,7 +1147,20 @@ impl App {
                 }
                 return;
             }
-            self.frames += 1;
+            if !loading {
+                self.frames += 1;
+            }
+        } else if loading {
+            self.frames = self.frames.saturating_sub(1);
+        }
+        if loading {
+            self.was_loading = true;
+            self.update_overlay();
+            self.show();
+            return;
+        }
+        if std::mem::take(&mut self.was_loading) {
+            self.rate = Rate::new(Instant::now());
         }
         if self.rate.frame(Instant::now()) {
             // For timing runs where nobody sees the picture (`--log debug`).
@@ -1356,7 +1381,8 @@ impl App {
             return false;
         }
         let Some(video) = &mut self.video else { return false };
-        let fps = self.session.settings.is_on(SHOW_FPS).then_some(self.rate.fps);
+        let fps =
+            (!self.was_loading && self.session.settings.is_on(SHOW_FPS)).then_some(self.rate.fps);
         let now = Instant::now();
         // Fast stack-formatted FPS path avoids two heap String allocations every single frame.
         let mut stack_buf = [0u8; 24];
@@ -2806,6 +2832,7 @@ impl ApplicationHandler for App {
                 self.apply(SHAPE);
                 self.apply(INTEGER);
                 self.apply(VSYNC);
+                self.redraw();
             }
             Err(e) => {
                 eprintln!("{}: cannot open a window: {e}", self.session.emulator.name);
@@ -2989,6 +3016,7 @@ pub(crate) fn open(
     #[cfg(not(target_os = "android"))]
     let win_touch =
         WindowTouch::new(&session.data_dir, emulator.name, session.touch_override.as_ref());
+    let was_loading = session.console.loading();
     let mut app = App {
         session,
         slot: 0,
@@ -3030,6 +3058,7 @@ pub(crate) fn open(
         line: Line::default(),
         overlay: Overlay::default(),
         rate: Rate::new(now),
+        was_loading,
         next: now,
         frames: 0,
         late: 0,

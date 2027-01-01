@@ -1873,3 +1873,106 @@ fn audio_only_open_skips_gilrs_and_give_back_returns_gamepads() {
     assert!(pads.gilrs.is_none());
     assert!(stopped.is_none());
 }
+
+#[test]
+fn loading_frames_are_rendered_without_advancing_gameplay_frame_count() {
+    struct WarmingConsole {
+        ticks: u32,
+        warmup_ticks: u32,
+    }
+
+    impl Console for WarmingConsole {
+        fn data(&self) -> Vec<u8> {
+            b"warm".to_vec()
+        }
+        fn about(&self) -> (&'static str, String) {
+            ("Warm", "test".into())
+        }
+        fn pace(&self) -> Pace {
+            Pace::Own
+        }
+        fn loading(&self) -> bool {
+            self.ticks <= self.warmup_ticks
+        }
+        fn step(&mut self, _: &[Input; PLAYERS]) -> Result<(), String> {
+            self.ticks += 1;
+            Ok(())
+        }
+        fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+            let shade = (self.ticks as u8).saturating_mul(20);
+            screen.pixels(4, 4).fill(shade);
+            Ok(())
+        }
+        fn square(&self) -> f64 {
+            1.0
+        }
+        fn sound(&self) -> &[i16] {
+            &[]
+        }
+        fn sound_rate(&self) -> f64 {
+            48_000.0
+        }
+        fn frame_rate(&self) -> f64 {
+            60.0
+        }
+        fn set(&mut self, _: usize, _: i32) {}
+        fn save_state(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn battery(&self) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    static WARMING_EMU: Emulator = Emulator {
+        name: "warmtest",
+        version: "0.1.0",
+        commit: None,
+        files: &["bin"],
+        buttons: &[Button { name: "a", pad: "south" }],
+        own_screen: true,
+        settings: &[],
+        help: "",
+        load: |_, _| Ok(Box::new(WarmingConsole { ticks: 0, warmup_ticks: 3 })),
+    };
+
+    let folder = folder("loading-frames");
+    let rom = folder.join("game.bin");
+    std::fs::write(&rom, b"warm-rom").unwrap();
+    let args: Vec<OsString> = vec![
+        rom.into(),
+        "--data-dir".into(),
+        folder.join("data").into(),
+        "--frames".into(),
+        "2".into(),
+    ];
+    let Ok(Command::Run(options)) = args::parse(args) else { panic!() };
+    let mut app = open(
+        Core { emulator: &WARMING_EMU, opens: Opens::Files },
+        options,
+        Devices::None,
+        MenuBy::Core,
+        None,
+    )
+    .unwrap();
+    assert!(app.was_loading);
+    assert_eq!(app.frames, 0);
+
+    // Three warm-up frames update the picture buffer without counting toward --frames.
+    for tick in 1..=3u8 {
+        app.run_frame();
+        assert_eq!(app.frames, 0, "warm-up tick {tick} must not advance frame counter");
+        assert!(app.was_loading);
+        assert_eq!(app.memory[0], tick * 20);
+    }
+
+    // Gameplay frames start counting once Console::loading() turns false.
+    app.run_frame();
+    assert_eq!(app.frames, 1);
+    assert!(!app.was_loading);
+    app.run_frame();
+    assert_eq!(app.frames, 2);
+}
